@@ -67,6 +67,7 @@ pub(crate) struct Names {
 
 impl Names {
     /// Start a directive or a frontmatter entry. The next names come from it.
+    #[inline(never)]
     pub(crate) fn enter(&mut self, origin: Origin, path: &str, offset: usize) {
         self.places.push(Place {
             origin,
@@ -87,6 +88,7 @@ impl Names {
         self.record(name, replaces, true);
     }
 
+    #[inline(never)]
     fn record(&mut self, name: &str, replaces: bool, export: bool) {
         let new = self.places.len().saturating_sub(1);
         let names = if export {
@@ -119,6 +121,7 @@ impl Names {
     }
 
     /// Describe each replaced name. `own` is the module, `base` its `@extends` base.
+    #[inline(never)]
     pub(crate) fn conflicts(
         &self,
         own: SourceText<'_>,
@@ -157,6 +160,7 @@ impl Names {
 }
 
 impl Place {
+    #[inline(never)]
     fn show(&self, name: &str, file: &str, source: &str) -> String {
         let line = LineColumns::new(source)
             .at(self.offset)
@@ -175,6 +179,7 @@ impl Place {
 
 /// Add one warning for each conflict. A base resolves more than once, so skip a text that is
 /// already there.
+#[inline(never)]
 pub(crate) fn warn(conflicts: &[NameConflict], file: &str, warnings: &mut Vec<String>) {
     let mut push = |text: String| {
         if !warnings.contains(&text) {

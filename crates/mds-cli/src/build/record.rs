@@ -402,10 +402,7 @@ impl<'a> DirectoryRecord<'a> {
         check_output_size(content.len() as u64)?;
         let key = self.run.target.output_key(target)?;
         self.check_new_output_key(&key)?;
-        let entry = self
-            .run
-            .target
-            .file_key(file, "entry is outside the manifest base")?;
+        let entry = self.run.target.file_key("entry", file, file)?;
         let map = sidecar
             .map(|json| {
                 check_output_size(json.len() as u64)?;
@@ -413,7 +410,7 @@ impl<'a> DirectoryRecord<'a> {
                 let map_key = self
                     .run
                     .target
-                    .file_key(&map.path, "source map is outside the manifest base")?;
+                    .file_key("source map", &map.path, &map.shown)?;
                 self.check_new_output_key(&map_key)?;
                 if map_key == key {
                     return Err(duplicate_output_key());
@@ -516,7 +513,7 @@ mod tests {
 
     fn run_record(base: &Path) -> RunRecord {
         RunRecord::new(
-            ManifestTarget::for_directory(Some(&base.join("ship.json")), None, base, false)
+            ManifestTarget::for_directory(Some(&base.join("ship.json")), None, (base, base), false)
                 .unwrap()
                 .unwrap(),
         )

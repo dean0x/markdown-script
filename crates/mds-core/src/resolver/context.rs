@@ -88,11 +88,13 @@ impl ImportSite<'_> {
 
 impl ModuleCtx<'_> {
     /// Name this module and the frontmatter line in an error that has no source.
+    #[inline(never)]
     pub(super) fn locate(&self, err: MdsError) -> MdsError {
         err.in_frontmatter_of(self.file_str, self.source)
     }
 
     /// An export error at the directive at `offset`.
+    #[inline(never)]
     pub(super) fn export_error(&self, message: String, offset: usize) -> MdsError {
         let len = line_len_at(self.source, offset);
         MdsError::export_error_at(message, self.file_str, self.source, offset, len)

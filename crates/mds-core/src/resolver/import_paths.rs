@@ -142,6 +142,7 @@ fn key_display_name(key: &str) -> &str {
 ///
 /// An error that has a span comes from inside the imported file and is returned
 /// unchanged, so it continues to report its own location.
+#[inline(never)]
 pub(super) fn attach_frontmatter_import(
     err: MdsError,
     file: &str,
@@ -184,6 +185,7 @@ pub(super) fn attach_frontmatter_import(
 ///
 /// The YAML tree has no positions, so find each path as text, in order. A path that the
 /// text writes in another form (an escape) gets the line of the `imports` key.
+#[inline(never)]
 pub(crate) fn import_entry_spans(
     source: &str,
     imports: &[FrontmatterImport],

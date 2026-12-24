@@ -285,27 +285,33 @@ function fileNotFoundError(shown: string): PathError {
   return err;
 }
 
+/** `err` with `record`'s place in the module `importer`: the span, and the file it points into. */
+function atImport(err: MdsError, record: ImportRecord, importer: string): MdsError {
+  if (record.span !== null) {
+    err.file = escapePathForMessage(importer);
+    err.span = { ...record.span };
+  }
+  return err;
+}
+
 /**
- * `err`, thrown while the import `record` was resolved — by the import itself or by a
- * module below it — with the context the Rust resolver adds at that step
- * (`attach_import_span` and `attach_frontmatter_index`, #414). A spanless
- * `preflightModule` not-MDS refusal gains only its immediate import's span. Otherwise,
- * only a refusal built here (`refusalParts`) that points into no source yet gains any:
+ * `err`, thrown while the import `record` of the module `importer` was resolved — by the
+ * import itself or by a module below it — with the context the Rust resolver adds at that
+ * step (`attach_import_span` and `attach_frontmatter_import`, #414). Only a
+ * `preflightModule` not-MDS refusal, or a refusal built here (`refusalParts`), that points
+ * into no source yet gains any. It gets the place of its immediate import, and:
  * - through a frontmatter import, `mds::file_not_found` becomes `mds::import`
  *   (`file not found: "<path>" (in frontmatter imports[<i>])`), and an `mds::import`
  *   error not already placed in a frontmatter gets ` (in frontmatter imports[<i>])`;
- * - through `@extends`, `@import` or `@export … from`, `mds::file_not_found` points at
- *   the directive and keeps the path it names: the import as written when the import
- *   itself is missing, or a missing data file that the imported module declares (#531).
+ * - through `@extends`, `@import` or `@export … from`, the error keeps the path it names:
+ *   the import as written when the import itself is missing, or a missing data file that
+ *   the imported module declares (#531).
  * Every other engine error passes through unchanged.
  */
-function withImportContext(err: unknown, record: ImportRecord): unknown {
+function withImportContext(err: unknown, record: ImportRecord, importer: string): unknown {
   if (isMdsError(err) && err.code === 'mds::not_mds' && err.span === undefined && !notMdsContextSeen.has(err)) {
     notMdsContextSeen.add(err);
-    if (record.span !== null) {
-      return Object.assign(new Error(err.message), err, { span: { ...record.span } });
-    }
-    return err;
+    return atImport(Object.assign(new Error(err.message), err), record, importer);
   }
   const parts = isMdsError(err) && err.span === undefined ? refusalParts.get(err) : undefined;
   if (parts === undefined) {
@@ -313,17 +319,19 @@ function withImportContext(err: unknown, record: ImportRecord): unknown {
   }
   if (record.frontmatterIndex !== null) {
     const where = ` (in frontmatter imports[${record.frontmatterIndex}])`;
-    if (parts.code === 'mds::file_not_found') {
-      return importError(`file not found: "${escapePathForMessage(parts.shown)}"${where}`);
-    }
-    return parts.detail.includes('in frontmatter') ? err : importError(`${parts.detail}${where}`);
+    const detail =
+      parts.code === 'mds::file_not_found'
+        ? `file not found: "${escapePathForMessage(parts.shown)}"`
+        : parts.detail;
+    return atImport(
+      importError(detail.includes('in frontmatter') ? detail : `${detail}${where}`),
+      record,
+      importer,
+    );
   }
-  if (record.span !== null && parts.code === 'mds::file_not_found') {
-    const located = fileNotFoundError(parts.shown);
-    located.span = { ...record.span };
-    return located;
-  }
-  return err;
+  const placed =
+    parts.code === 'mds::file_not_found' ? fileNotFoundError(parts.shown) : importError(parts.detail);
+  return atImport(placed, record, importer);
 }
 
 /**
@@ -1863,7 +1871,7 @@ export async function buildModulesMap(
       }
       const { located: child, read: childRead } = await ahead;
       const asChildBase = record.kind === 'extends';
-      const childContext: ImportContext = (err) => context(withImportContext(err, record));
+      const childContext: ImportContext = (err) => context(withImportContext(err, record, key));
       try {
         await walk(
           unwrap(child),
@@ -1876,7 +1884,7 @@ export async function buildModulesMap(
         );
       } catch (err) {
         // A data refusal thrown below has its whole context already (`walkData`).
-        throw isMdsError(err) && dataRefusalsInContext.has(err) ? err : withImportContext(err, record);
+        throw isMdsError(err) && dataRefusalsInContext.has(err) ? err : withImportContext(err, record, key);
       }
     }
     walking.delete(key);

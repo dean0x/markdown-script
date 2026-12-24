@@ -13,6 +13,7 @@ fn replaces(old: Option<&Arc<FunctionDef>>, new: &Arc<FunctionDef>) -> bool {
     old.is_some_and(|old| !Arc::ptr_eq(old, new))
 }
 
+#[inline(never)]
 fn import_function(name: &str, function: Arc<FunctionDef>, scope: &mut Scope) {
     let replaces = replaces(scope.get_function(name), &function);
     scope.names.import(name, replaces);
@@ -54,6 +55,7 @@ impl ModuleCache {
     }
 
     /// Bind an exported prompt, or declare its type unknown if output is pending.
+    #[inline(never)]
     fn import_prompt(&self, resolved: &ResolvedModule, scope: &mut Scope) -> bool {
         if let Some(prompt) = resolved.shared_prompt_value() {
             let same = scope

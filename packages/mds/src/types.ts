@@ -525,6 +525,7 @@ export type LintRuleName =
   | 'duplicate-export'
   | 'duplicate-import'
   | 'empty-block'
+  | 'import-name-conflict'
   | 'insecure-data-origin'
   | 'legacy-interpolation'
   | 'literal-credential-header'
@@ -552,6 +553,7 @@ export const LINT_RULE_NAMES: readonly LintRuleName[] = [
   'duplicate-export',
   'duplicate-import',
   'empty-block',
+  'import-name-conflict',
   'insecure-data-origin',
   'legacy-interpolation',
   'literal-credential-header',
@@ -673,6 +675,12 @@ export interface MdsError extends Error {
   help?: string;
   /** Source location of the error, if available. */
   span?: MdsErrorSpan;
+  /**
+   * The file that `span` points into: the path below the project root, or the module key of
+   * a virtual compile. For a fault in an imported file it is the imported file. Absent when
+   * the source came as a string, or when the error names no source.
+   */
+  file?: string;
 }
 
 /** Discriminant for the active compiler backend. */

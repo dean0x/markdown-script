@@ -306,6 +306,7 @@ fn at(
 
 /// The start of the source line that holds byte `raw` of the frontmatter text of
 /// `source`. The lexer drops the CR of each CRLF from that text, so count line by line.
+#[inline(never)]
 fn frontmatter_line(source: &str, mut raw: usize) -> usize {
     let mut start = 0;
     for (index, line) in source.split_inclusive('\n').enumerate() {
@@ -324,6 +325,7 @@ fn frontmatter_line(source: &str, mut raw: usize) -> usize {
 
 /// The offset of the top-level frontmatter line that starts with `key`, a reserved key
 /// with its colon. A reserved key is a plain block key at column 0 (§4.1).
+#[inline(never)]
 pub(crate) fn frontmatter_key(source: &str, key: &str) -> Option<usize> {
     let mut start = 0;
     for (index, line) in source.split_inclusive('\n').enumerate() {
@@ -1329,6 +1331,7 @@ impl MdsError {
     /// module `file`: the line of the YAML fault, or the line of the reserved key that
     /// holds the refused value. Any other error is returned unchanged, so an error of an
     /// imported module keeps its own file.
+    #[inline(never)]
     pub(crate) fn in_frontmatter_of(mut self, file: &str, source: &str) -> Self {
         let (found, span, src) = match &mut self {
             MdsError::YamlError {
@@ -1367,6 +1370,7 @@ impl MdsError {
     /// Point a spanless import error at `len` bytes at `offset` in `source`: the
     /// directive or the frontmatter entry that gives the import. An error that has a
     /// span comes from inside the imported module and is returned unchanged.
+    #[inline(never)]
     pub(crate) fn at_import(mut self, file: &str, source: &str, offset: usize, len: usize) -> Self {
         if let MdsError::FileNotFound { span, src, .. }
         | MdsError::ModuleNotFound { span, src, .. }

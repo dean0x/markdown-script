@@ -894,6 +894,7 @@ impl ModuleCache {
 
     /// Warn about each name that a later import or definition replaces. Return the pairs.
     /// `base` is the root `@extends` base. `valid` checks the module against a scope.
+    #[inline(never)]
     pub(super) fn warn_replaced_names(
         scope: &Scope,
         ctx: &ModuleCtx<'_>,
