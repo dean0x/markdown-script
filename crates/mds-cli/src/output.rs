@@ -5713,6 +5713,8 @@ mod tests {
             (
                 miette::Report::new(MdsError::YamlError {
                     message: "bad frontmatter".to_owned(),
+                    span: None,
+                    src: None,
                 }),
                 false,
                 false,

@@ -38,12 +38,18 @@ mod module_scope;
 mod page;
 mod process;
 mod read_set;
-mod replaced;
 pub mod virtual_modules;
 mod walk;
 pub use walk::PageWalkMemo;
 
 use page::{is_page_target, ImportForm};
+
+/// What the check gate finds about the names of the entry, for the lint rules.
+#[derive(Default)]
+pub(crate) struct LintNames {
+    pub(crate) page_aliases: HashSet<String>,
+    pub(crate) conflicts: Vec<NameConflict>,
+}
 
 enum ImportTarget {
     Module(Arc<ResolvedModule>),
@@ -82,6 +88,7 @@ use crate::limits::{
     MAX_MODULE_COUNT, MAX_SOURCES_CONTENT_BYTES, TREE_PER_EXPR_BYTE, TREE_PER_TEXT_BYTE,
     TREE_PER_TOKEN,
 };
+use crate::names::{NameConflict, Origin as NameOrigin};
 use crate::parser::parse_with_ctx;
 use crate::scope::{FunctionDef, NamespaceScope, PromptText, Scope, VarLayer};
 // The defining module supplies its canonical key, display path, and source text for source maps (S7/S8).
@@ -102,11 +109,12 @@ pub(crate) use frontmatter::{
     parse_frontmatter_imports_from_yaml, parse_frontmatter_yaml, parse_frontmatter_yaml_with,
     Allowance, FrontmatterImport,
 };
+pub(crate) use import_paths::import_entry_spans;
 #[cfg(test)]
 use import_paths::ImportPathViolation;
 use import_paths::{
-    attach_frontmatter_index, build_cycle_string, import_path_violation, parse_frontmatter_mapping,
-    validate_import_path,
+    attach_frontmatter_import, build_cycle_string, import_path_violation,
+    parse_frontmatter_mapping, validate_import_path,
 };
 use inheritance::{
     apply_block_overrides, check_child_only_blocks, seed_effective_blocks, spliced_regions,
@@ -211,7 +219,7 @@ pub struct ModuleCache {
     walked_directories: crate::directory_observations::WalkedDirectories,
     check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
-    lint_page_aliases: Option<HashSet<String>>,
+    lint_names: Option<LintNames>,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
     /// then runs without a snapshot, so the fault that it meets first is reported.
     /// A data bind returns this refusal and reads nothing, and a compile that meets
@@ -289,7 +297,7 @@ impl ModuleCache {
             pages: page::PageRegistry::default(),
             walked_directories: crate::directory_observations::WalkedDirectories::default(),
             check_pages: None,
-            lint_page_aliases: None,
+            lint_names: None,
             graph_refusal: None,
             budget: EvalBudget::default(),
             retained: 0,
@@ -347,12 +355,12 @@ impl ModuleCache {
 
     pub(crate) fn linting(fs: Box<dyn FileSystem>) -> Self {
         let mut cache = Self::tooling(fs);
-        cache.lint_page_aliases = Some(HashSet::new());
+        cache.lint_names = Some(LintNames::default());
         cache
     }
 
-    pub(crate) fn into_lint_page_aliases(self) -> Option<HashSet<String>> {
-        self.lint_page_aliases
+    pub(crate) fn into_lint_names(self) -> LintNames {
+        self.lint_names.unwrap_or_default()
     }
 
     pub(crate) fn has_pending_data(&self) -> bool {

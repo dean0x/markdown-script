@@ -398,6 +398,7 @@ pub struct Scope {
     pending_functions: HashMap<String, Arc<FunctionDef>>,
     pending_namespaces: HashMap<String, Arc<NamespaceScope>>,
     head: Option<Arc<CaptureLink>>,
+    pub(crate) names: crate::names::Names,
 }
 
 #[derive(Debug, Clone)]
@@ -505,6 +506,7 @@ impl Scope {
             pending_functions: HashMap::new(),
             pending_namespaces: HashMap::new(),
             head: None,
+            names: Default::default(),
         }
     }
 
@@ -593,6 +595,16 @@ impl Scope {
 
     pub(crate) fn mark_pending_prompt(&mut self) {
         self.pending_prompt = true;
+    }
+
+    /// Return a copy without the prompt that an import gave.
+    pub(crate) fn without_prompt(&self) -> Self {
+        let mut scope = self.clone();
+        scope.pending_prompt = false;
+        for frame in &mut scope.frames {
+            frame.vars.remove("prompt");
+        }
+        scope
     }
 
     /// Record the names of all data entries of this scope, replayed entries included.

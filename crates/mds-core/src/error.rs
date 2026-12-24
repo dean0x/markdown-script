@@ -4,11 +4,11 @@ use miette::{Diagnostic, SourceSpan};
 use thiserror::Error;
 
 use crate::limits::{MAX_COMPILE_MEMORY, MAX_OUTPUT_SIZE, MAX_RESPONSE_BODY_BYTES_PER_COMPILE};
-use crate::resolver::line_len_at;
 use crate::lint::{
     escape_path_for_message, named_source_for_render, sanitize_control_chars,
     sanitize_control_chars_wire,
 };
+use crate::resolver::line_len_at;
 
 pub(crate) fn data_location(module: &str, entry: Option<&str>, field: Option<&str>) -> String {
     let mut location = format!("\"{}\"", escape_path_for_message(module));
@@ -1030,21 +1030,6 @@ impl MdsError {
         }
     }
 
-    pub(crate) fn file_not_found_at(
-        path: impl Into<String>,
-        file: &str,
-        source: &str,
-        offset: usize,
-        len: usize,
-    ) -> Self {
-        let (span, src) = at(file, source, offset, len);
-        MdsError::FileNotFound {
-            path: path.into(),
-            span,
-            src,
-        }
-    }
-
     /// Construct a `ModuleNotFound` error for a missing virtual module key.
     ///
     /// Use this for `VirtualFs`-backed paths only; `NativeFs` uses
@@ -1062,22 +1047,6 @@ impl MdsError {
     pub fn data_file_not_found(key: &str) -> Self {
         Self::DataFileNotFound {
             key: crate::escape_path_for_message(key).into_owned(),
-        }
-    }
-
-    /// Construct a `ModuleNotFound` error with an import-site span.
-    pub(crate) fn module_not_found_at(
-        key: impl Into<String>,
-        file: &str,
-        source: &str,
-        offset: usize,
-        len: usize,
-    ) -> Self {
-        let (span, src) = at(file, source, offset, len);
-        MdsError::ModuleNotFound {
-            key: key.into(),
-            span,
-            src,
         }
     }
 
@@ -1107,29 +1076,6 @@ impl MdsError {
     pub(crate) fn circular_import(cycle: impl Into<String>) -> Self {
         MdsError::CircularImport {
             cycle: cycle.into(),
-            span: None,
-            src: None,
-        }
-    }
-
-    pub(crate) fn circular_import_at(
-        cycle: impl Into<String>,
-        file: &str,
-        source: &str,
-        offset: usize,
-        len: usize,
-    ) -> Self {
-        let (span, src) = at(file, source, offset, len);
-        MdsError::CircularImport {
-            cycle: cycle.into(),
-            span,
-            src,
-        }
-    }
-
-    pub(crate) fn export_error(message: impl Into<String>) -> Self {
-        MdsError::ExportError {
-            message: message.into(),
             span: None,
             src: None,
         }
@@ -1404,7 +1350,11 @@ impl MdsError {
                 ..
             } => {
                 let key = frontmatter_key(source, "data:");
-                (key.or_else(|| frontmatter_key(source, "imports:")), span, src)
+                (
+                    key.or_else(|| frontmatter_key(source, "imports:")),
+                    span,
+                    src,
+                )
             }
             _ => return self,
         };

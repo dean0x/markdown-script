@@ -428,6 +428,8 @@ fn mds_error_variants_exist() {
     };
     let _ = MdsError::YamlError {
         message: "test".to_string(),
+        span: None,
+        src: None,
     };
     let _ = MdsError::JsonError {
         message: "test".to_string(),

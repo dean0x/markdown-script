@@ -7,8 +7,8 @@ use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
     spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions,
-    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Node,
-    Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
+    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx,
+    NameConflict, Node, Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
 use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_import_path};
 use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
@@ -443,9 +443,10 @@ impl DataGraphWalk<'_> {
         } else {
             None
         };
+        let spans = super::import_entry_spans(source, &imports);
         for (index, import) in imports.iter().enumerate() {
             follow(import.path(), WalkUse::Module, None).map_err(|err| {
-                super::attach_frontmatter_import(err, &display, source, &imports, index)
+                super::attach_frontmatter_import(err, &display, source, &spans, index)
             })?;
         }
         for node in &module.body {
@@ -827,6 +828,8 @@ impl ModuleCache {
         {
             let mut scope = components.scope.clone();
             Self::validate_extends_components(&components, &mut scope)?;
+            let conflicts = Self::warn_replaced_extends_names(&components, ctx, warnings);
+            self.keep_lint_names(&mut scope, conflicts);
         }
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
@@ -889,10 +892,30 @@ impl ModuleCache {
         )
     }
 
+    /// Warn about each name that a later import or definition replaces. Return the pairs.
+    /// `base` is the root `@extends` base. `valid` checks the module against a scope.
+    pub(super) fn warn_replaced_names(
+        scope: &Scope,
+        ctx: &ModuleCtx<'_>,
+        base: Option<&Origin>,
+        valid: &dyn Fn(&mut Scope) -> bool,
+        warnings: &mut Vec<String>,
+    ) -> Vec<NameConflict> {
+        // The module reads the prompt if it is not valid without it.
+        let prompt_read = scope.names.asks_for_prompt_use() && !valid(&mut scope.without_prompt());
+        let base = base.map_or(("", ""), |base| (&*base.display, &*base.source));
+        let conflicts = scope
+            .names
+            .conflicts((ctx.file_str, ctx.source), base, prompt_read);
+        crate::names::warn(&conflicts, ctx.file_str, warnings);
+        conflicts
+    }
+
     // Move the alias names after validation. Evaluation uses their bound values.
-    fn keep_lint_page_aliases(&mut self, scope: &mut Scope) {
-        if let Some(aliases) = &mut self.lint_page_aliases {
-            *aliases = scope.take_page_aliases();
+    fn keep_lint_names(&mut self, scope: &mut Scope, conflicts: Vec<NameConflict>) {
+        if let Some(names) = &mut self.lint_names {
+            names.page_aliases = scope.take_page_aliases();
+            names.conflicts = conflicts;
         }
     }
 
@@ -924,7 +947,14 @@ impl ModuleCache {
         validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
-        self.keep_lint_page_aliases(&mut scope);
+        let conflicts = Self::warn_replaced_names(
+            &scope,
+            ctx,
+            None,
+            &|scope| validator::validate(&module.body, scope, ctx.file_str, ctx.source).is_ok(),
+            warnings,
+        );
+        self.keep_lint_names(&mut scope, conflicts);
 
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
@@ -1247,6 +1277,13 @@ impl ModuleCache {
 
         // Validate semantic correctness before evaluation
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        Self::warn_replaced_names(
+            &scope,
+            ctx,
+            None,
+            &|scope| validator::validate(&module.body, scope, ctx.file_str, ctx.source).is_ok(),
+            warnings,
+        );
         Ok((scope, defs, data_chain))
     }
 

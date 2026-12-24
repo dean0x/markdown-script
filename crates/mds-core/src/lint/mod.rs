@@ -43,9 +43,8 @@ pub use diagnostic::{
     LintDiagnostic, LintResult, ParseSeverityError, Severity, TextEdit,
 };
 
-use std::collections::HashSet;
-
 use crate::error::MdsError;
+use crate::resolver::LintNames;
 use crate::{lexer, parser};
 
 use self::diagnostic::LintResultBuilder;
@@ -72,12 +71,12 @@ pub(crate) fn is_partial_by_name(path: &str) -> bool {
 ///
 /// `source` is the raw entry source string (already used for the check gate).
 /// `filename` is the display name used in diagnostics and JSON grouping.
-/// Returns `Ok(LintResult)` with diagnostics from all 14 rules.
+/// Returns `Ok(LintResult)` with diagnostics from all 15 rules.
 pub(crate) fn lint_source(
     source: &str,
     filename: &str,
     config: &LintConfig,
-    page_aliases: Option<&HashSet<String>>,
+    names: &LintNames,
 ) -> Result<LintResult, MdsError> {
     // Re-parse the entry source independently (mirrors scan_imports, lib.rs:952).
     let tokens = lexer::tokenize(source, filename)?;
@@ -87,9 +86,7 @@ pub(crate) fn lint_source(
     let is_extends = module.extends.is_some();
 
     let mut ctx = collect_facts(&module, is_partial || is_extends, source)?;
-    if let Some(aliases) = page_aliases.filter(|aliases| !aliases.is_empty()) {
-        ctx.classify_page_aliases(aliases);
-    }
+    ctx.classify_page_aliases(&names.page_aliases);
 
     // A file is standalone when it has no @import or @extends — Tier B fixes (unused-import,
     // unused-function) are only safe for standalone files because removing an export changes
@@ -107,11 +104,13 @@ pub(crate) fn lint_source(
         config,
         &mut builder,
     );
+    // The check gate finds these pairs, because the rule needs the imported files.
+    rules::import_name_conflict::check(&names.conflicts, source, filename, config, &mut builder);
 
     Ok(builder.build(is_standalone))
 }
 
-/// Apply all 14 lint rules over the module and facts context.
+/// Apply the 14 lint rules that need only the module text over the module and facts context.
 ///
 /// Non-generic dispatch: each rule is a plain function call with no monomorphization.
 /// Rules are listed in the same order as the implementation steps (local-AST first,
@@ -154,7 +153,12 @@ mod tests {
     use crate::lint::config::LintConfig;
 
     fn lint_str(source: &str) -> Result<LintResult, MdsError> {
-        lint_source(source, "test.mds", &LintConfig::default(), None)
+        lint_source(
+            source,
+            "test.mds",
+            &LintConfig::default(),
+            &LintNames::default(),
+        )
     }
 
     #[test]

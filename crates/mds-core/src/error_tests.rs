@@ -184,7 +184,7 @@ fn serialize_type_error_with_help() {
 
 #[test]
 fn serialize_circular_import() {
-    let e = MdsError::circular_import_at("a->b->a", "f.mds", "source", 0, 1);
+    let e = MdsError::circular_import("a->b->a").at_import("f.mds", "source", 0, 1);
     let s = e.serialize();
     assert_eq!(s.code, "mds::circular_import");
     assert!(s.help.is_some(), "CircularImport should have help text");
@@ -193,7 +193,7 @@ fn serialize_circular_import() {
 
 #[test]
 fn serialize_file_not_found() {
-    let e = MdsError::file_not_found_at("missing.mds", "f.mds", "source", 0, 1);
+    let e = MdsError::file_not_found("missing.mds").at_import("f.mds", "source", 0, 1);
     let s = e.serialize();
     assert_eq!(s.code, "mds::file_not_found");
     assert!(s.help.is_some(), "FileNotFound should have help text");
@@ -697,7 +697,7 @@ fn recursion_at_populates_span() {
 
 #[test]
 fn circular_import_at_populates_span() {
-    let e = MdsError::circular_import_at("a->b->a", "f.mds", "source", 0, 1);
+    let e = MdsError::circular_import("a->b->a").at_import("f.mds", "source", 0, 1);
     match e {
         MdsError::CircularImport { span, .. } => {
             assert!(span.is_some());

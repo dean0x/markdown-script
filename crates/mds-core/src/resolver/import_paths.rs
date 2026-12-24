@@ -1,8 +1,9 @@
 //! Path checks, source-map anchors, and import error and frontmatter helpers.
 
 use super::{
-    mask_file_key, parse_frontmatter_yaml_with, probe_file_key, Allowance, IndexSet, MdsError,
-    MemBudget, ModuleCache, Part, FILE_KEY_FORM, INDENTED_DIRECTIVES,
+    line_len_at, mask_file_key, parse_frontmatter_yaml_with, probe_file_key, Allowance,
+    FrontmatterImport, IndexSet, MdsError, MemBudget, ModuleCache, Part, FILE_KEY_FORM,
+    INDENTED_DIRECTIVES,
 };
 #[cfg(doc)]
 use super::{FileSystem, NativeFs, VirtualFs};
@@ -145,7 +146,7 @@ pub(super) fn attach_frontmatter_import(
     err: MdsError,
     file: &str,
     source: &str,
-    imports: &[FrontmatterImport],
+    spans: &[(usize, usize)],
     i: usize,
 ) -> MdsError {
     let err = match err {
@@ -173,7 +174,7 @@ pub(super) fn attach_frontmatter_import(
         }
         other => other,
     };
-    match import_entry_spans(source, imports).get(i) {
+    match spans.get(i) {
         Some(&(offset, len)) => err.at_import(file, source, offset, len),
         None => err,
     }
@@ -190,6 +191,9 @@ pub(crate) fn import_entry_spans(
     let Some(key) = crate::error::frontmatter_key(source, "imports:") else {
         return Vec::new();
     };
+    let source = &source[..source[key..]
+        .find("\n---")
+        .map_or(source.len(), |end| key + end)];
     let mut from = key;
     imports
         .iter()

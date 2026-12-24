@@ -8,8 +8,8 @@ use super::{
     merged_frontmatter_layer, parse_frontmatter_imports_from_yaml, parse_frontmatter_mapping,
     seed_effective_blocks, spliced_regions, validate_exports, validate_import_path, validator, Arc,
     CollectedDefs, EffectiveBlock, EvalBudget, ExtendsComponents, FrontmatterImport, ImportSite,
-    IndexMap, MdsError, ModuleCache, ModuleCtx, ModuleRef, Node, OnceCell, Origin, Part,
-    PromptText, ResolvedModule, Scope, VarLayer,
+    IndexMap, MdsError, ModuleCache, ModuleCtx, ModuleRef, NameConflict, Node, OnceCell, Origin,
+    Part, PromptText, ResolvedModule, Scope, VarLayer,
 };
 
 pub(super) struct MergedScope {
@@ -171,7 +171,9 @@ impl ModuleCache {
             runtime_vars: ctx.runtime_vars,
             origin: OnceCell::new(),
         };
+        scope.names.in_base = true;
         self.resolve_frontmatter_imports(&base_fm_imports, &mut scope, &base_ctx, warnings)?;
+        scope.names.in_base = false;
 
         // 3d-v: Resolve child frontmatter imports against child directory (ctx.base_dir).
         // Duplicate alias across base+child → mds::name_collision (same error as today).
@@ -446,6 +448,21 @@ impl ModuleCache {
         Ok(())
     }
 
+    /// [`ModuleCache::warn_replaced_names`] for a child and its base.
+    pub(super) fn warn_replaced_extends_names(
+        components: &ExtendsComponents,
+        ctx: &ModuleCtx<'_>,
+        warnings: &mut Vec<String>,
+    ) -> Vec<NameConflict> {
+        Self::warn_replaced_names(
+            &components.scope,
+            ctx,
+            Some(&components.skeleton_origin),
+            &|scope| Self::validate_extends_components(components, scope).is_ok(),
+            warnings,
+        )
+    }
+
     /// Evaluate an extending child template in text mode.
     ///
     /// Delegates the shared pipeline (steps 3a-3d) to `resolve_extends_components`,
@@ -482,6 +499,7 @@ impl ModuleCache {
             let mut scope = components.scope.clone();
             Self::validate_extends_components(&components, &mut scope)?;
         }
+        Self::warn_replaced_extends_names(&components, ctx, warnings);
 
         let ExtendsComponents {
             mut scope,
@@ -747,6 +765,8 @@ impl ModuleCache {
             explicit_exports,
             block_names,
         } = self.collect_definitions_and_imports(&module.body, &mut scope, ctx, warnings)?;
+        // The leaf reports a lost prompt, because only the leaf shows if a block reads it.
+        Self::warn_replaced_names(&scope, ctx, None, &|_| true, warnings);
         // A function can capture the scope layer, so the entry keeps the layer too.
         if !functions.is_empty() {
             self.keep(own_fm_bytes);

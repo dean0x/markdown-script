@@ -1332,7 +1332,7 @@ fn indented_directives_yaml_agreement_covers_all_module_kinds() {
         let err = compile_virtual(files, "entry.mds").unwrap_err();
         assert_eq!(err.serialize().code, "mds::yaml");
         assert!(
-            matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM)
+            matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
         );
     };
     for raw in [
@@ -1354,7 +1354,9 @@ fn indented_directives_yaml_agreement_covers_all_module_kinds() {
 fn indented_directives_yaml_agreement_rejects_a_matching_value_from_another_line() {
     let src = "---\n\"indented-directives\": true\ntext: \"start\nindented-directives: true\nend\"\n---\nbody\n";
     let err = compile_virtual(&[("entry.mds", src)], "entry.mds").unwrap_err();
-    assert!(matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM));
+    assert!(
+        matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
+    );
 }
 
 #[test]
@@ -1386,14 +1388,18 @@ fn indented_directives_preserves_metadata_after_a_yaml_line_break() {
 fn indented_directives_yaml_agreement_rejects_a_probe_hit_in_a_scalar() {
     let src = "---\n\"text\nindented-directives: true\nend\"\n---\nbody\n";
     let err = compile_virtual(&[("entry.mds", src)], "entry.mds").unwrap_err();
-    assert!(matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM));
+    assert!(
+        matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
+    );
 }
 
 #[test]
 fn indented_directives_yaml_agreement_rejects_a_value_changed_by_folding() {
     let src = "---\nindented-directives: true\n  more\n---\nbody\n";
     let err = compile_virtual(&[("entry.mds", src)], "entry.mds").unwrap_err();
-    assert!(matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM));
+    assert!(
+        matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
+    );
 }
 
 // ── F1: issue worked example (headline test) ──────────────────────────────

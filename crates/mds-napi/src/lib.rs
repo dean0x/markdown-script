@@ -211,7 +211,7 @@ unsafe fn raw_create_span_obj(env: sys::napi_env, span: &mds::SerializedSpan) ->
 /// Convert an [`mds::MdsError`] into a thrown JS exception with structured metadata.
 ///
 /// Creates a JS Error via `napi_create_error` (which sets `.code`), then attaches
-/// optional `.help` and `.span` properties. Finally calls `napi_throw` to make the
+/// optional `.help`, `.file` and `.span` properties. Finally calls `napi_throw` to make the
 /// exception pending.
 ///
 /// Returns `napi::Error::new(Status::PendingException, "")` to signal napi-rs
@@ -237,7 +237,7 @@ fn throw_mds_error(env: &Env, err: mds::MdsError) -> napi::Error {
 }
 
 /// Create the JS Error of a serialized [`mds::MdsError`]: `.code`, the message, and
-/// `.help` and `.span` when the error has them. The error is not thrown.
+/// `.help`, `.file` and `.span` when the error has them. The error is not thrown.
 ///
 /// Returns null when the object can not be created.
 fn create_mds_error(env: &Env, serialized: &mds::SerializedError) -> sys::napi_value {
@@ -250,6 +250,9 @@ fn create_mds_error(env: &Env, serialized: &mds::SerializedError) -> sys::napi_v
         if !err_obj.is_null() {
             if let Some(help) = &serialized.help {
                 raw_set_string_prop(raw_env, err_obj, "help", help);
+            }
+            if let Some(file) = &serialized.file {
+                raw_set_string_prop(raw_env, err_obj, "file", file);
             }
             if let Some(span) = &serialized.span {
                 let span_obj = raw_create_span_obj(raw_env, span);

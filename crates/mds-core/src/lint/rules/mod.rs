@@ -18,6 +18,7 @@
 //! | `shadow-variable`       | Info     | C    | Inner scope name hides outer binding          |
 //! | `legacy-interpolation`  | Warn     | A    | Single-brace `{x}` syntax (migrates to `{{x}}`) |
 //! | `literal-directive`     | Warn     | C    | Conditional line stays literal text           |
+//! | `import-name-conflict`  | Warn     | C    | Import replaces a name of an earlier import   |
 //! | `insecure-data-origin`  | Warn     | C    | Request map URL with the http scheme          |
 //! | `literal-credential-header` | Warn | C | Credential header set to literal text        |
 //! | `cross-origin-reference` | Warn | C | Secret or effect request uses a value of another origin |
@@ -26,6 +27,7 @@ pub(crate) mod cross_origin_reference;
 pub(crate) mod duplicate_export;
 pub(crate) mod duplicate_import;
 pub(crate) mod empty_block;
+pub(crate) mod import_name_conflict;
 pub(crate) mod insecure_data_origin;
 pub(crate) mod legacy_interpolation;
 pub(crate) mod literal_credential_header;
@@ -45,12 +47,13 @@ pub(crate) mod structural_eq;
 /// is the single source of truth. This does NOT close the *omission* risk — a
 /// new module whose `RULE` is never listed here compiles fine. The mechanical
 /// closure is the bidirectional tier table in `tier.rs` plus an explicit
-/// `ALL_RULE_NAMES.len() == 14` pin in that table's test.
+/// `ALL_RULE_NAMES.len() == 15` pin in that table's test.
 pub(crate) const ALL_RULE_NAMES: &[&str] = &[
     cross_origin_reference::RULE,
     duplicate_export::RULE,
     duplicate_import::RULE,
     empty_block::RULE,
+    import_name_conflict::RULE,
     insecure_data_origin::RULE,
     legacy_interpolation::RULE,
     literal_credential_header::RULE,
