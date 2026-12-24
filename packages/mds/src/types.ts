@@ -678,7 +678,8 @@ export interface MdsError extends Error {
   /**
    * The file that `span` points into: the path below the project root, or the module key of
    * a virtual compile. For a fault in an imported file it is the imported file. Absent when
-   * the source came as a string, or when the error names no source.
+   * the source came as a string, or when the error names no source. An error can have a file
+   * and no span, if no line is certain.
    */
   file?: string;
 }

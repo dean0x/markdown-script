@@ -1974,6 +1974,38 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
     });
   });
 
+  test('U-SM66: a broken header of a marked .md file names that file and its line, on both backends', async (t) => {
+    const engines = await loadEngines();
+    if (!requireEngines(t, engines, 'U-SM66')) return;
+    await withNestedProject(async (proj) => {
+      const files = {
+        'yaml.md': '---\ntype: mds\na: 1\nb: [\n---\nx\n',
+        'fence.md': '---\ntype: mds\n----\nx\n',
+        'body.mds': 'Text\n@import "./yaml.md" as y\n',
+        'front.mds': '---\nimports:\n  - path: ./yaml.md\n---\nx\n',
+        'fence.mds': '@import "./fence.md" as f\n',
+      };
+      for (const [name, content] of Object.entries(files)) {
+        await writeFile(path.join(proj, name), content);
+      }
+      const rows = [
+        ['yaml.md', 'mds::yaml', 'yaml.md', 5],
+        ['body.mds', 'mds::yaml', 'yaml.md', 5],
+        ['front.mds', 'mds::yaml', 'yaml.md', 5],
+        ['fence.md', 'mds::syntax', 'fence.md', 1],
+        ['fence.mds', 'mds::syntax', 'fence.md', 1],
+      ];
+      const entries = rows.map(([name]) => path.join(proj, name));
+      const native = await compileFileOutcomes('native', entries);
+      const wasm = await compileFileOutcomes('wasm', entries);
+      for (const [i, [name, code, file, line]] of rows.entries()) {
+        const { code: foundCode, file: foundFile, span } = native[i];
+        assert.deepEqual([foundCode, foundFile, span?.line], [code, file, line], name);
+        assert.deepEqual(wasm[i], native[i], name);
+      }
+    });
+  });
+
   test('U-SM43: a file larger than its size check is read to one byte past the cap and no further (#428)', async () => {
     await withNestedProject(async (proj) => {
       const grown = path.join(proj, 'grown.mds');
