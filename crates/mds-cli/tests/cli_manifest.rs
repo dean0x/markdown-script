@@ -931,7 +931,7 @@ fn directory_refuses_output_outside_the_manifest_base() {
                 REPORT,
             ],
         ),
-        "output is outside the manifest base",
+        "is outside the manifest base",
     );
     assert!(!dest.exists());
     assert!(!dir.path().join(REPORT).exists());
@@ -1884,7 +1884,7 @@ fn refuses_output_outside_the_base() {
                 file.to_str().unwrap(),
             ],
         ),
-        "output is outside the manifest base",
+        "is outside the manifest base",
     );
     assert!(!dir.path().join(REPORT).exists());
     assert!(!file.exists());
