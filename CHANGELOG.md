@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mds lint` does not report the documented frontmatter fields of Claude Code agent, command and skill files as `unused-variable`.
   Before, each field gave a warning, for example `name` and `description`, and the exit code was 1.
   A key that is not a documented field, or a field with a wrong type, still gives a warning.
-  [The spec](spec.md#agent-command-and-skill-files) lists the fields and tells which files this applies to.
+  A general template with a text `description` also gets no finding for these fields.
+  [The spec](spec.md#agent-command-and-skill-files) lists the fields, the file test and its limits.
 - The package metadata and the internal compiler error message have the present address of the repository.
 
 ## [0.12.0] — 2026-12-13
@@ -2614,7 +2615,7 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/mdscript/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.12.0...HEAD
 [0.12.0]: https://github.com/dean0x/mdscript/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/dean0x/mdscript/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/dean0x/mdscript/compare/v0.9.0...v0.10.0

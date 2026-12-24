@@ -73,14 +73,18 @@ pub(super) fn is_agent_field(name: &str, value: &Value) -> bool {
 
 /// Whether the frontmatter is that of an agent, command or skill file.
 ///
-/// Such a file has a text `description`, or a documented field with a hyphen in its
-/// name. A hyphen can not be part of an MDS variable name, so that field can only be
-/// for another tool. Other field names, such as `name` and `model`, are also common
-/// variable names, so they do not identify the file.
+/// Such a file has a text `description`, a text `when_to_use`, or a documented field
+/// with a hyphen in its name. A hyphen can not be part of an MDS variable name, so that
+/// field can only be for another tool. Other field names, such as `name` and `model`,
+/// are also common variable names, so they do not identify the file.
+///
+/// The kinds of file are not told apart: the same fields can be correct in one kind and
+/// have no effect in another, and `name` with `description` fits an agent and a skill.
 pub(super) fn is_agent_frontmatter(frontmatter: &Mapping) -> bool {
     frontmatter.iter().any(|(key, value)| {
         key.as_str().is_some_and(|name| {
-            (name == "description" || name.contains('-')) && is_agent_field(name, value)
+            (matches!(name, "description" | "when_to_use") || name.contains('-'))
+                && is_agent_field(name, value)
         })
     })
 }

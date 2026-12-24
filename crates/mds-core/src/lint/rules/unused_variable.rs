@@ -233,6 +233,10 @@ mod tests {
                 "description: Makes a note.\n",
             ),
             (
+                "skill with no description",
+                "name: notes\nwhen_to_use: For notes.\ncontext: fork\nagent: helper\n",
+            ),
+            (
                 "skill",
                 "name: notes\ndescription: Use for notes.\nwhen_to_use: For notes.\n\
                  arguments: [topic]\ndisable-model-invocation: true\nuser-invocable: no\n\
@@ -291,6 +295,16 @@ mod tests {
         assert_eq!(
             reported("name: World\nmy-key: text\nallowed-tools: 5\n"),
             ["name", "my-key", "allowed-tools"]
+        );
+    }
+
+    /// The limit of the file test: a `description` makes the documented fields quiet in
+    /// a general template too, but no other key.
+    #[test]
+    fn description_in_a_general_file_hides_documented_fields_only() {
+        assert_eq!(
+            reported("title: X\nmodel: sonnet\ndescription: A summary prompt.\naudience: all\n"),
+            ["title", "audience"]
         );
     }
 

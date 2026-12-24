@@ -4637,12 +4637,21 @@ The agent tool reads the frontmatter of that file, so its fields are correct wit
 
 This applies only to a file that has one of these fields with its type:
 
-- `description`
+- `description` or `when_to_use`
 - a field with a hyphen in its name, for example `allowed-tools`
 
 The file name and the directory have no effect. In all other files, a field name such as `name` or `model` is a usual variable name, and the rule reports it.
 In an agent file, the rule still reports each other key, for example `import` or `tool`, and a field with a wrong type.
-See `agent_file_fields_not_flagged`, `unknown_key_in_agent_file_flagged`, `agent_field_with_wrong_type_flagged` and `agent_field_names_flagged_in_other_files` in `crates/mds-core/src/lint/rules/unused_variable.rs`.
+
+This check has two limits:
+
+- A general template with a text `description` also gets no finding for these fields. To get a finding for `name` or `model` there, use another key than `description`.
+- The rule does not tell the kinds of file apart. For example, it does not report `allowed-tools` in a subagent file, although a subagent uses `tools`.
+
+A file with none of the identifying fields still gets a finding, for example a command that has only `model`.
+Put quotes around a hint that YAML can not read, for example `argument-hint: "[file] [format]"`.
+
+See `agent_file_fields_not_flagged`, `description_in_a_general_file_hides_documented_fields_only`, `unknown_key_in_agent_file_flagged`, `agent_field_with_wrong_type_flagged` and `agent_field_names_flagged_in_other_files` in `crates/mds-core/src/lint/rules/unused_variable.rs`.
 
 ---
 
