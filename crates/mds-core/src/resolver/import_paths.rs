@@ -193,7 +193,7 @@ pub(crate) fn import_entry_spans(
     };
     let source = &source[..end];
     let key_len = line_len_at(source, key);
-    let mut from = Some(key).filter(|_| !source.contains('\\'));
+    let mut from = (!source.contains('\\')).then_some(key);
     imports
         .iter()
         .map(|import| {

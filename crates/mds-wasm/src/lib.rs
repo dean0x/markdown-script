@@ -1421,9 +1421,9 @@ pub fn scan_imports(source: &str) -> Result<JsValue, JsValue> {
 /// - `kind`: `"extends"`, `"frontmatter"`, `"import"`, `"export-from"` or `"data"`;
 /// - `frontmatterIndex`: a frontmatter import's position in the `imports:` list, else
 ///   `null`;
-/// - `span`: for `@extends` and `@import`, the span a `mds::file_not_found` error for
-///   the path carries — `{ offset, length, line?, column? }`, the shape of an error's
-///   `span` — else `null`.
+/// - `span`: for `@extends`, `@import`, `@export … from` and a frontmatter import, the span
+///   that the error for a missing file has — `{ offset, length, line?, column? }`, the shape
+///   of an error's `span` — else `null`.
 ///
 /// On failure, throws a JS `Error` with the same structure as [`compile`].
 ///
