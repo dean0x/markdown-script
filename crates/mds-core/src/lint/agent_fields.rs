@@ -11,64 +11,83 @@
 
 use serde_yaml_ng::{Mapping, Value};
 
-/// The documented value type of a field.
-#[derive(Clone, Copy)]
-enum FieldType {
-    Text,
-    TextOrList,
-    Flag,
-    Count,
-    Map,
-    ListOrMap,
-}
+// The value types that a field accepts, one bit each.
+const TEXT: u8 = 1;
+/// A list of texts.
+const TEXTS: u8 = 1 << 1;
+/// A list of texts and mappings.
+const LIST: u8 = 1 << 2;
+const MAP: u8 = 1 << 3;
+/// A whole number.
+const COUNT: u8 = 1 << 4;
+const FLAG: u8 = 1 << 5;
 
-impl FieldType {
-    fn accepts(self, value: &Value) -> bool {
-        match self {
-            FieldType::Text => value.is_string(),
-            FieldType::TextOrList => {
-                value.is_string()
-                    || value
-                        .as_sequence()
-                        .is_some_and(|items| items.iter().all(Value::is_string))
-            }
-            FieldType::Flag => match value {
-                Value::Bool(_) => true,
-                // YAML 1.2 reads these words as text, but the tools read them as flags.
-                Value::String(word) => ["yes", "no", "on", "off"]
-                    .iter()
-                    .any(|flag| word.eq_ignore_ascii_case(flag)),
-                Value::Number(number) => matches!(number.as_u64(), Some(0 | 1)),
-                _ => false,
-            },
-            FieldType::Count => value.as_u64().is_some(),
-            FieldType::Map => value.is_mapping(),
-            FieldType::ListOrMap => value.is_sequence() || value.is_mapping(),
-        }
+/// The documented fields, with the value types that each one accepts.
+///
+/// One table and one search keep the WASM binary small.
+const FIELDS: &[(&str, u8)] = &[
+    ("name", TEXT),
+    ("description", TEXT),
+    ("model", TEXT),
+    ("effort", TEXT),
+    ("color", TEXT),
+    ("memory", TEXT),
+    ("isolation", TEXT),
+    ("permissionMode", TEXT),
+    ("initialPrompt", TEXT),
+    ("when_to_use", TEXT),
+    ("context", TEXT),
+    ("agent", TEXT),
+    ("shell", TEXT),
+    ("license", TEXT),
+    ("compatibility", TEXT),
+    ("tools", TEXT | TEXTS),
+    ("disallowedTools", TEXT | TEXTS),
+    ("skills", TEXT | TEXTS),
+    ("allowed-tools", TEXT | TEXTS),
+    ("disallowed-tools", TEXT | TEXTS),
+    ("argument-hint", TEXT | TEXTS),
+    ("arguments", TEXT | TEXTS),
+    ("paths", TEXT | TEXTS),
+    ("background", FLAG),
+    ("omitClaudeMd", FLAG),
+    ("disable-model-invocation", FLAG),
+    ("user-invocable", FLAG),
+    ("maxTurns", COUNT),
+    ("autoCompactWindow", COUNT),
+    ("hooks", MAP),
+    ("metadata", MAP),
+    ("experimental", MAP),
+    ("mcpServers", LIST | MAP),
+];
+
+/// The value types that `value` can be.
+fn types_of(value: &Value) -> u8 {
+    match value {
+        // YAML 1.2 reads these words as text, but the tools read them as a flag.
+        Value::String(text) => match text.to_ascii_lowercase().as_str() {
+            "yes" | "no" | "on" | "off" => TEXT | FLAG,
+            _ => TEXT,
+        },
+        Value::Bool(_) => FLAG,
+        Value::Number(number) => match number.as_u64() {
+            Some(0 | 1) => COUNT | FLAG,
+            Some(_) => COUNT,
+            None => 0,
+        },
+        Value::Sequence(items) if items.iter().all(Value::is_string) => LIST | TEXTS,
+        Value::Sequence(_) => LIST,
+        Value::Mapping(_) => MAP,
+        _ => 0,
     }
 }
 
-/// The type of the documented field `name`, or `None` for any other key.
-fn field_type(name: &str) -> Option<FieldType> {
-    Some(match name {
-        "name" | "description" | "model" | "effort" | "color" | "memory" | "isolation"
-        | "permissionMode" | "initialPrompt" | "when_to_use" | "context" | "agent" | "shell"
-        | "license" | "compatibility" => FieldType::Text,
-        "tools" | "disallowedTools" | "skills" | "allowed-tools" | "disallowed-tools"
-        | "argument-hint" | "arguments" | "paths" => FieldType::TextOrList,
-        "background" | "omitClaudeMd" | "disable-model-invocation" | "user-invocable" => {
-            FieldType::Flag
-        }
-        "maxTurns" | "autoCompactWindow" => FieldType::Count,
-        "hooks" | "metadata" | "experimental" => FieldType::Map,
-        "mcpServers" => FieldType::ListOrMap,
-        _ => return None,
-    })
-}
-
 /// Whether `name` is a documented field and `value` has its documented type.
+#[inline(never)]
 pub(super) fn is_agent_field(name: &str, value: &Value) -> bool {
-    field_type(name).is_some_and(|expected| expected.accepts(value))
+    FIELDS
+        .iter()
+        .any(|(field, accepted)| *field == name && accepted & types_of(value) != 0)
 }
 
 /// Whether the frontmatter is that of an agent, command or skill file.
