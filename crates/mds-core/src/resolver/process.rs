@@ -225,7 +225,12 @@ impl DataGraphWalk<'_> {
         self.seen.insert(key.to_owned(), None);
         let dir = supplied.map(|ctx| ctx.base_dir);
         let mark = mem.mark();
-        let result = self.check_module(key, is_base, depth, source, dir, mem);
+        let result = self
+            .check_module(key, is_base, depth, source, dir, mem)
+            .map_err(|err| {
+                let display = crate::source_path::display_path_for(self.fs, key);
+                err.in_frontmatter_of(&display, source)
+            });
         mem.release_to(mark);
         let stored = result?;
         let chain = stored.chain.clone();
@@ -439,8 +444,9 @@ impl DataGraphWalk<'_> {
             None
         };
         for (index, import) in imports.iter().enumerate() {
-            follow(import.path(), WalkUse::Module, None)
-                .map_err(|err| super::attach_frontmatter_index(err, index))?;
+            follow(import.path(), WalkUse::Module, None).map_err(|err| {
+                super::attach_frontmatter_import(err, &display, source, &imports, index)
+            })?;
         }
         for node in &module.body {
             match node {
@@ -915,7 +921,7 @@ impl ModuleCache {
             ..
         } = self.collect_definitions_and_imports(&module.body, &mut scope, ctx, warnings)?;
 
-        validate_exports(&explicit_exports, &functions)?;
+        validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
         self.keep_lint_page_aliases(&mut scope);
@@ -1237,7 +1243,7 @@ impl ModuleCache {
         }
 
         // Validate that all named exports refer to defined functions or "prompt"
-        validate_exports(&defs.explicit_exports, &defs.functions)?;
+        validate_exports(&defs.explicit_exports, &defs.functions, &module.body, ctx)?;
 
         // Validate semantic correctness before evaluation
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;

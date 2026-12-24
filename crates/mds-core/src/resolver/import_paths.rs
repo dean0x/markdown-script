@@ -136,12 +136,19 @@ fn key_display_name(key: &str) -> &str {
     key.rsplit(['/', '\\']).next().unwrap_or(key)
 }
 
-/// Attach "(in frontmatter imports[i])" context to errors that have no source span.
+/// Attach "(in frontmatter imports[i])" and the place of entry `i` to an error with no
+/// source span.
 ///
-/// Errors that already carry a span (e.g. cascading errors inside the imported file)
-/// are returned unchanged so they continue to report their own locations.
-pub(super) fn attach_frontmatter_index(err: MdsError, i: usize) -> MdsError {
-    match err {
+/// An error that has a span comes from inside the imported file and is returned
+/// unchanged, so it continues to report its own location.
+pub(super) fn attach_frontmatter_import(
+    err: MdsError,
+    file: &str,
+    source: &str,
+    imports: &[FrontmatterImport],
+    i: usize,
+) -> MdsError {
+    let err = match err {
         MdsError::FileNotFound {
             path, span: None, ..
         } => MdsError::import_error(format!(
@@ -165,7 +172,36 @@ pub(super) fn attach_frontmatter_index(err: MdsError, i: usize) -> MdsError {
             MdsError::import_error(format!("{message} (in frontmatter imports[{i}])"))
         }
         other => other,
+    };
+    match import_entry_spans(source, imports).get(i) {
+        Some(&(offset, len)) => err.at_import(file, source, offset, len),
+        None => err,
     }
+}
+
+/// The offset and the length of the path of each frontmatter import in `source`.
+///
+/// The YAML tree has no positions, so find each path as text, in order. A path that the
+/// text writes in another form (an escape) gets the line of the `imports` key.
+pub(crate) fn import_entry_spans(
+    source: &str,
+    imports: &[FrontmatterImport],
+) -> Vec<(usize, usize)> {
+    let Some(key) = crate::error::frontmatter_key(source, "imports:") else {
+        return Vec::new();
+    };
+    let mut from = key;
+    imports
+        .iter()
+        .map(|import| match source[from..].find(import.path()) {
+            Some(found) => {
+                let start = from + found;
+                from = start + import.path().len();
+                (start, import.path().len())
+            }
+            None => (key, line_len_at(source, key)),
+        })
+        .collect()
 }
 
 /// Parse the frontmatter YAML of a module into a `serde_yaml_ng::Mapping`.

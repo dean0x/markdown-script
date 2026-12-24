@@ -338,6 +338,14 @@ fn parse_frontmatter_yaml_bounded(
     )
 }
 
+/// The offset of the 1-indexed `line` of `raw`.
+fn line_start(raw: &str, line: usize) -> usize {
+    raw.split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(str::len)
+        .sum()
+}
+
 /// Apply the byte, depth and node caps before the work they limit.
 fn parse_bounded(
     raw: &str,
@@ -380,7 +388,13 @@ fn parse_bounded(
             Some(Trip::Bytes) if allowance.by_budget => MdsError::compile_memory_exceeded(),
             Some(Trip::Bytes) => input.expansion_exceeded(),
             trip => match input {
-                YamlInput::Frontmatter => MdsError::yaml_error(e.to_string()),
+                YamlInput::Frontmatter => MdsError::YamlError {
+                    message: e.to_string(),
+                    span: e
+                        .location()
+                        .map(|at| (line_start(raw, at.line()), 0).into()),
+                    src: None,
+                },
                 YamlInput::DataFile(label) => {
                     // The YAML crate does not expose these reader and document errors as kinds.
                     let message = e.to_string();

@@ -38,6 +38,7 @@ mod module_scope;
 mod page;
 mod process;
 mod read_set;
+mod replaced;
 pub mod virtual_modules;
 mod walk;
 pub use walk::PageWalkMemo;
@@ -618,6 +619,7 @@ impl ModuleCache {
             };
             self.prepare_data(&ctx, warnings)?;
             self.process_module(&ctx, is_md, upgrade, warnings)
+                .map_err(|err| ctx.locate(err))
         });
         #[cfg(test)]
         let probe = mark.probe;
@@ -715,6 +717,7 @@ impl ModuleCache {
         let resolved = read.and_then(|()| {
             self.prepare_data(&ctx, warnings)?;
             self.process_module(&ctx, false, false, warnings)
+                .map_err(|err| ctx.locate(err))
         });
         self.close_module(mark);
 
@@ -831,6 +834,7 @@ impl ModuleCache {
             };
             self.prepare_data(&ctx, warnings)?;
             self.process_module_intrinsic_opts(&ctx, is_md, opts, warnings)
+                .map_err(|err| ctx.locate(err))
         });
         self.close_module(mark);
 
@@ -869,6 +873,7 @@ impl ModuleCache {
         let result = read.and_then(|()| {
             self.prepare_data(&ctx, warnings)?;
             self.process_module_intrinsic(&ctx, false, warnings)
+                .map_err(|err| ctx.locate(err))
         });
         self.close_module(mark);
         let popped = self.pop_resolving(SOURCE_LABEL);
@@ -905,6 +910,7 @@ impl ModuleCache {
         let result = read.and_then(|()| {
             self.prepare_data(&ctx, warnings)?;
             self.process_module_intrinsic_opts(&ctx, false, opts, warnings)
+                .map_err(|err| ctx.locate(err))
         });
         self.close_module(mark);
         let popped = self.pop_resolving(SOURCE_LABEL);
@@ -1055,7 +1061,7 @@ fn attach_target_error(site: Option<&ImportSite<'_>>, err: MdsError) -> MdsError
     }
 }
 
-/// Attach the importing directive's span to a spanless file, module, or cycle error.
+/// Attach the importing directive's span to a spanless error of an import.
 /// Keep an existing span so errors inside another module retain their own source.
 /// Keep the path a spanless file error names: the import as written when the import
 /// itself is missing, or a missing data file that the imported module declares.
@@ -1067,19 +1073,7 @@ fn attach_import_span(err: MdsError, file_str: &str, source: &str, offset: usize
     // template; `line_len_at` degrades it to a zero-length span instead of
     // slicing (#220) — `MdsError::at` then keeps the numeric offset and drops
     // the snippet rather than mis-attributing.
-    let line_len = line_len_at(source, offset);
-    match err {
-        MdsError::FileNotFound {
-            path, span: None, ..
-        } => MdsError::file_not_found_at(path, file_str, source, offset, line_len),
-        MdsError::ModuleNotFound {
-            key, span: None, ..
-        } => MdsError::module_not_found_at(key, file_str, source, offset, line_len),
-        MdsError::CircularImport {
-            cycle, span: None, ..
-        } => MdsError::circular_import_at(cycle, file_str, source, offset, line_len),
-        other => other,
-    }
+    err.at_import(file_str, source, offset, line_len_at(source, offset))
 }
 
 /// Returns the byte count from `offset` to just before the next `\n` (or

@@ -4,6 +4,7 @@ use miette::{Diagnostic, SourceSpan};
 use thiserror::Error;
 
 use crate::limits::{MAX_COMPILE_MEMORY, MAX_OUTPUT_SIZE, MAX_RESPONSE_BODY_BYTES_PER_COMPILE};
+use crate::resolver::line_len_at;
 use crate::lint::{
     escape_path_for_message, named_source_for_render, sanitize_control_chars,
     sanitize_control_chars_wire,
@@ -158,6 +159,11 @@ pub struct SerializedError {
     pub message: String,
     pub help: Option<String>,
     pub span: Option<SerializedSpan>,
+    /// The file that `span` points into, as the error report shows it: the path below the
+    /// project root, or the module key of a virtual compile. For a fault in an imported
+    /// file it is the imported file. `None` when the source came as a string, or when the
+    /// error names no source.
+    pub file: Option<String>,
 }
 
 /// Compute the 1-indexed line and column (character-based) for a byte offset in source.
@@ -296,6 +302,40 @@ fn at(
         Some(SourceSpan::new(offset.into(), len)),
         Some(Arc::new(named_source_for_render(file, source))),
     )
+}
+
+/// The start of the source line that holds byte `raw` of the frontmatter text of
+/// `source`. The lexer drops the CR of each CRLF from that text, so count line by line.
+fn frontmatter_line(source: &str, mut raw: usize) -> usize {
+    let mut start = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        // The first line is the opening fence.
+        if index > 0 {
+            let len = line.trim_end_matches(['\r', '\n']).len() + 1;
+            if raw < len {
+                break;
+            }
+            raw -= len;
+        }
+        start += line.len();
+    }
+    start
+}
+
+/// The offset of the top-level frontmatter line that starts with `key`, a reserved key
+/// with its colon. A reserved key is a plain block key at column 0 (§4.1).
+pub(crate) fn frontmatter_key(source: &str, key: &str) -> Option<usize> {
+    let mut start = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        if index > 0 && line.trim_end() == "---" {
+            break;
+        }
+        if line.starts_with(key) {
+            return Some(start);
+        }
+        start += line.len();
+    }
+    None
 }
 
 /// All errors produced by the MDS compiler.
@@ -579,7 +619,14 @@ pub enum MdsError {
 
     #[error("YAML parse error: {message}")]
     #[diagnostic(code(mds::yaml))]
-    YamlError { message: String },
+    YamlError {
+        message: String,
+        /// Until [`MdsError::in_frontmatter_of`] sets `src`, an offset in the frontmatter text.
+        #[label("invalid frontmatter")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
 
     #[error("JSON parse error: {message}")]
     #[diagnostic(code(mds::json))]
@@ -1327,7 +1374,64 @@ impl MdsError {
     pub(crate) fn yaml_error(message: impl Into<String>) -> Self {
         MdsError::YamlError {
             message: message.into(),
+            span: None,
+            src: None,
         }
+    }
+
+    /// Point a frontmatter error with no source at its line in `source`, the text of the
+    /// module `file`: the line of the YAML fault, or the line of the reserved key that
+    /// holds the refused value. Any other error is returned unchanged, so an error of an
+    /// imported module keeps its own file.
+    pub(crate) fn in_frontmatter_of(mut self, file: &str, source: &str) -> Self {
+        let (found, span, src) = match &mut self {
+            MdsError::YamlError {
+                span,
+                src: src @ None,
+                ..
+            } => {
+                let raw = span.map_or(0, |span| span.offset());
+                (Some(frontmatter_line(source, raw)), span, src)
+            }
+            MdsError::ImportError {
+                span: span @ None,
+                src,
+                ..
+            } => (frontmatter_key(source, "imports:"), span, src),
+            MdsError::NameCollision {
+                span: span @ None,
+                src,
+                ..
+            } => {
+                let key = frontmatter_key(source, "data:");
+                (key.or_else(|| frontmatter_key(source, "imports:")), span, src)
+            }
+            _ => return self,
+        };
+        if let Some(offset) = found {
+            (*span, *src) = at(file, source, offset, line_len_at(source, offset));
+        }
+        self
+    }
+
+    /// Point a spanless import error at `len` bytes at `offset` in `source`: the
+    /// directive or the frontmatter entry that gives the import. An error that has a
+    /// span comes from inside the imported module and is returned unchanged.
+    pub(crate) fn at_import(mut self, file: &str, source: &str, offset: usize, len: usize) -> Self {
+        if let MdsError::FileNotFound { span, src, .. }
+        | MdsError::ModuleNotFound { span, src, .. }
+        | MdsError::CircularImport { span, src, .. }
+        | MdsError::NotMdsFile { span, src, .. }
+        | MdsError::PageImportForm { span, src, .. }
+        | MdsError::PageYaml { span, src, .. }
+        | MdsError::NameCollision { span, src, .. }
+        | MdsError::ImportError { span, src, .. } = &mut self
+        {
+            if span.is_none() {
+                (*span, *src) = at(file, source, offset, len);
+            }
+        }
+        self
     }
 
     pub(crate) fn json_error(message: impl Into<String>) -> Self {
@@ -1423,6 +1527,7 @@ impl MdsError {
     ///   If `span` is `Some` but `src` is `None`, or if the offset exceeds the
     ///   source length, `line` and `column` are `None` but `offset`/`length`
     ///   still reflect the raw `SourceSpan` values.
+    /// - `file` is [`MdsError::source_name`], without the label of a string source.
     pub fn serialize(&self) -> SerializedError {
         let code = Diagnostic::code(self)
             .map(|c| c.to_string())
@@ -1457,6 +1562,7 @@ impl MdsError {
             | MdsError::ExportError { span, src, .. }
             | MdsError::BuiltinError { span, src, .. }
             | MdsError::Extends { span, src, .. }
+            | MdsError::YamlError { span, src, .. }
             | MdsError::MixedContent { span, src } => {
                 span.as_ref().map(|ss| {
                     let offset = ss.offset();
@@ -1483,7 +1589,6 @@ impl MdsError {
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
             | MdsError::DataTypeError { .. }
-            | MdsError::YamlError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }
             | MdsError::VarConflict { .. }
@@ -1498,6 +1603,11 @@ impl MdsError {
             message,
             help,
             span: serialized_span,
+            // The name is already escaped for the wire (`named_source_for_render`).
+            file: self
+                .source_name()
+                .filter(|_| !self.is_string_source())
+                .map(str::to_owned),
         }
     }
 
@@ -1577,6 +1687,7 @@ impl MdsError {
             | MdsError::ExportError { src, .. }
             | MdsError::BuiltinError { src, .. }
             | MdsError::Extends { src, .. }
+            | MdsError::YamlError { src, .. }
             | MdsError::MixedContent { src, .. } => src.as_deref(),
             MdsError::Io { .. }
             | MdsError::DataFileNotFound { .. }
@@ -1585,7 +1696,6 @@ impl MdsError {
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
             | MdsError::DataTypeError { .. }
-            | MdsError::YamlError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }
             | MdsError::VarConflict { .. }

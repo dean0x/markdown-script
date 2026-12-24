@@ -3,7 +3,7 @@
 use super::charges::{check_data_file_count, count_data_bytes, count_data_entries};
 use super::{
     has_type_mds_frontmatter_raw, parse_frontmatter_imports_from_yaml, Arc, BlockNode,
-    CollectedDefs, DefineBlock, FrontmatterImport, FunctionDef, HashMap, HashSet, MdsError,
+    CollectedDefs, DefineBlock, ExportDirective, FrontmatterImport, FunctionDef, HashMap, HashSet, MdsError,
     MemBudget, Module, ModuleCache, ModuleCtx, Node, Part, Scope, Value, VarLayer,
     INDENTED_DIRECTIVES, MAX_BLOCKS_PER_MODULE, MAX_DEFINES_PER_MODULE,
 };
@@ -499,18 +499,28 @@ fn data_memo_bytes(key: usize) -> Option<usize> {
 }
 
 /// Check that each named export refers to a defined function or the special `"prompt"` export.
+/// The error points at the first directive of `body` that exports an unknown name.
 pub(super) fn validate_exports(
     explicit_exports: &HashSet<String>,
     functions: &HashMap<String, Arc<FunctionDef>>,
+    body: &[Node],
+    ctx: &ModuleCtx<'_>,
 ) -> Result<(), MdsError> {
-    for name in explicit_exports {
-        if name != "prompt" && !functions.contains_key(name) {
-            return Err(MdsError::export_error(format!(
-                "cannot export '{name}': not defined in this module"
-            )));
+    let unknown = |name: &String| name != "prompt" && !functions.contains_key(name);
+    if !explicit_exports.iter().any(unknown) {
+        return Ok(());
+    }
+    for node in body {
+        if let Node::Export(ExportDirective::Named { name, offset }) = node {
+            if unknown(name) {
+                return Err(ctx.export_error(
+                    format!("cannot export '{name}': not defined in this module"),
+                    *offset,
+                ));
+            }
         }
     }
-    Ok(())
+    Err(MdsError::internal())
 }
 
 #[cfg(test)]

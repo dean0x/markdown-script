@@ -401,7 +401,7 @@ impl ModuleCache {
             functions.insert(name, func);
         }
 
-        validate_exports(&explicit_exports, &functions)?;
+        validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         Ok(ExtendsComponents {
             scope,
@@ -596,6 +596,7 @@ impl ModuleCache {
                 origin: OnceCell::new(),
             };
             self.process_module_skeleton(&ctx, is_md, warnings)
+                .map_err(|err| ctx.locate(err))
         });
         #[cfg(test)]
         let probe = mark.probe;
