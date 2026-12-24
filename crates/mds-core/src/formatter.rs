@@ -554,7 +554,9 @@ fn assert_equivalent(
         Err(MdsError::YamlError { message, .. })
             if crate::is_frontmatter_form_message(&message) =>
         {
-            Err(MdsError::yaml_error(message).in_frontmatter_of(file_name, source))
+            let mut err = MdsError::yaml_error(message);
+            err.in_frontmatter_of(file_name, source);
+            Err(err)
         }
         // Any other compile failure (undefined var/fn, unresolved import, …)
         // means the token stream is well-formed and only later analysis failed,

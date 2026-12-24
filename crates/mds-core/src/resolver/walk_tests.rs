@@ -284,6 +284,7 @@ fn a_page_missing_from_preflight_is_an_internal_error_only_for_imports() {
         base_dir: "",
         runtime_vars: &runtime_layer(&HashMap::new()),
         origin: std::cell::OnceCell::new(),
+        names: crate::names::Names::new("").into(),
     };
     for drop_import in [true, false] {
         let fs = VirtualFs::new(HashMap::from([

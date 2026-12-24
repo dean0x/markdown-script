@@ -9,42 +9,24 @@
 //! The rule needs the exports of the imported files, so the check gate finds the pairs
 //! (`crate::names`). `duplicate-export` reports two `@export name from` of one name.
 
-use crate::error::SerializedSpan;
 use crate::lint::config::LintConfig;
-use crate::lint::diagnostic::{LintDiagnostic, LintResultBuilder, Severity};
-use crate::names::NameConflict;
-use crate::resolver::line_len_at;
+use crate::lint::diagnostic::{LintDiagnostic, Severity};
 
 pub(crate) const RULE: &str = "import-name-conflict";
 
+/// Give the findings of the check gate the file name and the severity from `config`.
 pub(crate) fn check(
-    conflicts: &[NameConflict],
-    source: &str,
+    mut conflicts: Vec<LintDiagnostic>,
     filename: &str,
     config: &LintConfig,
-    builder: &mut LintResultBuilder,
-) {
+) -> Vec<LintDiagnostic> {
     let severity = config.severity_for(RULE).copied().unwrap_or(Severity::Warn);
     if severity == Severity::Off {
-        return;
+        conflicts.clear();
     }
-    for conflict in conflicts.iter().filter(|conflict| conflict.lint) {
-        if !builder.push(LintDiagnostic {
-            rule: RULE.to_string(),
-            severity,
-            message: format!("{}.", conflict.message),
-            help: Some(conflict.help.to_string()),
-            span: Some(SerializedSpan {
-                offset: conflict.offset,
-                length: line_len_at(source, conflict.offset),
-                line: None,
-                column: None,
-            }),
-            file: Some(filename.to_string()),
-            fix_removals: None,
-            fix_edits: None,
-        }) {
-            return;
-        }
+    for conflict in &mut conflicts {
+        conflict.severity = severity;
+        conflict.file = Some(filename.to_string());
     }
+    conflicts
 }

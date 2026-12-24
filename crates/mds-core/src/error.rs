@@ -304,40 +304,23 @@ fn at(
     )
 }
 
-/// The start of the source line that holds byte `raw` of the frontmatter text of
-/// `source`. The lexer drops the CR of each CRLF from that text, so count line by line.
-#[inline(never)]
-fn frontmatter_line(source: &str, mut raw: usize) -> usize {
-    let mut start = 0;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        // The first line is the opening fence.
-        if index > 0 {
-            let len = line.trim_end_matches(['\r', '\n']).len() + 1;
-            if raw < len {
-                break;
-            }
-            raw -= len;
-        }
-        start += line.len();
-    }
-    start
-}
-
 /// The offset of the top-level frontmatter line that starts with `key`, a reserved key
-/// with its colon. A reserved key is a plain block key at column 0 (§4.1).
+/// with its colon, and the offset of the end of the frontmatter. A reserved key is a plain
+/// block key at column 0 (§4.1).
 #[inline(never)]
-pub(crate) fn frontmatter_key(source: &str, key: &str) -> Option<usize> {
+pub(crate) fn frontmatter_key(source: &str, key: &str) -> (Option<usize>, usize) {
+    let mut found = None;
     let mut start = 0;
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        if index > 0 && line.trim_end() == "---" {
+    for line in source.split_inclusive('\n') {
+        if start > 0 && line.starts_with("---") {
             break;
         }
-        if line.starts_with(key) {
-            return Some(start);
+        if found.is_none() && line.starts_with(key) {
+            found = Some(start);
         }
         start += line.len();
     }
-    None
+    (found, start)
 }
 
 /// All errors produced by the MDS compiler.
@@ -623,7 +606,7 @@ pub enum MdsError {
     #[diagnostic(code(mds::yaml))]
     YamlError {
         message: String,
-        /// Until [`MdsError::in_frontmatter_of`] sets `src`, an offset in the frontmatter text.
+        /// Until [`MdsError::in_frontmatter_of`] sets `src`, the line in the frontmatter text.
         #[label("invalid frontmatter")]
         span: Option<SourceSpan>,
         #[source_code]
@@ -1144,23 +1127,16 @@ impl MdsError {
         }
     }
 
-    /// Attach a page refusal at the immediate import site, before recursion.
-    pub(crate) fn with_page_import_span(mut self, file: &str, source: &str, offset: usize) -> Self {
-        match &mut self {
-            Self::ImportError { span, src, .. }
-            | Self::PageImportForm { span, src, .. }
-            | Self::PageYaml { span, src, .. }
-            | Self::Data { span, src, .. }
-                if span.is_none() =>
-            {
-                (*span, *src) = at(
-                    file,
-                    source,
-                    offset,
-                    crate::resolver::line_len_at(source, offset),
-                );
-            }
-            _ => {}
+    /// Point a page data refusal at its immediate import site. Any other import error gets
+    /// its place from [`MdsError::at_import`]; a data error of a module has no span.
+    pub(crate) fn with_page_data_span(mut self, file: &str, source: &str, offset: usize) -> Self {
+        if let Self::Data {
+            span: span @ None,
+            src,
+            ..
+        } = &mut self
+        {
+            (*span, *src) = at(file, source, offset, line_len_at(source, offset));
         }
         self
     }
@@ -1329,49 +1305,34 @@ impl MdsError {
 
     /// Point a frontmatter error with no source at its line in `source`, the text of the
     /// module `file`: the line of the YAML fault, or the line of the reserved key that
-    /// holds the refused value. Any other error is returned unchanged, so an error of an
+    /// holds the refused value. Any other error stays unchanged, so an error of an
     /// imported module keeps its own file.
     #[inline(never)]
-    pub(crate) fn in_frontmatter_of(mut self, file: &str, source: &str) -> Self {
-        let (found, span, src) = match &mut self {
+    pub(crate) fn in_frontmatter_of(&mut self, file: &str, source: &str) {
+        let place = match self {
+            // Line 1 of the frontmatter text comes after the opening fence.
             MdsError::YamlError {
-                span,
-                src: src @ None,
-                ..
+                span, src: None, ..
             } => {
-                let raw = span.map_or(0, |span| span.offset());
-                (Some(frontmatter_line(source, raw)), span, src)
+                let line = span.take().map_or(1, |span| span.offset());
+                Some(source.split_inclusive('\n').take(line).map(str::len).sum())
             }
-            MdsError::ImportError {
-                span: span @ None,
-                src,
-                ..
-            } => (frontmatter_key(source, "imports:"), span, src),
-            MdsError::NameCollision {
-                span: span @ None,
-                src,
-                ..
-            } => {
-                let key = frontmatter_key(source, "data:");
-                (
-                    key.or_else(|| frontmatter_key(source, "imports:")),
-                    span,
-                    src,
-                )
-            }
-            _ => return self,
+            MdsError::ImportError { span: None, .. } => frontmatter_key(source, "imports:").0,
+            MdsError::NameCollision { span: None, .. } => frontmatter_key(source, "data:")
+                .0
+                .or_else(|| frontmatter_key(source, "imports:").0),
+            _ => None,
         };
-        if let Some(offset) = found {
-            (*span, *src) = at(file, source, offset, line_len_at(source, offset));
+        if let Some(offset) = place {
+            self.at_import(file, source, offset, line_len_at(source, offset));
         }
-        self
     }
 
     /// Point a spanless import error at `len` bytes at `offset` in `source`: the
     /// directive or the frontmatter entry that gives the import. An error that has a
-    /// span comes from inside the imported module and is returned unchanged.
+    /// span comes from inside the imported module and stays unchanged.
     #[inline(never)]
-    pub(crate) fn at_import(mut self, file: &str, source: &str, offset: usize, len: usize) -> Self {
+    pub(crate) fn at_import(&mut self, file: &str, source: &str, offset: usize, len: usize) {
         if let MdsError::FileNotFound { span, src, .. }
         | MdsError::ModuleNotFound { span, src, .. }
         | MdsError::CircularImport { span, src, .. }
@@ -1379,13 +1340,13 @@ impl MdsError {
         | MdsError::PageImportForm { span, src, .. }
         | MdsError::PageYaml { span, src, .. }
         | MdsError::NameCollision { span, src, .. }
-        | MdsError::ImportError { span, src, .. } = &mut self
+        | MdsError::YamlError { span, src, .. }
+        | MdsError::ImportError { span, src, .. } = self
         {
             if span.is_none() {
                 (*span, *src) = at(file, source, offset, len);
             }
         }
-        self
     }
 
     pub(crate) fn json_error(message: impl Into<String>) -> Self {
@@ -1560,7 +1521,7 @@ impl MdsError {
             // The name is already escaped for the wire (`named_source_for_render`).
             file: self
                 .source_name()
-                .filter(|_| !self.is_string_source())
+                .filter(|name| *name != crate::resolver::SOURCE_LABEL)
                 .map(str::to_owned),
         }
     }

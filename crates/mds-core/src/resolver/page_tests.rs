@@ -77,6 +77,7 @@ fn root_ctx<'a>(source: &'a str, runtime: &'a Arc<crate::scope::VarLayer>) -> Mo
         base_dir: "",
         runtime_vars: runtime,
         origin: std::cell::OnceCell::new(),
+        names: crate::names::Names::new(source).into(),
     }
 }
 

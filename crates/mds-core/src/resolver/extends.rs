@@ -8,8 +8,8 @@ use super::{
     merged_frontmatter_layer, parse_frontmatter_imports_from_yaml, parse_frontmatter_mapping,
     seed_effective_blocks, spliced_regions, validate_exports, validate_import_path, validator, Arc,
     CollectedDefs, EffectiveBlock, EvalBudget, ExtendsComponents, FrontmatterImport, ImportSite,
-    IndexMap, MdsError, ModuleCache, ModuleCtx, ModuleRef, NameConflict, Node, OnceCell, Origin,
-    Part, PromptText, ResolvedModule, Scope, VarLayer,
+    IndexMap, MdsError, ModuleCache, ModuleCtx, ModuleRef, Names, Node, OnceCell, Origin, Part,
+    PromptText, ResolvedModule, Scope, VarLayer,
 };
 
 pub(super) struct MergedScope {
@@ -170,10 +170,9 @@ impl ModuleCache {
             base_dir: &base_base_dir,
             runtime_vars: ctx.runtime_vars,
             origin: OnceCell::new(),
+            names: Names::new(base_source_ref).into(),
         };
-        scope.names.in_base = true;
         self.resolve_frontmatter_imports(&base_fm_imports, &mut scope, &base_ctx, warnings)?;
-        scope.names.in_base = false;
 
         // 3d-v: Resolve child frontmatter imports against child directory (ctx.base_dir).
         // Duplicate alias across base+child → mds::name_collision (same error as today).
@@ -230,6 +229,7 @@ impl ModuleCache {
             base_dir: &dir,
             runtime_vars: runtime,
             origin: OnceCell::from(origin.clone()),
+            names: Names::new(&origin.source).into(),
         };
         // The tree charge covers the new definitions and capture maps.
         let module = self.parse_charged(&ctx, true)?;
@@ -448,21 +448,6 @@ impl ModuleCache {
         Ok(())
     }
 
-    /// [`ModuleCache::warn_replaced_names`] for a child and its base.
-    pub(super) fn warn_replaced_extends_names(
-        components: &ExtendsComponents,
-        ctx: &ModuleCtx<'_>,
-        warnings: &mut Vec<String>,
-    ) -> Vec<NameConflict> {
-        Self::warn_replaced_names(
-            &components.scope,
-            ctx,
-            Some(&components.skeleton_origin),
-            &|scope| Self::validate_extends_components(components, scope).is_ok(),
-            warnings,
-        )
-    }
-
     /// Evaluate an extending child template in text mode.
     ///
     /// Delegates the shared pipeline (steps 3a-3d) to `resolve_extends_components`,
@@ -495,11 +480,9 @@ impl ModuleCache {
         // E12 work: a base default block referencing an undefined var is caught HERE
         // against the merged leaf scope. (dynamically-assembled content is re-validated
         // even though each part was checked at parse time.)
-        {
-            let mut scope = components.scope.clone();
-            Self::validate_extends_components(&components, &mut scope)?;
-        }
-        Self::warn_replaced_extends_names(&components, ctx, warnings);
+        let mut scope = components.scope.clone();
+        Self::validate_extends_components(&components, &mut scope)?;
+        ctx.report_names(&scope, warnings, None);
 
         let ExtendsComponents {
             mut scope,
@@ -612,9 +595,9 @@ impl ModuleCache {
                 base_dir: &base_dir_owned,
                 runtime_vars,
                 origin: OnceCell::new(),
+                names: Names::new(&source).into(),
             };
-            self.process_module_skeleton(&ctx, is_md, warnings)
-                .map_err(|err| ctx.locate(err))
+            ctx.located(self.process_module_skeleton(&ctx, is_md, warnings))
         });
         #[cfg(test)]
         let probe = mark.probe;
@@ -765,8 +748,11 @@ impl ModuleCache {
             explicit_exports,
             block_names,
         } = self.collect_definitions_and_imports(&module.body, &mut scope, ctx, warnings)?;
-        // The leaf reports a lost prompt, because only the leaf shows if a block reads it.
-        Self::warn_replaced_names(&scope, ctx, None, &|_| true, warnings);
+        // The leaf validates the merged module. Here the result does not count: the check only
+        // shows if the base reads an imported prompt.
+        let mut read = scope.clone();
+        let _ = validator::validate(&module.body, &mut read, ctx.file_str, ctx.source);
+        ctx.report_names(&read, warnings, None);
         // A function can capture the scope layer, so the entry keeps the layer too.
         if !functions.is_empty() {
             self.keep(own_fm_bytes);

@@ -2439,7 +2439,7 @@ pub fn lint_str_named(
     let mut warnings = vec![];
     cache.resolve_source_intrinsic(source, &dir, &vars, &mut warnings)?;
     // Step 2: lint the entry source under `name`.
-    lint::lint_source(source, name, config, &cache.into_lint_names())
+    lint::lint_source(source, name, config, cache.into_lint_names())
 }
 
 /// Lint an MDS file.
@@ -2486,7 +2486,7 @@ pub fn lint_native_fs(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path_str);
-    lint::lint_source(&source, filename, config, &cache.into_lint_names())
+    lint::lint_source(&source, filename, config, cache.into_lint_names())
 }
 
 /// Lint an entry module from a virtual filesystem.
@@ -2548,7 +2548,7 @@ pub fn lint_virtual_fs(
     cache.resolve_virtual_intrinsic(entry, &vars, &mut warnings)?;
     let source = source.ok_or_else(|| MdsError::module_not_found(entry))?;
     // Step 2: lint the entry source.
-    lint::lint_source(&source, entry, config, &cache.into_lint_names())
+    lint::lint_source(&source, entry, config, cache.into_lint_names())
 }
 
 /// Convenience wrapper around [`compile`] for callers who have a path as `&str`.

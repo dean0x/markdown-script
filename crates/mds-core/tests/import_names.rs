@@ -179,23 +179,24 @@ fn a_replaced_export_warns_in_the_importer_and_lints_once() {
 }
 
 #[test]
-fn a_child_import_that_replaces_a_base_import_names_both_files() {
+fn a_child_can_replace_an_import_of_its_base() {
     let base = "---\nimports:\n  - path: ./a.mds\n    names: [greet]\n---\n@block body:\n{{greet(\"x\")}}\n@end\n";
     let child =
         "---\nimports:\n  - path: ./b.mds\n    names: [greet]\n---\n@extends \"./base.mds\"\n";
-    assert_replaced(
-        child,
-        &[A, B, ("base.mds", base)],
-        "B x",
-        "'greet' from \"./b.mds\" (main.mds:3) replaces 'greet' from \"./a.mds\" (base.mds:3).",
-        child.find("./b.mds").unwrap(),
-    );
+    let extra = [A, B, ("base.mds", base)];
+    assert_silent(child, &extra);
+    let output = compile(child, &extra).unwrap().into_markdown().unwrap();
+    assert!(output.contains("B x"), "{output}");
 }
 
 #[test]
 fn a_conflict_in_a_base_warns_once() {
     let base = "@import { greet } from \"./a.mds\"\n@import { greet } from \"./b.mds\"\n@block body:\nText\n@end\n";
     let result = compile("@extends \"./base.mds\"\n", &[A, B, ("base.mds", base)]).unwrap();
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    let base = "---\nimports:\n  - path: ./a.mds\n  - path: ./b.mds\n---\n@block body:\n{{prompt}}\n@end\n";
+    let child = "@extends \"./base.mds\"\n";
+    let result = compile(child, &[TEXT_A, TEXT_B, ("base.mds", base)]).unwrap();
     assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
 }
 
@@ -258,9 +259,7 @@ fn an_error_in_an_imported_module_names_its_file_and_line() {
 
 #[test]
 fn an_error_with_no_source_names_no_file() {
-    let err = mds::compile_str("{{nope}}\n")
-        .unwrap_err()
-        .serialize();
+    let err = mds::compile_str("{{nope}}\n").unwrap_err().serialize();
     assert!(err.span.is_some());
     assert_eq!(err.file, None);
 }

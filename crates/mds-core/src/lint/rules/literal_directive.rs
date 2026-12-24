@@ -264,7 +264,7 @@ mod tests {
             source,
             "test.mds",
             &LintConfig::default(),
-            &Default::default(),
+            Default::default(),
         )
         .unwrap()
     }
@@ -396,12 +396,10 @@ mod tests {
         let default = lint(source).to_canonical_json();
         assert_eq!(default["files"][0]["diagnostics"][0]["fixable"], false);
         assert!(unknown.is_none());
-        assert!(
-            lint_source(source, "test.mds", &config, &Default::default())
-                .unwrap()
-                .diagnostics
-                .is_empty()
-        );
+        assert!(lint_source(source, "test.mds", &config, Default::default())
+            .unwrap()
+            .diagnostics
+            .is_empty());
     }
 
     #[test]
@@ -525,7 +523,7 @@ mod tests {
         }
         let (off, _) =
             LintConfig::from_rules_checked([(RULE_NAME.to_owned(), Severity::Off)].into());
-        assert!(lint_source(&source, "test.mds", &off, &Default::default())
+        assert!(lint_source(&source, "test.mds", &off, Default::default())
             .unwrap()
             .diagnostics
             .is_empty());

@@ -398,7 +398,8 @@ pub struct Scope {
     pending_functions: HashMap<String, Arc<FunctionDef>>,
     pending_namespaces: HashMap<String, Arc<NamespaceScope>>,
     head: Option<Arc<CaptureLink>>,
-    pub(crate) names: crate::names::Names,
+    /// A validation found a read of the prompt that an import gave.
+    prompt_read: std::cell::Cell<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -506,7 +507,7 @@ impl Scope {
             pending_functions: HashMap::new(),
             pending_namespaces: HashMap::new(),
             head: None,
-            names: Default::default(),
+            prompt_read: Default::default(),
         }
     }
 
@@ -597,14 +598,22 @@ impl Scope {
         self.pending_prompt = true;
     }
 
-    /// Return a copy without the prompt that an import gave.
-    pub(crate) fn without_prompt(&self) -> Self {
-        let mut scope = self.clone();
-        scope.pending_prompt = false;
-        for frame in &mut scope.frames {
-            frame.vars.remove("prompt");
+    /// Note that the module reads `name`, if it is the prompt that an import gave and not a
+    /// parameter or a loop variable.
+    pub(crate) fn note_read(&self, name: &str) {
+        if name == "prompt"
+            && !self
+                .frames
+                .iter()
+                .skip(1)
+                .any(|f| f.vars.contains_key(name))
+        {
+            self.prompt_read.set(true);
         }
-        scope
+    }
+
+    pub(crate) fn reads_prompt(&self) -> bool {
+        self.prompt_read.get()
     }
 
     /// Record the names of all data entries of this scope, replayed entries included.

@@ -4,8 +4,9 @@
 use super::ResolvedModule;
 use super::{
     line_len_at, Arc, EffectiveBlock, FunctionDef, HashMap, HashSet, IndexMap, MdsError,
-    ModuleCache, Node, OnceCell, Origin, Scope, VarLayer,
+    ModuleCache, NameOrigin, Names, Node, OnceCell, Origin, RefCell, Scope, VarLayer,
 };
+use crate::lint::LintDiagnostic;
 
 /// Collected output of the AST definition/import walk in `collect_definitions_and_imports`.
 pub(super) struct CollectedDefs {
@@ -61,36 +62,49 @@ pub(super) struct ImportSite<'a> {
 }
 
 impl ImportSite<'_> {
-    pub(super) fn attach_page_error(&self, err: MdsError) -> MdsError {
-        err.with_page_import_span(self.file_str, self.source, self.offset)
-    }
-
     pub(super) fn attach_target_error(&self, err: MdsError) -> MdsError {
-        let err = self.attach_page_error(err);
-        self.attach_type_error(err)
-    }
-
-    pub(super) fn attach_type_error(&self, err: MdsError) -> MdsError {
-        match err {
-            MdsError::NotMdsFile {
-                path, span: None, ..
-            } => MdsError::not_mds_file_at(
-                path,
-                self.file_str,
-                self.source,
-                self.offset,
-                line_len_at(self.source, self.offset),
-            ),
-            other => other,
-        }
+        err.with_page_data_span(self.file_str, self.source, self.offset)
     }
 }
 
 impl ModuleCtx<'_> {
-    /// Name this module and the frontmatter line in an error that has no source.
+    /// Start a directive or a frontmatter entry that gives names.
     #[inline(never)]
-    pub(super) fn locate(&self, err: MdsError) -> MdsError {
-        err.in_frontmatter_of(self.file_str, self.source)
+    pub(super) fn enter(&self, origin: NameOrigin, path: &str, offset: usize) {
+        self.names.borrow_mut().enter(origin, path, offset);
+    }
+
+    /// Record a name that the current entry gives. See [`Names::give`](crate::names::Names::give).
+    #[inline(never)]
+    pub(super) fn give(&self, name: &str, export: bool, replaces: bool) {
+        self.names.borrow_mut().give(name, export, replaces);
+    }
+
+    /// Warn about each name that a later import or definition replaces, and add the lint
+    /// findings to `lint`. `scope` is the scope after the validation.
+    #[inline(never)]
+    pub(super) fn report_names(
+        &self,
+        scope: &Scope,
+        warnings: &mut Vec<String>,
+        lint: Option<&mut Vec<LintDiagnostic>>,
+    ) {
+        let names = self.names.borrow();
+        names.report(
+            self.file_str,
+            self.source,
+            scope.reads_prompt(),
+            warnings,
+            lint,
+        );
+    }
+
+    /// Name this module and the frontmatter line in an error of `result` that has no source.
+    pub(super) fn located<T>(&self, mut result: Result<T, MdsError>) -> Result<T, MdsError> {
+        if let Err(err) = &mut result {
+            err.in_frontmatter_of(self.file_str, self.source);
+        }
+        result
     }
 
     /// An export error at the directive at `offset`.
@@ -162,6 +176,9 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) runtime_vars: &'a Arc<VarLayer>,
     /// Shared provenance, allocated only if this resolution needs an owned origin.
     pub(super) origin: OnceCell<Origin>,
+    /// Where the module gets its names. A base has its own context, so a name that a child
+    /// replaces on purpose is not in one record with the name of the base.
+    pub(super) names: RefCell<Names<'a>>,
 }
 
 /// Whether `name` is an available export of a module: every name when the module

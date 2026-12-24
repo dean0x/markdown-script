@@ -7,8 +7,8 @@ use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
     spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions,
-    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx,
-    NameConflict, Node, Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
+    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Names,
+    Node, Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
 use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_import_path};
 use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
@@ -106,14 +106,14 @@ struct DataGraphWalk<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum WalkUse<'a> {
-    Entry(&'a ModuleCtx<'a>),
+enum WalkUse<'a, 'm> {
+    Entry(&'a ModuleCtx<'m>),
     Base,
     Module,
     Alias,
 }
 
-impl WalkUse<'_> {
+impl WalkUse<'_, '_> {
     fn form(self) -> ImportForm {
         match self {
             Self::Entry(_) => ImportForm::Entry,
@@ -136,7 +136,7 @@ impl DataGraphWalk<'_> {
     fn visit(
         &mut self,
         module_ref: super::ModuleRef<'_>,
-        usage: WalkUse<'_>,
+        usage: WalkUse<'_, '_>,
         depth: usize,
         import_site: Option<super::ImportSite<'_>>,
         mem: &mut MemBudget,
@@ -225,14 +225,9 @@ impl DataGraphWalk<'_> {
         self.seen.insert(key.to_owned(), None);
         let dir = supplied.map(|ctx| ctx.base_dir);
         let mark = mem.mark();
-        let result = self
-            .check_module(key, is_base, depth, source, dir, mem)
-            .map_err(|err| {
-                let display = crate::source_path::display_path_for(self.fs, key);
-                err.in_frontmatter_of(&display, source)
-            });
+        let result = self.check_module(key, is_base, depth, source, dir, mem);
         mem.release_to(mark);
-        let stored = result?;
+        let stored = result.map_err(|err| self.locate(err, key, source))?;
         let chain = stored.chain.clone();
         *self.seen.get_mut(key).ok_or_else(MdsError::internal)? = Some(stored);
         Ok(chain)
@@ -357,6 +352,14 @@ impl DataGraphWalk<'_> {
         Ok(Some(text))
     }
 
+    /// [`ModuleCtx::located`] for the module `key`.
+    #[inline(never)]
+    fn locate(&self, mut err: MdsError, key: &str, source: &str) -> MdsError {
+        let display = crate::source_path::display_path_for(self.fs, key);
+        err.in_frontmatter_of(&display, source);
+        err
+    }
+
     fn check_module(
         &mut self,
         key: &str,
@@ -385,7 +388,7 @@ impl DataGraphWalk<'_> {
             owned_dir = self.fs.parent_dir(key);
             &owned_dir
         };
-        let mut follow = |path: &str, usage: WalkUse<'_>, offset: Option<usize>| {
+        let mut follow = |path: &str, usage: WalkUse<'_, '_>, offset: Option<usize>| {
             let from = key;
             let site = offset.map(|offset| super::ImportSite {
                 file_str: &display,
@@ -627,6 +630,7 @@ impl ModuleCache {
             base_dir: &self.fs.parent_dir(&key),
             runtime_vars: &runtime,
             origin: std::cell::OnceCell::new(),
+            names: Names::new(&source).into(),
         };
         self.collect_data_preflight(&root, Some(set), overlay, listing_memo)
             .map(drop)
@@ -825,12 +829,10 @@ impl ModuleCache {
             warnings,
         )?;
 
-        {
-            let mut scope = components.scope.clone();
-            Self::validate_extends_components(&components, &mut scope)?;
-            let conflicts = Self::warn_replaced_extends_names(&components, ctx, warnings);
-            self.keep_lint_names(&mut scope, conflicts);
-        }
+        let mut scope = components.scope.clone();
+        Self::validate_extends_components(&components, &mut scope)?;
+        ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
+        self.keep_lint_page_aliases(&mut scope);
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
         }
@@ -892,31 +894,10 @@ impl ModuleCache {
         )
     }
 
-    /// Warn about each name that a later import or definition replaces. Return the pairs.
-    /// `base` is the root `@extends` base. `valid` checks the module against a scope.
-    #[inline(never)]
-    pub(super) fn warn_replaced_names(
-        scope: &Scope,
-        ctx: &ModuleCtx<'_>,
-        base: Option<&Origin>,
-        valid: &dyn Fn(&mut Scope) -> bool,
-        warnings: &mut Vec<String>,
-    ) -> Vec<NameConflict> {
-        // The module reads the prompt if it is not valid without it.
-        let prompt_read = scope.names.asks_for_prompt_use() && !valid(&mut scope.without_prompt());
-        let base = base.map_or(("", ""), |base| (&*base.display, &*base.source));
-        let conflicts = scope
-            .names
-            .conflicts((ctx.file_str, ctx.source), base, prompt_read);
-        crate::names::warn(&conflicts, ctx.file_str, warnings);
-        conflicts
-    }
-
     // Move the alias names after validation. Evaluation uses their bound values.
-    fn keep_lint_names(&mut self, scope: &mut Scope, conflicts: Vec<NameConflict>) {
-        if let Some(names) = &mut self.lint_names {
-            names.page_aliases = scope.take_page_aliases();
-            names.conflicts = conflicts;
+    fn keep_lint_page_aliases(&mut self, scope: &mut Scope) {
+        if let Some(aliases) = &mut self.lint_page_aliases {
+            *aliases = scope.take_page_aliases();
         }
     }
 
@@ -948,14 +929,8 @@ impl ModuleCache {
         validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
-        let conflicts = Self::warn_replaced_names(
-            &scope,
-            ctx,
-            None,
-            &|scope| validator::validate(&module.body, scope, ctx.file_str, ctx.source).is_ok(),
-            warnings,
-        );
-        self.keep_lint_names(&mut scope, conflicts);
+        ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
+        self.keep_lint_page_aliases(&mut scope);
 
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
@@ -1278,13 +1253,7 @@ impl ModuleCache {
 
         // Validate semantic correctness before evaluation
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
-        Self::warn_replaced_names(
-            &scope,
-            ctx,
-            None,
-            &|scope| validator::validate(&module.body, scope, ctx.file_str, ctx.source).is_ok(),
-            warnings,
-        );
+        ctx.report_names(&scope, warnings, None);
         Ok((scope, defs, data_chain))
     }
 

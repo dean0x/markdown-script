@@ -115,9 +115,9 @@ pub(super) fn collect_define(
     let arc = Arc::new(func);
     defs.functions.insert(def.name.clone(), Arc::clone(&arc));
     let replaces = scope.get_function(&def.name).is_some();
-    scope.names.enter(NameOrigin::Define, "", def.offset);
-    scope.names.import(&def.name, replaces);
-    scope.names.export(&def.name, false);
+    ctx.enter(NameOrigin::Define, "", def.offset);
+    ctx.give(&def.name, false, replaces);
+    ctx.give(&def.name, true, false);
     scope.set_function(&def.name, arc);
     Ok(())
 }

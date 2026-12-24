@@ -144,68 +144,61 @@ fn key_display_name(key: &str) -> &str {
 /// unchanged, so it continues to report its own location.
 #[inline(never)]
 pub(super) fn attach_frontmatter_import(
-    err: MdsError,
+    mut err: MdsError,
     file: &str,
     source: &str,
     spans: &[(usize, usize)],
     i: usize,
 ) -> MdsError {
-    let err = match err {
+    let fault = match &err {
         MdsError::FileNotFound {
             path, span: None, ..
-        } => MdsError::import_error(format!(
-            "file not found: \"{path}\" (in frontmatter imports[{i}])"
-        )),
+        } => format!("file not found: \"{path}\""),
         MdsError::ModuleNotFound {
             key, span: None, ..
-        } => MdsError::import_error(format!(
-            "module not found: \"{key}\" (in frontmatter imports[{i}])"
-        )),
+        } => format!("module not found: \"{key}\""),
         MdsError::CircularImport {
             cycle, span: None, ..
-        } => MdsError::import_error(format!(
-            "circular import detected: {cycle} (in frontmatter imports[{i}])"
-        )),
+        } => format!("circular import detected: {cycle}"),
         MdsError::ImportError {
             message,
             span: None,
             ..
-        } if !message.contains("in frontmatter") => {
-            MdsError::import_error(format!("{message} (in frontmatter imports[{i}])"))
-        }
-        other => other,
+        } if !message.contains("in frontmatter") => message.clone(),
+        _ => String::new(),
     };
-    match spans.get(i) {
-        Some(&(offset, len)) => err.at_import(file, source, offset, len),
-        None => err,
+    if !fault.is_empty() {
+        err = MdsError::import_error(format!("{fault} (in frontmatter imports[{i}])"));
     }
+    if let Some(&(offset, len)) = spans.get(i) {
+        err.at_import(file, source, offset, len);
+    }
+    err
 }
 
 /// The offset and the length of the path of each frontmatter import in `source`.
 ///
 /// The YAML tree has no positions, so find each path as text, in order. A path that the
-/// text writes in another form (an escape) gets the line of the `imports` key.
+/// text writes in another form (an escape) gets the line of the `imports` key, and so do
+/// the paths after it: a new search for each one could read the whole text each time.
 #[inline(never)]
 pub(crate) fn import_entry_spans(
     source: &str,
     imports: &[FrontmatterImport],
 ) -> Vec<(usize, usize)> {
-    let Some(key) = crate::error::frontmatter_key(source, "imports:") else {
+    let (Some(key), end) = crate::error::frontmatter_key(source, "imports:") else {
         return Vec::new();
     };
-    let source = &source[..source[key..]
-        .find("\n---")
-        .map_or(source.len(), |end| key + end)];
-    let mut from = key;
+    let source = &source[..end];
+    let key_len = line_len_at(source, key);
+    let mut from = Some(key);
     imports
         .iter()
-        .map(|import| match source[from..].find(import.path()) {
-            Some(found) => {
-                let start = from + found;
-                from = start + import.path().len();
-                (start, import.path().len())
-            }
-            None => (key, line_len_at(source, key)),
+        .map(|import| {
+            let path = import.path();
+            let start = from.and_then(|from| Some(from + source[from..].find(path)?));
+            from = start.map(|start| start + path.len());
+            start.map_or((key, key_len), |start| (start, path.len()))
         })
         .collect()
 }

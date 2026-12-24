@@ -1265,6 +1265,7 @@ fn interleaved_imports_and_defines_keep_one_capture_entry_per_write() {
         base_dir: "",
         runtime_vars: &Arc::default(),
         origin: OnceCell::new(),
+        names: Names::new(&source).into(),
     };
     let mut scope = Scope::new();
     let defs = virtual_cache(&[("lib.mds", &library)])
@@ -4498,6 +4499,7 @@ fn extends_ctx<'a>(source: &'a str, vars: &'a Arc<VarLayer>) -> ModuleCtx<'a> {
         base_dir: ".",
         runtime_vars: vars,
         origin: OnceCell::new(),
+        names: Names::new(source).into(),
     }
 }
 

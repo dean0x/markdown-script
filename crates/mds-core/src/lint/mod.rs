@@ -76,7 +76,7 @@ pub(crate) fn lint_source(
     source: &str,
     filename: &str,
     config: &LintConfig,
-    names: &LintNames,
+    names: LintNames,
 ) -> Result<LintResult, MdsError> {
     // Re-parse the entry source independently (mirrors scan_imports, lib.rs:952).
     let tokens = lexer::tokenize(source, filename)?;
@@ -86,7 +86,9 @@ pub(crate) fn lint_source(
     let is_extends = module.extends.is_some();
 
     let mut ctx = collect_facts(&module, is_partial || is_extends, source)?;
-    ctx.classify_page_aliases(&names.page_aliases);
+    if let Some(aliases) = names.page_aliases.filter(|aliases| !aliases.is_empty()) {
+        ctx.classify_page_aliases(&aliases);
+    }
 
     // A file is standalone when it has no @import or @extends — Tier B fixes (unused-import,
     // unused-function) are only safe for standalone files because removing an export changes
@@ -94,7 +96,12 @@ pub(crate) fn lint_source(
     let is_standalone = !ctx.is_partial_or_extends && ctx.imports.is_empty();
 
     // Rule dispatch — non-generic plain-fn dispatch (AC-PERF-02, no monomorphization).
-    let mut builder = LintResultBuilder::new();
+    // The check gate finds the replaced names, because the rule needs the imported files.
+    let mut builder = LintResultBuilder::with(rules::import_name_conflict::check(
+        names.conflicts,
+        filename,
+        config,
+    ));
     run_rules(
         &module,
         &ctx,
@@ -104,8 +111,6 @@ pub(crate) fn lint_source(
         config,
         &mut builder,
     );
-    // The check gate finds these pairs, because the rule needs the imported files.
-    rules::import_name_conflict::check(&names.conflicts, source, filename, config, &mut builder);
 
     Ok(builder.build(is_standalone))
 }
@@ -157,7 +162,7 @@ mod tests {
             source,
             "test.mds",
             &LintConfig::default(),
-            &LintNames::default(),
+            LintNames::default(),
         )
     }
 
