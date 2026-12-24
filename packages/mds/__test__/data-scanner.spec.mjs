@@ -804,8 +804,11 @@ describe('WASM backend data pre-scanner (#405)', () => {
         span: null,
       });
       assert.deepEqual(native[0], notFound('./a\\..\\missing.json'));
-      assert.deepEqual({ ...native[1], span: null }, notFound('./a\\..\\missing.json'));
-      assert.notEqual(native[1].span, null, 'native gives the import its span');
+      assert.deepEqual(native[1], {
+        ...notFound('./a\\..\\missing.json'),
+        span: { offset: 0, length: '@import "./missing.mds" as m'.length, line: 1, column: 1 },
+        file: 'imports.mds',
+      });
       assert.deepEqual(native[2], onWindows ? { output: 'Ada\n' } : notFound('./a\\..\\a.json'));
     });
   });

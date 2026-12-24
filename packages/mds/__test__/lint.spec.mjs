@@ -822,7 +822,8 @@ describe('unknown lint rule names (AC-224-1 / D8)', () => {
   // field can appear. Without this, an implementation that always populated
   // lint_warnings would pass every assertion above.
   test('U-L-WARN-4: every recognised rule name is accepted with no lint_warnings', () => {
-    assert.equal(LINT_RULE_NAMES.length, 14, 'LINT_RULE_NAMES must have exactly 14 entries');
+    assert.equal(LINT_RULE_NAMES.length, 15, 'LINT_RULE_NAMES must have exactly 15 entries');
+    assert.ok(LINT_RULE_NAMES.includes('import-name-conflict'));
     assert.ok(LINT_RULE_NAMES.includes('cross-origin-reference'));
     assert.ok(LINT_RULE_NAMES.includes('literal-directive'));
     assert.ok(LINT_RULE_NAMES.includes('insecure-data-origin'));

@@ -342,6 +342,7 @@ describe('WASM backend — compileFile/checkFile', () => {
         message: 'not an MDS file: ./sub/../lure.txt',
         help,
         span: { offset: 0, length: 32, line: 1, column: 1 },
+        file: 'imp.mds',
       });
       assert.deepEqual(wasm[i], native[i], 'import');
       // Control: the same forms naming a `type: mds` file compile on both.

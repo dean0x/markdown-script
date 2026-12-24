@@ -671,7 +671,7 @@ under "with errors"), and the run exits 101 once it has finished; `mds watch` ke
 watching, rebuilds on the next edit, and exits 101 when it is stopped. A compile that
 panics again prints the two lines again. No error line names the file.
 `mds lint --format json` records it as a directory entry whose error is
-`{"code": "mds::internal", "message": "internal compiler error", "help": null, "span": null}`;
+`{"code": "mds::internal", "message": "internal compiler error", "help": null, "span": null, "file": null}`;
 for a panic in the `--fix` pipeline of a file argument, the run's one error document
 carries that error. Neither holds anything of the panic itself.
 

@@ -258,6 +258,33 @@ fn an_error_in_an_imported_module_names_its_file_and_line() {
 }
 
 #[test]
+fn a_data_fault_does_not_point_at_another_part_of_the_frontmatter() {
+    let part = |path: &str| {
+        format!("---\nimports:\n  - path: ./a.mds\n    as: a\ndata:\n  d: {path}\n---\n{{{{d}}}}\n")
+    };
+    let refused = part("./.hidden/x.json");
+    let broken = part("./broken.json");
+    let extra = [A, ("part.mds", ""), ("broken.json", "{\"a\": \n")];
+    let found = |main: &str, part: &str| {
+        let mut extra = extra;
+        extra[1].1 = part;
+        let err = error(main, &extra);
+        (err.code, err.file, err.span.and_then(|span| span.line))
+    };
+    let main = Some("main.mds".to_owned());
+    for (source, code, import_line) in [
+        (&refused, "mds::import", (main, Some(2))),
+        (&broken, "mds::yaml", (None, None)),
+    ] {
+        assert_eq!(found(source, ""), (code.to_owned(), None, None));
+        // As for a missing data file (#531), a refused path points at the import.
+        let (file, line) = import_line;
+        let import = "Text\n@import \"./part.mds\" as p\n";
+        assert_eq!(found(import, source), (code.to_owned(), file, line));
+    }
+}
+
+#[test]
 fn an_error_with_no_source_names_no_file() {
     let err = mds::compile_str("{{nope}}\n").unwrap_err().serialize();
     assert!(err.span.is_some());

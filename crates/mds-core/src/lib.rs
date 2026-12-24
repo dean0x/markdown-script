@@ -2772,9 +2772,9 @@ pub fn scan_import_records(
         Data,
     }
 
-    let tokens = lexer::tokenize(source, "")?;
+    let tokens = lexer::tokenize(source, resolver::SOURCE_LABEL)?;
     resolver::charge_scan_tree(&tokens, source.len())?;
-    let module = parser::parse_with_ctx(&tokens, "", source)?;
+    let module = parser::parse_with_ctx(&tokens, resolver::SOURCE_LABEL, source)?;
 
     // The @extends base, recorded on its own. Then path → (kind, placement) for the
     // imports: the first writing of a path is the one the resolver meets first.

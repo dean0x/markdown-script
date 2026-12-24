@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- MDS gives a [warning](spec.md#replaced-names) if an import or a `@define` replaces an imported or defined name.
+  Before, the last one won with no message. The warning names both files and lines. The output does not change.
+  To keep both names, import one file with `as`. A child that replaces an import of its `@extends` base gives no warning.
+- The lint rule `import-name-conflict` (warn, report-only) reports the same fact.
+  `mds lint` now exits 1 for a file that had no other finding. To stop this, set the rule to `off` in `mds.json`.
+- Compile errors have a `file`: the file that the span points into. For a fault in an imported file, it is the imported file.
+  It is `file` in Rust (`SerializedError`), napi, WASM, Python and `@mdscript/mds`, and in the JSON errors of `mds lint`.
+- The Vite, Rollup, webpack and Rspack plugins name the file of the fault in the error message.
+  For a fault in an imported file, they do not show its line as a line of the entry.
+
+### Changed
+
+- **BREAKING (Rust):** `MdsError::YamlError` has the new fields `span` and `src`.
+  Rust code that builds this variant, or matches all its fields, must change.
+- A refused frontmatter import now has a span on its path. A frontmatter error now has a span on its line.
+- If an output, an entry or a source map is outside the manifest base, `mds build` names the path, the base and the next step.
+
 ## [0.12.0] — 2026-12-13
 
 ### Added

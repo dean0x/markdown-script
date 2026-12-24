@@ -1318,7 +1318,12 @@ impl MdsError {
                 let line = span.take().map_or(0, |span| span.offset());
                 Some(source.split_inclusive('\n').take(line).map(str::len).sum())
             }
-            MdsError::ImportError { span: None, .. } => frontmatter_key(source, "imports:").0,
+            // Only a refusal of the `imports:` value has this end. A refused data path does not.
+            MdsError::ImportError {
+                message,
+                span: None,
+                ..
+            } if message.ends_with("(in frontmatter)") => frontmatter_key(source, "imports:").0,
             MdsError::NameCollision { span: None, .. } => frontmatter_key(source, "data:")
                 .0
                 .or_else(|| frontmatter_key(source, "imports:").0),
@@ -1331,9 +1336,13 @@ impl MdsError {
 
     /// Point a spanless import error at `len` bytes at `offset` in `source`: the
     /// directive or the frontmatter entry that gives the import. An error that has a
-    /// span comes from inside the imported module and stays unchanged.
+    /// span comes from inside the imported module and stays unchanged. A syntax error in a
+    /// data file or a response names that data and gets no place (§4.12).
     #[inline(never)]
     pub(crate) fn at_import(&mut self, file: &str, source: &str, offset: usize, len: usize) {
+        if matches!(self, MdsError::YamlError { message, .. } if message.ends_with(" data")) {
+            return;
+        }
         if let MdsError::FileNotFound { span, src, .. }
         | MdsError::ModuleNotFound { span, src, .. }
         | MdsError::CircularImport { span, src, .. }

@@ -752,17 +752,15 @@ function dataFileNotFoundMessage(key: string): string {
  * binds: it reads no file of an entry that a runtime variable replays or that a child
  * entry replaces, and it reports a refused file when it binds it, in its own error order.
  * So a refused file stays out of the module map, and the engine reports its absence
- * (`mds::module_not_found`, `data file '<key>' is not in the virtual module map`, with no
- * span) at the point where native reads the file. A key that the engine checks with no
- * project root and refuses before it looks for it (`rootlessDataKeyRefusal`) gets
- * `mds::import` with no span, and the scan keeps the refusal under that exact message
- * too. This function gives back the refusal that native makes there.
+ * (`mds::module_not_found`, `data file '<key>' is not in the virtual module map`) at the
+ * point where native reads the file. A key that the engine checks with no project root and
+ * refuses before it looks for it (`rootlessDataKeyRefusal`) gets `mds::import`, and the
+ * scan keeps the refusal under that exact message too. An import above can add its span to
+ * either error, so the message alone names the data file. This function gives back the
+ * refusal that native makes there.
  */
 export function restoreDataRefusal(err: unknown, refusals: ReadonlyMap<string, unknown>): unknown {
-  if (!isMdsError(err) || err.span !== undefined) {
-    return err;
-  }
-  if (err.code !== 'mds::module_not_found' && err.code !== 'mds::import') {
+  if (!isMdsError(err) || (err.code !== 'mds::module_not_found' && err.code !== 'mds::import')) {
     return err;
   }
   return refusals.get(err.message) ?? err;
@@ -1589,6 +1587,16 @@ export async function buildModulesMap(
     },
   };
 
+  /** The imports of the module `key`. The engine sees only its text, so a fault gets the name here. */
+  function scanModule(key: string, content: string, asBase: boolean): ImportRecord[] {
+    try {
+      return engine.scanImportRecords(content, asBase);
+    } catch (err) {
+      if (isMdsError(err) && err.span !== undefined) err.file = escapePathForMessage(key);
+      throw err;
+    }
+  }
+
   function importReadRule(key: string): ReadRule {
     return isMarkdownKey(key) ? markdownImportRule : moduleRule;
   }
@@ -1852,7 +1860,7 @@ export async function buildModulesMap(
     checkAndRecordAlias(located, shown);
     modules[key] = read.content;
 
-    const scanned = engine.scanImportRecords(read.content, asBase);
+    const scanned = scanModule(key, read.content, asBase);
     // Refuse before the window can start a lookup, even for an earlier import.
     if (readsData && scanned.some((record) => record.kind === 'pages')) {
       throw pathError('mds::io', 'page collections need the native backend, or list the page files in options.modules');

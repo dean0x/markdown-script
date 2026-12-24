@@ -86,6 +86,11 @@ function jsOutcome(fn) {
   }
 }
 
+/** The place of the import `line`, the first line of the module `file`. A span counts UTF-8 bytes. */
+function importPlace(file, line) {
+  return { span: { offset: 0, length: Buffer.byteLength(line), line: 1, column: 1 }, file };
+}
+
 describe('forbidden path characters — Rust↔JS differential (#265)', () => {
   let engines;
   before(async () => {
@@ -152,7 +157,9 @@ describe('forbidden path characters — Rust↔JS differential (#265)', () => {
       const modules = { 'main.mds': `@import "${importPath}"\nhi\n`, [`a${c}b.mds`]: 'hi\n' };
       const native = rustOutcome(engines.native, modules, 'main.mds');
       const wasm = rustOutcome(engines.wasm, modules, 'main.mds');
-      const js = jsOutcome(() => normalizeVirtualKey('main.mds', importPath));
+      // The JS check sees only the path. The engines add the place of the import.
+      const check = jsOutcome(() => normalizeVirtualKey('main.mds', importPath));
+      const js = check === 'accepted' ? check : { ...check, ...importPlace('main.mds', `@import "${importPath}"`) };
       const expectRefused = isForbiddenPathChar(cp);
       const nativeRefused = native !== 'accepted';
       if (nativeRefused) refused++;
@@ -218,7 +225,10 @@ describe('forbidden path characters — Rust↔JS differential (#265)', () => {
           const importMessage = cp === 0
             ? 'import error: import path contains null byte'
             : `import error: import path contains forbidden character ${label}: "./a${escapeText(cp)}b.mds"`;
-          assert.deepEqual(native[`imp-${cp}`], { code: 'mds::import', message: importMessage, help: null, span: null });
+          assert.deepEqual(native[`imp-${cp}`], {
+            code: 'mds::import', message: importMessage, help: null,
+            ...importPlace(`imp-${cp}.mds`, `@import "./a${String.fromCodePoint(cp)}b.mds"`),
+          });
         }
         for (const route of ['imp', 'fm', 'entry']) {
           const shape = native[`${route}-${cp}`];

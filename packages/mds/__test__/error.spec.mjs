@@ -407,7 +407,9 @@ describe('error shape', () => {
         'import error: import path contains forbidden character U+001B: ' +
         `"./fo${hostile.map(escapeText).join('')}o.mds"`,
       help: null,
-      span: null,
+      // The offset and the length count UTF-8 bytes.
+      span: { offset: 0, length: Buffer.byteLength(`@import "./${moduleName}"`), line: 1, column: 1 },
+      file: 'main.mds',
     });
     assertNoForbiddenChars(nativeErr.message, 'U-E-DIFF: native err.message');
 
@@ -600,7 +602,8 @@ describe('error shape', () => {
         '        s = e.span',
         '        span = None if s is None else {"offset": s.offset, "length": s.length,',
         '                                       "line": s.line, "column": s.column}',
-        '        out.append({"code": e.code, "message": e.message, "help": e.help, "span": span})',
+        '        shape = {"code": e.code, "message": e.message, "help": e.help, "span": span}',
+        '        out.append(shape if e.file is None else {**shape, "file": e.file})',
         'print(json.dumps(out))',
       ].join('\n');
       const py = spawnSync(python, ['-c', pyScript, childPath], { encoding: 'utf-8' });
