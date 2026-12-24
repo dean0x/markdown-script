@@ -63,7 +63,7 @@ pub(super) fn read_manifest(target: &WriteTarget, expected: &Run) -> Result<Mani
             ),
         });
     }
-    let manifest = decode_manifest(doc, expected).map_err(&fail)?;
+    let manifest = decode_manifest(doc, expected).map_err(fail)?;
     if manifest.variants.is_empty() {
         return Err(fail(("variants", "expected at least one variant")));
     }

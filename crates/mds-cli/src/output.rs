@@ -6102,7 +6102,7 @@ mod tests {
         }
         if child_process::is_child(NAME) {
             install_panic_hook();
-            let _ = catch_panic(|| cannot_unwind());
+            let _ = catch_panic(cannot_unwind);
             let _ = write_stdout(b"the run went on\n");
             exit(0);
         }
