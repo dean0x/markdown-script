@@ -542,7 +542,7 @@ fn internal_error_matches_the_binding_record() {
     let record = serde_json::to_vec(&err.serialize()).unwrap();
     assert_eq!(
         record,
-        br#"{"code":"mds::internal","message":"internal compiler error","help":null,"span":null}"#
+        br#"{"code":"mds::internal","message":"internal compiler error","help":null,"span":null,"file":null}"#
     );
 }
 
@@ -2522,7 +2522,7 @@ fn lint_types_exist() {
 /// AC-224-7 / AC-224-8: KNOWN_LINT_RULES and UnknownRuleNames honour ADR-010.
 ///
 /// - `KNOWN_LINT_RULES` is publicly reachable from an external crate.
-/// - It contains exactly the fourteen registered rule names.
+/// - It contains exactly the fifteen registered rule names.
 /// - Every entry in the registry is accepted by `LintConfig::from_rules_checked` without
 ///   unknowns.
 /// - `find_unknown_rule_names` returns `None` for all-known maps and `Some` for
@@ -2533,11 +2533,11 @@ fn lint_types_exist() {
 fn known_lint_rules_and_unknown_detection() {
     use mds::{find_unknown_rule_names, KNOWN_LINT_RULES};
 
-    // AC-224-7: exactly 14 rules.
+    // AC-224-7: exactly 15 rules.
     assert_eq!(
         KNOWN_LINT_RULES.len(),
-        14,
-        "KNOWN_LINT_RULES must have exactly 14 entries"
+        15,
+        "KNOWN_LINT_RULES must have exactly 15 entries"
     );
 
     // AC-224-7: exact sorted contents.
@@ -2546,6 +2546,7 @@ fn known_lint_rules_and_unknown_detection() {
         "duplicate-export",
         "duplicate-import",
         "empty-block",
+        "import-name-conflict",
         "insecure-data-origin",
         "legacy-interpolation",
         "literal-credential-header",

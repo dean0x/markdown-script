@@ -201,26 +201,26 @@ fn a_conflict_in_a_base_warns_once() {
 }
 
 #[test]
-fn one_module_reports_at_most_100_names() {
+fn a_compile_gives_at_most_1000_warnings() {
     use std::fmt::Write;
     let mut lib = String::new();
     let mut names = Vec::new();
-    for i in 0..150 {
+    for i in 0..250 {
         write!(lib, "@define f{i}():\nx\n@end\n").unwrap();
         names.push(format!("f{i}"));
     }
     let names = names.join(", ");
-    let main = format!(
-        "@import {{ {names} }} from \"./a.mds\"\n@import {{ {names} }} from \"./b.mds\"\nx\n"
-    );
-    let warnings = compile(&main, &[("a.mds", &lib), ("b.mds", &lib)])
-        .unwrap()
-        .warnings;
-    assert_eq!(warnings.len(), 101);
-    assert_eq!(
-        warnings[100],
-        "main.mds: more than 100 names replace an earlier name"
-    );
+    let mut main = String::new();
+    for i in 0..6 {
+        let file = if i % 2 == 0 { "a" } else { "b" };
+        writeln!(main, "@import {{ {names} }} from \"./{file}.mds\"").unwrap();
+    }
+    let extra = [("a.mds", lib.as_str()), ("b.mds", &lib)];
+    assert_eq!(compile(&main, &extra).unwrap().warnings.len(), 1000);
+    let config = LintConfig::default();
+    let result = lint_virtual(files(&main, &extra), "main.mds", None, &config).unwrap();
+    assert_eq!(result.diagnostics.len(), 1000);
+    assert!(result.truncated);
 }
 
 fn error(main: &str, extra: &[(&str, &str)]) -> SerializedError {

@@ -4262,7 +4262,7 @@ mod tests {
 
     /// A record carries exactly the context the resolver adds to an error resolving its
     /// path: a directive its span — multi-byte text, CRLF line ends and a byte-order
-    /// mark before it included — a frontmatter import its index. Each row is judged
+    /// mark before it included — a frontmatter import its index and the span of its path. Each row is judged
     /// against the resolver's own error.
     #[test]
     fn scan_import_records_carry_the_context_the_resolver_adds() {
@@ -4305,11 +4305,18 @@ mod tests {
             err.message.ends_with("(in frontmatter imports[1])"),
             "{err:?}"
         );
-        assert_eq!(err.span, None);
+        let span = err.span.expect("the error points at the entry");
+        assert_eq!(
+            (span.offset, span.length),
+            (
+                frontmatter.find("./missing.mds").unwrap(),
+                "./missing.mds".len()
+            )
+        );
         let record = record_of(frontmatter, "./missing.mds");
         assert_eq!(record.kind, ImportKind::Frontmatter);
         assert_eq!(record.frontmatter_index, Some(1));
-        assert_eq!(record.span, None);
+        assert_eq!(record.span, Some(span));
 
         for source in [
             "@export x from \"./missing.mds\"\n",
@@ -4412,7 +4419,8 @@ mod tests {
                 ],
                 "{resolve_as:?}"
             );
-            assert_eq!(records[0].span, None, "the frontmatter import has no span");
+            let span = records[0].span.as_ref().expect("the path has a span");
+            assert_eq!((span.offset, span.length), (23, "./a.mds".len()));
             let span = records[1]
                 .span
                 .as_ref()

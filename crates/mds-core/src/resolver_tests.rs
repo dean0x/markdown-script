@@ -5591,7 +5591,7 @@ fn not_mds_frame_neutralizes_control_on_import_line() {
 }
 
 #[test]
-fn not_mds_nested_frontmatter_imports_stay_spanless_like_missing_files() {
+fn not_mds_nested_frontmatter_imports_point_at_the_entry_like_missing_files() {
     let (_guard, root) = r3_project();
     let entry = root.join("a.mds");
     let importer = root.join("sub").join("b.mds");
@@ -5616,8 +5616,16 @@ fn not_mds_nested_frontmatter_imports_stay_spanless_like_missing_files() {
                 for err in [intrinsic, cached] {
                     let serialized = err.serialize();
                     assert_eq!(serialized.code, code, "{directive}: {serialized:?}");
-                    assert_eq!(serialized.span, None, "{directive}: {serialized:?}");
-                    assert_eq!(err.source_name(), None, "{directive}: {serialized:?}");
+                    let span = serialized
+                        .span
+                        .as_ref()
+                        .map(|s| (s.offset, s.length, s.line));
+                    assert_eq!(
+                        span,
+                        Some((23, target.len() + 2, Some(3))),
+                        "{directive}: {serialized:?}"
+                    );
+                    assert_eq!(err.source_name(), Some("sub/b.mds"), "{directive}");
                 }
             }
         }
@@ -5625,15 +5633,20 @@ fn not_mds_nested_frontmatter_imports_stay_spanless_like_missing_files() {
 }
 
 #[test]
-fn not_mds_entry_and_frontmatter_imports_keep_no_span() {
+fn not_mds_entry_has_no_span_and_a_frontmatter_import_points_at_the_entry() {
     let entry = compile_virtual(&[("c.txt", "Hi\n")], "c.txt").unwrap_err();
-    for err in std::iter::once(entry).chain(["", "    as: c\n", "    names: [f]\n"].map(|form| {
+    assert_eq!(entry.serialize().code, "mds::not_mds");
+    assert!(entry.serialize().span.is_none());
+    assert!(entry.source_name().is_none());
+    for form in ["", "    as: c\n", "    names: [f]\n"] {
         let source = format!("---\nimports:\n  - path: ./c.txt\n{form}---\nBody\n");
-        compile_virtual(&[("a.mds", &source), ("c.txt", "Hi\n")], "a.mds").unwrap_err()
-    })) {
-        assert_eq!(err.serialize().code, "mds::not_mds");
-        assert!(err.serialize().span.is_none());
-        assert!(err.source_name().is_none());
+        let err = compile_virtual(&[("a.mds", &source), ("c.txt", "Hi\n")], "a.mds")
+            .unwrap_err()
+            .serialize();
+        assert_eq!(err.code, "mds::not_mds");
+        let span = err.span.expect("the entry has a place");
+        assert_eq!((span.offset, span.length, span.line), (23, 7, Some(3)));
+        assert_eq!(err.file.as_deref(), Some("a.mds"));
     }
 }
 

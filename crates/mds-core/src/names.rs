@@ -4,12 +4,10 @@
 //! the module can use other text than its author expects. This record names both places.
 
 use crate::error::{LineColumns, SerializedSpan};
+use crate::evaluator::MAX_WARNINGS;
 use crate::lint::rules::import_name_conflict::RULE;
 use crate::lint::{sanitize_control_chars_wire, LintDiagnostic, Severity};
 use crate::resolver::{line_len_at, SOURCE_LABEL};
-
-/// Most replaced names that one module reports.
-const MAX_REPLACED: usize = 100;
 
 /// Most given names that the searches of one module read. It bounds the time for a module
 /// that replaces thousands of names.
@@ -91,7 +89,7 @@ impl<'a> Names<'a> {
                 .is_some_and(|place| place.origin == Origin::Merge)
         };
         // A name of an `@extends` base is not in the list, so a search can find nothing.
-        if replaces && self.replaced.len() <= MAX_REPLACED && self.searched <= MAX_SEARCHED {
+        if replaces && self.replaced.len() <= MAX_WARNINGS && self.searched <= MAX_SEARCHED {
             self.searched += self.given.len();
             let old = self
                 .given
@@ -136,23 +134,14 @@ impl<'a> Names<'a> {
             let given = &self.given[replaced.new];
             let new = &self.places[given.place];
             let old = &self.places[self.given[replaced.old].place];
-            let full = warnings.len() - start == MAX_REPLACED;
-            let message = if full {
-                format!("{file}: more than {MAX_REPLACED} names replace an earlier name")
-            } else {
-                // §4.6 and the row of `mds::name_collision` in the spec.
-                let spec = match new.origin {
-                    Origin::Merge | Origin::Define => " The spec calls this an error.",
-                    _ => "",
-                };
-                let (new, old) = (new.show(&given.name, file), old.show(&given.name, file));
-                format!("{new} replaces {old}.{spec}")
+            // §4.6 and the row of `mds::name_collision` in the spec.
+            let spec = match new.origin {
+                Origin::Merge | Origin::Define => " The spec calls this an error.",
+                _ => "",
             };
+            let (from_new, from_old) = (new.show(&given.name, file), old.show(&given.name, file));
+            let message = format!("{from_new} replaces {from_old}.{spec}");
             let message = sanitize_control_chars_wire(&message).into_owned();
-            if full {
-                warnings.push(message);
-                return;
-            }
             let help = if new.origin == Origin::ReExport {
                 "Export only one of them."
             } else {
@@ -163,7 +152,9 @@ impl<'a> Names<'a> {
             if warnings.len() == start && warnings.contains(&warning) {
                 return;
             }
-            warnings.push(warning);
+            if warnings.len() < MAX_WARNINGS {
+                warnings.push(warning);
+            }
             // `duplicate-export` reports two re-exports.
             if new.origin == Origin::ReExport && old.origin == Origin::ReExport {
                 continue;

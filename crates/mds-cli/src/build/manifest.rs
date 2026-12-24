@@ -237,8 +237,8 @@ impl ManifestTarget {
             ),
         };
         format!(
-            "{role} {} is outside the manifest base {base} ({why}). \
-             Use a path below {base}, or {next} a folder that contains both.",
+            "{role} \"{}\" is outside the manifest base \"{base}\" ({why}). \
+             Use a path below that folder, or {next} a folder that contains both.",
             safe_path(shown)
         )
     }

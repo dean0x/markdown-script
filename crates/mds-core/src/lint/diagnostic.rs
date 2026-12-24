@@ -987,10 +987,12 @@ impl LintResultBuilder {
     }
 
     /// Start with the findings of the check gate.
-    pub(crate) fn with(diagnostics: Vec<LintDiagnostic>) -> Self {
+    pub(crate) fn with(mut diagnostics: Vec<LintDiagnostic>) -> Self {
+        let truncated = diagnostics.len() > MAX_DIAGNOSTICS;
+        diagnostics.truncate(MAX_DIAGNOSTICS);
         LintResultBuilder {
             diagnostics,
-            truncated: false,
+            truncated,
         }
     }
 

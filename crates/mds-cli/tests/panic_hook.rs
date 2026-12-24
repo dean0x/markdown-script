@@ -997,6 +997,7 @@ mod default_output {
                     "message": "internal compiler error",
                     "help": null,
                     "span": null,
+                    "file": null,
                 },
             }),
             "the file whose analysis panicked is an internal error: {document}"
@@ -1058,7 +1059,7 @@ mod default_output {
             );
             let expected = match format {
                 "json" => concat!(
-                    "{\"error\":{\"code\":\"mds::internal\",\"help\":null,",
+                    "{\"error\":{\"code\":\"mds::internal\",\"file\":null,\"help\":null,",
                     "\"message\":\"internal compiler error\",\"span\":null},\"version\":1}\n"
                 ),
                 _ => "",
