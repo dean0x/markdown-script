@@ -382,7 +382,12 @@ fn parse_bounded(
             trip => match input {
                 YamlInput::Frontmatter => MdsError::YamlError {
                     message: e.to_string(),
-                    span: e.location().map(|at| (at.line(), 0).into()),
+                    // A duplicate key has the position of its mapping, and a control character
+                    // has position 0. The line of the fault is then not known.
+                    span: e
+                        .location()
+                        .filter(|at| trip.is_none() && at.index() > 0)
+                        .map(|at| (at.line(), 0).into()),
                     src: None,
                 },
                 YamlInput::DataFile(label) => {

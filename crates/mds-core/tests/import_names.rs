@@ -363,6 +363,14 @@ fn a_collision_with_a_base_does_not_point_at_another_line() {
     let (_, file, line) = place("@import \"./child.mds\" as c\n", &extra);
     assert_eq!((file.as_deref(), line), (Some("child.mds"), None));
 
+    // The child has no frontmatter, so `@extends` is its first line.
+    let base = "---\nq: 1\ndata:\n  q: ./d.json\n---\nx\n";
+    let child = "@extends \"./base.mds\"\n";
+    let extra = [("base.mds", base), ("d.json", "1"), ("child.mds", child)];
+    assert_eq!(place(child, &extra), collision(None));
+    let (_, file, line) = place("x\n@import \"./child.mds\"\n", &extra);
+    assert_eq!((file.as_deref(), line), (Some("child.mds"), None));
+
     // Control: with no base, the entry is in the `data:` value.
     let alone = "---\nd: 1\ndata:\n  d: ./d.json\n---\nx\n";
     assert_eq!(place(alone, &extra), collision(Some(3)));
@@ -430,6 +438,8 @@ fn an_import_place_is_the_path_or_the_imports_line() {
         found("  - path: \"./n\\u006f.mds\"\ntitle: ./no.mds\n"),
         imports
     );
+    let later = "  - path: \"\\x2e/a.mds\"\n    names: [no]\n  - path: ./a.mds\n    as: a\n";
+    assert_eq!(found(later), imports);
     // Controls.
     assert_eq!(found("  - path: './no.mds'\n"), path(3));
     assert_eq!(
@@ -446,4 +456,30 @@ fn a_yaml_fault_after_another_line_break_has_no_line() {
         let main = format!("---\na: \"{other}{other}{other}\"\nb: [\n---\nBody\n");
         assert_eq!(place(&main, &[]).2, Some(1), "U+{code:04X}");
     }
+}
+
+#[test]
+fn a_yaml_fault_with_no_exact_line_points_at_the_fence() {
+    for fault in [
+        "model: a\nmodel: b\n",
+        "model:\n  size: 1\n  size: 2\n",
+        "model: \"a\u{7}\"\n",
+    ] {
+        let main = format!("---\ntitle: x\nauthor: y\n{fault}---\nBody\n");
+        let found = place(&main, &[]);
+        let expected = ("mds::yaml".to_owned(), Some("main.mds".to_owned()), Some(1));
+        assert_eq!(found, expected, "{main}");
+    }
+}
+
+#[test]
+fn a_prompt_that_waits_for_data_replaces_nothing() {
+    let main = "---\ndata:\n  z: ./z.json\n---\n@import \"./a.mds\"\n@import \"./f.mds\"\n@import { prompt } from \"./a.mds\"\n{{prompt}}\n";
+    let extra = [
+        TEXT_A,
+        ("f.mds", "@define f():\nx\n@end\n"),
+        ("z.json", "1"),
+    ];
+    // Lint reads no data, so it does not know which file has text.
+    assert_silent(main, &extra);
 }

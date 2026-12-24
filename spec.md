@@ -723,7 +723,7 @@ An import can take a name that an earlier import or `@define` gave. A `@define` 
 - The rules above call a collision with a merge import an error, and [`mds::name_collision`](#error-codes) covers definitions. MDS does not refuse a merge import that replaces only a `prompt`, or a `@define` that replaces an import. The warning then adds `The spec calls this an error.` (`a_definition_and_an_import_replace_each_other`).
 - The same function through two paths is no conflict, also if one path is a child of its file (`a_function_through_a_child_and_its_base_is_silent`). An import with `as` gives no conflict (`an_alias_and_the_same_function_are_silent`).
 - A function with the name `prompt` and the `prompt` of a file are two different names (`a_function_with_the_name_prompt_is_not_the_text_of_a_file`).
-- A merge import also gives the `prompt` of its file. The loss of such a `prompt` gives a warning only if another merge import replaces it and the module reads `prompt` (`a_lost_prompt_warns_when_the_module_wants_it`). An `@extends` base that reads a variable of its child before `prompt` gives no such warning.
+- A merge import also gives the `prompt` of its file. The loss of such a `prompt` gives a warning only if another merge import replaces it and the module reads `prompt` (`a_lost_prompt_warns_when_the_module_wants_it`). If a module has data and the command does not read it, as in `mds lint`, no lost `prompt` gives a warning (`a_prompt_that_waits_for_data_replaces_nothing`). An `@extends` base that reads a variable of its child before `prompt` gives no such warning.
 - A child that replaces an import of its `@extends` base gives no warning (`a_child_can_replace_an_import_of_its_base`).
 - These warnings count to the limit of 1,000 warnings for a compile (`a_compile_gives_at_most_1000_warnings`).
 
@@ -2976,8 +2976,9 @@ mds::undefined_var
 Errors include a diagnostic code (`mds::*`), file path, line number, column, a visual span, and a contextual explanation. Compilation fails fast on first error; no partial output.
 
 The file path is the file that holds the fault. For a fault in an imported file, it is the imported file (`an_error_in_an_imported_module_names_its_file_and_line`).
+One exception: if an imported file declares a data file that is missing or refused, the error points at the import of that file.
 If a frontmatter import fails, the error points at its path in the `imports:` list. It points at the `imports:` line if the entry has another form than `path: ./file.mds` on its own line, or if MDS refuses the entry itself (`an_import_place_is_the_path_or_the_imports_line`).
-A YAML fault in the frontmatter points at its line. A frontmatter fault with no known line points at the opening `---`.
+A YAML fault in the frontmatter points at its line. A frontmatter fault with no known line, for example a duplicate key, points at the opening `---` (`a_yaml_fault_with_no_exact_line_points_at_the_fence`).
 In a child of a base, a data entry can have the name of a value from the other file. That error has a `file` and no line (`a_collision_with_a_base_does_not_point_at_another_line`).
 The library packages and the JSON errors of `mds lint` give the same path as `file`: the path below the project root, or the module key of a virtual compile.
 An error with no source has no `file` (`an_error_with_no_source_names_no_file`). This applies to a source that came as a string, `mds::io`, `mds::resource_limit`, data errors, and an `mds::syntax` error with no span, for example `unclosed quote in path`.

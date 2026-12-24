@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING (Rust):** `MdsError::YamlError` has the new fields `span` and `src`.
   Rust code that builds this variant, or matches all its fields, must change.
 - The error of a frontmatter import now has a span: its path, or the `imports:` line if MDS can not find the path.
-  A YAML error in the frontmatter now has a span on its line.
+  A YAML error in the frontmatter now has a span: its line, or the opening `---` if the line is not known.
 - If an output, an entry or a source map is outside the manifest base, `mds build` names the path, the base and the next step.
 
 ## [0.12.0] — 2026-12-13

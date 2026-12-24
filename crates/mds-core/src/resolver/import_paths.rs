@@ -181,7 +181,8 @@ pub(super) fn attach_frontmatter_import(
 /// The YAML tree has no positions, so find each path as text, in order. The text must have
 /// the form of a block entry: the first match can be in a comment. Any other path gets the
 /// line of the `imports` key, and so do the paths after it: a new search for each one could
-/// read the whole text each time.
+/// read the whole text each time. An escape can hide a path from the search, so a text with
+/// a backslash gives only that line.
 #[inline(never)]
 pub(crate) fn import_entry_spans(
     source: &str,
@@ -192,7 +193,7 @@ pub(crate) fn import_entry_spans(
     };
     let source = &source[..end];
     let key_len = line_len_at(source, key);
-    let mut from = Some(key);
+    let mut from = Some(key).filter(|_| !source.contains('\\'));
     imports
         .iter()
         .map(|import| {

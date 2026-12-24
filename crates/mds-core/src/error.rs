@@ -1339,7 +1339,7 @@ impl MdsError {
                 src: src @ None,
                 ..
             } => {
-                if source.contains("\n@extends") {
+                if source.starts_with("@extends") || source.contains("\n@extends") {
                     *src = at(file, source, 0, 0).1;
                 }
                 frontmatter_key(source, "data:").0

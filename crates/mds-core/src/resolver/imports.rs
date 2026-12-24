@@ -79,7 +79,8 @@ impl ModuleCache {
             }
             true
         } else if self.data.pending && resolved.is_exported("prompt") {
-            ctx.give("prompt", NameKind::Prompt, true);
+            // It is not known if this file has text, so it is not known to replace a prompt.
+            ctx.give("prompt", NameKind::Prompt, false);
             scope.mark_pending_prompt();
             true
         } else {
