@@ -5,18 +5,23 @@ use super::{
     count_module_defines, import_entry_spans, line_len_at, validate_import_path, Arc,
     CollectedDefs, ExportDirective, FrontmatterImport, FunctionDef, HashMap, HashSet,
     ImportDirective, ImportForm, ImportSite, ImportTarget, MdsError, ModuleCache, ModuleCtx,
-    ModuleRef, NameOrigin, Node, ResolvedModule, Scope,
+    ModuleRef, NameKind, NameOrigin, Node, ResolvedModule, Scope,
 };
 
-/// Tell if `new` is another function than `old`. Two imports can give the same function.
-fn replaces(old: Option<&Arc<FunctionDef>>, new: &Arc<FunctionDef>) -> bool {
-    old.is_some_and(|old| !Arc::ptr_eq(old, new))
+/// Tell if `new` is another function than `old`, which has the same name. Two imports can
+/// give the same function: directly, or in the copy that a child of its base gives.
+#[inline(never)]
+fn replaces(old: Option<&Arc<FunctionDef>>, new: &FunctionDef) -> bool {
+    old.is_some_and(|old| match (&old.origin, &new.origin) {
+        (Some(old), Some(new)) => old.file != new.file,
+        _ => false,
+    })
 }
 
 #[inline(never)]
 fn import_function(name: &str, function: Arc<FunctionDef>, scope: &mut Scope, ctx: &ModuleCtx<'_>) {
     let replaces = replaces(scope.get_function(name), &function);
-    ctx.give(name, false, replaces);
+    ctx.give(name, NameKind::Function, replaces);
     scope.set_function(name, function);
 }
 
@@ -66,7 +71,7 @@ impl ModuleCache {
             let same = scope
                 .get_var("prompt")
                 .is_some_and(|old| std::ptr::eq(old, &*prompt));
-            ctx.give("prompt", false, !same);
+            ctx.give("prompt", NameKind::Prompt, !same);
             scope.set_var_shared("prompt", prompt);
             if resolved.data {
                 // Imports bind the global frame, so its variables can now hold data.
@@ -74,7 +79,7 @@ impl ModuleCache {
             }
             true
         } else if self.data.pending && resolved.is_exported("prompt") {
-            ctx.give("prompt", false, true);
+            ctx.give("prompt", NameKind::Prompt, true);
             scope.mark_pending_prompt();
             true
         } else {
@@ -160,7 +165,10 @@ impl ModuleCache {
                     )
                 })?;
                 ctx.enter(NameOrigin::ReExport, import_path, *offset);
-                ctx.give(name, true, replaces(defs.functions.get(name), &func));
+                // A definition that the module does not export is only for the module.
+                let replaces = defs.explicit_exports.contains(name)
+                    && replaces(defs.functions.get(name), &func);
+                ctx.give(name, NameKind::Export, replaces);
                 defs.functions.insert(name.clone(), func);
                 defs.explicit_exports.insert(name.clone());
             }
@@ -192,7 +200,7 @@ impl ModuleCache {
                             line_len,
                         ));
                     }
-                    ctx.give(&name, true, false);
+                    ctx.give(&name, NameKind::Export, false);
                     defs.functions.insert(name.clone(), func);
                     defs.explicit_exports.insert(name);
                 }
@@ -273,7 +281,7 @@ impl ModuleCache {
                         if scope.get_function(&name).is_some() {
                             return Err(locate(MdsError::name_collision(name)));
                         }
-                        ctx.give(&name, false, false);
+                        ctx.give(&name, NameKind::Function, false);
                         scope.set_function(&name, func);
                     }
                     self.import_prompt(&resolved, scope, ctx);
@@ -331,7 +339,7 @@ impl ModuleCache {
                     line_len,
                 ));
             }
-            ctx.give(&name, false, false);
+            ctx.give(&name, NameKind::Function, false);
             scope.set_function(&name, func);
         }
         self.import_prompt(&resolved, scope, ctx);

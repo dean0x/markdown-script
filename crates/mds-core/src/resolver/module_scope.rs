@@ -4,8 +4,8 @@ use super::charges::{check_data_file_count, count_data_bytes, count_data_entries
 use super::{
     has_type_mds_frontmatter_raw, parse_frontmatter_imports_from_yaml, Arc, BlockNode,
     CollectedDefs, DefineBlock, ExportDirective, FrontmatterImport, FunctionDef, HashMap, HashSet,
-    MdsError, MemBudget, Module, ModuleCache, ModuleCtx, NameOrigin, Node, Part, Scope, Value,
-    VarLayer, INDENTED_DIRECTIVES, MAX_BLOCKS_PER_MODULE, MAX_DEFINES_PER_MODULE,
+    MdsError, MemBudget, Module, ModuleCache, ModuleCtx, NameKind, NameOrigin, Node, Part, Scope,
+    Value, VarLayer, INDENTED_DIRECTIVES, MAX_BLOCKS_PER_MODULE, MAX_DEFINES_PER_MODULE,
 };
 use crate::data::{decl::Source, resolve, step, DataLabel};
 use crate::evaluator::budget::value_bytes;
@@ -116,8 +116,8 @@ pub(super) fn collect_define(
     defs.functions.insert(def.name.clone(), Arc::clone(&arc));
     let replaces = scope.get_function(&def.name).is_some();
     ctx.enter(NameOrigin::Define, "", def.offset);
-    ctx.give(&def.name, false, replaces);
-    ctx.give(&def.name, true, false);
+    ctx.give(&def.name, NameKind::Function, replaces);
+    ctx.give(&def.name, NameKind::Export, false);
     scope.set_function(&def.name, arc);
     Ok(())
 }

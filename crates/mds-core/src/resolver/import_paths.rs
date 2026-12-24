@@ -178,9 +178,10 @@ pub(super) fn attach_frontmatter_import(
 
 /// The offset and the length of the path of each frontmatter import in `source`.
 ///
-/// The YAML tree has no positions, so find each path as text, in order. A path that the
-/// text writes in another form (an escape) gets the line of the `imports` key, and so do
-/// the paths after it: a new search for each one could read the whole text each time.
+/// The YAML tree has no positions, so find each path as text, in order. The text must have
+/// the form of a block entry: the first match can be in a comment. Any other path gets the
+/// line of the `imports` key, and so do the paths after it: a new search for each one could
+/// read the whole text each time.
 #[inline(never)]
 pub(crate) fn import_entry_spans(
     source: &str,
@@ -196,11 +197,29 @@ pub(crate) fn import_entry_spans(
         .iter()
         .map(|import| {
             let path = import.path();
-            let start = from.and_then(|from| Some(from + source[from..].find(path)?));
+            let start = from
+                .and_then(|from| Some(from + source[from..].find(path)?))
+                .filter(|&start| is_block_path(&source[..start]));
             from = start.map(|start| start + path.len());
             start.map_or((key, key_len), |start| (start, path.len()))
         })
         .collect()
+}
+
+/// Tell if `head` ends in `path: ` or `- path: ` on a line of its own, with or without a
+/// quote mark after it.
+fn is_block_path(head: &str) -> bool {
+    trim_marks(head.as_bytes())
+        .strip_suffix(b"path:")
+        .is_some_and(|head| trim_marks(head).ends_with(b"\n"))
+}
+
+#[inline(never)]
+fn trim_marks(mut head: &[u8]) -> &[u8] {
+    while let [rest @ .., b' ' | b'-' | b'"' | b'\''] = head {
+        head = rest;
+    }
+    head
 }
 
 /// Parse the frontmatter YAML of a module into a `serde_yaml_ng::Mapping`.

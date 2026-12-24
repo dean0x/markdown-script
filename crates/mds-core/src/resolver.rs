@@ -88,7 +88,7 @@ use crate::limits::{
     MAX_MODULE_COUNT, MAX_SOURCES_CONTENT_BYTES, TREE_PER_EXPR_BYTE, TREE_PER_TEXT_BYTE,
     TREE_PER_TOKEN,
 };
-use crate::names::{Names, Origin as NameOrigin};
+use crate::names::{Kind as NameKind, Names, Origin as NameOrigin};
 use crate::parser::parse_with_ctx;
 use crate::scope::{FunctionDef, NamespaceScope, PromptText, Scope, VarLayer};
 // The defining module supplies its canonical key, display path, and source text for source maps (S7/S8).
@@ -403,7 +403,7 @@ impl ModuleCache {
             self.check_module_count(key)?;
         }
         let (source, read_bytes) = self.read_module(key)?;
-        if is_page_target(module, &source, form).map_err(attach)? {
+        if is_page_target(&*self.fs, module, &source, form).map_err(attach)? {
             // A page can come from a fresh read only, not a module snapshot.
             let source = Arc::try_unwrap(source).map_err(|_| MdsError::internal())?;
             self.pages
@@ -831,8 +831,7 @@ impl ModuleCache {
 
         let source = self.fs.read(key)?;
         let is_md = self.fs.is_markdown(key);
-        page::check_marker_agreement(entry, &source)?;
-        check_module_type(entry, &source)?;
+        is_page_target(&*self.fs, entry, &source, ImportForm::Entry)?;
 
         let (mark, read) = self.begin_module(key, runtime_vars, source.capacity());
         let result = read.and_then(|()| {

@@ -23,6 +23,15 @@ pub(crate) enum Origin {
     Wildcard,
 }
 
+/// What a name stands for. A function and the text of a file can both have the name `prompt`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Function,
+    Prompt,
+    /// A function for the importers of the module.
+    Export,
+}
+
 struct Place {
     origin: Origin,
     /// The path as written. Empty for a definition.
@@ -35,7 +44,7 @@ struct Given {
     name: String,
     /// The index of its place.
     place: usize,
-    export: bool,
+    kind: Kind,
 }
 
 struct Replaced {
@@ -78,10 +87,9 @@ impl<'a> Names<'a> {
         });
     }
 
-    /// Record that the current place gives `name` to the module, or to its importers if
-    /// `export` is set. `replaces` tells that the module had another function, or another
-    /// prompt, with this name.
-    pub(crate) fn give(&mut self, name: &str, export: bool, replaces: bool) {
+    /// Record that the current place gives `name`. `replaces` tells that the module had
+    /// another thing of this kind with this name.
+    pub(crate) fn give(&mut self, name: &str, kind: Kind, replaces: bool) {
         let place = self.places.len().saturating_sub(1);
         let is_merge = |place: usize| {
             self.places
@@ -94,12 +102,12 @@ impl<'a> Names<'a> {
             let old = self
                 .given
                 .iter()
-                .rposition(|given| given.export == export && given.name == name);
+                .rposition(|given| given.kind == kind && given.name == name);
             if let Some(old) = old {
                 // A merge import gives the prompt of a file also to a module that wants only
                 // its functions. The loss of such a prompt matters only to a module that
                 // reads it.
-                let incidental = !export && name == "prompt" && is_merge(self.given[old].place);
+                let incidental = kind == Kind::Prompt && is_merge(self.given[old].place);
                 if !incidental || is_merge(place) {
                     self.replaced.push(Replaced {
                         old,
@@ -112,7 +120,7 @@ impl<'a> Names<'a> {
         self.given.push(Given {
             name: name.to_owned(),
             place,
-            export,
+            kind,
         });
     }
 

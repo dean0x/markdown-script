@@ -318,7 +318,7 @@ impl DataGraphWalk<'_> {
         let overlay = self.overlay;
         let read_text = |key: &str| read_walk_text(fs, overlay, key);
         let text = read_text(key)?;
-        if is_page_target(target, &text, form).map_err(attach)? {
+        if is_page_target(fs, target, &text, form).map_err(attach)? {
             if let Some(set) = &mut self.read_set {
                 set.complete(ReadClass::Page)?;
             }
@@ -615,7 +615,7 @@ impl ModuleCache {
         set.start(&key, &mut self.budget.mem)?;
         let source = read_walk_text(&*self.fs, overlay, &key)?;
         let entry = super::ModuleRef::keyed(&key).typed(path);
-        is_page_target(entry, &source, ImportForm::Entry)?;
+        is_page_target(&*self.fs, entry, &source, ImportForm::Entry)?;
 
         let runtime = super::runtime_layer(vars);
         let (_mark, ready) = self.begin_module(&key, &runtime, source.capacity());

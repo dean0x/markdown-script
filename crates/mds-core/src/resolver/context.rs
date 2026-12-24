@@ -4,7 +4,7 @@
 use super::ResolvedModule;
 use super::{
     line_len_at, Arc, EffectiveBlock, FunctionDef, HashMap, HashSet, IndexMap, MdsError,
-    ModuleCache, NameOrigin, Names, Node, OnceCell, Origin, RefCell, Scope, VarLayer,
+    ModuleCache, NameKind, NameOrigin, Names, Node, OnceCell, Origin, RefCell, Scope, VarLayer,
 };
 use crate::lint::LintDiagnostic;
 
@@ -76,8 +76,8 @@ impl ModuleCtx<'_> {
 
     /// Record a name that the current entry gives. See [`Names::give`](crate::names::Names::give).
     #[inline(never)]
-    pub(super) fn give(&self, name: &str, export: bool, replaces: bool) {
-        self.names.borrow_mut().give(name, export, replaces);
+    pub(super) fn give(&self, name: &str, kind: NameKind, replaces: bool) {
+        self.names.borrow_mut().give(name, kind, replaces);
     }
 
     /// Warn about each name that a later import or definition replaces, and add the lint

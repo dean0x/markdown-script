@@ -72,13 +72,12 @@ impl ModuleCache {
 
     /// Build the merged scope for an `@extends` child (step 3d of `resolve_extends_components`).
     ///
-    /// Covers steps 3d-i through 3d-vi:
+    /// Covers steps 3d-i through 3d-v:
     /// - Parse FM imports from base and child frontmatter (3d-i).
     /// - Deep-merge base and child FM mappings (3d-ii).
     /// - Build scope from the merged mapping with runtime vars (3d-iii).
     /// - Resolve base FM imports against the base file (3d-iv, frontmatter-first ordering).
     /// - Resolve child FM imports against the child file (3d-v).
-    /// - Merge base functions into scope (3d-vi).
     ///
     /// # Borrow note
     /// `base` is taken as an explicit `&ResolvedModule` (not via `self`) so that the
@@ -178,25 +177,42 @@ impl ModuleCache {
         // Duplicate alias across base+child → mds::name_collision (same error as today).
         self.resolve_frontmatter_imports(&child_fm_imports, &mut scope, ctx, warnings)?;
 
-        // 3d-vi: Merge base functions into scope (F12: base default block calling a base @define).
-        // Collision with child frontmatter-imported functions → name_collision.
-        let rebound = self.collect_cached_base_definitions(base, ctx.runtime_vars, warnings)?;
-        let functions = rebound
-            .as_ref()
-            .map_or(&base.functions, |defs| &defs.functions);
-        for (name, func) in functions {
-            if scope.get_function(name).is_some() {
-                return Err(MdsError::name_collision(name.clone()));
-            }
-            scope.set_function(name, Arc::clone(func));
-        }
-
         Ok(MergedScope {
             scope,
             mapping: merged_mapping,
             charge,
             data_chain,
         })
+    }
+
+    /// 3d-vi: Merge base functions into scope (F12: base default block calling a base @define).
+    /// A collision with a function that a frontmatter import gave points at the `@extends`
+    /// directive at `offset`: it brings the function of the base.
+    fn merge_base_functions(
+        &mut self,
+        base: &ResolvedModule,
+        scope: &mut Scope,
+        ctx: &ModuleCtx<'_>,
+        offset: usize,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), MdsError> {
+        let rebound = self.collect_cached_base_definitions(base, ctx.runtime_vars, warnings)?;
+        let functions = rebound
+            .as_ref()
+            .map_or(&base.functions, |defs| &defs.functions);
+        for (name, func) in functions {
+            if scope.get_function(name).is_some() {
+                let collision = MdsError::name_collision(name.clone());
+                return Err(attach_import_span(
+                    collision,
+                    ctx.file_str,
+                    ctx.source,
+                    offset,
+                ));
+            }
+            scope.set_function(name, Arc::clone(func));
+        }
+        Ok(())
     }
 
     /// Rebuild a cached standalone base's lexical closures without its data values.
@@ -386,6 +402,7 @@ impl ModuleCache {
             ctx,
             warnings,
         )?;
+        self.merge_base_functions(&base, &mut scope, ctx, ext.offset, warnings)?;
         let merged_frontmatter = self.serialize_merged_frontmatter(&merged_mapping, charge)?;
 
         // Collect child's own definitions from its body (currently zero @define after

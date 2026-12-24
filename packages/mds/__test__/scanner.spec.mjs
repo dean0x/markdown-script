@@ -1925,6 +1925,8 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
         'child-fm.mds': '@extends "./fm-base.mds"\n',
         'child-body.mds': '@extends "./body-base.mds"\n',
         'child-same.mds': '@extends "./same-base.mds"\n',
+        // The path holds the words that the end of the message has.
+        'words.mds': '---\nimports:\n  - path: "./in frontmatter.mds"\n---\n',
       };
       for (const [name, content] of Object.entries(files)) {
         await writeFile(path.join(proj, name), content);
@@ -1948,6 +1950,11 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
           message: 'import error: file not found: "./gone-base.mds" (in frontmatter imports[0])',
           help: null,
         }, 'same-base.mds', files['same-base.mds'].split('@')[0], './gone-base.mds')],
+        ['words.mds', atImport({
+          code: 'mds::import',
+          message: 'import error: file not found: "./in frontmatter.mds" (in frontmatter imports[0])',
+          help: null,
+        }, 'words.mds', files['words.mds'], './in frontmatter.mds')],
         // Control: compiled for itself, the base resolves its own `@extends` first.
         ['fm-base.mds', {
           code: 'mds::file_not_found',

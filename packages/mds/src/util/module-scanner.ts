@@ -318,16 +318,12 @@ function withImportContext(err: unknown, record: ImportRecord, importer: string)
     return err;
   }
   if (record.frontmatterIndex !== null) {
-    const where = ` (in frontmatter imports[${record.frontmatterIndex}])`;
-    const detail =
-      parts.code === 'mds::file_not_found'
-        ? `file not found: "${escapePathForMessage(parts.shown)}"`
-        : parts.detail;
-    return atImport(
-      importError(detail.includes('in frontmatter') ? detail : `${detail}${where}`),
-      record,
-      importer,
-    );
+    const missing = parts.code === 'mds::file_not_found';
+    const detail = missing ? `file not found: "${escapePathForMessage(parts.shown)}"` : parts.detail;
+    // A missing path can hold these words itself. Only an `mds::import` detail can have the end.
+    const placed = !missing && detail.includes('in frontmatter');
+    const where = placed ? '' : ` (in frontmatter imports[${record.frontmatterIndex}])`;
+    return atImport(importError(`${detail}${where}`), record, importer);
   }
   const placed =
     parts.code === 'mds::file_not_found' ? fileNotFoundError(parts.shown) : importError(parts.detail);

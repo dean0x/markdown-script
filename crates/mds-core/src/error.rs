@@ -162,7 +162,7 @@ pub struct SerializedError {
     /// The file that `span` points into, as the error report shows it: the path below the
     /// project root, or the module key of a virtual compile. For a fault in an imported
     /// file it is the imported file. `None` when the source came as a string, or when the
-    /// error names no source.
+    /// error names no source. An error can have a file and no span, if no line is certain.
     pub file: Option<String>,
 }
 
@@ -312,7 +312,8 @@ pub(crate) fn frontmatter_key(source: &str, key: &str) -> (Option<usize>, usize)
     let mut found = None;
     let mut start = 0;
     for line in source.split_inclusive('\n') {
-        if start > 0 && line.starts_with("---") {
+        // The first line must be a fence, and the next fence is the end.
+        if (start > 0) == line.starts_with("---") {
             break;
         }
         if found.is_none() && line.starts_with(key) {
@@ -1316,7 +1317,14 @@ impl MdsError {
             MdsError::YamlError {
                 span, src: None, ..
             } => {
-                let line = span.take().map_or(0, |span| span.offset());
+                let mut line = span.take().map_or(0, |span| span.offset());
+                // YAML also ends a line at these characters, so its count can be too high.
+                if source
+                    .chars()
+                    .any(|c| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+                {
+                    line = 0;
+                }
                 Some(source.split_inclusive('\n').take(line).map(str::len).sum())
             }
             // Only a refusal of the `imports:` value has this end. A refused data path does not.
@@ -1325,9 +1333,17 @@ impl MdsError {
                 span: None,
                 ..
             } if message.ends_with("(in frontmatter)") => frontmatter_key(source, "imports:").0,
-            MdsError::NameCollision { span: None, .. } => frontmatter_key(source, "data:")
-                .0
-                .or_else(|| frontmatter_key(source, "imports:").0),
+            // In a child of a base, the data entry can come from each of the two files.
+            MdsError::NameCollision {
+                span: None,
+                src: src @ None,
+                ..
+            } => {
+                if source.contains("\n@extends") {
+                    *src = at(file, source, 0, 0).1;
+                }
+                frontmatter_key(source, "data:").0
+            }
             _ => None,
         };
         if let Some(offset) = place {
@@ -1337,7 +1353,7 @@ impl MdsError {
 
     /// Point a spanless import error at `len` bytes at `offset` in `source`: the
     /// directive or the frontmatter entry that gives the import. An error that has a
-    /// span comes from inside the imported module and stays unchanged. A syntax error in a
+    /// span or a file comes from inside the imported module and stays unchanged. A syntax error in a
     /// data file or a response names that data and gets no place (§4.12).
     #[inline(never)]
     pub(crate) fn at_import(&mut self, file: &str, source: &str, offset: usize, len: usize) {
@@ -1354,7 +1370,7 @@ impl MdsError {
         | MdsError::YamlError { span, src, .. }
         | MdsError::ImportError { span, src, .. } = self
         {
-            if span.is_none() {
+            if span.is_none() && src.is_none() {
                 (*span, *src) = at(file, source, offset, len);
             }
         }

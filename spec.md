@@ -721,8 +721,9 @@ An import can take a name that an earlier import or `@define` gave. A `@define` 
 `mds lint` reports the same fact as [`import-name-conflict`](#8-lint-rule-catalog). See `crates/mds-core/tests/import_names.rs`:
 
 - The rules above call a collision with a merge import an error, and [`mds::name_collision`](#error-codes) covers definitions. MDS does not refuse a merge import that replaces only a `prompt`, or a `@define` that replaces an import. The warning then adds `The spec calls this an error.` (`a_definition_and_an_import_replace_each_other`).
-- The same function through two paths is no conflict. An import with `as` gives no conflict (`an_alias_and_the_same_function_are_silent`).
-- A merge import also gives the `prompt` of its file. The loss of such a `prompt` gives a warning only if another merge import replaces it and the module reads `prompt` (`a_lost_prompt_warns_when_the_module_wants_it`).
+- The same function through two paths is no conflict, also if one path is a child of its file (`a_function_through_a_child_and_its_base_is_silent`). An import with `as` gives no conflict (`an_alias_and_the_same_function_are_silent`).
+- A function with the name `prompt` and the `prompt` of a file are two different names (`a_function_with_the_name_prompt_is_not_the_text_of_a_file`).
+- A merge import also gives the `prompt` of its file. The loss of such a `prompt` gives a warning only if another merge import replaces it and the module reads `prompt` (`a_lost_prompt_warns_when_the_module_wants_it`). An `@extends` base that reads a variable of its child before `prompt` gives no such warning.
 - A child that replaces an import of its `@extends` base gives no warning (`a_child_can_replace_an_import_of_its_base`).
 - These warnings count to the limit of 1,000 warnings for a compile (`a_compile_gives_at_most_1000_warnings`).
 
@@ -915,7 +916,7 @@ Hello {{name}}!
 - `@export from` does not bring the symbol into the current file's scope
 - `@export *` re-exports all exports from the target module
 - Name collisions across wildcard re-exports → compilation error
-- If an `@export name from` replaces an exported name of an earlier directive or `@define`, MDS gives a [warning](#replaced-names). Its help is `Export only one of them.` (`a_replaced_export_warns_in_the_importer_and_lints_once`)
+- If an `@export name from` replaces an exported name of an earlier directive or `@define`, MDS gives a [warning](#replaced-names). Its help is `Export only one of them.` (`a_replaced_export_warns_in_the_importer_and_lints_once`) A `@define` that the module does not export is no exported name (`a_private_definition_and_an_export_of_its_name_are_silent`).
 
 ---
 
@@ -2975,9 +2976,11 @@ mds::undefined_var
 Errors include a diagnostic code (`mds::*`), file path, line number, column, a visual span, and a contextual explanation. Compilation fails fast on first error; no partial output.
 
 The file path is the file that holds the fault. For a fault in an imported file, it is the imported file (`an_error_in_an_imported_module_names_its_file_and_line`).
-A refused frontmatter import points at its path in the `imports:` list. A YAML fault in the frontmatter points at its line. A frontmatter fault with no known line points at the opening `---`.
+If a frontmatter import fails, the error points at its path in the `imports:` list. It points at the `imports:` line if the entry has another form than `path: ./file.mds` on its own line, or if MDS refuses the entry itself (`an_import_place_is_the_path_or_the_imports_line`).
+A YAML fault in the frontmatter points at its line. A frontmatter fault with no known line points at the opening `---`.
+In a child of a base, a data entry can have the name of a value from the other file. That error has a `file` and no line (`a_collision_with_a_base_does_not_point_at_another_line`).
 The library packages and the JSON errors of `mds lint` give the same path as `file`: the path below the project root, or the module key of a virtual compile.
-An error with no source has no `file` (`an_error_with_no_source_names_no_file`). This applies to a source that came as a string, `mds::io`, `mds::resource_limit` and data errors.
+An error with no source has no `file` (`an_error_with_no_source_names_no_file`). This applies to a source that came as a string, `mds::io`, `mds::resource_limit`, data errors, and an `mds::syntax` error with no span, for example `unclosed quote in path`.
 
 ### Error Codes
 

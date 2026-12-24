@@ -18,12 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is `file` in Rust (`SerializedError`), napi, WASM, Python and `@mdscript/mds`, and in the JSON errors of `mds lint`.
 - The Vite, Rollup, webpack and Rspack plugins name the file of the fault in the error message.
   For a fault in an imported file, they do not show its line as a line of the entry.
+  One exception: the path of the imported file is also the end of the path of the entry, for example `index.mds` and `sub/index.mds`.
 
 ### Changed
 
 - **BREAKING (Rust):** `MdsError::YamlError` has the new fields `span` and `src`.
   Rust code that builds this variant, or matches all its fields, must change.
-- A refused frontmatter import now has a span on its path. A frontmatter error now has a span on its line.
+- The error of a frontmatter import now has a span: its path, or the `imports:` line if MDS can not find the path.
+  A YAML error in the frontmatter now has a span on its line.
 - If an output, an entry or a source map is outside the manifest base, `mds build` names the path, the base and the next step.
 
 ## [0.12.0] — 2026-12-13

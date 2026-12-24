@@ -290,3 +290,160 @@ fn an_error_with_no_source_names_no_file() {
     assert!(err.span.is_some());
     assert_eq!(err.file, None);
 }
+
+/// The code, the file and the line of an error.
+fn place(main: &str, extra: &[(&str, &str)]) -> (String, Option<String>, Option<usize>) {
+    let err = error(main, extra);
+    (err.code, err.file, err.span.and_then(|span| span.line))
+}
+
+#[test]
+fn a_broken_header_of_a_marked_md_file_names_that_file() {
+    let body = "Text\n@import \"./part.md\" as p\n";
+    let frontmatter = "---\nimports:\n  - path: ./part.md\n---\nx\n";
+    for (part, code, line) in [
+        ("---\ntype: mds\na: 1\nb: [\n---\nx\n", "mds::yaml", 5),
+        // The header error comes before a fault in the body.
+        ("---\ntype: mds\nb: [\n---\n@if\n", "mds::yaml", 4),
+        ("---\ntype: mds\n----\nx\n", "mds::syntax", 1),
+    ] {
+        let expected = (code.to_owned(), Some("part.md".to_owned()), Some(line));
+        for main in [body, frontmatter] {
+            assert_eq!(place(main, &[("part.md", part)]), expected, "{main}{part}");
+        }
+        let entry = HashMap::from([("part.md".to_owned(), part.to_owned())]);
+        let err = compile_virtual_collecting_warnings(entry, "part.md", None)
+            .unwrap_err()
+            .serialize();
+        let line = err.span.and_then(|span| span.line);
+        assert_eq!((err.code, err.file, line), expected, "{part}");
+    }
+}
+
+#[test]
+fn a_collision_with_a_base_does_not_point_at_another_line() {
+    let collision = |line| {
+        let file = Some("main.mds".to_owned());
+        ("mds::name_collision".to_owned(), file, line)
+    };
+    let define = "@define greet(x):\nBASE\n@end\n@block body:\nx\n@end\n";
+    let both = format!("---\nimports:\n  - path: ./a.mds\n---\n{define}");
+    let import = "imports:\n  - path: ./a.mds\n    names: [greet]\n";
+    for (base, main, line) in [
+        (
+            define,
+            format!("---\ndata:\n  d: ./d.json\n{import}---\n@extends \"./base.mds\"\n"),
+            8,
+        ),
+        (
+            &both,
+            "---\nimports:\n  - path: ./c.mds\n    as: c\n---\n@extends \"./base.mds\"\n".into(),
+            6,
+        ),
+        (
+            &both,
+            "@extends \"./base.mds\"\n@block body:\ndata: hello\n@end\n".into(),
+            1,
+        ),
+    ] {
+        let extra = [A, ("base.mds", base), ("c.mds", "x\n"), ("d.json", "1")];
+        assert_eq!(place(&main, &extra), collision(Some(line)), "{main}");
+    }
+
+    // The entry can come from the base or from the child: no line is certain.
+    let base = "---\ndata:\n  d: ./d.json\n---\n@block body:\nx\n@end\n";
+    let child = "---\nd: 1\nimports:\n  - path: ./c.mds\n    as: c\n---\n@extends \"./base.mds\"\n";
+    let extra = [
+        ("base.mds", base),
+        ("c.mds", "x\n"),
+        ("d.json", "1"),
+        ("child.mds", child),
+    ];
+    assert_eq!(place(child, &extra), collision(None));
+    let (_, file, line) = place("@import \"./child.mds\" as c\n", &extra);
+    assert_eq!((file.as_deref(), line), (Some("child.mds"), None));
+
+    // Control: with no base, the entry is in the `data:` value.
+    let alone = "---\nd: 1\ndata:\n  d: ./d.json\n---\nx\n";
+    assert_eq!(place(alone, &extra), collision(Some(3)));
+}
+
+#[test]
+fn a_function_with_the_name_prompt_is_not_the_text_of_a_file() {
+    let define = "@define prompt(x):\nF {{x}}\n@end\n";
+    let read = "{{prompt(\"1\")}} {{prompt}}\n";
+    for import in [
+        "@import \"./a.mds\"\n",
+        "@import { prompt } from \"./a.mds\"\n",
+    ] {
+        assert_silent(&format!("{define}{import}{read}"), &[TEXT_A]);
+    }
+    let both = format!("{define}@export prompt\nText A\n");
+    assert_silent(&format!("@import \"./a.mds\"\n{read}"), &[("a.mds", &both)]);
+}
+
+#[test]
+fn a_private_definition_and_an_export_of_its_name_are_silent() {
+    let define = "@define greet(x):\nPRIVATE\n@end\n";
+    let export = "@export greet from \"./a.mds\"\n";
+    assert_silent(&format!("{define}{export}"), &[A]);
+    // Control: the module also exports the definition.
+    let main = format!("{define}@export greet\n{export}");
+    assert_eq!(compile(&main, &[A]).unwrap().warnings.len(), 1);
+}
+
+#[test]
+fn a_function_through_a_child_and_its_base_is_silent() {
+    let base = "@define greet(x):\nBASE {{x}}\n@end\n@block body:\nx\n@end\n";
+    let extra = [
+        ("base.mds", base),
+        ("child.mds", "@extends \"./base.mds\"\n"),
+    ];
+    for (first, second) in [("child", "base"), ("base", "child")] {
+        let main = format!("@import {{ greet }} from \"./{first}.mds\"\n@import {{ greet }} from \"./{second}.mds\"\n{{{{greet(\"x\")}}}}\n");
+        assert_silent(&main, &extra);
+    }
+}
+
+#[test]
+fn an_import_place_is_the_path_or_the_imports_line() {
+    let main = |list: &str| format!("---\nimports:\n{list}---\nx\n");
+    let found = |list: &str| {
+        let err = error(&main(list), &[A]);
+        let span = err.span.unwrap();
+        (
+            main(list)[span.offset..][..span.length].to_owned(),
+            span.line,
+        )
+    };
+    let imports = ("imports:".to_owned(), Some(2));
+    let path = |line| ("./no.mds".to_owned(), Some(line));
+    // A comment or another value that has the path text is not the entry.
+    for note in ["  # ./no.mds is old\n", "  # - path: ./no.mds\n"] {
+        assert_eq!(
+            found(&format!("{note}  - path: ./no.mds\n")),
+            imports,
+            "{note}"
+        );
+    }
+    assert_eq!(
+        found("  - path: \"./n\\u006f.mds\"\ntitle: ./no.mds\n"),
+        imports
+    );
+    // Controls.
+    assert_eq!(found("  - path: './no.mds'\n"), path(3));
+    assert_eq!(
+        found("  - path: ./a.mds\n    as: a\n  - as: b\n    path: ./no.mds\n"),
+        path(6)
+    );
+}
+
+#[test]
+fn a_yaml_fault_after_another_line_break_has_no_line() {
+    // YAML also ends a line at these characters. The report then points at the opening `---`.
+    for code in [0x85, 0x2028, 0x2029] {
+        let other = char::from_u32(code).unwrap();
+        let main = format!("---\na: \"{other}{other}{other}\"\nb: [\n---\nBody\n");
+        assert_eq!(place(&main, &[]).2, Some(1), "U+{code:04X}");
+    }
+}
