@@ -8351,6 +8351,7 @@ fn a_file_fix_that_cannot_be_written_prints_the_io_error_document() {
         "error": {
             "code": "mds::io",
             "message": write_failure(&typed),
+            "file": null,
             "help": null,
             "span": null,
         },
@@ -8402,6 +8403,7 @@ fn a_directory_entry_whose_fix_cannot_be_written_is_recorded_as_that_failure_alo
         "error": {
             "code": "mds::io",
             "message": write_failure(&typed),
+            "file": null,
             "help": null,
             "span": null,
         },
@@ -9084,6 +9086,7 @@ fn an_auto_detection_failure_carries_its_hint_in_help() {
                         "error": {
                             "code": "mds::io",
                             "message": message,
+                            "file": null,
                             "help": help,
                             "span": null
                         }

@@ -88,7 +88,7 @@ create_exception!(
     PyException,
     "Raised for every MDS compilation failure.\n\n\
      Carries structured attributes: `code` (str), `message` (str), `help` (str | None),\n\
-     and `span` (Span | None). `str(err) == err.message`."
+     `file` (str | None), and `span` (Span | None). `str(err) == err.message`."
 );
 
 // ── Result / value classes ─────────────────────────────────────────────────────

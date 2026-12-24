@@ -564,7 +564,7 @@ fn check_lint_and_fmt_report_file_key_yaml_disagreement() {
         let span = diagnostic
             .span
             .expect("the error points at the frontmatter");
-        assert_eq!((span.offset, span.line), (4, Some(2)));
+        assert_eq!((span.offset, span.line), (0, Some(1)));
     }
 }
 

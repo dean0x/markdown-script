@@ -138,6 +138,41 @@ fn include_empty_body_emits_warning() {
     );
 }
 
+#[test]
+fn a_replaced_import_warns_on_build_and_check_and_quiet_hides_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("a.mds", "@define greet():\nA\n@end\n"),
+        ("b.mds", "@define greet():\nB\n@end\n"),
+        (
+            "main.mds",
+            "@import { greet } from \"./a.mds\"\n@import { greet } from \"./b.mds\"\n{{greet()}}\n",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let fact =
+        "'greet' from \"./b.mds\" (main.mds:2) replaces 'greet' from \"./a.mds\" (main.mds:1).";
+    for (args, warnings) in [
+        (&["build", "main.mds", "-o", "-"][..], 1),
+        (&["check", "main.mds"], 1),
+        (&["build", "main.mds", "-o", "-", "--quiet"], 0),
+    ] {
+        let out = mds_bin()
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert_eq!(
+            count_occurrences(&stderr, fact),
+            warnings,
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 // ── I1-I7: duplicate --set / --set-string warnings (issue #200) ──────────────
 
 /// Helper: count non-overlapping occurrences of `needle` in `haystack`.

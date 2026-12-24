@@ -48,12 +48,12 @@ def test_pk1_compile_result_rejects_corrupt_state() -> None:
     assert ei.value.code == "mds::invalid_options"
 
 
-# ── PK2: MdsError round-trip (code / message / help / span) ──────────────────────
+# ── PK2: MdsError round-trip (code / message / help / file / span) ───────────────
 
 
 def test_pk2_mdserror_round_trip_with_span() -> None:
     try:
-        m.compile("Hello {{undef}}!\n")
+        m.compile_virtual({"main.mds": "Hello {{undef}}!\n"}, "main.mds")
     except m.MdsError as e:
         back = pickle.loads(pickle.dumps(e))
         assert isinstance(back, m.MdsError)
@@ -61,6 +61,7 @@ def test_pk2_mdserror_round_trip_with_span() -> None:
         assert back.message == e.message
         assert str(back) == str(e)
         assert isinstance(back.help, str) and back.help == e.help
+        assert back.file == e.file == "main.mds"
         assert back.span is not None and e.span is not None
         assert (back.span.offset, back.span.length, back.span.line, back.span.column) == (
             e.span.offset,

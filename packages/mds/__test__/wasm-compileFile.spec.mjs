@@ -433,6 +433,42 @@ describe('WASM backend — compileFile/checkFile', () => {
     }
   });
 
+  test('U-WCF16: an error in an imported file names that file and its line on both backends', async (t) => {
+    const engines = await loadEngines();
+    if (!requireEngines(t, engines, 'U-WCF16')) return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'mds-wcf16-'));
+    try {
+      const files = {
+        '.mdsroot': '',
+        'syntax.mds': '@import "./lib/syntax.mds" as s\n@include s\n',
+        'lib/syntax.mds': 'Text\n@if x:\nopen\n',
+        'name.mds': '@import "./lib/name.mds" as n\n@include n\n',
+        'lib/name.mds': 'Text\n\n{{nope}}\n',
+        'yaml.mds': '@import "./lib/yaml.mds" as y\n@include y\n',
+        'lib/yaml.mds': '---\na: 1\nb: [\n---\nText\n',
+        'listed.mds': '---\nimports:\n  - path: ./lib/listed.mds\n    as: l\n---\nText\n',
+        'lib/listed.mds': '---\nimports:\n  - path: ./gone.mds\n---\nText\n',
+      };
+      await mkdir(path.join(dir, 'lib'));
+      for (const [name, text] of Object.entries(files)) await writeFile(path.join(dir, name), text);
+      const names = ['syntax', 'name', 'yaml', 'listed'];
+      const entries = names.map((name) => path.join(dir, `${name}.mds`));
+      const native = await compileFileOutcomes('native', entries);
+      assert.deepEqual(
+        native.map(({ code, file, span }) => [code, file, span?.line]),
+        [
+          ['mds::syntax', 'lib/syntax.mds', 2],
+          ['mds::undefined_var', 'lib/name.mds', 3],
+          ['mds::yaml', 'lib/yaml.mds', 4],
+          ['mds::import', 'lib/listed.mds', 3],
+        ],
+      );
+      assert.deepEqual(await compileFileOutcomes('wasm', entries), native);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('U-WCF15: the WASM backend reads data files as the native backend does (#405)', async (t) => {
     const engines = await loadEngines();
     if (!requireEngines(t, engines, 'U-WCF15')) return;

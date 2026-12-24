@@ -9,8 +9,14 @@
  */
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  REPLACED_IMPORT,
+  REPLACED_IMPORT_WARNING,
+  project,
+} from '../../bundler-utils/__test__/net-harness.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SIMPLE_MDS = resolve(__dirname, 'fixtures/simple.mds');
@@ -130,6 +136,18 @@ describe('mdsRspackLoader', () => {
     const ctx2 = createLoaderContext(SIMPLE_MDS);
     await mdsLoader.call(ctx2);
     assert.equal(ctx2.callbackResult.err, null);
+  });
+
+  test('a replaced import reaches emitWarning', async () => {
+    const dir = project(REPLACED_IMPORT);
+    try {
+      const ctx = createLoaderContext(resolve(dir, 'main.mds'));
+      await mdsLoader.call(ctx);
+      assert.equal(ctx.callbackResult.err, null, 'should not error');
+      assert.deepEqual(ctx.emittedWarnings.map((warning) => warning.message), [REPLACED_IMPORT_WARNING]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('emitWarning called once per compiler warning', async () => {

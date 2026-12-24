@@ -1310,11 +1310,12 @@ impl MdsError {
     #[inline(never)]
     pub(crate) fn in_frontmatter_of(&mut self, file: &str, source: &str) {
         let place = match self {
-            // Line 1 of the frontmatter text comes after the opening fence.
+            // Line 1 of the frontmatter text comes after the opening fence. A fault with no
+            // line gets the fence itself: its key can be in a form that no search finds.
             MdsError::YamlError {
                 span, src: None, ..
             } => {
-                let line = span.take().map_or(1, |span| span.offset());
+                let line = span.take().map_or(0, |span| span.offset());
                 Some(source.split_inclusive('\n').take(line).map(str::len).sum())
             }
             MdsError::ImportError { span: None, .. } => frontmatter_key(source, "imports:").0,

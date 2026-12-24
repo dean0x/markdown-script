@@ -125,6 +125,7 @@ export function errorShape(err) {
     message: err.message,
     help: err.help ?? null,
     span: err.span ?? null,
+    ...(err.file === undefined ? {} : { file: err.file }),
   };
 }
 
@@ -208,7 +209,10 @@ export async function compileFileOutcomes(backend, files, options = {}) {
         else if (sourceMap) outcomes.push({ output: r.output, dependencies: r.dependencies, sources: r.sourceMap?.sources });
         else outcomes.push({ output: r.output });
       } catch (err) {
-        outcomes.push({ code: err.code, message: err.message, help: err.help ?? null, span: err.span ?? null });
+        outcomes.push({
+          code: err.code, message: err.message, help: err.help ?? null, span: err.span ?? null,
+          ...(err.file === undefined ? {} : { file: err.file }),
+        });
       }
     }
     process.stdout.write(JSON.stringify({ backend: getBackend(), outcomes }));

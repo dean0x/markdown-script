@@ -975,15 +975,17 @@ describe('template inheritance', () => {
         base: '---\nn: hi\n---\n@if n == 5:\nx\n@end\n@block body:\ndefault\n@end\n',
         child: '@extends "./base.mds"\n@block body:\noverride\n@end\n',
         span: { offset: 14, length: 11, line: 4, column: 1 },
+        file: 'base.mds',
       },
       {
         region: 'child override',
         base: '---\nn: hi\n---\n@block body:\ndefault\n@end\n',
         child: '@extends "./base.mds"\n@block body:\n@if n == 5:\nx\n@end\n@end\n',
         span: { offset: 35, length: 11, line: 3, column: 1 },
+        file: 'child.mds',
       },
     ];
-    for (const { region, base, child, span } of cases) {
+    for (const { region, base, child, span, file } of cases) {
       withInheritanceFixtures(base, child, (childPath) => {
         assert.throws(
           () => compileFile(childPath),
@@ -994,6 +996,7 @@ describe('template inheritance', () => {
               span,
               `INH-4 ${region}: span must underline the @if line in its own file`,
             );
+            assert.equal(err.file, file, `INH-4 ${region}: file`);
             return true;
           },
         );

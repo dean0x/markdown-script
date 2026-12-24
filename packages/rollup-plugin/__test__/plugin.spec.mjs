@@ -3,9 +3,15 @@
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mdsPlugin, { _setTransformerForTesting } from '../dist/index.js';
+import {
+  REPLACED_IMPORT,
+  REPLACED_IMPORT_WARNING,
+  project,
+} from '../../bundler-utils/__test__/net-harness.mjs';
 
 // _setTransformerForTesting is gated behind NODE_ENV=test. Set it here so the
 // test script stays a plain cross-platform `node --test` (a `NODE_ENV=test`
@@ -99,6 +105,19 @@ describe('mdsPlugin (rollup)', () => {
     const options = { vars: { env: 'production' } };
     const plugin = mdsPlugin(options);
     assert.ok(plugin, 'plugin created with options');
+  });
+
+  test('a replaced import reaches this.warn', async () => {
+    const dir = project(REPLACED_IMPORT);
+    try {
+      const plugin = mdsPlugin();
+      const ctx = createPluginContext();
+      await plugin.buildStart.call(ctx);
+      await plugin.transform.call(ctx, '', resolve(dir, 'main.mds'));
+      assert.deepEqual(ctx.warnings, [REPLACED_IMPORT_WARNING]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('this.warn called once per compiler warning', async () => {

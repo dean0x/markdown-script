@@ -41,6 +41,12 @@ describe('error shape', () => {
     }
   });
 
+  test('an error in a string source has no file', () => {
+    const err = thrownBy(() => compile('Hello {{name}}\n'), 'an undefined variable');
+    assert.equal(err.code, 'mds::undefined_var');
+    assert.equal(Object.hasOwn(err, 'file'), false);
+  });
+
   test('U-E3: isMdsError returns true for MDS errors', () => {
     try {
       compile('Hello {{name\n');

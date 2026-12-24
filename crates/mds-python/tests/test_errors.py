@@ -111,6 +111,24 @@ def test_e3_not_mds_names_typed_path(
     assert m.compile_file(typed.format("page.md")).output == "Hello!\n"
 
 
+def test_e3_error_in_an_import_names_the_imported_file(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "lib").mkdir()
+    (tmp_path / ".mdsroot").write_text("")
+    (tmp_path / "main.mds").write_text('@import "./lib/part.mds" as part\n@include part\n')
+    (tmp_path / "lib" / "part.mds").write_text("Text\n{{nope}}\n")
+    with pytest.raises(m.MdsError) as ei:
+        m.compile_file(tmp_path / "main.mds")
+    assert ei.value.file == "lib/part.mds"
+    assert ei.value.span is not None and ei.value.span.line == 2
+
+
+def test_e3_file_is_none_for_a_string_source_and_for_an_error_with_no_source() -> None:
+    for source in ("Hello {{undef}}!\n", "x" * (10 * 1024 * 1024 + 1)):
+        with pytest.raises(m.MdsError) as ei:
+            m.compile(source)
+        assert ei.value.file is None
+
+
 def test_e3_circular_import_virtual() -> None:
     mods = {"a.mds": '@import "./b.mds"\n', "b.mds": '@import "./a.mds"\n'}
     with pytest.raises(m.MdsError) as ei:
@@ -603,18 +621,18 @@ _BASE_PLAIN = "---\nn: hi\n---\n@block body:\ndefault\n@end\n"
         (
             _BASE_WITH_IF,
             '@extends "./base.mds"\n@block body:\noverride\n@end\n',
-            (14, 11, 4, 1),
+            ("base.mds", 14, 11, 4, 1),
         ),
         (
             _BASE_PLAIN,
             '@extends "./base.mds"\n@block body:\n@if n == 5:\nx\n@end\n@end\n',
-            (35, 11, 3, 1),
+            ("child.mds", 35, 11, 3, 1),
         ),
     ],
     ids=["base-skeleton", "child-override"],
 )
 def test_d3_extends_type_mismatch_spans_its_own_file(
-    base: str, child: str, expected: tuple[int, int, int, int]
+    base: str, child: str, expected: tuple[str, int, int, int, int]
 ) -> None:
     """D3: a cross-type comparison fails at evaluation time; in the base skeleton it is
     spanned on the base's @if line, in a child override on the child's (source maps off).
@@ -624,7 +642,7 @@ def test_d3_extends_type_mismatch_spans_its_own_file(
     err = ei.value
     assert err.code == "mds::type_mismatch", f"expected type_mismatch, got: {err.code}"
     assert err.span is not None, "an inherited type_mismatch must carry a span"
-    assert (err.span.offset, err.span.length, err.span.line, err.span.column) == expected
+    assert (err.file, err.span.offset, err.span.length, err.span.line, err.span.column) == expected
 
 
 # ── #418: conversion error text in an mds::invalid_options message ──────────────

@@ -16,6 +16,18 @@ import { dirname, join } from 'node:path';
 export const REPEATED_REFUSAL =
   'repeated-build: an effect method in a repeated build needs its separate grant';
 
+/** A project whose second import replaces the function of the first one. */
+export const REPLACED_IMPORT = {
+  'a.mds': '@define greet():\nA\n@end\n',
+  'b.mds': '@define greet():\nB\n@end\n',
+  'main.mds': '@import { greet } from "./a.mds"\n@import { greet } from "./b.mds"\n{{greet()}}\n',
+};
+
+/** The one warning of a compile of `REPLACED_IMPORT`. */
+export const REPLACED_IMPORT_WARNING =
+  '\'greet\' from "./b.mds" (main.mds:2) replaces \'greet\' from "./a.mds" (main.mds:1). ' +
+  'To keep both, import one file with `as`.';
+
 /** Answer with HTTP `status` and the body `text`. */
 export function reply(res, text = '{"n": 1}', status = 200) {
   res.writeHead(status, { 'content-length': Buffer.byteLength(text), connection: 'close' });
