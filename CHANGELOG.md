@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- MDS gives a [warning](spec.md#replaced-names) if an import or a `@define` replaces an imported or defined name.
+- MDS gives a [warning](spec.md#replaced-names) if an import or a `@define` replaces an imported or defined name (#595).
   Before, the last one won with no message. The warning names both files and lines. The output does not change.
   To keep both names, import one file with `as`. A child that replaces an import of its `@extends` base gives no warning.
 - The lint rule `import-name-conflict` (warn, report-only) reports the same fact.
