@@ -9569,3 +9569,43 @@ data:
         "lint JSON must report the cross-origin-reference rule"
     );
 }
+
+// ── Agent, command and skill files ───────────────────────────────────────────
+
+/// A build check on agent files passes, and a misspelled key in one still fails it.
+#[test]
+fn agent_files_lint_clean_and_a_misspelled_key_still_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = dir.path().join("helper.mds");
+    let fields = "name: helper\ndescription: Reviews changes.\ntools: Read, Grep\nmodel: sonnet\n";
+    fs::write(&agent, format!("---\n{fields}---\n\nReview the change.\n")).unwrap();
+    fs::write(
+        dir.path().join("note.mds"),
+        "---\ndescription: Makes a note.\nargument-hint: [topic]\n---\n\nWrite a note.\n",
+    )
+    .unwrap();
+
+    let out = lint_path(dir.path(), &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+
+    fs::write(
+        &agent,
+        format!("---\n{fields}import: ./x.mds\n---\n\nReview the change.\n"),
+    )
+    .unwrap();
+    let out = lint_path(dir.path(), &["--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let messages: Vec<&str> = json["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|file| file["diagnostics"].as_array().unwrap())
+        .map(|d| d["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        messages,
+        ["Variable 'import' is defined in frontmatter but never referenced in the body."]
+    );
+}

@@ -4620,6 +4620,30 @@ An interpolation later on a line does not hide a literal prefix that the rule ca
 - `unused-variable` skips the frontmatter keys `imports`, `type`, `extends`, `prompt`, `data` and `indented-directives` (`data_entries_are_facts_of_their_own_kind_with_key_offsets` in `crates/mds-core/src/lint/facts.rs`). For an entry that the body never references, it reports `Data entry '<name>' is declared in frontmatter but never referenced in the body.`, with the help `Remove the data entry or reference it in the template body.` A partial and a file with `@extends` do not get this finding. A reference in a URL, a header or a body of another entry counts as a use (`lint_reports_an_unused_data_entry_with_partial_and_extends_exemptions` and `lint_counts_a_data_reference_as_a_use` in `crates/mds-core/tests/data_role.rs`).
 - `shadow-variable` reports a `@for` loop variable, a `@for` key variable or a `@define` parameter with the name of a data entry, for example `Variable 'settings' (@for loop variable) shadows an outer data entry with the same name.` For a parameter, the kind text is `@define parameter` (`lint_reports_a_loop_variable_that_shadows_a_data_entry` in `data_role.rs`, `a_define_param_named_like_a_data_entry_is_a_shadow_pair` in `facts.rs`).
 
+#### Agent, command and skill files
+
+A template can be the source of a coding-agent file, for example a Claude Code subagent, command or skill.
+The agent tool reads the frontmatter of that file, so its fields are correct without a reference in the body.
+`unused-variable` does not report a documented field with the type in this table:
+
+| Type | Fields |
+|------|--------|
+| Text | `name`, `description`, `model`, `effort`, `color`, `memory`, `isolation`, `permissionMode`, `initialPrompt`, `when_to_use`, `context`, `agent`, `shell`, `license`, `compatibility` |
+| Text or a list of texts | `tools`, `disallowedTools`, `skills`, `allowed-tools`, `disallowed-tools`, `argument-hint`, `arguments`, `paths` |
+| `true` or `false` (also `yes`, `no`, `on`, `off`, `1`, `0`) | `background`, `omitClaudeMd`, `disable-model-invocation`, `user-invocable` |
+| Whole number | `maxTurns`, `autoCompactWindow` |
+| Mapping | `hooks`, `metadata`, `experimental` |
+| List or mapping | `mcpServers` |
+
+This applies only to a file that has one of these fields with its type:
+
+- `description`
+- a field with a hyphen in its name, for example `allowed-tools`
+
+The file name and the directory have no effect. In all other files, a field name such as `name` or `model` is a usual variable name, and the rule reports it.
+In an agent file, the rule still reports each other key, for example `import` or `tool`, and a field with a wrong type.
+See `agent_file_fields_not_flagged`, `unknown_key_in_agent_file_flagged`, `agent_field_with_wrong_type_flagged` and `agent_field_names_flagged_in_other_files` in `crates/mds-core/src/lint/rules/unused_variable.rs`.
+
 ---
 
 ## 9. Complete Example
