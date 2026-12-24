@@ -1,6 +1,6 @@
 # markdown-script
 
-Native **Python bindings** for [MDS (Markdown Script)](https://github.com/dean0x/mdscript) —
+Native **Python bindings** for [MDS (Markdown Script)](https://github.com/dean0x/markdown-script) —
 a composable LLM prompt-template compiler. Compile `.mds` templates to Markdown or
 structured chat messages in-process, backed by the same Rust core as the MDS CLI and
 the Node.js / WASM bindings. Output is byte-identical across every binding.
@@ -16,8 +16,8 @@ pip install markdown-script
 > compiler (for the TLS code of the network sender) and `python3` on `PATH`. Once published,
 > wheels ship as `cp311-abi3` (CPython 3.11+, one wheel per platform).
 
-[#292]: https://github.com/dean0x/mdscript/issues/292
-[#132]: https://github.com/dean0x/mdscript/issues/132
+[#292]: https://github.com/dean0x/markdown-script/issues/292
+[#132]: https://github.com/dean0x/markdown-script/issues/132
 
 ## Quick start
 
