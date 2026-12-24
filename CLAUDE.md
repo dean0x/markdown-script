@@ -42,7 +42,7 @@ A3 name-gate, publish to crates.io and npm (with provenance), create a GitHub Re
 Run `gh workflow run release.yml` (no inputs) for a dry-run that validates the build +
 A3 gate and publishes nothing.
 
-See @RELEASING.md for the full runbook.
+Before a release, read RELEASING.md. It is the full runbook.
 
 ## Gotchas
 
