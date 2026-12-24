@@ -1,11 +1,29 @@
 //! Definition and import walks, with export collection.
 
 use super::{
-    attach_frontmatter_index, attach_import_span, collect_block, collect_define,
-    count_module_defines, line_len_at, validate_import_path, Arc, CollectedDefs, ExportDirective,
-    FrontmatterImport, HashMap, HashSet, ImportDirective, ImportForm, ImportSite, ImportTarget,
-    MdsError, ModuleCache, ModuleCtx, ModuleRef, Node, ResolvedModule, Scope,
+    attach_frontmatter_import, attach_import_span, collect_block, collect_define,
+    count_module_defines, import_entry_spans, line_len_at, validate_import_path, Arc,
+    CollectedDefs, ExportDirective, FrontmatterImport, FunctionDef, HashMap, HashSet,
+    ImportDirective, ImportForm, ImportSite, ImportTarget, MdsError, ModuleCache, ModuleCtx,
+    ModuleRef, NameKind, NameOrigin, Node, ResolvedModule, Scope,
 };
+
+/// Tell if `new` is another function than `old`, which has the same name. Two imports can
+/// give the same function: directly, or in the copy that a child of its base gives.
+#[inline(never)]
+fn replaces(old: Option<&Arc<FunctionDef>>, new: &FunctionDef) -> bool {
+    old.is_some_and(|old| match (&old.origin, &new.origin) {
+        (Some(old), Some(new)) => old.file != new.file,
+        _ => false,
+    })
+}
+
+#[inline(never)]
+fn import_function(name: &str, function: Arc<FunctionDef>, scope: &mut Scope, ctx: &ModuleCtx<'_>) {
+    let replaces = replaces(scope.get_function(name), &function);
+    ctx.give(name, NameKind::Function, replaces);
+    scope.set_function(name, function);
+}
 
 impl ModuleCache {
     /// Resolve an import relative to an explicit directory `base_dir`.
@@ -42,8 +60,18 @@ impl ModuleCache {
     }
 
     /// Bind an exported prompt, or declare its type unknown if output is pending.
-    fn import_prompt(&self, resolved: &ResolvedModule, scope: &mut Scope) -> bool {
+    #[inline(never)]
+    fn import_prompt(
+        &self,
+        resolved: &ResolvedModule,
+        scope: &mut Scope,
+        ctx: &ModuleCtx<'_>,
+    ) -> bool {
         if let Some(prompt) = resolved.shared_prompt_value() {
+            let same = scope
+                .get_var("prompt")
+                .is_some_and(|old| std::ptr::eq(old, &*prompt));
+            ctx.give("prompt", NameKind::Prompt, !same);
             scope.set_var_shared("prompt", prompt);
             if resolved.data {
                 // Imports bind the global frame, so its variables can now hold data.
@@ -51,6 +79,8 @@ impl ModuleCache {
             }
             true
         } else if self.data.pending && resolved.is_exported("prompt") {
+            // It is not known if this file has text, so it is not known to replace a prompt.
+            ctx.give("prompt", NameKind::Prompt, false);
             scope.mark_pending_prompt();
             true
         } else {
@@ -130,10 +160,16 @@ impl ModuleCache {
                     )
                     .map_err(|e| attach_import_span(e, ctx.file_str, ctx.source, *offset))?;
                 let func = source_module.get_export(name).ok_or_else(|| {
-                    MdsError::export_error(format!(
-                        "cannot re-export '{name}': not exported from \"{import_path}\""
-                    ))
+                    ctx.export_error(
+                        format!("cannot re-export '{name}': not exported from \"{import_path}\""),
+                        *offset,
+                    )
                 })?;
+                ctx.enter(NameOrigin::ReExport, import_path, *offset);
+                // A definition that the module does not export is only for the module.
+                let replaces = defs.explicit_exports.contains(name)
+                    && replaces(defs.functions.get(name), &func);
+                ctx.give(name, NameKind::Export, replaces);
                 defs.functions.insert(name.clone(), func);
                 defs.explicit_exports.insert(name.clone());
             }
@@ -154,6 +190,7 @@ impl ModuleCache {
                     )
                     .map_err(|e| attach_import_span(e, ctx.file_str, ctx.source, *offset))?;
                 let line_len = line_len_at(ctx.source, *offset);
+                ctx.enter(NameOrigin::Wildcard, import_path, *offset);
                 for (name, func) in source_module.get_all_exports() {
                     if defs.functions.contains_key(&name) {
                         return Err(MdsError::name_collision_at(
@@ -164,6 +201,7 @@ impl ModuleCache {
                             line_len,
                         ));
                     }
+                    ctx.give(&name, NameKind::Export, false);
                     defs.functions.insert(name.clone(), func);
                     defs.explicit_exports.insert(name);
                 }
@@ -221,50 +259,54 @@ impl ModuleCache {
         ctx: &ModuleCtx<'_>,
         warnings: &mut Vec<String>,
     ) -> Result<(), MdsError> {
+        let spans = import_entry_spans(ctx.source, imports);
         for (i, imp) in imports.iter().enumerate() {
+            let place = spans.get(i).map_or(0, |&(offset, _)| offset);
+            let locate = |err| attach_frontmatter_import(err, ctx.file_str, ctx.source, &spans, i);
             match imp {
                 FrontmatterImport::Alias { path, alias } => {
                     if scope.get_namespace(alias).is_some() {
-                        return Err(MdsError::name_collision(alias.to_string()));
+                        return Err(locate(MdsError::name_collision(alias.to_string())));
                     }
                     let resolved = self
                         .resolve_module_import_from(ctx, path, None, warnings)
-                        .map_err(|e| attach_frontmatter_index(e, i))?;
+                        .map_err(locate)?;
                     scope.set_namespace(alias, resolved.shared_namespace());
                 }
                 FrontmatterImport::Merge { path } => {
                     let resolved = self
                         .resolve_module_import_from(ctx, path, None, warnings)
-                        .map_err(|e| attach_frontmatter_index(e, i))?;
+                        .map_err(locate)?;
+                    ctx.enter(NameOrigin::Merge, path, place);
                     for (name, func) in resolved.get_all_exports() {
                         if scope.get_function(&name).is_some() {
-                            return Err(MdsError::name_collision(name));
+                            return Err(locate(MdsError::name_collision(name)));
                         }
+                        ctx.give(&name, NameKind::Function, false);
                         scope.set_function(&name, func);
                     }
-                    self.import_prompt(&resolved, scope);
+                    self.import_prompt(&resolved, scope, ctx);
                 }
                 FrontmatterImport::Selective { path, names } => {
                     let resolved = self
                         .resolve_module_import_from(ctx, path, None, warnings)
-                        .map_err(|e| attach_frontmatter_index(e, i))?;
+                        .map_err(locate)?;
                     let not_exported = |name: &str| {
-                        MdsError::import_error(format!(
+                        locate(MdsError::import_error(format!(
                             "'{name}' is not exported from '{path}' (in frontmatter imports[{i}])"
-                        ))
+                        )))
                     };
+                    ctx.enter(NameOrigin::Selective, path, place);
                     for name in names {
                         if name == "prompt" {
-                            if !self.import_prompt(&resolved, scope) {
+                            if !self.import_prompt(&resolved, scope, ctx) {
                                 return Err(not_exported(name));
                             }
                         } else {
-                            scope.set_function(
-                                name,
-                                resolved
-                                    .get_export(name)
-                                    .ok_or_else(|| not_exported(name))?,
-                            );
+                            let function = resolved
+                                .get_export(name)
+                                .ok_or_else(|| not_exported(name))?;
+                            import_function(name, function, scope, ctx);
                         }
                     }
                 }
@@ -287,6 +329,7 @@ impl ModuleCache {
         // Per spec: only functions and the prompt body are imported via merge.
         // Frontmatter variables from the imported module are NOT brought into scope.
         let line_len = line_len_at(ctx.source, offset);
+        ctx.enter(NameOrigin::Merge, path, offset);
         for (name, func) in resolved.get_all_exports() {
             if scope.get_function(&name).is_some() || scope.is_page_alias(&name) {
                 return Err(MdsError::name_collision_at(
@@ -297,9 +340,10 @@ impl ModuleCache {
                     line_len,
                 ));
             }
+            ctx.give(&name, NameKind::Function, false);
             scope.set_function(&name, func);
         }
-        self.import_prompt(&resolved, scope);
+        self.import_prompt(&resolved, scope, ctx);
         Ok(())
     }
 
@@ -325,9 +369,10 @@ impl ModuleCache {
                 line_len,
             )
         };
+        ctx.enter(NameOrigin::Selective, path, offset);
         for name in names {
             if name == "prompt" {
-                if !self.import_prompt(&resolved, scope) {
+                if !self.import_prompt(&resolved, scope, ctx) {
                     return Err(not_exported(name));
                 }
             } else {
@@ -343,7 +388,7 @@ impl ModuleCache {
                         line_len,
                     ));
                 }
-                scope.set_function(name, function);
+                import_function(name, function, scope, ctx);
             }
         }
         Ok(())

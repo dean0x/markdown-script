@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import mdsPlugin, { _setTransformerForTesting } from '../dist/index.js';
 import {
   REPEATED_REFUSAL,
+  REPLACED_IMPORT,
+  REPLACED_IMPORT_WARNING,
   exportOf,
   listen,
   postEntry,
@@ -154,6 +156,19 @@ describe('mdsPlugin', () => {
     );
     assert.ok(err instanceof Error, 'should throw an Error');
     assert.equal(err.id, '/nonexistent/path/file.mds', 'error should have .id set to the file path');
+  });
+
+  test('a replaced import reaches this.warn', async () => {
+    const dir = project(REPLACED_IMPORT);
+    try {
+      const plugin = mdsPlugin();
+      const ctx = createPluginContext();
+      await plugin.buildStart.call(ctx);
+      await plugin.transform.call(ctx, '', join(dir, 'main.mds'));
+      assert.deepEqual(ctx.warnings, [REPLACED_IMPORT_WARNING]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('this.warn called once per compiler warning', async () => {

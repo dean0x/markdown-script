@@ -64,7 +64,9 @@ fn split_frontmatter(source: &str) -> Result<(&str, &str), FenceError> {
 ///
 /// A disagreement gives `mds::import` with the escaped path as typed. A broken
 /// header on a line-marked file gives the module's header error. A resource
-/// refusal from the YAML parser applies to marked and unmarked files.
+/// refusal from the YAML parser applies to marked and unmarked files. An error of the
+/// header names `module.key` as its file, so give a key that a report can show.
+#[inline(never)]
 pub fn check_marker_agreement(module: ModuleRef<'_>, source: &str) -> Result<(), MdsError> {
     if key_extension(module.key) != Some("md") {
         return Ok(());
@@ -72,7 +74,9 @@ pub fn check_marker_agreement(module: ModuleRef<'_>, source: &str) -> Result<(),
     let line_marked = has_type_mds_frontmatter(source);
     let (raw, _) = match split_frontmatter(source) {
         Ok(parts) => parts,
-        Err(err) if line_marked => return Err(MdsError::syntax(err.reason())),
+        Err(err) if line_marked => {
+            return Err(MdsError::syntax_at(err.reason(), module.key, source, 0, 3));
+        }
         Err(_) => return Ok(()),
     };
     match parse_frontmatter_yaml(raw) {
@@ -90,7 +94,10 @@ pub fn check_marker_agreement(module: ModuleRef<'_>, source: &str) -> Result<(),
             )))
         }
         Err(MdsError::YamlError { .. }) if !line_marked => Ok(()),
-        Err(err) => Err(err),
+        Err(mut err) => {
+            err.in_frontmatter_of(module.key, source);
+            Err(err)
+        }
     }
 }
 
@@ -116,12 +123,15 @@ impl ImportForm {
 
 /// Check the marker and the existing module gate before any MDS parse.
 /// Return true only when an edge accepts the input as a page.
+#[inline(never)]
 pub(super) fn is_page_target(
+    fs: &dyn FileSystem,
     module: ModuleRef<'_>,
     source: &str,
     form: ImportForm,
 ) -> Result<bool, MdsError> {
-    check_marker_agreement(module, source)?;
+    let shown = crate::source_path::display_path_for(fs, module.key);
+    check_marker_agreement(ModuleRef::keyed(&shown).typed(module.typed), source)?;
     match super::check_module_type(module, source) {
         Ok(()) => Ok(false),
         Err(err)

@@ -219,6 +219,22 @@ def test_f10_scan_imports_is_positional_only() -> None:
         m.scan_imports(source="Hi\n")  # type: ignore[call-arg]
 
 
+def test_f9_a_replaced_import_warns() -> None:
+    modules = {
+        "a.mds": "@define greet():\nA\n@end\n",
+        "b.mds": "@define greet():\nB\n@end\n",
+        "main.mds": '@import { greet } from "./a.mds"\n'
+        '@import { greet } from "./b.mds"\n{{greet()}}\n',
+    }
+    expected = [
+        "'greet' from \"./b.mds\" (main.mds:2) replaces 'greet' from \"./a.mds\" (main.mds:1). "
+        "To keep both, import one file with `as`."
+    ]
+    assert m.check_virtual(modules, "main.mds").warnings == expected
+    result = m.compile_virtual(modules, "main.mds")
+    assert (result.output, result.warnings) == ("B\n", expected)
+
+
 # ── warnings surfaced, never printed (F11) ──────────────────────────────────────
 
 

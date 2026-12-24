@@ -35,7 +35,7 @@ const MAX_LOOP_ITERATIONS: usize = 100_000;
 const MAX_TOTAL_ITERATIONS: usize = 1_000_000;
 
 /// Maximum number of accumulated warnings before further warnings are silently dropped.
-const MAX_WARNINGS: usize = 1_000;
+pub(crate) const MAX_WARNINGS: usize = 1_000;
 const FRAME_ENTRY: usize = 2 * size_of::<(String, Slot)>() + 2;
 const _: () = assert!(FRAME_ENTRY >= 2 * size_of::<(String, Slot)>() + 2);
 

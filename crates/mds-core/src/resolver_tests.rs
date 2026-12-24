@@ -1265,6 +1265,7 @@ fn interleaved_imports_and_defines_keep_one_capture_entry_per_write() {
         base_dir: "",
         runtime_vars: &Arc::default(),
         origin: OnceCell::new(),
+        names: Names::new(&source).into(),
     };
     let mut scope = Scope::new();
     let defs = virtual_cache(&[("lib.mds", &library)])
@@ -1332,7 +1333,7 @@ fn indented_directives_yaml_agreement_covers_all_module_kinds() {
         let err = compile_virtual(files, "entry.mds").unwrap_err();
         assert_eq!(err.serialize().code, "mds::yaml");
         assert!(
-            matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM)
+            matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
         );
     };
     for raw in [
@@ -1354,7 +1355,9 @@ fn indented_directives_yaml_agreement_covers_all_module_kinds() {
 fn indented_directives_yaml_agreement_rejects_a_matching_value_from_another_line() {
     let src = "---\n\"indented-directives\": true\ntext: \"start\nindented-directives: true\nend\"\n---\nbody\n";
     let err = compile_virtual(&[("entry.mds", src)], "entry.mds").unwrap_err();
-    assert!(matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM));
+    assert!(
+        matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
+    );
 }
 
 #[test]
@@ -1386,14 +1389,18 @@ fn indented_directives_preserves_metadata_after_a_yaml_line_break() {
 fn indented_directives_yaml_agreement_rejects_a_probe_hit_in_a_scalar() {
     let src = "---\n\"text\nindented-directives: true\nend\"\n---\nbody\n";
     let err = compile_virtual(&[("entry.mds", src)], "entry.mds").unwrap_err();
-    assert!(matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM));
+    assert!(
+        matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
+    );
 }
 
 #[test]
 fn indented_directives_yaml_agreement_rejects_a_value_changed_by_folding() {
     let src = "---\nindented-directives: true\n  more\n---\nbody\n";
     let err = compile_virtual(&[("entry.mds", src)], "entry.mds").unwrap_err();
-    assert!(matches!(err, MdsError::YamlError { message } if message == INDENTED_DIRECTIVES_FORM));
+    assert!(
+        matches!(err, MdsError::YamlError { message, .. } if message == INDENTED_DIRECTIVES_FORM)
+    );
 }
 
 // ── F1: issue worked example (headline test) ──────────────────────────────
@@ -4492,6 +4499,7 @@ fn extends_ctx<'a>(source: &'a str, vars: &'a Arc<VarLayer>) -> ModuleCtx<'a> {
         base_dir: ".",
         runtime_vars: vars,
         origin: OnceCell::new(),
+        names: Names::new(source).into(),
     }
 }
 
@@ -5583,7 +5591,7 @@ fn not_mds_frame_neutralizes_control_on_import_line() {
 }
 
 #[test]
-fn not_mds_nested_frontmatter_imports_stay_spanless_like_missing_files() {
+fn not_mds_nested_frontmatter_imports_point_at_the_entry_like_missing_files() {
     let (_guard, root) = r3_project();
     let entry = root.join("a.mds");
     let importer = root.join("sub").join("b.mds");
@@ -5608,8 +5616,16 @@ fn not_mds_nested_frontmatter_imports_stay_spanless_like_missing_files() {
                 for err in [intrinsic, cached] {
                     let serialized = err.serialize();
                     assert_eq!(serialized.code, code, "{directive}: {serialized:?}");
-                    assert_eq!(serialized.span, None, "{directive}: {serialized:?}");
-                    assert_eq!(err.source_name(), None, "{directive}: {serialized:?}");
+                    let span = serialized
+                        .span
+                        .as_ref()
+                        .map(|s| (s.offset, s.length, s.line));
+                    assert_eq!(
+                        span,
+                        Some((23, target.len() + 2, Some(3))),
+                        "{directive}: {serialized:?}"
+                    );
+                    assert_eq!(err.source_name(), Some("sub/b.mds"), "{directive}");
                 }
             }
         }
@@ -5617,15 +5633,20 @@ fn not_mds_nested_frontmatter_imports_stay_spanless_like_missing_files() {
 }
 
 #[test]
-fn not_mds_entry_and_frontmatter_imports_keep_no_span() {
+fn not_mds_entry_has_no_span_and_a_frontmatter_import_points_at_the_entry() {
     let entry = compile_virtual(&[("c.txt", "Hi\n")], "c.txt").unwrap_err();
-    for err in std::iter::once(entry).chain(["", "    as: c\n", "    names: [f]\n"].map(|form| {
+    assert_eq!(entry.serialize().code, "mds::not_mds");
+    assert!(entry.serialize().span.is_none());
+    assert!(entry.source_name().is_none());
+    for form in ["", "    as: c\n", "    names: [f]\n"] {
         let source = format!("---\nimports:\n  - path: ./c.txt\n{form}---\nBody\n");
-        compile_virtual(&[("a.mds", &source), ("c.txt", "Hi\n")], "a.mds").unwrap_err()
-    })) {
-        assert_eq!(err.serialize().code, "mds::not_mds");
-        assert!(err.serialize().span.is_none());
-        assert!(err.source_name().is_none());
+        let err = compile_virtual(&[("a.mds", &source), ("c.txt", "Hi\n")], "a.mds")
+            .unwrap_err()
+            .serialize();
+        assert_eq!(err.code, "mds::not_mds");
+        let span = err.span.expect("the entry has a place");
+        assert_eq!((span.offset, span.length, span.line), (23, 7, Some(3)));
+        assert_eq!(err.file.as_deref(), Some("a.mds"));
     }
 }
 

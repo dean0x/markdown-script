@@ -68,7 +68,10 @@ async function backendCalls(backend, calls) {
       try {
         outcomes.push({ result: await mds[method](...args) });
       } catch (e) {
-        outcomes.push({ error: { code: e.code, message: e.message, help: e.help ?? null, span: e.span ?? null } });
+        outcomes.push({ error: {
+          code: e.code, message: e.message, help: e.help ?? null, span: e.span ?? null,
+          ...(e.file === undefined ? {} : { file: e.file }),
+        } });
       }
     }
     process.stdout.write(JSON.stringify({ backend: mds.getBackend(), outcomes }));

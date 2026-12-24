@@ -461,6 +461,7 @@ test('native and WASM nested frontmatter failures keep their code and no outer s
     await writeFile(entry, '\n\n@import "./sub/b.mds" as b\nEntry\n');
     await writeFile(path.join(root, 'sub', 'c.txt'), 'Text\n');
     await writeFile(path.join(root, 'sub', 'c.mds'), 'Body\n');
+    // Each error points at the path in the list of the importer, `sub/b.mds`.
     for (const [target, code, message] of [
       ['c.mds', null, null],
       ['missing.mds', 'mds::import', 'import error: file not found: "./missing.mds" (in frontmatter imports[0])'],
@@ -472,8 +473,8 @@ test('native and WASM nested frontmatter failures keep their code and no outer s
       if (code === null) {
         assert.deepEqual([wasm, native], [native, { output: '\n\nEntry\n' }], 'the valid target must compile');
       } else {
-        const summarize = (err) => [err.code, err.message, err.span?.offset ?? null, err.span?.length ?? null];
-        const expected = [code, message, null, null];
+        const summarize = (err) => [err.code, err.message, err.file, err.span?.offset, err.span?.length];
+        const expected = [code, message, 'sub/b.mds', '---\nimports:\n  - path: '.length, `./${target}`.length];
         assert.deepEqual([summarize(wasm), summarize(native)], [summarize(native), expected], target);
       }
     }

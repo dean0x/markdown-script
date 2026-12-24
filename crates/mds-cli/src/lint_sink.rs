@@ -534,13 +534,14 @@ fn entry_key(input: &LintSource<'_>) -> String {
 
 /// The JSON error of an input whose analysis panicked (#389): the code the bindings give a
 /// caught panic, `mds::internal`, and the fixed message the panic hook prints — nothing of
-/// the panic itself. `help` and `span` are `null`, as in every other JSON error.
+/// the panic itself. `help`, `span` and `file` are `null`: the panic names no place.
 fn internal_error() -> Value {
     serde_json::json!({
         "code": "mds::internal",
         "message": "internal compiler error",
         "help": null,
         "span": null,
+        "file": null,
     })
 }
 

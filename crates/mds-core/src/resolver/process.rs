@@ -7,8 +7,8 @@ use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
     spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions,
-    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Node,
-    Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
+    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Names,
+    Node, Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
 use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_import_path};
 use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
@@ -106,14 +106,14 @@ struct DataGraphWalk<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum WalkUse<'a> {
-    Entry(&'a ModuleCtx<'a>),
+enum WalkUse<'a, 'm> {
+    Entry(&'a ModuleCtx<'m>),
     Base,
     Module,
     Alias,
 }
 
-impl WalkUse<'_> {
+impl WalkUse<'_, '_> {
     fn form(self) -> ImportForm {
         match self {
             Self::Entry(_) => ImportForm::Entry,
@@ -136,7 +136,7 @@ impl DataGraphWalk<'_> {
     fn visit(
         &mut self,
         module_ref: super::ModuleRef<'_>,
-        usage: WalkUse<'_>,
+        usage: WalkUse<'_, '_>,
         depth: usize,
         import_site: Option<super::ImportSite<'_>>,
         mem: &mut MemBudget,
@@ -227,7 +227,7 @@ impl DataGraphWalk<'_> {
         let mark = mem.mark();
         let result = self.check_module(key, is_base, depth, source, dir, mem);
         mem.release_to(mark);
-        let stored = result?;
+        let stored = result.map_err(|err| self.locate(err, key, source))?;
         let chain = stored.chain.clone();
         *self.seen.get_mut(key).ok_or_else(MdsError::internal)? = Some(stored);
         Ok(chain)
@@ -318,7 +318,7 @@ impl DataGraphWalk<'_> {
         let overlay = self.overlay;
         let read_text = |key: &str| read_walk_text(fs, overlay, key);
         let text = read_text(key)?;
-        if is_page_target(target, &text, form).map_err(attach)? {
+        if is_page_target(fs, target, &text, form).map_err(attach)? {
             if let Some(set) = &mut self.read_set {
                 set.complete(ReadClass::Page)?;
             }
@@ -352,6 +352,14 @@ impl DataGraphWalk<'_> {
         Ok(Some(text))
     }
 
+    /// [`ModuleCtx::located`] for the module `key`.
+    #[inline(never)]
+    fn locate(&self, mut err: MdsError, key: &str, source: &str) -> MdsError {
+        let display = crate::source_path::display_path_for(self.fs, key);
+        err.in_frontmatter_of(&display, source);
+        err
+    }
+
     fn check_module(
         &mut self,
         key: &str,
@@ -380,7 +388,7 @@ impl DataGraphWalk<'_> {
             owned_dir = self.fs.parent_dir(key);
             &owned_dir
         };
-        let mut follow = |path: &str, usage: WalkUse<'_>, offset: Option<usize>| {
+        let mut follow = |path: &str, usage: WalkUse<'_, '_>, offset: Option<usize>| {
             let from = key;
             let site = offset.map(|offset| super::ImportSite {
                 file_str: &display,
@@ -438,9 +446,11 @@ impl DataGraphWalk<'_> {
         } else {
             None
         };
+        let spans = super::import_entry_spans(source, &imports);
         for (index, import) in imports.iter().enumerate() {
-            follow(import.path(), WalkUse::Module, None)
-                .map_err(|err| super::attach_frontmatter_index(err, index))?;
+            follow(import.path(), WalkUse::Module, None).map_err(|err| {
+                super::attach_frontmatter_import(err, &display, source, &spans, index)
+            })?;
         }
         for node in &module.body {
             match node {
@@ -605,7 +615,7 @@ impl ModuleCache {
         set.start(&key, &mut self.budget.mem)?;
         let source = read_walk_text(&*self.fs, overlay, &key)?;
         let entry = super::ModuleRef::keyed(&key).typed(path);
-        is_page_target(entry, &source, ImportForm::Entry)?;
+        is_page_target(&*self.fs, entry, &source, ImportForm::Entry)?;
 
         let runtime = super::runtime_layer(vars);
         let (_mark, ready) = self.begin_module(&key, &runtime, source.capacity());
@@ -620,6 +630,7 @@ impl ModuleCache {
             base_dir: &self.fs.parent_dir(&key),
             runtime_vars: &runtime,
             origin: std::cell::OnceCell::new(),
+            names: Names::new(&source).into(),
         };
         self.collect_data_preflight(&root, Some(set), overlay, listing_memo)
             .map(drop)
@@ -818,10 +829,10 @@ impl ModuleCache {
             warnings,
         )?;
 
-        {
-            let mut scope = components.scope.clone();
-            Self::validate_extends_components(&components, &mut scope)?;
-        }
+        let mut scope = components.scope.clone();
+        Self::validate_extends_components(&components, &mut scope)?;
+        ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
+        self.keep_lint_page_aliases(&mut scope);
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
         }
@@ -915,9 +926,10 @@ impl ModuleCache {
             ..
         } = self.collect_definitions_and_imports(&module.body, &mut scope, ctx, warnings)?;
 
-        validate_exports(&explicit_exports, &functions)?;
+        validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
         self.keep_lint_page_aliases(&mut scope);
 
         if self.data.pending {
@@ -1237,10 +1249,11 @@ impl ModuleCache {
         }
 
         // Validate that all named exports refer to defined functions or "prompt"
-        validate_exports(&defs.explicit_exports, &defs.functions)?;
+        validate_exports(&defs.explicit_exports, &defs.functions, &module.body, ctx)?;
 
         // Validate semantic correctness before evaluation
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        ctx.report_names(&scope, warnings, None);
         Ok((scope, defs, data_chain))
     }
 

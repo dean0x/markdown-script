@@ -380,7 +380,16 @@ fn parse_bounded(
             Some(Trip::Bytes) if allowance.by_budget => MdsError::compile_memory_exceeded(),
             Some(Trip::Bytes) => input.expansion_exceeded(),
             trip => match input {
-                YamlInput::Frontmatter => MdsError::yaml_error(e.to_string()),
+                YamlInput::Frontmatter => MdsError::YamlError {
+                    message: e.to_string(),
+                    // A duplicate key has the position of its mapping, and a control character
+                    // has position 0. The line of the fault is then not known.
+                    span: e
+                        .location()
+                        .filter(|at| trip.is_none() && at.index() > 0)
+                        .map(|at| (at.line(), 0).into()),
+                    src: None,
+                },
                 YamlInput::DataFile(label) => {
                     // The YAML crate does not expose these reader and document errors as kinds.
                     let message = e.to_string();

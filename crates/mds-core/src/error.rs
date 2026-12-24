@@ -8,6 +8,7 @@ use crate::lint::{
     escape_path_for_message, named_source_for_render, sanitize_control_chars,
     sanitize_control_chars_wire,
 };
+use crate::resolver::line_len_at;
 
 pub(crate) fn data_location(module: &str, entry: Option<&str>, field: Option<&str>) -> String {
     let mut location = format!("\"{}\"", escape_path_for_message(module));
@@ -158,6 +159,11 @@ pub struct SerializedError {
     pub message: String,
     pub help: Option<String>,
     pub span: Option<SerializedSpan>,
+    /// The file that `span` points into, as the error report shows it: the path below the
+    /// project root, or the module key of a virtual compile. For a fault in an imported
+    /// file it is the imported file. `None` when the source came as a string, or when the
+    /// error names no source. An error can have a file and no span, if no line is certain.
+    pub file: Option<String>,
 }
 
 /// Compute the 1-indexed line and column (character-based) for a byte offset in source.
@@ -296,6 +302,26 @@ fn at(
         Some(SourceSpan::new(offset.into(), len)),
         Some(Arc::new(named_source_for_render(file, source))),
     )
+}
+
+/// The offset of the top-level frontmatter line that starts with `key`, a reserved key
+/// with its colon, and the offset of the end of the frontmatter. A reserved key is a plain
+/// block key at column 0 (§4.1).
+#[inline(never)]
+pub(crate) fn frontmatter_key(source: &str, key: &str) -> (Option<usize>, usize) {
+    let mut found = None;
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        // The first line must be a fence, and the next fence is the end.
+        if (start > 0) == line.starts_with("---") {
+            break;
+        }
+        if found.is_none() && line.starts_with(key) {
+            found = Some(start);
+        }
+        start += line.len();
+    }
+    (found, start)
 }
 
 /// All errors produced by the MDS compiler.
@@ -579,7 +605,15 @@ pub enum MdsError {
 
     #[error("YAML parse error: {message}")]
     #[diagnostic(code(mds::yaml))]
-    YamlError { message: String },
+    YamlError {
+        message: String,
+        /// The line of the fault. `None` for a syntax error in a data file.
+        // While `src` is `None`, the offset is a line number (`in_frontmatter_of`).
+        #[label("invalid frontmatter")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
 
     #[error("JSON parse error: {message}")]
     #[diagnostic(code(mds::json))]
@@ -983,21 +1017,6 @@ impl MdsError {
         }
     }
 
-    pub(crate) fn file_not_found_at(
-        path: impl Into<String>,
-        file: &str,
-        source: &str,
-        offset: usize,
-        len: usize,
-    ) -> Self {
-        let (span, src) = at(file, source, offset, len);
-        MdsError::FileNotFound {
-            path: path.into(),
-            span,
-            src,
-        }
-    }
-
     /// Construct a `ModuleNotFound` error for a missing virtual module key.
     ///
     /// Use this for `VirtualFs`-backed paths only; `NativeFs` uses
@@ -1015,22 +1034,6 @@ impl MdsError {
     pub fn data_file_not_found(key: &str) -> Self {
         Self::DataFileNotFound {
             key: crate::escape_path_for_message(key).into_owned(),
-        }
-    }
-
-    /// Construct a `ModuleNotFound` error with an import-site span.
-    pub(crate) fn module_not_found_at(
-        key: impl Into<String>,
-        file: &str,
-        source: &str,
-        offset: usize,
-        len: usize,
-    ) -> Self {
-        let (span, src) = at(file, source, offset, len);
-        MdsError::ModuleNotFound {
-            key: key.into(),
-            span,
-            src,
         }
     }
 
@@ -1060,29 +1063,6 @@ impl MdsError {
     pub(crate) fn circular_import(cycle: impl Into<String>) -> Self {
         MdsError::CircularImport {
             cycle: cycle.into(),
-            span: None,
-            src: None,
-        }
-    }
-
-    pub(crate) fn circular_import_at(
-        cycle: impl Into<String>,
-        file: &str,
-        source: &str,
-        offset: usize,
-        len: usize,
-    ) -> Self {
-        let (span, src) = at(file, source, offset, len);
-        MdsError::CircularImport {
-            cycle: cycle.into(),
-            span,
-            src,
-        }
-    }
-
-    pub(crate) fn export_error(message: impl Into<String>) -> Self {
-        MdsError::ExportError {
-            message: message.into(),
             span: None,
             src: None,
         }
@@ -1149,23 +1129,16 @@ impl MdsError {
         }
     }
 
-    /// Attach a page refusal at the immediate import site, before recursion.
-    pub(crate) fn with_page_import_span(mut self, file: &str, source: &str, offset: usize) -> Self {
-        match &mut self {
-            Self::ImportError { span, src, .. }
-            | Self::PageImportForm { span, src, .. }
-            | Self::PageYaml { span, src, .. }
-            | Self::Data { span, src, .. }
-                if span.is_none() =>
-            {
-                (*span, *src) = at(
-                    file,
-                    source,
-                    offset,
-                    crate::resolver::line_len_at(source, offset),
-                );
-            }
-            _ => {}
+    /// Point a page data refusal at its immediate import site. Any other import error gets
+    /// its place from [`MdsError::at_import`]; a data error of a module has no span.
+    pub(crate) fn with_page_data_span(mut self, file: &str, source: &str, offset: usize) -> Self {
+        if let Self::Data {
+            span: span @ None,
+            src,
+            ..
+        } = &mut self
+        {
+            (*span, *src) = at(file, source, offset, line_len_at(source, offset));
         }
         self
     }
@@ -1327,6 +1300,79 @@ impl MdsError {
     pub(crate) fn yaml_error(message: impl Into<String>) -> Self {
         MdsError::YamlError {
             message: message.into(),
+            span: None,
+            src: None,
+        }
+    }
+
+    /// Point a frontmatter error with no source at its line in `source`, the text of the
+    /// module `file`: the line of the YAML fault, or the line of the reserved key that
+    /// holds the refused value. Any other error stays unchanged, so an error of an
+    /// imported module keeps its own file.
+    #[inline(never)]
+    pub(crate) fn in_frontmatter_of(&mut self, file: &str, source: &str) {
+        let place = match self {
+            // Line 1 of the frontmatter text comes after the opening fence. A fault with no
+            // line gets the fence itself: its key can be in a form that no search finds.
+            MdsError::YamlError {
+                span, src: None, ..
+            } => {
+                let mut line = span.take().map_or(0, |span| span.offset());
+                // YAML also ends a line at these characters, so its count can be too high.
+                if source
+                    .chars()
+                    .any(|c| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+                {
+                    line = 0;
+                }
+                Some(source.split_inclusive('\n').take(line).map(str::len).sum())
+            }
+            // Only a refusal of the `imports:` value has this end. A refused data path does not.
+            MdsError::ImportError {
+                message,
+                span: None,
+                ..
+            } if message.ends_with("(in frontmatter)") => frontmatter_key(source, "imports:").0,
+            // In a child of a base, the data entry can come from each of the two files.
+            MdsError::NameCollision {
+                span: None,
+                src: src @ None,
+                ..
+            } => {
+                if source.starts_with("@extends") || source.contains("\n@extends") {
+                    *src = at(file, source, 0, 0).1;
+                }
+                frontmatter_key(source, "data:").0
+            }
+            _ => None,
+        };
+        if let Some(offset) = place {
+            self.at_import(file, source, offset, line_len_at(source, offset));
+        }
+    }
+
+    /// Point a spanless import error at `len` bytes at `offset` in `source`: the
+    /// directive or the frontmatter entry that gives the import. An error that has a
+    /// span or a file comes from inside the imported module and stays unchanged. A syntax error in a
+    /// data file or a response names that data and gets no place (§4.12).
+    #[inline(never)]
+    pub(crate) fn at_import(&mut self, file: &str, source: &str, offset: usize, len: usize) {
+        if matches!(self, MdsError::YamlError { message, .. } if message.ends_with(" data")) {
+            return;
+        }
+        if let MdsError::FileNotFound { span, src, .. }
+        | MdsError::ModuleNotFound { span, src, .. }
+        | MdsError::CircularImport { span, src, .. }
+        | MdsError::NotMdsFile { span, src, .. }
+        | MdsError::PageImportForm { span, src, .. }
+        | MdsError::PageYaml { span, src, .. }
+        | MdsError::NameCollision { span, src, .. }
+        | MdsError::YamlError { span, src, .. }
+        | MdsError::ImportError { span, src, .. } = self
+        {
+            if span.is_none() && src.is_none() {
+                (*span, *src) = at(file, source, offset, len);
+            }
         }
     }
 
@@ -1423,6 +1469,7 @@ impl MdsError {
     ///   If `span` is `Some` but `src` is `None`, or if the offset exceeds the
     ///   source length, `line` and `column` are `None` but `offset`/`length`
     ///   still reflect the raw `SourceSpan` values.
+    /// - `file` is [`MdsError::source_name`], without the label of a string source.
     pub fn serialize(&self) -> SerializedError {
         let code = Diagnostic::code(self)
             .map(|c| c.to_string())
@@ -1457,6 +1504,7 @@ impl MdsError {
             | MdsError::ExportError { span, src, .. }
             | MdsError::BuiltinError { span, src, .. }
             | MdsError::Extends { span, src, .. }
+            | MdsError::YamlError { span, src, .. }
             | MdsError::MixedContent { span, src } => {
                 span.as_ref().map(|ss| {
                     let offset = ss.offset();
@@ -1483,7 +1531,6 @@ impl MdsError {
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
             | MdsError::DataTypeError { .. }
-            | MdsError::YamlError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }
             | MdsError::VarConflict { .. }
@@ -1498,6 +1545,11 @@ impl MdsError {
             message,
             help,
             span: serialized_span,
+            // The name is already escaped for the wire (`named_source_for_render`).
+            file: self
+                .source_name()
+                .filter(|name| *name != crate::resolver::SOURCE_LABEL)
+                .map(str::to_owned),
         }
     }
 
@@ -1577,6 +1629,7 @@ impl MdsError {
             | MdsError::ExportError { src, .. }
             | MdsError::BuiltinError { src, .. }
             | MdsError::Extends { src, .. }
+            | MdsError::YamlError { src, .. }
             | MdsError::MixedContent { src, .. } => src.as_deref(),
             MdsError::Io { .. }
             | MdsError::DataFileNotFound { .. }
@@ -1585,7 +1638,6 @@ impl MdsError {
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
             | MdsError::DataTypeError { .. }
-            | MdsError::YamlError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }
             | MdsError::VarConflict { .. }

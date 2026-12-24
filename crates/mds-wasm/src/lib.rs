@@ -116,6 +116,7 @@ fn conversion_error(field: &str, e: &serde_wasm_bindgen::Error) -> JsValue {
 /// The returned object is a `js_sys::Error` with additional properties:
 /// - `code`: diagnostic code string (e.g. `"mds::syntax"`)
 /// - `help`: optional hint string (may be undefined)
+/// - `file`: the file that `span` points into (undefined for a string source)
 /// - `span`: optional `{ offset, length, line, column }` object (may be undefined)
 fn mds_error_to_js(err: mds::MdsError) -> JsValue {
     let serialized = err.serialize();
@@ -125,6 +126,10 @@ fn mds_error_to_js(err: mds::MdsError) -> JsValue {
 
     if let Some(help) = &serialized.help {
         set_prop(&js_err, "help", &JsValue::from_str(help));
+    }
+
+    if let Some(file) = &serialized.file {
+        set_prop(&js_err, "file", &JsValue::from_str(file));
     }
 
     if let Some(span) = &serialized.span {
@@ -1416,9 +1421,9 @@ pub fn scan_imports(source: &str) -> Result<JsValue, JsValue> {
 /// - `kind`: `"extends"`, `"frontmatter"`, `"import"`, `"export-from"` or `"data"`;
 /// - `frontmatterIndex`: a frontmatter import's position in the `imports:` list, else
 ///   `null`;
-/// - `span`: for `@extends` and `@import`, the span a `mds::file_not_found` error for
-///   the path carries — `{ offset, length, line?, column? }`, the shape of an error's
-///   `span` — else `null`.
+/// - `span`: for `@extends`, `@import`, `@export … from` and a frontmatter import, the span
+///   that the error for a missing file has — `{ offset, length, line?, column? }`, the shape
+///   of an error's `span` — else `null`.
 ///
 /// On failure, throws a JS `Error` with the same structure as [`compile`].
 ///

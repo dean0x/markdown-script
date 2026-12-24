@@ -60,7 +60,7 @@ pub(super) fn build_directory_mode(
     let target = ManifestTarget::for_directory(
         run.manifest.as_deref(),
         config.as_ref(),
-        &canonical_dir,
+        (&canonical_dir, &input),
         run.all_variants(),
     )?;
     let mut lock = LockCheck::load_if_locked(run.locked, target.as_ref())?;

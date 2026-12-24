@@ -8,7 +8,7 @@ use super::{
     merged_frontmatter_layer, parse_frontmatter_imports_from_yaml, parse_frontmatter_mapping,
     seed_effective_blocks, spliced_regions, validate_exports, validate_import_path, validator, Arc,
     CollectedDefs, EffectiveBlock, EvalBudget, ExtendsComponents, FrontmatterImport, ImportSite,
-    IndexMap, MdsError, ModuleCache, ModuleCtx, ModuleRef, Node, OnceCell, Origin, Part,
+    IndexMap, MdsError, ModuleCache, ModuleCtx, ModuleRef, Names, Node, OnceCell, Origin, Part,
     PromptText, ResolvedModule, Scope, VarLayer,
 };
 
@@ -72,13 +72,12 @@ impl ModuleCache {
 
     /// Build the merged scope for an `@extends` child (step 3d of `resolve_extends_components`).
     ///
-    /// Covers steps 3d-i through 3d-vi:
+    /// Covers steps 3d-i through 3d-v:
     /// - Parse FM imports from base and child frontmatter (3d-i).
     /// - Deep-merge base and child FM mappings (3d-ii).
     /// - Build scope from the merged mapping with runtime vars (3d-iii).
     /// - Resolve base FM imports against the base file (3d-iv, frontmatter-first ordering).
     /// - Resolve child FM imports against the child file (3d-v).
-    /// - Merge base functions into scope (3d-vi).
     ///
     /// # Borrow note
     /// `base` is taken as an explicit `&ResolvedModule` (not via `self`) so that the
@@ -170,6 +169,7 @@ impl ModuleCache {
             base_dir: &base_base_dir,
             runtime_vars: ctx.runtime_vars,
             origin: OnceCell::new(),
+            names: Names::new(base_source_ref).into(),
         };
         self.resolve_frontmatter_imports(&base_fm_imports, &mut scope, &base_ctx, warnings)?;
 
@@ -177,25 +177,42 @@ impl ModuleCache {
         // Duplicate alias across base+child → mds::name_collision (same error as today).
         self.resolve_frontmatter_imports(&child_fm_imports, &mut scope, ctx, warnings)?;
 
-        // 3d-vi: Merge base functions into scope (F12: base default block calling a base @define).
-        // Collision with child frontmatter-imported functions → name_collision.
-        let rebound = self.collect_cached_base_definitions(base, ctx.runtime_vars, warnings)?;
-        let functions = rebound
-            .as_ref()
-            .map_or(&base.functions, |defs| &defs.functions);
-        for (name, func) in functions {
-            if scope.get_function(name).is_some() {
-                return Err(MdsError::name_collision(name.clone()));
-            }
-            scope.set_function(name, Arc::clone(func));
-        }
-
         Ok(MergedScope {
             scope,
             mapping: merged_mapping,
             charge,
             data_chain,
         })
+    }
+
+    /// 3d-vi: Merge base functions into scope (F12: base default block calling a base @define).
+    /// A collision with a function that a frontmatter import gave points at the `@extends`
+    /// directive at `offset`: it brings the function of the base.
+    fn merge_base_functions(
+        &mut self,
+        base: &ResolvedModule,
+        scope: &mut Scope,
+        ctx: &ModuleCtx<'_>,
+        offset: usize,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), MdsError> {
+        let rebound = self.collect_cached_base_definitions(base, ctx.runtime_vars, warnings)?;
+        let functions = rebound
+            .as_ref()
+            .map_or(&base.functions, |defs| &defs.functions);
+        for (name, func) in functions {
+            if scope.get_function(name).is_some() {
+                let collision = MdsError::name_collision(name.clone());
+                return Err(attach_import_span(
+                    collision,
+                    ctx.file_str,
+                    ctx.source,
+                    offset,
+                ));
+            }
+            scope.set_function(name, Arc::clone(func));
+        }
+        Ok(())
     }
 
     /// Rebuild a cached standalone base's lexical closures without its data values.
@@ -228,6 +245,7 @@ impl ModuleCache {
             base_dir: &dir,
             runtime_vars: runtime,
             origin: OnceCell::from(origin.clone()),
+            names: Names::new(&origin.source).into(),
         };
         // The tree charge covers the new definitions and capture maps.
         let module = self.parse_charged(&ctx, true)?;
@@ -384,6 +402,7 @@ impl ModuleCache {
             ctx,
             warnings,
         )?;
+        self.merge_base_functions(&base, &mut scope, ctx, ext.offset, warnings)?;
         let merged_frontmatter = self.serialize_merged_frontmatter(&merged_mapping, charge)?;
 
         // Collect child's own definitions from its body (currently zero @define after
@@ -401,7 +420,7 @@ impl ModuleCache {
             functions.insert(name, func);
         }
 
-        validate_exports(&explicit_exports, &functions)?;
+        validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         Ok(ExtendsComponents {
             scope,
@@ -478,10 +497,9 @@ impl ModuleCache {
         // E12 work: a base default block referencing an undefined var is caught HERE
         // against the merged leaf scope. (dynamically-assembled content is re-validated
         // even though each part was checked at parse time.)
-        {
-            let mut scope = components.scope.clone();
-            Self::validate_extends_components(&components, &mut scope)?;
-        }
+        let mut scope = components.scope.clone();
+        Self::validate_extends_components(&components, &mut scope)?;
+        ctx.report_names(&scope, warnings, None);
 
         let ExtendsComponents {
             mut scope,
@@ -594,8 +612,9 @@ impl ModuleCache {
                 base_dir: &base_dir_owned,
                 runtime_vars,
                 origin: OnceCell::new(),
+                names: Names::new(&source).into(),
             };
-            self.process_module_skeleton(&ctx, is_md, warnings)
+            ctx.located(self.process_module_skeleton(&ctx, is_md, warnings))
         });
         #[cfg(test)]
         let probe = mark.probe;
@@ -746,6 +765,11 @@ impl ModuleCache {
             explicit_exports,
             block_names,
         } = self.collect_definitions_and_imports(&module.body, &mut scope, ctx, warnings)?;
+        // The leaf validates the merged module. Here the result does not count: the check only
+        // shows if the base reads an imported prompt.
+        let mut read = scope.clone();
+        let _ = validator::validate(&module.body, &mut read, ctx.file_str, ctx.source);
+        ctx.report_names(&read, warnings, None);
         // A function can capture the scope layer, so the entry keeps the layer too.
         if !functions.is_empty() {
             self.keep(own_fm_bytes);

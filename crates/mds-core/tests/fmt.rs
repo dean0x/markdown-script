@@ -559,9 +559,12 @@ fn check_lint_and_fmt_report_file_key_yaml_disagreement() {
     ] {
         let diagnostic = error.serialize();
         assert_eq!(diagnostic.code, "mds::yaml");
-        assert!(matches!(error, MdsError::YamlError { message }
+        assert!(matches!(error, MdsError::YamlError { message, .. }
             if message == "expected indented-directives: true or indented-directives: false"));
-        assert!(diagnostic.span.is_none());
+        let span = diagnostic
+            .span
+            .expect("the error points at the frontmatter");
+        assert_eq!((span.offset, span.line), (0, Some(1)));
     }
 }
 

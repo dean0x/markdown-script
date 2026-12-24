@@ -398,6 +398,8 @@ pub struct Scope {
     pending_functions: HashMap<String, Arc<FunctionDef>>,
     pending_namespaces: HashMap<String, Arc<NamespaceScope>>,
     head: Option<Arc<CaptureLink>>,
+    /// A validation found a read of the prompt that an import gave.
+    prompt_read: std::cell::Cell<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -505,6 +507,7 @@ impl Scope {
             pending_functions: HashMap::new(),
             pending_namespaces: HashMap::new(),
             head: None,
+            prompt_read: Default::default(),
         }
     }
 
@@ -593,6 +596,24 @@ impl Scope {
 
     pub(crate) fn mark_pending_prompt(&mut self) {
         self.pending_prompt = true;
+    }
+
+    /// Note that the module reads `name`, if it is the prompt that an import gave and not a
+    /// parameter or a loop variable.
+    pub(crate) fn note_read(&self, name: &str) {
+        if name == "prompt"
+            && !self
+                .frames
+                .iter()
+                .skip(1)
+                .any(|f| f.vars.contains_key(name))
+        {
+            self.prompt_read.set(true);
+        }
+    }
+
+    pub(crate) fn reads_prompt(&self) -> bool {
+        self.prompt_read.get()
     }
 
     /// Record the names of all data entries of this scope, replayed entries included.

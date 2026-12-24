@@ -461,7 +461,7 @@ impl Artifacts {
         check_output_size(self.content.len() as u64)?;
         let entry = entry.map_or_else(
             || Ok("stdin".into()),
-            |path| manifest.file_key(path, "entry is outside the manifest base"),
+            |path| manifest.file_key("entry", path, path),
         )?;
         let mut targets = Vec::with_capacity(2);
         let key = if let Some(out) = &self.output {
@@ -470,8 +470,7 @@ impl Artifacts {
             if let Some(sidecar) = &self.sidecar {
                 check_output_size(sidecar.len() as u64)?;
                 let map = out.sibling(map_path_for);
-                let map_key =
-                    manifest.file_key(&map.path, "source map is outside the manifest base")?;
+                let map_key = manifest.file_key("source map", &map.path, &map.shown)?;
                 variant
                     .outputs
                     .insert(map_key.clone(), record.artifact(&entry, sidecar));

@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::admit::{file_identity, resolve_dir_as_created};
 use super::config::ProjectConfig;
-use crate::output::WriteTarget;
+use crate::output::{safe_path, WriteTarget};
 use crate::write::{write_compiled, write_proven_output, Inputs};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -53,6 +53,8 @@ pub(super) fn check_variant_names<T>(
 pub(super) struct ManifestTarget {
     pub(super) target: WriteTarget,
     pub(super) base: PathBuf,
+    /// `base` as the user wrote it.
+    base_shown: PathBuf,
     pub(super) manifest: Manifest,
     from_config: bool,
 }
@@ -68,16 +70,22 @@ impl ManifestTarget {
         let Some(target) = Self::select_target(path, config, to_stream)? else {
             return Ok(None);
         };
-        let (base, base_kind) = match (config, entry) {
-            (Some(config), _) => (config.dir.clone(), RunBase::Config),
+        let (base, shown, base_kind) = match (config, entry) {
+            (Some(config), _) => (
+                config.dir.clone(),
+                config.shown_dir.as_path(),
+                RunBase::Config,
+            ),
             (None, Some(path)) => (
                 resolve_dir_as_created(mds::effective_parent(path))
                     .ok_or_else(|| io("cannot resolve the manifest base"))?,
+                mds::effective_parent(path),
                 RunBase::Entry,
             ),
             (None, None) => (
                 resolve_dir_as_created(Path::new("."))
                     .ok_or_else(|| io("cannot resolve the manifest base"))?,
+                Path::new("."),
                 RunBase::Cwd,
             ),
         };
@@ -87,22 +95,32 @@ impl ManifestTarget {
             RunMode::Stdin
         };
         Ok(Some(Self::new(
-            target, base, base_kind, mode, config, variants,
+            target,
+            (base, shown),
+            base_kind,
+            mode,
+            config,
+            variants,
         )))
     }
 
     pub(super) fn for_directory(
         path: Option<&Path>,
         config: Option<&ProjectConfig>,
-        canonical_dir: &Path,
+        (canonical_dir, shown_dir): (&Path, &Path),
         variants: bool,
     ) -> Result<Option<Self>, MdsError> {
         let Some(target) = Self::select_target(path, config, false)? else {
             return Ok(None);
         };
         let (base, base_kind) = config.map_or_else(
-            || (canonical_dir.to_path_buf(), RunBase::Directory),
-            |config| (config.dir.clone(), RunBase::Config),
+            || ((canonical_dir.to_path_buf(), shown_dir), RunBase::Directory),
+            |config| {
+                (
+                    (config.dir.clone(), config.shown_dir.as_path()),
+                    RunBase::Config,
+                )
+            },
         );
         Ok(Some(Self::new(
             target,
@@ -142,7 +160,7 @@ impl ManifestTarget {
 
     fn new(
         (target, from_config): (WriteTarget, bool),
-        base: PathBuf,
+        (base, base_shown): (PathBuf, &Path),
         base_kind: RunBase,
         mode: RunMode,
         config: Option<&ProjectConfig>,
@@ -160,6 +178,7 @@ impl ManifestTarget {
         Self {
             target,
             base,
+            base_shown: base_shown.to_path_buf(),
             manifest,
             from_config,
         }
@@ -171,7 +190,7 @@ impl ManifestTarget {
             [out.path.as_path(), map.path.as_path()],
             "manifest path conflicts with an output file",
         )?;
-        self.file_key(&out.path, "output is outside the manifest base")
+        self.file_key("output", &out.path, &out.shown)
     }
 
     pub(super) fn check_distinct<'a>(
@@ -182,14 +201,46 @@ impl ManifestTarget {
         check_distinct(&self.target.path, paths, conflict)
     }
 
-    pub(super) fn file_key(&self, path: &Path, outside: &'static str) -> Result<String, MdsError> {
+    /// The key of `path`, shown to the user as `shown`. `role` names it in the refusal.
+    pub(super) fn file_key(
+        &self,
+        role: &str,
+        path: &Path,
+        shown: &Path,
+    ) -> Result<String, MdsError> {
         match relativize(&identity(path)?, &self.base) {
             RelativePath::Key(key) => {
                 check_relative_key(&key)?;
                 Ok(key)
             }
-            RelativePath::Outside => Err(io(outside)),
+            RelativePath::Outside => Err(MdsError::Io {
+                message: self.outside_message(role, shown),
+            }),
         }
+    }
+
+    fn outside_message(&self, role: &str, shown: &Path) -> String {
+        let base = safe_path(&self.base_shown);
+        let (why, next) = match self.manifest.run.base {
+            RunBase::Config => ("the folder of mds.json", "move mds.json to"),
+            RunBase::Entry => (
+                "the folder of the template, because there is no mds.json",
+                "put an mds.json in",
+            ),
+            RunBase::Directory => (
+                "the folder that you build, because there is no mds.json",
+                "put an mds.json in",
+            ),
+            RunBase::Cwd => (
+                "the current folder, because there is no mds.json",
+                "put an mds.json in",
+            ),
+        };
+        format!(
+            "{role} \"{}\" is outside the manifest base \"{base}\" ({why}). \
+             Use a path below that folder, or {next} a folder that contains both.",
+            safe_path(shown)
+        )
     }
 
     pub(super) fn write(self, inputs: &Inputs, quiet: bool) -> Result<(), MdsError> {

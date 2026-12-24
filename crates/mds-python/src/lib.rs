@@ -88,7 +88,7 @@ create_exception!(
     PyException,
     "Raised for every MDS compilation failure.\n\n\
      Carries structured attributes: `code` (str), `message` (str), `help` (str | None),\n\
-     and `span` (Span | None). `str(err) == err.message`."
+     `file` (str | None), and `span` (Span | None). `str(err) == err.message`."
 );
 
 // ── Result / value classes ─────────────────────────────────────────────────────
@@ -999,8 +999,8 @@ fn sanitize_lint_value(value: &mut serde_json::Value) {
 
 /// Convert an [`mds::MdsError`] into a raised [`MdsError`] with typed attributes.
 ///
-/// Reads `serialize()` once and attaches `code`/`message`/`help`/`span`. `help` and
-/// `span` are always set (to `None` when absent) so the attributes always exist.
+/// Reads `serialize()` once and attaches `code`/`message`/`help`/`file`/`span`. `help`,
+/// `file` and `span` are always set (to `None` when absent) so the attributes always exist.
 /// The raised exception's message equals `serialized.message`, so `str(e) == e.message`.
 fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
     let s = err.serialize();
@@ -1011,6 +1011,7 @@ fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
     // `help`/`span` may be absent; `Option<T>: IntoPyObject` maps `None` to Python
     // `None`, so a single `setattr` per attribute covers both cases.
     let _ = inst.setattr("help", s.help.as_deref());
+    let _ = inst.setattr("file", s.file.as_deref());
     let span = s.span.as_ref().and_then(|sp| {
         Py::new(
             py,
@@ -1034,6 +1035,7 @@ fn coded_error(py: Python<'_>, code: &str, message: &str) -> PyErr {
     let _ = inst.setattr("code", code);
     let _ = inst.setattr("message", message);
     let _ = inst.setattr("help", py.None());
+    let _ = inst.setattr("file", py.None());
     let _ = inst.setattr("span", py.None());
     pyerr
 }

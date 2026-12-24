@@ -681,7 +681,7 @@ fn assert_parity(raw: &str) {
     let plain = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw);
     match (&bounded, &plain) {
         (Ok(b), Ok(p)) => assert_eq!(b, p, "value parity for {raw:?}"),
-        (Err(MdsError::YamlError { message }), Err(e)) => {
+        (Err(MdsError::YamlError { message, .. }), Err(e)) => {
             assert_eq!(*message, e.to_string(), "error-message parity for {raw:?}");
         }
         _ => panic!(
@@ -706,7 +706,7 @@ fn c_par_matches_unbounded_parser() {
 fn c_par_duplicate_key_message_is_byte_identical() {
     let raw = "a: 1\na: 2\n";
     let err = parse_frontmatter_yaml(raw).expect_err("duplicate key must be a YAML error");
-    let MdsError::YamlError { message } = err else {
+    let MdsError::YamlError { message, .. } = err else {
         panic!("duplicate key must be a YAML error, got {err:?}");
     };
     let plain_msg = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw)

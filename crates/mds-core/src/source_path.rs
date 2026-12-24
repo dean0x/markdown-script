@@ -420,6 +420,7 @@ fn basename_fallback(comps: &[String]) -> String {
 ///
 /// Every caller that asserts "no absolute path" MUST pair the assertion with a
 /// positive control proving the harness would catch the leak (PF-013).
+#[inline(never)]
 pub(crate) fn display_path_for(fs: &dyn crate::fs::FileSystem, key: &str) -> String {
     let root_str = fs.source_root();
     let root = root_str.as_deref().map(std::path::Path::new);

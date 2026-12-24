@@ -27,12 +27,15 @@ fn success(out: &Output) {
     assert!(out.status.success(), "build must succeed");
 }
 
+/// The error report without its line breaks: their places depend on the path length.
+fn report_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).replace("\n  │ ", " ")
+}
+
 fn refused(out: &Output, message: &str) {
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(message),
-        "expected refusal"
-    );
+    let shown = report_text(out);
+    assert_eq!(out.status.code(), Some(2), "{shown}");
+    assert!(shown.contains(message), "expected {message:?}: {shown}");
     assert!(out.stdout.is_empty());
 }
 
@@ -931,7 +934,7 @@ fn directory_refuses_output_outside_the_manifest_base() {
                 REPORT,
             ],
         ),
-        "output is outside the manifest base",
+        "is outside the manifest base",
     );
     assert!(!dest.exists());
     assert!(!dir.path().join(REPORT).exists());
@@ -1884,10 +1887,93 @@ fn refuses_output_outside_the_base() {
                 file.to_str().unwrap(),
             ],
         ),
-        "output is outside the manifest base",
+        "is outside the manifest base",
     );
     assert!(!dir.path().join(REPORT).exists());
     assert!(!file.exists());
+}
+
+/// The refusal names the output and the base as typed, the reason for this base, and the
+/// next step.
+#[test]
+fn an_output_outside_the_base_names_the_base_and_the_next_step() {
+    let dir = project(&[]);
+    let plain = dir.path().join("plain");
+    let configured = dir.path().join("configured");
+    fs::create_dir_all(plain.join("t")).unwrap();
+    fs::create_dir(&configured).unwrap();
+    for folder in [&plain, &plain.join("t"), &configured] {
+        fs::write(folder.join("main.mds"), SOURCE).unwrap();
+    }
+    fs::write(configured.join("mds.json"), "{}").unwrap();
+    let no_config = |folder: &str| {
+        (
+            format!("{folder}, because there is no mds.json"),
+            "put an mds.json in",
+        )
+    };
+    let config = || ("the folder of mds.json".to_owned(), "move mds.json to");
+    let rows: [(&Path, &[&str], _, _, _); 6] = [
+        (
+            &plain,
+            &["t/main.mds", "-o", "out.md"],
+            "out.md",
+            "t",
+            no_config("the folder of the template"),
+        ),
+        (
+            &plain,
+            &["main.mds", "-o", "../out.md"],
+            "../out.md",
+            ".",
+            no_config("the folder of the template"),
+        ),
+        (
+            &plain,
+            &["t", "--out-dir", "dist"],
+            "dist/main.md",
+            "t",
+            no_config("the folder that you build"),
+        ),
+        (
+            &plain,
+            &["-", "-o", "../out.md"],
+            "../out.md",
+            ".",
+            no_config("the current folder"),
+        ),
+        (
+            &configured,
+            &["main.mds", "-o", "../out.md"],
+            "../out.md",
+            ".",
+            config(),
+        ),
+        (
+            dir.path(),
+            &["configured/main.mds", "-o", "out.md"],
+            "out.md",
+            "configured",
+            config(),
+        ),
+    ];
+    for (cwd, args, output, base, (why, next)) in rows {
+        let out = command(cwd, &["build"])
+            .args(args)
+            .args(["--manifest", REPORT])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        // Windows shows its own separator.
+        let shown = report_text(&out).replace('\\', "/");
+        let expected = format!(
+            "output \"{output}\" is outside the manifest base \"{base}\" ({why}). \
+             Use a path below that folder, or {next} a folder that contains both."
+        );
+        assert!(shown.contains(&expected), "{args:?}: {shown}");
+        assert!(!cwd.join(output).exists(), "{args:?}");
+        assert!(!cwd.join(REPORT).exists(), "{args:?}");
+    }
 }
 
 #[test]

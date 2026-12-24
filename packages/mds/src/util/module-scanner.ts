@@ -285,45 +285,49 @@ function fileNotFoundError(shown: string): PathError {
   return err;
 }
 
+/** `err` with `record`'s place in the module `importer`: the span, and the file it points into. */
+function atImport(err: MdsError, record: ImportRecord, importer: string): MdsError {
+  if (record.span !== null) {
+    err.file = escapePathForMessage(importer);
+    err.span = { ...record.span };
+  }
+  return err;
+}
+
 /**
- * `err`, thrown while the import `record` was resolved — by the import itself or by a
- * module below it — with the context the Rust resolver adds at that step
- * (`attach_import_span` and `attach_frontmatter_index`, #414). A spanless
- * `preflightModule` not-MDS refusal gains only its immediate import's span. Otherwise,
- * only a refusal built here (`refusalParts`) that points into no source yet gains any:
+ * `err`, thrown while the import `record` of the module `importer` was resolved — by the
+ * import itself or by a module below it — with the context the Rust resolver adds at that
+ * step (`attach_import_span` and `attach_frontmatter_import`, #414). Only a
+ * `preflightModule` not-MDS refusal, or a refusal built here (`refusalParts`), that points
+ * into no source yet gains any. It gets the place of its immediate import, and:
  * - through a frontmatter import, `mds::file_not_found` becomes `mds::import`
  *   (`file not found: "<path>" (in frontmatter imports[<i>])`), and an `mds::import`
  *   error not already placed in a frontmatter gets ` (in frontmatter imports[<i>])`;
- * - through `@extends`, `@import` or `@export … from`, `mds::file_not_found` points at
- *   the directive and keeps the path it names: the import as written when the import
- *   itself is missing, or a missing data file that the imported module declares (#531).
+ * - through `@extends`, `@import` or `@export … from`, the error keeps the path it names:
+ *   the import as written when the import itself is missing, or a missing data file that
+ *   the imported module declares (#531).
  * Every other engine error passes through unchanged.
  */
-function withImportContext(err: unknown, record: ImportRecord): unknown {
+function withImportContext(err: unknown, record: ImportRecord, importer: string): unknown {
   if (isMdsError(err) && err.code === 'mds::not_mds' && err.span === undefined && !notMdsContextSeen.has(err)) {
     notMdsContextSeen.add(err);
-    if (record.span !== null) {
-      return Object.assign(new Error(err.message), err, { span: { ...record.span } });
-    }
-    return err;
+    return atImport(Object.assign(new Error(err.message), err), record, importer);
   }
   const parts = isMdsError(err) && err.span === undefined ? refusalParts.get(err) : undefined;
   if (parts === undefined) {
     return err;
   }
   if (record.frontmatterIndex !== null) {
-    const where = ` (in frontmatter imports[${record.frontmatterIndex}])`;
-    if (parts.code === 'mds::file_not_found') {
-      return importError(`file not found: "${escapePathForMessage(parts.shown)}"${where}`);
-    }
-    return parts.detail.includes('in frontmatter') ? err : importError(`${parts.detail}${where}`);
+    const missing = parts.code === 'mds::file_not_found';
+    const detail = missing ? `file not found: "${escapePathForMessage(parts.shown)}"` : parts.detail;
+    // A missing path can hold these words itself. Only an `mds::import` detail can have the end.
+    const placed = !missing && detail.includes('in frontmatter');
+    const where = placed ? '' : ` (in frontmatter imports[${record.frontmatterIndex}])`;
+    return atImport(importError(`${detail}${where}`), record, importer);
   }
-  if (record.span !== null && parts.code === 'mds::file_not_found') {
-    const located = fileNotFoundError(parts.shown);
-    located.span = { ...record.span };
-    return located;
-  }
-  return err;
+  const placed =
+    parts.code === 'mds::file_not_found' ? fileNotFoundError(parts.shown) : importError(parts.detail);
+  return atImport(placed, record, importer);
 }
 
 /**
@@ -744,17 +748,15 @@ function dataFileNotFoundMessage(key: string): string {
  * binds: it reads no file of an entry that a runtime variable replays or that a child
  * entry replaces, and it reports a refused file when it binds it, in its own error order.
  * So a refused file stays out of the module map, and the engine reports its absence
- * (`mds::module_not_found`, `data file '<key>' is not in the virtual module map`, with no
- * span) at the point where native reads the file. A key that the engine checks with no
- * project root and refuses before it looks for it (`rootlessDataKeyRefusal`) gets
- * `mds::import` with no span, and the scan keeps the refusal under that exact message
- * too. This function gives back the refusal that native makes there.
+ * (`mds::module_not_found`, `data file '<key>' is not in the virtual module map`) at the
+ * point where native reads the file. A key that the engine checks with no project root and
+ * refuses before it looks for it (`rootlessDataKeyRefusal`) gets `mds::import`, and the
+ * scan keeps the refusal under that exact message too. An import above can add its span to
+ * either error, so the message alone names the data file. This function gives back the
+ * refusal that native makes there.
  */
 export function restoreDataRefusal(err: unknown, refusals: ReadonlyMap<string, unknown>): unknown {
-  if (!isMdsError(err) || err.span !== undefined) {
-    return err;
-  }
-  if (err.code !== 'mds::module_not_found' && err.code !== 'mds::import') {
+  if (!isMdsError(err) || (err.code !== 'mds::module_not_found' && err.code !== 'mds::import')) {
     return err;
   }
   return refusals.get(err.message) ?? err;
@@ -1581,6 +1583,16 @@ export async function buildModulesMap(
     },
   };
 
+  /** The imports of the module `key`. The engine sees only its text, so a fault gets the name here. */
+  function scanModule(key: string, content: string, asBase: boolean): ImportRecord[] {
+    try {
+      return engine.scanImportRecords(content, asBase);
+    } catch (err) {
+      if (isMdsError(err) && err.span !== undefined) err.file = escapePathForMessage(key);
+      throw err;
+    }
+  }
+
   function importReadRule(key: string): ReadRule {
     return isMarkdownKey(key) ? markdownImportRule : moduleRule;
   }
@@ -1844,7 +1856,7 @@ export async function buildModulesMap(
     checkAndRecordAlias(located, shown);
     modules[key] = read.content;
 
-    const scanned = engine.scanImportRecords(read.content, asBase);
+    const scanned = scanModule(key, read.content, asBase);
     // Refuse before the window can start a lookup, even for an earlier import.
     if (readsData && scanned.some((record) => record.kind === 'pages')) {
       throw pathError('mds::io', 'page collections need the native backend, or list the page files in options.modules');
@@ -1863,7 +1875,7 @@ export async function buildModulesMap(
       }
       const { located: child, read: childRead } = await ahead;
       const asChildBase = record.kind === 'extends';
-      const childContext: ImportContext = (err) => context(withImportContext(err, record));
+      const childContext: ImportContext = (err) => context(withImportContext(err, record, key));
       try {
         await walk(
           unwrap(child),
@@ -1876,7 +1888,7 @@ export async function buildModulesMap(
         );
       } catch (err) {
         // A data refusal thrown below has its whole context already (`walkData`).
-        throw isMdsError(err) && dataRefusalsInContext.has(err) ? err : withImportContext(err, record);
+        throw isMdsError(err) && dataRefusalsInContext.has(err) ? err : withImportContext(err, record, key);
       }
     }
     walking.delete(key);

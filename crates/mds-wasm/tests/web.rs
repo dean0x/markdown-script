@@ -904,7 +904,7 @@ fn span_fields(span: &JsValue) -> Option<[JsValue; 4]> {
 
 /// `scanImportRecords` lists `scanImports`' paths with their records, every key
 /// present; an `@import`'s span is the object the engine's own error for a missing
-/// module carries, a frontmatter import's index the one its error names (#414).
+/// module carries, a frontmatter import's index and span the ones its error has (#414).
 #[wasm_bindgen_test]
 fn scan_import_records_carry_the_errors_context() {
     let source = concat!(
@@ -926,7 +926,7 @@ fn scan_import_records_carry_the_errors_context() {
     };
     assert_eq!(
         fields(0),
-        ("./fm.mds".into(), "frontmatter".into(), Some(0.0), true)
+        ("./fm.mds".into(), "frontmatter".into(), Some(0.0), false)
     );
     assert_eq!(
         fields(1),
@@ -964,6 +964,13 @@ fn scan_import_records_carry_the_errors_context() {
     assert_eq!(span_fields(&get_prop(&err, "span")), Some(span.clone()));
     assert_eq!(span[2].as_f64(), Some(7.0));
     assert_eq!(span[1].as_f64(), Some(26.0));
+
+    let err = mds_wasm::compile(source, modules_opts(&serde_json::json!({}))).unwrap_err();
+    assert!(get_str(&err, "message").ends_with("(in frontmatter imports[0])"));
+    let span = span_fields(&get_prop(&record(0), "span")).expect("a frontmatter import has a span");
+    assert_eq!(span_fields(&get_prop(&err, "span")), Some(span.clone()));
+    assert_eq!(span[2].as_f64(), Some(3.0));
+    assert_eq!(span[1].as_f64(), Some(8.0));
 }
 
 /// `asBase` places a template's `@extends` base where the resolver resolves it: before
@@ -1035,7 +1042,7 @@ fn scan_import_records_list_data_records() {
         assert_eq!(
             rows,
             [
-                row("./fm.mds", "frontmatter", "0", true),
+                row("./fm.mds", "frontmatter", "0", false),
                 row("./a.mds", "import", "null", false),
                 row("./cfg.json", "data", "null", true),
             ],

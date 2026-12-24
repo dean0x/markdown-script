@@ -981,10 +981,18 @@ pub(crate) struct LintResultBuilder {
 }
 
 impl LintResultBuilder {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with(Vec::new())
+    }
+
+    /// Start with the findings of the check gate.
+    pub(crate) fn with(mut diagnostics: Vec<LintDiagnostic>) -> Self {
+        let truncated = diagnostics.len() > MAX_DIAGNOSTICS;
+        diagnostics.truncate(MAX_DIAGNOSTICS);
         LintResultBuilder {
-            diagnostics: Vec::new(),
-            truncated: false,
+            diagnostics,
+            truncated,
         }
     }
 

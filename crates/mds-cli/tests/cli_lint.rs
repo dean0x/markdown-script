@@ -4389,13 +4389,13 @@ fn unknown_rule_plural_sorted_warning() {
 #[test]
 fn unknown_rule_cli_exact_golden() {
     // We cannot import mds:: directly from an integration test; hard-code the
-    // current fourteen names in alphabetical order (the same value KNOWN_LINT_RULES
+    // current fifteen names in alphabetical order (the same value KNOWN_LINT_RULES
     // holds, verified by AC-224-7).  If the registry grows this golden must be
     // updated alongside the registry — the test will fail loudly.
     #[rustfmt::skip]
     let recognised = concat!(
-        "cross-origin-reference, duplicate-export, duplicate-import, empty-block, insecure-data-origin, ",
-        "legacy-interpolation, literal-credential-header, literal-directive, ",
+        "cross-origin-reference, duplicate-export, duplicate-import, empty-block, import-name-conflict, ",
+        "insecure-data-origin, legacy-interpolation, literal-credential-header, literal-directive, ",
         "redundant-else, shadow-variable, unreachable-branch, ",
         "unused-function, unused-import, unused-variable"
     );
@@ -4487,8 +4487,8 @@ fn unknown_rule_cli_exact_golden() {
 fn unknown_rule_cli_exact_golden_single_file() {
     #[rustfmt::skip]
     let recognised = concat!(
-        "cross-origin-reference, duplicate-export, duplicate-import, empty-block, insecure-data-origin, ",
-        "legacy-interpolation, literal-credential-header, literal-directive, ",
+        "cross-origin-reference, duplicate-export, duplicate-import, empty-block, import-name-conflict, ",
+        "insecure-data-origin, legacy-interpolation, literal-credential-header, literal-directive, ",
         "redundant-else, shadow-variable, unreachable-branch, ",
         "unused-function, unused-import, unused-variable"
     );
@@ -8351,6 +8351,7 @@ fn a_file_fix_that_cannot_be_written_prints_the_io_error_document() {
         "error": {
             "code": "mds::io",
             "message": write_failure(&typed),
+            "file": null,
             "help": null,
             "span": null,
         },
@@ -8402,6 +8403,7 @@ fn a_directory_entry_whose_fix_cannot_be_written_is_recorded_as_that_failure_alo
         "error": {
             "code": "mds::io",
             "message": write_failure(&typed),
+            "file": null,
             "help": null,
             "span": null,
         },
@@ -9084,6 +9086,7 @@ fn an_auto_detection_failure_carries_its_hint_in_help() {
                         "error": {
                             "code": "mds::io",
                             "message": message,
+                            "file": null,
                             "help": help,
                             "span": null
                         }

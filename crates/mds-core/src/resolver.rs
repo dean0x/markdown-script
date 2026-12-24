@@ -44,6 +44,13 @@ pub use walk::PageWalkMemo;
 
 use page::{is_page_target, ImportForm};
 
+/// What the check gate finds about the names of the entry, for the lint rules.
+#[derive(Default)]
+pub(crate) struct LintNames {
+    pub(crate) page_aliases: Option<HashSet<String>>,
+    pub(crate) conflicts: Vec<crate::lint::LintDiagnostic>,
+}
+
 enum ImportTarget {
     Module(Arc<ResolvedModule>),
     Page(Arc<Value>),
@@ -60,7 +67,7 @@ impl ImportTarget {
 
 pub use page::check_marker_agreement;
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -81,6 +88,7 @@ use crate::limits::{
     MAX_MODULE_COUNT, MAX_SOURCES_CONTENT_BYTES, TREE_PER_EXPR_BYTE, TREE_PER_TEXT_BYTE,
     TREE_PER_TOKEN,
 };
+use crate::names::{Kind as NameKind, Names, Origin as NameOrigin};
 use crate::parser::parse_with_ctx;
 use crate::scope::{FunctionDef, NamespaceScope, PromptText, Scope, VarLayer};
 // The defining module supplies its canonical key, display path, and source text for source maps (S7/S8).
@@ -101,11 +109,12 @@ pub(crate) use frontmatter::{
     parse_frontmatter_imports_from_yaml, parse_frontmatter_yaml, parse_frontmatter_yaml_with,
     Allowance, FrontmatterImport,
 };
+pub(crate) use import_paths::import_entry_spans;
 #[cfg(test)]
 use import_paths::ImportPathViolation;
 use import_paths::{
-    attach_frontmatter_index, build_cycle_string, import_path_violation, parse_frontmatter_mapping,
-    validate_import_path,
+    attach_frontmatter_import, build_cycle_string, import_path_violation,
+    parse_frontmatter_mapping, validate_import_path,
 };
 use inheritance::{
     apply_block_overrides, check_child_only_blocks, seed_effective_blocks, spliced_regions,
@@ -211,6 +220,8 @@ pub struct ModuleCache {
     check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
     lint_page_aliases: Option<HashSet<String>>,
+    /// The names of the entry that a later import or definition replaces.
+    lint_conflicts: Vec<crate::lint::LintDiagnostic>,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
     /// then runs without a snapshot, so the fault that it meets first is reported.
     /// A data bind returns this refusal and reads nothing, and a compile that meets
@@ -289,6 +300,7 @@ impl ModuleCache {
             walked_directories: crate::directory_observations::WalkedDirectories::default(),
             check_pages: None,
             lint_page_aliases: None,
+            lint_conflicts: Vec::new(),
             graph_refusal: None,
             budget: EvalBudget::default(),
             retained: 0,
@@ -350,8 +362,11 @@ impl ModuleCache {
         cache
     }
 
-    pub(crate) fn into_lint_page_aliases(self) -> Option<HashSet<String>> {
-        self.lint_page_aliases
+    pub(crate) fn into_lint_names(self) -> LintNames {
+        LintNames {
+            page_aliases: self.lint_page_aliases,
+            conflicts: self.lint_conflicts,
+        }
     }
 
     pub(crate) fn has_pending_data(&self) -> bool {
@@ -388,7 +403,7 @@ impl ModuleCache {
             self.check_module_count(key)?;
         }
         let (source, read_bytes) = self.read_module(key)?;
-        if is_page_target(module, &source, form).map_err(attach)? {
+        if is_page_target(&*self.fs, module, &source, form).map_err(attach)? {
             // A page can come from a fresh read only, not a module snapshot.
             let source = Arc::try_unwrap(source).map_err(|_| MdsError::internal())?;
             self.pages
@@ -615,9 +630,10 @@ impl ModuleCache {
                 base_dir: &base_dir_owned,
                 runtime_vars,
                 origin: OnceCell::new(),
+                names: Names::new(&source).into(),
             };
             self.prepare_data(&ctx, warnings)?;
-            self.process_module(&ctx, is_md, upgrade, warnings)
+            ctx.located(self.process_module(&ctx, is_md, upgrade, warnings))
         });
         #[cfg(test)]
         let probe = mark.probe;
@@ -711,10 +727,11 @@ impl ModuleCache {
             base_dir: &canonical_str,
             runtime_vars: &runtime,
             origin: OnceCell::new(),
+            names: Names::new(source).into(),
         };
         let resolved = read.and_then(|()| {
             self.prepare_data(&ctx, warnings)?;
-            self.process_module(&ctx, false, false, warnings)
+            ctx.located(self.process_module(&ctx, false, false, warnings))
         });
         self.close_module(mark);
 
@@ -814,8 +831,7 @@ impl ModuleCache {
 
         let source = self.fs.read(key)?;
         let is_md = self.fs.is_markdown(key);
-        page::check_marker_agreement(entry, &source)?;
-        check_module_type(entry, &source)?;
+        is_page_target(&*self.fs, entry, &source, ImportForm::Entry)?;
 
         let (mark, read) = self.begin_module(key, runtime_vars, source.capacity());
         let result = read.and_then(|()| {
@@ -828,9 +844,10 @@ impl ModuleCache {
                 base_dir: &base_dir_owned,
                 runtime_vars,
                 origin: OnceCell::new(),
+                names: Names::new(&source).into(),
             };
             self.prepare_data(&ctx, warnings)?;
-            self.process_module_intrinsic_opts(&ctx, is_md, opts, warnings)
+            ctx.located(self.process_module_intrinsic_opts(&ctx, is_md, opts, warnings))
         });
         self.close_module(mark);
 
@@ -865,10 +882,11 @@ impl ModuleCache {
             base_dir: &canonical_str,
             runtime_vars: &runtime,
             origin: OnceCell::new(),
+            names: Names::new(source).into(),
         };
         let result = read.and_then(|()| {
             self.prepare_data(&ctx, warnings)?;
-            self.process_module_intrinsic(&ctx, false, warnings)
+            ctx.located(self.process_module_intrinsic(&ctx, false, warnings))
         });
         self.close_module(mark);
         let popped = self.pop_resolving(SOURCE_LABEL);
@@ -901,10 +919,11 @@ impl ModuleCache {
             base_dir: &canonical_str,
             runtime_vars: &runtime,
             origin: OnceCell::new(),
+            names: Names::new(source).into(),
         };
         let result = read.and_then(|()| {
             self.prepare_data(&ctx, warnings)?;
-            self.process_module_intrinsic_opts(&ctx, false, opts, warnings)
+            ctx.located(self.process_module_intrinsic_opts(&ctx, false, opts, warnings))
         });
         self.close_module(mark);
         let popped = self.pop_resolving(SOURCE_LABEL);
@@ -1055,11 +1074,12 @@ fn attach_target_error(site: Option<&ImportSite<'_>>, err: MdsError) -> MdsError
     }
 }
 
-/// Attach the importing directive's span to a spanless file, module, or cycle error.
+/// Attach the importing directive's span to a spanless error of an import.
 /// Keep an existing span so errors inside another module retain their own source.
 /// Keep the path a spanless file error names: the import as written when the import
 /// itself is missing, or a missing data file that the imported module declares.
-fn attach_import_span(err: MdsError, file_str: &str, source: &str, offset: usize) -> MdsError {
+#[inline(never)]
+fn attach_import_span(mut err: MdsError, file_str: &str, source: &str, offset: usize) -> MdsError {
     // Compute the span length as the number of bytes from `offset` to the
     // end of the `@import` line (not including the newline character itself),
     // so the whole directive is underlined. A non-boundary or out-of-range
@@ -1067,19 +1087,8 @@ fn attach_import_span(err: MdsError, file_str: &str, source: &str, offset: usize
     // template; `line_len_at` degrades it to a zero-length span instead of
     // slicing (#220) — `MdsError::at` then keeps the numeric offset and drops
     // the snippet rather than mis-attributing.
-    let line_len = line_len_at(source, offset);
-    match err {
-        MdsError::FileNotFound {
-            path, span: None, ..
-        } => MdsError::file_not_found_at(path, file_str, source, offset, line_len),
-        MdsError::ModuleNotFound {
-            key, span: None, ..
-        } => MdsError::module_not_found_at(key, file_str, source, offset, line_len),
-        MdsError::CircularImport {
-            cycle, span: None, ..
-        } => MdsError::circular_import_at(cycle, file_str, source, offset, line_len),
-        other => other,
-    }
+    err.at_import(file_str, source, offset, line_len_at(source, offset));
+    err
 }
 
 /// Returns the byte count from `offset` to just before the next `\n` (or

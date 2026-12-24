@@ -165,6 +165,28 @@ function firstLineSpan(line) {
   return { offset: 0, length: line.length, line: 1, column: 1 };
 }
 
+/**
+ * The error `shape` at the last import of `shown` in `source`, the text of the module `file`:
+ * the whole line of a directive, or the path of a frontmatter import.
+ */
+function atImport(shape, file, source, shown) {
+  const found = source.lastIndexOf(shown);
+  assert.notEqual(found, -1, `${file} does not import ${shown}`);
+  const start = source.lastIndexOf('\n', found) + 1;
+  const directive = source[start] === '@';
+  const offset = directive ? start : found;
+  return {
+    ...shape,
+    file,
+    span: {
+      offset,
+      length: directive ? source.indexOf('\n', start) - start : shown.length,
+      line: source.slice(0, offset).split('\n').length,
+      column: offset - start + 1,
+    },
+  };
+}
+
 /** Run `fn` with `dir` as the working directory, restoring it afterwards. */
 async function withCwd(dir, fn) {
   const cwd = process.cwd();
@@ -909,6 +931,7 @@ describe('buildModulesMap — case-mismatched names and symlinks (#408)', () => 
         message: 'file not found: ./missing.mds',
         help: FILE_NOT_FOUND_HELP,
         span: firstLineSpan('@import "./missing.mds" as m'),
+        file: 'main.mds',
       });
       // The whole shape agrees, the import's span included (#414).
       assert.deepEqual(wasmEntry, nativeEntry);
@@ -1338,12 +1361,14 @@ describe('buildModulesMap — symlink, root-escape and non-file refusals match n
           message: `file not found: ${shown}`,
           help: FILE_NOT_FOUND_HELP,
           span: firstLineSpan(`@import "${shown}" as m`),
+          file: path.basename(file),
         }, label);
         assert.deepEqual(wasmOutcomes[i], {
           code: 'mds::import',
           message: `import error: import path escapes project directory: "${shown}"`,
           help: null,
-          span: null,
+          span: firstLineSpan(`@import "${shown}" as m`),
+          file: path.basename(file),
         }, label);
       }
     });
@@ -1379,8 +1404,8 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
       const importsOf = (n) => Array.from({ length: n }, (_, i) => `@import "./leaves/l${i}.mds" as m${i}`).join('\n');
       const big = 'x'.repeat(MAX_FILE_SIZE + 1);
 
-      // [label, entry, native expectation]: the whole error. A missing import points
-      // at its directive (`span`), every other refusal at nothing.
+      // [label, entry, native expectation]: the whole error. A refused import points at
+      // its directive (`file` and `span`), an I/O error and a limit at nothing.
       const rows = [
         ['import: more than 256 segments', await write('seg.mds', `@import "${tooLong}" as s\nhi\n`), {
           code: 'mds::resource_limit',
@@ -1405,7 +1430,8 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
           code: 'mds::import',
           message: 'import error: import depth exceeds maximum of 64 (possible deep chain)',
           help: null,
-          span: null,
+          span: firstLineSpan('@import "./c64.mds" as n'),
+          file: 'chain/c63.mds',
         }],
         ['import: one module too many', await write('count-258.mds', `${importsOf(257)}\nhi\n`), {
           code: 'mds::resource_limit',
@@ -1432,12 +1458,14 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
           message: 'file not found: ../',
           help: FILE_NOT_FOUND_HELP,
           span: firstLineSpan('@import "../" as u'),
+          file: 'sub/up.mds',
         }],
         ['import: ends in .. below a name', await write('dotdot.mds', '@import "./sub/.." as u\nhi\n'), {
           code: 'mds::file_not_found',
           message: 'file not found: ./sub/..',
           help: FILE_NOT_FOUND_HELP,
           span: firstLineSpan('@import "./sub/.." as u'),
+          file: 'dotdot.mds',
         }],
         ['entry: ends in ..', [proj, 'sub', '..'].join(path.sep), {
           code: 'mds::file_not_found',
@@ -1640,7 +1668,7 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
       await writeFile(path.join(proj, 'ok.mds'), '@import "./deep-missing.mds" as d\nOK\n');
       // Each fault and the error native reports for it. `ok.mds` is fine itself, but
       // its own import is missing: depth first, that comes before its later siblings.
-      // A missing module's error points at the directive that imports it: in rotation
+      // Each error points at the directive that it refuses: in rotation
       // `r`, fault `r` is on the first line; `ok.mds`'s import is on its own first line.
       const faults = [
         ['@import "./missing.mds" as a', 'mds::file_not_found', 'file not found: ./missing.mds'],
@@ -1648,7 +1676,8 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
         ['@import "./link.mds" as c', 'mds::import', 'import error: symlinks are not allowed in imports: ./link.mds'],
         ['@import "./ok.mds" as d', 'mds::file_not_found', 'file not found: ./deep-missing.mds'],
       ];
-      const spans = [firstLineSpan(faults[0][0]), null, null, firstLineSpan('@import "./deep-missing.mds" as d')];
+      const places = faults.map(([line], r) => ({ span: firstLineSpan(line), file: `rot-${r}.mds` }));
+      places[3] = { span: firstLineSpan('@import "./deep-missing.mds" as d'), file: 'ok.mds' };
       const files = [];
       for (const r of faults.keys()) {
         const rotated = [...faults.slice(r), ...faults.slice(0, r)];
@@ -1664,7 +1693,7 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
           code,
           message,
           help: code === 'mds::file_not_found' ? FILE_NOT_FOUND_HELP : null,
-          span: spans[r],
+          ...places[r],
         }, label);
         assert.deepEqual(wasm[r], native[r], label);
       }
@@ -1714,6 +1743,7 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
           message: 'file not found: ./missing.mds',
           help: FILE_NOT_FOUND_HELP,
           span: { offset: first.length + 1, length: second.length, line: 2, column: 1 },
+          file: path.basename(entries[i]),
         }, entries[i]);
       }
     });
@@ -1791,14 +1821,17 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
       // frontmatter import does (at imports[1]).
       await writeFile(path.join(proj, 'mid.mds'), '@export x from "./gone.mds"\nhi\n');
       await writeFile(path.join(proj, 'fmid.mds'), frontmatterImports('./ok.mds', './nope.mds'));
-      const importError = (detail) => ({ code: 'mds::import', message: `import error: ${detail}`, help: null, span: null });
+      // A refused frontmatter import points at its path in the list of its own module.
+      const importError = (detail, file, source, shown) =>
+        atImport({ code: 'mds::import', message: `import error: ${detail}`, help: null }, file, source, shown);
+      const row = (name, detail, ...paths) => {
+        const source = frontmatterImports(...paths);
+        return [name, source, importError(detail, name, source, paths.at(-1))];
+      };
       const rows = [
-        ['fm-missing.mds', frontmatterImports('./ok.mds', './missing.mds'),
-          importError('file not found: "./missing.mds" (in frontmatter imports[1])')],
-        ['fm-escape.mds', frontmatterImports('../outside.mds'),
-          importError('import path escapes project directory: "../outside.mds" (in frontmatter imports[0])')],
-        ['fm-link.mds', frontmatterImports('./ok.mds', './link.mds'),
-          importError('symlinks are not allowed in imports: ./link.mds (in frontmatter imports[1])')],
+        row('fm-missing.mds', 'file not found: "./missing.mds" (in frontmatter imports[1])', './ok.mds', './missing.mds'),
+        row('fm-escape.mds', 'import path escapes project directory: "../outside.mds" (in frontmatter imports[0])', '../outside.mds'),
+        row('fm-link.mds', 'symlinks are not allowed in imports: ./link.mds (in frontmatter imports[1])', './ok.mds', './link.mds'),
         // A re-export already points at its own directive. An outer frontmatter
         // import keeps that location and does not add its index.
         ['fm-nested.mds', frontmatterImports('./mid.mds'), {
@@ -1806,10 +1839,12 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
           message: 'file not found: ./gone.mds',
           help: FILE_NOT_FOUND_HELP,
           span: firstLineSpan('@export x from "./gone.mds"'),
+          file: 'mid.mds',
         }],
         // Already placed in a frontmatter: nothing more is added.
         ['fm-fm.mds', frontmatterImports('./fmid.mds'),
-          importError('file not found: "./nope.mds" (in frontmatter imports[1])')],
+          importError('file not found: "./nope.mds" (in frontmatter imports[1])',
+            'fmid.mds', frontmatterImports('./ok.mds', './nope.mds'), './nope.mds')],
         // Control: the same missing module through a body import is not found, and
         // points at its directive.
         ['body-missing.mds', '@import "./missing.mds" as m\nhi\n', {
@@ -1817,6 +1852,7 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
           message: 'file not found: ./missing.mds',
           help: FILE_NOT_FOUND_HELP,
           span: firstLineSpan('@import "./missing.mds" as m'),
+          file: 'body-missing.mds',
         }],
       ];
       for (const [name, content] of rows) {
@@ -1889,36 +1925,43 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
         'child-fm.mds': '@extends "./fm-base.mds"\n',
         'child-body.mds': '@extends "./body-base.mds"\n',
         'child-same.mds': '@extends "./same-base.mds"\n',
+        // The path holds the words that the end of the message has.
+        'words.mds': '---\nimports:\n  - path: "./in frontmatter.mds"\n---\n',
       };
       for (const [name, content] of Object.entries(files)) {
         await writeFile(path.join(proj, name), content);
       }
       const extendsLine = '@extends "./gone-base.mds"';
       const rows = [
-        ['child-fm.mds', {
+        ['child-fm.mds', atImport({
           code: 'mds::import',
           message: 'import error: file not found: "./gone-fm.mds" (in frontmatter imports[0])',
           help: null,
-          span: null,
-        }],
+        }, 'fm-base.mds', files['fm-base.mds'], './gone-fm.mds')],
         ['child-body.mds', {
           code: 'mds::file_not_found',
           message: 'file not found: ./gone-body.mds',
           help: FILE_NOT_FOUND_HELP,
           span: { offset: `${extendsLine}\n`.length, length: '@import "./gone-body.mds" as g'.length, line: 2, column: 1 },
+          file: 'body-base.mds',
         }],
-        ['child-same.mds', {
+        ['child-same.mds', atImport({
           code: 'mds::import',
           message: 'import error: file not found: "./gone-base.mds" (in frontmatter imports[0])',
           help: null,
-          span: null,
-        }],
+        }, 'same-base.mds', files['same-base.mds'].split('@')[0], './gone-base.mds')],
+        ['words.mds', atImport({
+          code: 'mds::import',
+          message: 'import error: file not found: "./in frontmatter.mds" (in frontmatter imports[0])',
+          help: null,
+        }, 'words.mds', files['words.mds'], './in frontmatter.mds')],
         // Control: compiled for itself, the base resolves its own `@extends` first.
         ['fm-base.mds', {
           code: 'mds::file_not_found',
           message: 'file not found: ./gone-base.mds',
           help: FILE_NOT_FOUND_HELP,
           span: { offset: files['fm-base.mds'].indexOf(extendsLine), length: extendsLine.length, line: 5, column: 1 },
+          file: 'fm-base.mds',
         }],
       ];
       const entries = rows.map(([name]) => path.join(proj, name));
@@ -1926,6 +1969,38 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
       const wasm = await compileFileOutcomes('wasm', entries);
       for (const [i, [name, expected]] of rows.entries()) {
         assert.deepEqual(native[i], expected, `${name} (native)`);
+        assert.deepEqual(wasm[i], native[i], name);
+      }
+    });
+  });
+
+  test('U-SM66: a broken header of a marked .md file names that file and its line, on both backends', async (t) => {
+    const engines = await loadEngines();
+    if (!requireEngines(t, engines, 'U-SM66')) return;
+    await withNestedProject(async (proj) => {
+      const files = {
+        'yaml.md': '---\ntype: mds\na: 1\nb: [\n---\nx\n',
+        'fence.md': '---\ntype: mds\n----\nx\n',
+        'body.mds': 'Text\n@import "./yaml.md" as y\n',
+        'front.mds': '---\nimports:\n  - path: ./yaml.md\n---\nx\n',
+        'fence.mds': '@import "./fence.md" as f\n',
+      };
+      for (const [name, content] of Object.entries(files)) {
+        await writeFile(path.join(proj, name), content);
+      }
+      const rows = [
+        ['yaml.md', 'mds::yaml', 'yaml.md', 5],
+        ['body.mds', 'mds::yaml', 'yaml.md', 5],
+        ['front.mds', 'mds::yaml', 'yaml.md', 5],
+        ['fence.md', 'mds::syntax', 'fence.md', 1],
+        ['fence.mds', 'mds::syntax', 'fence.md', 1],
+      ];
+      const entries = rows.map(([name]) => path.join(proj, name));
+      const native = await compileFileOutcomes('native', entries);
+      const wasm = await compileFileOutcomes('wasm', entries);
+      for (const [i, [name, code, file, line]] of rows.entries()) {
+        const { code: foundCode, file: foundFile, span } = native[i];
+        assert.deepEqual([foundCode, foundFile, span?.line], [code, file, line], name);
         assert.deepEqual(wasm[i], native[i], name);
       }
     });
@@ -2256,6 +2331,7 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
         message: 'file not found: ./link/missing.mds',
         help: FILE_NOT_FOUND_HELP,
         span: firstLineSpan(missingImport),
+        file: 'missing-main.mds',
       }]);
       assert.deepEqual(await compileFileOutcomes('wasm', [missing]), [refused('./link/missing.mds')]);
     });
@@ -2293,18 +2369,17 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
       // The frontmatter rows are rebuilt with the context the resolver adds to them; a
       // missing module there becomes `mds::import`, which has no `help`.
       const rows = [
-        ['an import string that is not relative', '@import "x.mds" as x\nhi\n', {}, 'mds::import', ['code']],
-        ['an import out of the project', '@import "../outside.mds" as o\nhi\n', {}, 'mds::import', ['code']],
-        ['a frontmatter import out of the project', frontmatterImports('../outside.mds'), {}, 'mds::import', ['code']],
-        ['a missing frontmatter import', frontmatterImports('./gone.mds'), {}, 'mds::import', ['code']],
+        ['an import string that is not relative', '@import "x.mds" as x\nhi\n', {}, 'mds::import', ['code', 'file', 'span']],
+        ['an import out of the project', '@import "../outside.mds" as o\nhi\n', {}, 'mds::import', ['code', 'file', 'span']],
+        ['a frontmatter import out of the project', frontmatterImports('../outside.mds'), {}, 'mds::import', ['code', 'file', 'span']],
+        ['a missing frontmatter import', frontmatterImports('./gone.mds'), {}, 'mds::import', ['code', 'file', 'span']],
         ["the importing module's own directory", '@import "./" as o\nhi\n', {}, 'mds::io', ['code']],
         ['one module too many', '@import "./leaf.mds" as leaf\nhi\n', { maxModules: 0 }, 'mds::resource_limit', ['code']],
-        // Controls (PF-013): the engine gives `mds::file_not_found` a `help`, and a
-        // missing `@import` a `span` too.
-        ['a missing import', '@import "./gone.mds" as g\nhi\n', {}, 'mds::file_not_found', ['code', 'help', 'span']],
-        ['a not-MDS import', '@import "./c.txt" as c\nhi\n', {}, 'mds::not_mds', ['code', 'help', 'span']],
-        ['a not-MDS frontmatter import', frontmatterImports('./c.txt'), {}, 'mds::not_mds', ['code', 'help']],
-        ['a nested not-MDS frontmatter import', '@import "./b.mds" as b\nhi\n', {}, 'mds::not_mds', ['code', 'help']],
+        // Controls (PF-013): the engine gives `mds::file_not_found` a `help` too.
+        ['a missing import', '@import "./gone.mds" as g\nhi\n', {}, 'mds::file_not_found', ['code', 'file', 'help', 'span']],
+        ['a not-MDS import', '@import "./c.txt" as c\nhi\n', {}, 'mds::not_mds', ['code', 'file', 'help', 'span']],
+        ['a not-MDS frontmatter import', frontmatterImports('./c.txt'), {}, 'mds::not_mds', ['code', 'file', 'help', 'span']],
+        ['a nested not-MDS frontmatter import', '@import "./b.mds" as b\nhi\n', {}, 'mds::not_mds', ['code', 'file', 'help', 'span']],
       ];
       for (const [i, [label, source, options, code, fields]] of rows.entries()) {
         const entry = path.join(proj, `e${i}.mds`);
@@ -2341,13 +2416,15 @@ const linkDotDot = './sub/../z.mds';
 const plainZ = './z.mds';
 const posixLinkOnly = process.platform === 'win32' && 'Windows resolves dot-dot before it follows a link';
 
-function conflictShape(shown, context = '') {
-  return {
+/** The refusal of `shown`; from a compile, `file` and `source` are the module that imports it. */
+function conflictShape(shown, { context = '', file, source } = {}) {
+  const shape = {
     code: 'mds::import',
     message: `import error: two imports name different files by one module key, which the WASM backend cannot resolve: "${shown}"${context}`,
     help: null,
     span: null,
   };
+  return file === undefined ? shape : atImport(shape, file, source, shown);
 }
 
 const importLine = (shown, as = 'z') => `@import "${shown}" as ${as}\n`;
@@ -2404,17 +2481,19 @@ test('U-SM51: aliases refuse two targets and keep a module read error first', { 
     await writeFixture(proj, 'deep/z.mds', 'DEEP\n');
     await writeFixture(proj, 'one/z.mds', 'ONE\n');
     await writeFixture(proj, 'two/z.mds', 'TWO\n');
+    const selfSource = importLine('./sub/../self.mds') + '@include z\n';
+    // [entry, source, native, the path that WASM refuses, the module that imports it if not the entry].
     const rows = [
-      ['plain-first.mds', renderPair(plainZ, linkDotDot), 'ROOT\nDEEP\n', conflictShape(linkDotDot)],
-      ['link-first.mds', renderPair(linkDotDot, plainZ), 'DEEP\nROOT\n', conflictShape(plainZ)],
-      ['real-dir.mds', renderPair(linkDotDot, './a/../z.mds'), 'DEEP\nROOT\n', conflictShape('./a/../z.mds')],
-      ['two-links.mds', renderPair('./l1/../z.mds', './l2/../z.mds'), 'ONE\nTWO\n', conflictShape('./l2/../z.mds')],
+      ['plain-first.mds', renderPair(plainZ, linkDotDot), 'ROOT\nDEEP\n', linkDotDot],
+      ['link-first.mds', renderPair(linkDotDot, plainZ), 'DEEP\nROOT\n', plainZ],
+      ['real-dir.mds', renderPair(linkDotDot, './a/../z.mds'), 'DEEP\nROOT\n', './a/../z.mds'],
+      ['two-links.mds', renderPair('./l1/../z.mds', './l2/../z.mds'), 'ONE\nTWO\n', './l2/../z.mds'],
       ['alone.mds', importLine(linkDotDot) + '@include z\n', 'DEEP\n'],
       ['known-target.mds', renderPair('./deep/z.mds', linkDotDot), 'DEEP\nDEEP\n'],
       ['known-target-conflict.mds', importLine('./deep/z.mds', 'known') + renderPair(plainZ, linkDotDot),
-        'ROOT\nDEEP\n', conflictShape(linkDotDot)],
-      ['self.mds', importLine('./sub/../self.mds') + '@include z\n', 'SELF TARGET\n', conflictShape('./sub/../self.mds')],
-      ['outer.mds', importLine('./self.mds') + '@include z\n', 'SELF TARGET\n', conflictShape('./sub/../self.mds')],
+        'ROOT\nDEEP\n', linkDotDot],
+      ['self.mds', selfSource, 'SELF TARGET\n', './sub/../self.mds'],
+      ['outer.mds', importLine('./self.mds') + '@include z\n', 'SELF TARGET\n', './sub/../self.mds', ['self.mds', selfSource]],
     ];
     await writeFixture(proj, 'deep/self.mds', 'SELF TARGET\n');
     const invalid = Buffer.from([0xff]);
@@ -2432,7 +2511,8 @@ test('U-SM51: aliases refuse two targets and keep a module read error first', { 
     const files = await Promise.all(rows.map(([name, source]) => writeFixture(proj, name, source)));
     const native = await compileFileOutcomes('native', files);
     const wasm = await compileFileOutcomes('wasm', files);
-    for (const [i, [label, , expected, refusal]] of rows.entries()) {
+    for (const [i, [label, entrySource, expected, shown, [file, source] = [label, entrySource]]] of rows.entries()) {
+      const refusal = shown && conflictShape(shown, { file, source });
       assert.deepEqual(native[i], typeof expected === 'string' ? { output: expected } : expected, `${label} (native)`);
       assert.deepEqual(wasm[i], refusal ?? native[i], label);
     }
@@ -2449,7 +2529,7 @@ test('U-SM51b: a return to an active module records an alias or refuses its conf
     const files = [loop, overlap];
     const native = await compileFileOutcomes('native', files);
     assert.deepEqual(native.map((outcome) => outcome.code), ['mds::circular_import', 'mds::circular_import']);
-    assert.deepEqual(await compileFileOutcomes('wasm', files), [native[0], conflictShape(shown)]);
+    assert.deepEqual(await compileFileOutcomes('wasm', files), [native[0], conflictShape(shown, { file: 'deep/overlap.mds', source: renderPair('../overlap.mds', shown) })]);
   });
 });
 
@@ -2463,11 +2543,12 @@ test('U-SM52: dot-dot after a link keeps both containment checks', { skip: posix
     await writeFixture(proj, 'deep/z.mds', 'DEEP\n');
     const missing = (shown) => ({
       code: 'mds::file_not_found', message: `file not found: ${shown}`, help: FILE_NOT_FOUND_HELP,
-      span: firstLineSpan(importLine(shown).trimEnd()),
     });
     const escape = (shown) => ({
-      code: 'mds::import', message: `import error: import path escapes project directory: "${shown}"`, help: null, span: null,
+      code: 'mds::import', message: `import error: import path escapes project directory: "${shown}"`, help: null,
     });
+    const placed = (error, i, shown) =>
+      error?.code === undefined ? error : atImport(error, `row-${i}.mds`, importLine(shown), shown);
     const rows = [
       ['./out/../z.mds', escape('./out/../z.mds')],
       [linkDotDot, { output: 'DEEP\n' }],
@@ -2480,8 +2561,8 @@ test('U-SM52: dot-dot after a link keeps both containment checks', { skip: posix
     const native = await compileFileOutcomes('native', files);
     const wasm = await compileFileOutcomes('wasm', files);
     for (const [i, [shown, expected, refusal]] of rows.entries()) {
-      assert.deepEqual(native[i], expected, `${shown} (native)`);
-      assert.deepEqual(wasm[i], refusal ?? native[i], shown);
+      assert.deepEqual(native[i], placed(expected, i, shown), `${shown} (native)`);
+      assert.deepEqual(wasm[i], placed(refusal, i, shown) ?? native[i], shown);
     }
   });
 });
@@ -2510,14 +2591,18 @@ test('U-SM54: every import kind uses the canonical alias and refuses a conflict'
     await writeFixture(proj, 'z.mds', 'ROOT\n');
     const plain = importLine(plainZ, 'plain');
     const kinds = [
-      ['import', importLine(linkDotDot) + '@include z\n', plain + importLine(linkDotDot) + '@include z\n', 'DEEP\n', conflictShape(linkDotDot)],
-      ['extends', `@extends "${linkDotDot}"\n`, plain + importLine('./extends.mds', 'child') + '@include child\n', 'DEEP\n', conflictShape(linkDotDot)],
+      ['import', importLine(linkDotDot) + '@include z\n', plain + importLine(linkDotDot) + '@include z\n', 'DEEP\n'],
+      // The conflict is in `extends.mds`, which the entry imports.
+      ['extends', `@extends "${linkDotDot}"\n`, plain + importLine('./extends.mds', 'child') + '@include child\n', 'DEEP\n',
+        { file: 'extends.mds', source: `@extends "${linkDotDot}"\n` }],
       ['frontmatter', `---\nimports:\n  - path: ${linkDotDot}\n    as: z\n---\n@include z\n`,
-        `---\nimports:\n  - path: ${plainZ}\n  - path: ${linkDotDot}\n    as: z\n---\n@include z\n`, 'DEEP\n', conflictShape(linkDotDot, ' (in frontmatter imports[1])')],
-      ['export', `@export f from "${linkDotDot}"\nBODY\n`, plain + `@export f from "${linkDotDot}"\nBODY\n`, 'BODY\n', conflictShape(linkDotDot)],
+        `---\nimports:\n  - path: ${plainZ}\n  - path: ${linkDotDot}\n    as: z\n---\n@include z\n`, 'DEEP\n', { context: ' (in frontmatter imports[1])' }],
+      ['export', `@export f from "${linkDotDot}"\nBODY\n`, plain + `@export f from "${linkDotDot}"\nBODY\n`, 'BODY\n'],
     ];
-    const rows = kinds.flatMap(([kind, alone, collision, output, refusal]) => [
-      [`${kind}.mds`, alone, output], [`${kind}-conflict.mds`, collision, output, refusal],
+    const rows = kinds.flatMap(([kind, alone, collision, output, place]) => [
+      [`${kind}.mds`, alone, output],
+      [`${kind}-conflict.mds`, collision, output,
+        conflictShape(linkDotDot, { file: `${kind}-conflict.mds`, source: collision, ...place })],
     ]);
     const entries = await Promise.all(rows.map(([name, source]) => writeFixture(proj, name, source)));
     const native = await compileFileOutcomes('native', entries);
@@ -2555,7 +2640,7 @@ test('U-SM55: check and lint use aliases and the raw engine refuses a module-key
       const [native] = await compileFileOutcomes('native', [collision], { method });
       if (method === 'checkFile') assert.ok(Array.isArray(native.warnings), JSON.stringify(native));
       else assert.deepEqual(rules(native), ['unused-variable', 'duplicate-import']);
-      assert.deepEqual(await compileFileOutcomes('wasm', [collision], { method }), [conflictShape(linkDotDot)], method);
+      assert.deepEqual(await compileFileOutcomes('wasm', [collision], { method }), [conflictShape(linkDotDot, { file: 'collision.mds', source: finding + renderPair(plainZ, linkDotDot) })], method);
     }
     const { [entryFilename]: source, ...deps } = modules;
     const { modules: plainModules } = await buildModulesMapWith(rootZ, wasmEngine);
@@ -2766,7 +2851,11 @@ test('U-SM58: Windows mixed separators use an alias or give a conflict', { skip:
       successWithDeps('plain-first.mds', 'ROOT\nA\n', 'z.mds', 'a/z.mds'),
       successWithDeps('plain-last.mds', 'A\nROOT\n', 'a/z.mds', 'z.mds'),
     ]);
-    assert.deepEqual(wasm, [native[0], conflictShape(mixed), conflictShape(plainZ)]);
+    assert.deepEqual(wasm, [
+      native[0],
+      conflictShape(mixed, { file: 'plain-first.mds', source: renderPair(plainZ, mixed) }),
+      conflictShape(plainZ, { file: 'plain-last.mds', source: renderPair(mixed, plainZ) }),
+    ]);
   });
 });
 
@@ -2788,7 +2877,10 @@ test('U-SM59: Windows backslashes agree with slashes for disk access and contain
       successWithDeps('backslash.mds', 'IN\n', 'z.mds'),
       successWithDeps('same-file.mds', 'IN\nIN\n', 'z.mds'),
       successWithDeps('slash.mds', 'IN\n', 'z.mds'),
-      { code: 'mds::import', message: `import error: import path escapes project directory: "${outside}"`, help: null, span: null },
+      atImport(
+        { code: 'mds::import', message: `import error: import path escapes project directory: "${outside}"`, help: null },
+        'escape.mds', importLine(outside), outside,
+      ),
     ]);
     assert.deepEqual(wasm, native);
   });
@@ -2825,7 +2917,7 @@ test('U-SM61: POSIX treats a backslash as a name character in both backends', { 
     const native = await compileFileOutcomes('native', [entry]);
     assert.deepEqual(native, [{
       code: 'mds::file_not_found', message: `file not found: ${backslashDotDot}`,
-      help: FILE_NOT_FOUND_HELP, span: firstLineSpan(line.trimEnd()),
+      help: FILE_NOT_FOUND_HELP, span: firstLineSpan(line.trimEnd()), file: 'main.mds',
     }]);
     assert.deepEqual(await compileFileOutcomes('wasm', [entry]), native);
   });

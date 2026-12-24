@@ -4,6 +4,7 @@ use crate::ast::{
     IncludeDirective, MessageBlock, Node,
 };
 use crate::error::{MdsError, SourceLoc};
+use crate::resolver::line_len_at;
 use crate::scope::Scope;
 use crate::value::Value;
 
@@ -62,7 +63,9 @@ fn validate_node(node: &Node, scope: &mut Scope, file: &str, source: &str) -> Re
 }
 
 pub(crate) fn page_include_error(inc: &IncludeDirective, file: &str, source: &str) -> MdsError {
-    MdsError::page_import_form(&inc.alias).with_page_import_span(file, source, inc.offset)
+    let mut err = MdsError::page_import_form(&inc.alias);
+    err.at_import(file, source, inc.offset, line_len_at(source, inc.offset));
+    err
 }
 
 /// Find the first page include without evaluation. The parser bounds the depth
@@ -356,6 +359,7 @@ fn validate_var<'a>(
     source: &str,
     offset: usize,
 ) -> Result<Option<&'a Value>, MdsError> {
+    scope.note_read(name);
     let value = scope.get_var(name);
     if value.is_some() || scope.is_pending_data(name) {
         Ok(value)

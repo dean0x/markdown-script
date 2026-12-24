@@ -342,6 +342,7 @@ describe('WASM backend — compileFile/checkFile', () => {
         message: 'not an MDS file: ./sub/../lure.txt',
         help,
         span: { offset: 0, length: 32, line: 1, column: 1 },
+        file: 'imp.mds',
       });
       assert.deepEqual(wasm[i], native[i], 'import');
       // Control: the same forms naming a `type: mds` file compile on both.
@@ -428,6 +429,42 @@ describe('WASM backend — compileFile/checkFile', () => {
       // Control: the entry spelled as on disk compiles on both. Off a case-insensitive
       // volume its import's spelling names no file, the same on both.
       assert.deepEqual(belowRoot(wasm[2]), belowRoot(native[2]));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('U-WCF16: an error in an imported file names that file and its line on both backends', async (t) => {
+    const engines = await loadEngines();
+    if (!requireEngines(t, engines, 'U-WCF16')) return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'mds-wcf16-'));
+    try {
+      const files = {
+        '.mdsroot': '',
+        'syntax.mds': '@import "./lib/syntax.mds" as s\n@include s\n',
+        'lib/syntax.mds': 'Text\n@if x:\nopen\n',
+        'name.mds': '@import "./lib/name.mds" as n\n@include n\n',
+        'lib/name.mds': 'Text\n\n{{nope}}\n',
+        'yaml.mds': '@import "./lib/yaml.mds" as y\n@include y\n',
+        'lib/yaml.mds': '---\na: 1\nb: [\n---\nText\n',
+        'listed.mds': '---\nimports:\n  - path: ./lib/listed.mds\n    as: l\n---\nText\n',
+        'lib/listed.mds': '---\nimports:\n  - path: ./gone.mds\n---\nText\n',
+      };
+      await mkdir(path.join(dir, 'lib'));
+      for (const [name, text] of Object.entries(files)) await writeFile(path.join(dir, name), text);
+      const names = ['syntax', 'name', 'yaml', 'listed'];
+      const entries = names.map((name) => path.join(dir, `${name}.mds`));
+      const native = await compileFileOutcomes('native', entries);
+      assert.deepEqual(
+        native.map(({ code, file, span }) => [code, file, span?.line]),
+        [
+          ['mds::syntax', 'lib/syntax.mds', 2],
+          ['mds::undefined_var', 'lib/name.mds', 3],
+          ['mds::yaml', 'lib/yaml.mds', 4],
+          ['mds::import', 'lib/listed.mds', 3],
+        ],
+      );
+      assert.deepEqual(await compileFileOutcomes('wasm', entries), native);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

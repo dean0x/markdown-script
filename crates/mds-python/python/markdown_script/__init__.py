@@ -12,7 +12,7 @@ Example
 ('markdown', 'Hello Alice!')
 
 Errors raise :class:`MdsError`, which carries ``.code``, ``.message``, ``.help``,
-and ``.span``. Compilation is synchronous CPU work and releases the GIL, so it
+``.file``, and ``.span``. Compilation is synchronous CPU work and releases the GIL, so it
 parallelises across threads; wrap a call in ``asyncio.to_thread`` for async code.
 
 URL data entries send nothing unless a call gives the ``network`` keyword. With it,

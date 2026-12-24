@@ -1,8 +1,9 @@
 //! Path checks, source-map anchors, and import error and frontmatter helpers.
 
 use super::{
-    mask_file_key, parse_frontmatter_yaml_with, probe_file_key, Allowance, IndexSet, MdsError,
-    MemBudget, ModuleCache, Part, FILE_KEY_FORM, INDENTED_DIRECTIVES,
+    line_len_at, mask_file_key, parse_frontmatter_yaml_with, probe_file_key, Allowance,
+    FrontmatterImport, IndexSet, MdsError, MemBudget, ModuleCache, Part, FILE_KEY_FORM,
+    INDENTED_DIRECTIVES,
 };
 #[cfg(doc)]
 use super::{FileSystem, NativeFs, VirtualFs};
@@ -136,36 +137,90 @@ fn key_display_name(key: &str) -> &str {
     key.rsplit(['/', '\\']).next().unwrap_or(key)
 }
 
-/// Attach "(in frontmatter imports[i])" context to errors that have no source span.
+/// Attach "(in frontmatter imports[i])" and the place of entry `i` to an error with no
+/// source span.
 ///
-/// Errors that already carry a span (e.g. cascading errors inside the imported file)
-/// are returned unchanged so they continue to report their own locations.
-pub(super) fn attach_frontmatter_index(err: MdsError, i: usize) -> MdsError {
-    match err {
+/// An error that has a span comes from inside the imported file and is returned
+/// unchanged, so it continues to report its own location.
+#[inline(never)]
+pub(super) fn attach_frontmatter_import(
+    mut err: MdsError,
+    file: &str,
+    source: &str,
+    spans: &[(usize, usize)],
+    i: usize,
+) -> MdsError {
+    let fault = match &err {
         MdsError::FileNotFound {
             path, span: None, ..
-        } => MdsError::import_error(format!(
-            "file not found: \"{path}\" (in frontmatter imports[{i}])"
-        )),
+        } => format!("file not found: \"{path}\""),
         MdsError::ModuleNotFound {
             key, span: None, ..
-        } => MdsError::import_error(format!(
-            "module not found: \"{key}\" (in frontmatter imports[{i}])"
-        )),
+        } => format!("module not found: \"{key}\""),
         MdsError::CircularImport {
             cycle, span: None, ..
-        } => MdsError::import_error(format!(
-            "circular import detected: {cycle} (in frontmatter imports[{i}])"
-        )),
+        } => format!("circular import detected: {cycle}"),
         MdsError::ImportError {
             message,
             span: None,
             ..
-        } if !message.contains("in frontmatter") => {
-            MdsError::import_error(format!("{message} (in frontmatter imports[{i}])"))
-        }
-        other => other,
+        } if !message.contains("in frontmatter") => message.clone(),
+        _ => String::new(),
+    };
+    if !fault.is_empty() {
+        err = MdsError::import_error(format!("{fault} (in frontmatter imports[{i}])"));
     }
+    if let Some(&(offset, len)) = spans.get(i) {
+        err.at_import(file, source, offset, len);
+    }
+    err
+}
+
+/// The offset and the length of the path of each frontmatter import in `source`.
+///
+/// The YAML tree has no positions, so find each path as text, in order. The text must have
+/// the form of a block entry: the first match can be in a comment. Any other path gets the
+/// line of the `imports` key, and so do the paths after it: a new search for each one could
+/// read the whole text each time. An escape can hide a path from the search, so a text with
+/// a backslash gives only that line.
+#[inline(never)]
+pub(crate) fn import_entry_spans(
+    source: &str,
+    imports: &[FrontmatterImport],
+) -> Vec<(usize, usize)> {
+    let (Some(key), end) = crate::error::frontmatter_key(source, "imports:") else {
+        return Vec::new();
+    };
+    let source = &source[..end];
+    let key_len = line_len_at(source, key);
+    let mut from = (!source.contains('\\')).then_some(key);
+    imports
+        .iter()
+        .map(|import| {
+            let path = import.path();
+            let start = from
+                .and_then(|from| Some(from + source[from..].find(path)?))
+                .filter(|&start| is_block_path(&source[..start]));
+            from = start.map(|start| start + path.len());
+            start.map_or((key, key_len), |start| (start, path.len()))
+        })
+        .collect()
+}
+
+/// Tell if `head` ends in `path: ` or `- path: ` on a line of its own, with or without a
+/// quote mark after it.
+fn is_block_path(head: &str) -> bool {
+    trim_marks(head.as_bytes())
+        .strip_suffix(b"path:")
+        .is_some_and(|head| trim_marks(head).ends_with(b"\n"))
+}
+
+#[inline(never)]
+fn trim_marks(mut head: &[u8]) -> &[u8] {
+    while let [rest @ .., b' ' | b'-' | b'"' | b'\''] = head {
+        head = rest;
+    }
+    head
 }
 
 /// Parse the frontmatter YAML of a module into a `serde_yaml_ng::Mapping`.

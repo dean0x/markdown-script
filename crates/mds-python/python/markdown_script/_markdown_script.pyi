@@ -282,12 +282,15 @@ class Step:
 class MdsError(Exception):
     """Raised for every MDS compilation failure.
 
-    ``str(err) == err.message``.
+    ``str(err) == err.message``. ``file`` is the file that ``span`` points into: the
+    path below the project root, or the module key of a virtual compile. It is ``None``
+    for a string source and for an error with no source.
     """
 
     code: str
     message: str
     help: str | None
+    file: str | None
     span: Span | None
 
 def compile(

@@ -54,6 +54,7 @@ pub mod host_panic;
 pub(crate) mod lexer;
 pub(crate) mod limits;
 pub(crate) mod lint;
+pub(crate) mod names;
 pub(crate) mod options;
 pub(crate) mod parser;
 pub(crate) mod resolver;
@@ -2438,12 +2439,7 @@ pub fn lint_str_named(
     let mut warnings = vec![];
     cache.resolve_source_intrinsic(source, &dir, &vars, &mut warnings)?;
     // Step 2: lint the entry source under `name`.
-    lint::lint_source(
-        source,
-        name,
-        config,
-        cache.into_lint_page_aliases().as_ref(),
-    )
+    lint::lint_source(source, name, config, cache.into_lint_names())
 }
 
 /// Lint an MDS file.
@@ -2490,12 +2486,7 @@ pub fn lint_native_fs(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path_str);
-    lint::lint_source(
-        &source,
-        filename,
-        config,
-        cache.into_lint_page_aliases().as_ref(),
-    )
+    lint::lint_source(&source, filename, config, cache.into_lint_names())
 }
 
 /// Lint an entry module from a virtual filesystem.
@@ -2557,12 +2548,7 @@ pub fn lint_virtual_fs(
     cache.resolve_virtual_intrinsic(entry, &vars, &mut warnings)?;
     let source = source.ok_or_else(|| MdsError::module_not_found(entry))?;
     // Step 2: lint the entry source.
-    lint::lint_source(
-        &source,
-        entry,
-        config,
-        cache.into_lint_page_aliases().as_ref(),
-    )
+    lint::lint_source(&source, entry, config, cache.into_lint_names())
 }
 
 /// Convenience wrapper around [`compile`] for callers who have a path as `&str`.
@@ -2687,7 +2673,7 @@ pub struct ImportRecord {
     /// For `@extends`, `@import` and `@export … from`, the span a
     /// `mds::file_not_found` or `mds::not_mds` error for the path points at:
     /// the whole directive line. A missing data file of the imported module gets
-    /// this span too. `None` for a frontmatter import.
+    /// this span too. For a frontmatter import it is the path in the entry.
     pub span: Option<SerializedSpan>,
 }
 
@@ -2725,7 +2711,8 @@ pub enum ResolveAs {
 ///   and so does a missing data file of the imported module, named as that module writes it;
 /// - a frontmatter import: a file, module, cycle or import error with no span becomes
 ///   `mds::import`, with `(in frontmatter imports[<i>])` appended
-///   ([`ImportRecord::frontmatter_index`]); a `mds::not_mds` error stays spanless.
+///   ([`ImportRecord::frontmatter_index`]). This error and a `mds::not_mds` error get
+///   [`ImportRecord::span`], the path in the entry.
 ///
 /// `@mdscript/mds`'s WASM backend reads the modules of a `compileFile` itself and
 /// raises some of their errors before its engine runs; it reports them with this
@@ -2776,17 +2763,18 @@ pub fn scan_import_records(
     /// Where an import path is written, which decides the context the resolver gives
     /// an error that resolving it raises.
     enum Placement {
-        /// A frontmatter `imports:` entry, at this index in the list.
-        Frontmatter(usize),
+        /// A frontmatter `imports:` entry, at this index in the list, with the byte offset
+        /// and the length of its path.
+        Frontmatter(usize, Option<(usize, usize)>),
         /// An `@extends`, `@import` or `@export … from` directive, at this byte offset.
         Directive(usize),
         /// A frontmatter `data:` entry. A data error carries no source span.
         Data,
     }
 
-    let tokens = lexer::tokenize(source, "")?;
+    let tokens = lexer::tokenize(source, resolver::SOURCE_LABEL)?;
     resolver::charge_scan_tree(&tokens, source.len())?;
-    let module = parser::parse_with_ctx(&tokens, "", source)?;
+    let module = parser::parse_with_ctx(&tokens, resolver::SOURCE_LABEL, source)?;
 
     // The @extends base, recorded on its own. Then path → (kind, placement) for the
     // imports: the first writing of a path is the one the resolver meets first.
@@ -2827,11 +2815,12 @@ pub fn scan_import_records(
             .map(resolver::parse_frontmatter_imports_from_yaml)
         {
             Some(Ok(fm_imports)) => {
+                let spans = resolver::import_entry_spans(source, &fm_imports);
                 for (i, imp) in fm_imports.iter().enumerate() {
                     record(
                         imp.path(),
                         ImportKind::Frontmatter,
-                        Placement::Frontmatter(i),
+                        Placement::Frontmatter(i, spans.get(i).copied()),
                     );
                 }
             }
@@ -2883,8 +2872,8 @@ pub fn scan_import_records(
     };
 
     // The span `attach_import_span` gives the directive: its whole line, with the line
-    // and column `MdsError::serialize` reports. Directive offsets only grow along the
-    // imports, so the cursor starts over at most once — around the @extends base,
+    // and column `MdsError::serialize` reports. Import offsets only grow along the
+    // imports, so the cursor starts over at most twice — around the @extends base,
     // wherever it is listed — and walks the source about twice at most.
     let mut positions = error::LineColumns::new(source);
     // Data and collection records follow all module records.
@@ -2901,18 +2890,20 @@ pub fn scan_import_records(
         .chain(data)
         .chain(pages)
         .map(|(path, (kind, placement))| {
-            let (frontmatter_index, span) = match placement {
+            let (frontmatter_index, place) = match placement {
                 Placement::Data => (None, None),
-                Placement::Frontmatter(index) => (Some(index), None),
+                Placement::Frontmatter(index, place) => (Some(index), place),
                 Placement::Directive(offset) => {
-                    let span = SerializedSpan::new(offset, resolver::line_len_at(source, offset));
-                    let span = match positions.at(offset) {
-                        Some((line, column)) => span.with_line(line).with_column(column),
-                        None => span,
-                    };
-                    (None, Some(span))
+                    (None, Some((offset, resolver::line_len_at(source, offset))))
                 }
             };
+            let span = place.map(|(offset, len)| {
+                let span = SerializedSpan::new(offset, len);
+                match positions.at(offset) {
+                    Some((line, column)) => span.with_line(line).with_column(column),
+                    None => span,
+                }
+            });
             ImportRecord {
                 path,
                 kind,
@@ -4271,7 +4262,7 @@ mod tests {
 
     /// A record carries exactly the context the resolver adds to an error resolving its
     /// path: a directive its span — multi-byte text, CRLF line ends and a byte-order
-    /// mark before it included — a frontmatter import its index. Each row is judged
+    /// mark before it included — a frontmatter import its index and the span of its path. Each row is judged
     /// against the resolver's own error.
     #[test]
     fn scan_import_records_carry_the_context_the_resolver_adds() {
@@ -4314,11 +4305,18 @@ mod tests {
             err.message.ends_with("(in frontmatter imports[1])"),
             "{err:?}"
         );
-        assert_eq!(err.span, None);
+        let span = err.span.expect("the error points at the entry");
+        assert_eq!(
+            (span.offset, span.length),
+            (
+                frontmatter.find("./missing.mds").unwrap(),
+                "./missing.mds".len()
+            )
+        );
         let record = record_of(frontmatter, "./missing.mds");
         assert_eq!(record.kind, ImportKind::Frontmatter);
         assert_eq!(record.frontmatter_index, Some(1));
-        assert_eq!(record.span, None);
+        assert_eq!(record.span, Some(span));
 
         for source in [
             "@export x from \"./missing.mds\"\n",
@@ -4421,7 +4419,8 @@ mod tests {
                 ],
                 "{resolve_as:?}"
             );
-            assert_eq!(records[0].span, None, "the frontmatter import has no span");
+            let span = records[0].span.as_ref().expect("the path has a span");
+            assert_eq!((span.offset, span.length), (23, "./a.mds".len()));
             let span = records[1]
                 .span
                 .as_ref()

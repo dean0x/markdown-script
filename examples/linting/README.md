@@ -1,6 +1,6 @@
 # Linting demo
 
-`mds lint` checks a template against fourteen static-analysis rules. This directory
+`mds lint` checks a template against fifteen static-analysis rules. This directory
 shows lint reports, automatic fixes and rule severity overrides in `mds.json`.
 
 `demo.mds` compiles cleanly (`mds build examples/linting/demo.mds`) but deliberately
@@ -29,7 +29,7 @@ For a comment, start `@#` at column 0 in the body outside code fences.
 
 Run the commands below from the repository root.
 
-## The fourteen rules
+## The fifteen rules
 
 | Rule | Default severity | Tier | `--fix` behavior |
 |------|------------------|------|------------------|
@@ -46,6 +46,7 @@ Run the commands below from the repository root.
 | `insecure-data-origin`  | warn  | C | Never auto-fixed (report-only). |
 | `literal-credential-header` | warn | C | Never auto-fixed (report-only). |
 | `cross-origin-reference` | warn | C | Never auto-fixed (report-only). |
+| `import-name-conflict` | warn | C | Never auto-fixed (report-only). |
 | `shadow-variable`       | off   | C | Never auto-fixed; off by default (see config demo). |
 
 **Tiers.** Tier **A** fixes can apply in any file. Tier **B** fixes require a *standalone* file.

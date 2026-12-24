@@ -172,7 +172,7 @@ mds diff FILE --rev OLD --rev NEW          Compare two compiled Git revisions
 mds watch [FILE|DIR] [OPTIONS]  Watch and auto-recompile on save
 mds check [FILE|DIR] [OPTIONS]  Validate without rendering (--pages inspects OKF collections)
 mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safety-gated)
-mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (14 rules; --fix, --format json)
+mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (15 rules; --fix, --format json)
 mds init [FILENAME]             Create a starter MDS file
 mds cache clear [--cache-dir <DIR>]  Remove recognized response cache entries
 
@@ -589,7 +589,7 @@ any formatting behavior yet; frontmatter key sorting is deferred to a future ver
 
 ### Static analysis with `mds lint`
 
-Check templates for common errors and style problems with 14 rules:
+Check templates for common errors and style problems with 15 rules:
 
 ```bash
 mds lint template.mds           # lint a single file
@@ -633,6 +633,7 @@ Rules (configure via `mds.json` `lint.rules`; severities differ per rule):
 | `unreachable-branch` | **error** | Branch condition is always-true or always-false (auto-fixable) |
 | `duplicate-import` | **error** | Same file imported more than once (auto-fixable) |
 | `duplicate-export` | **error** | Same export name defined more than once (auto-fixable) |
+| `import-name-conflict` | warn | An import, a re-export or a `@define` replaces a name that an earlier one gave; import one file with `as` to keep both (report-only) |
 
 Exit codes: `0` = clean, `1` = warnings only, `2` = errors, analysis failure or I/O failure, `3` = resource limit, `101` = internal compiler error (a panic). With `--quiet`, diagnostics and status output are suppressed (the directory summary still prints when any file has errors or hits a resource limit); exit codes are unaffected. `info`-severity findings (e.g. `shadow-variable`) never raise the exit code regardless of `--quiet`.
 JSON output shape: `{"files":[{"file":"…","diagnostics":[…]}],"truncated":false,"version":1}`.
@@ -724,7 +725,8 @@ const smWithContent = compile(source, { sourceMap: true, sourcesContent: true })
 try {
   compile('Hello {{undefined_var}}!');
 } catch (err) {
-  if (isMdsError(err)) console.error(err.code, err.span);
+  // err.file is the file that err.span points into. It is absent for a string source.
+  if (isMdsError(err)) console.error(err.code, err.file, err.span);
 }
 ```
 
