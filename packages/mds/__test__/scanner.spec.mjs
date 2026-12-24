@@ -2331,6 +2331,7 @@ describe('buildModulesMap — each refusal and its order match native (#414)', (
         message: 'file not found: ./link/missing.mds',
         help: FILE_NOT_FOUND_HELP,
         span: firstLineSpan(missingImport),
+        file: 'missing-main.mds',
       }]);
       assert.deepEqual(await compileFileOutcomes('wasm', [missing]), [refused('./link/missing.mds')]);
     });

@@ -27,12 +27,15 @@ fn success(out: &Output) {
     assert!(out.status.success(), "build must succeed");
 }
 
+/// The error report without its line breaks: their places depend on the path length.
+fn report_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).replace("\n  │ ", " ")
+}
+
 fn refused(out: &Output, message: &str) {
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(message),
-        "expected refusal"
-    );
+    let shown = report_text(out);
+    assert_eq!(out.status.code(), Some(2), "{shown}");
+    assert!(shown.contains(message), "expected {message:?}: {shown}");
     assert!(out.stdout.is_empty());
 }
 
@@ -1961,10 +1964,8 @@ fn an_output_outside_the_base_names_the_base_and_the_next_step() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
-        // The report wraps the message, and Windows shows its own separator.
-        let shown = String::from_utf8_lossy(&out.stderr)
-            .replace("\n  │ ", " ")
-            .replace('\\', "/");
+        // Windows shows its own separator.
+        let shown = report_text(&out).replace('\\', "/");
         let expected = format!(
             "output \"{output}\" is outside the manifest base \"{base}\" ({why}). \
              Use a path below that folder, or {next} a folder that contains both."
