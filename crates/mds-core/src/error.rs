@@ -606,7 +606,8 @@ pub enum MdsError {
     #[diagnostic(code(mds::yaml))]
     YamlError {
         message: String,
-        /// Until [`MdsError::in_frontmatter_of`] sets `src`, the line in the frontmatter text.
+        /// The line of the fault. `None` for a syntax error in a data file.
+        // While `src` is `None`, the offset is a line number (`in_frontmatter_of`).
         #[label("invalid frontmatter")]
         span: Option<SourceSpan>,
         #[source_code]
