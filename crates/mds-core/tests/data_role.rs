@@ -3,9 +3,7 @@
 
 use std::collections::HashMap;
 
-use mds::{
-    compile_virtual, lint_virtual, LintConfig, LintResult, SerializedError, Severity, Value,
-};
+use mds::{compile_virtual, lint_virtual, LintConfig, LintResult, MdsError, Severity, Value};
 
 const SETTINGS: &str = "---\ndata: {settings: ./roles.yml}\n---\n";
 const ORDINARY: &str = "---\nsettings: {role: user}\n---\n";
@@ -23,15 +21,16 @@ fn roles(
     source: &str,
     extra: &[(&str, &str)],
     vars: Option<HashMap<String, Value>>,
-) -> Result<Vec<String>, SerializedError> {
+) -> Result<Vec<String>, MdsError> {
     compile_virtual(files(source, extra), "main.mds", vars)
         .and_then(|result| result.into_messages())
         .map(|messages| messages.into_iter().map(|message| message.role).collect())
-        .map_err(|error| error.serialize())
 }
 
-fn assert_data_role(result: Result<Vec<String>, SerializedError>, module: &str) {
-    let error = result.expect_err("a role from data must not reach output");
+fn assert_data_role(result: Result<Vec<String>, MdsError>, module: &str) {
+    let error = result
+        .expect_err("a role from data must not reach output")
+        .serialize();
     assert_eq!(error.code, "mds::data", "{error:?}");
     assert_eq!(
         error.message,
