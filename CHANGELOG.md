@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-25
+
+### Before you upgrade
+
+- **You use the Rust crate `mds-core`:** `MdsError::YamlError` has the new fields `span` and `src`.
+  In a pattern, write `MdsError::YamlError { message, .. }`. If you build the variant, add `span: None, src: None`.
+- **You run `mds lint` in CI:** the new rule `import-name-conflict` can give exit code 1 for a file that was clean before.
+  It reports an import, a re-export or a `@define` that replaces a name. To keep both names, import one file with `as`.
+  To turn the rule off, put `{"lint":{"rules":{"import-name-conflict":"off"}}}` in `mds.json`.
+- **You stop a build on each warning:** the compiler gives the same warning, also through the packages and the bundler plugins.
+  `mds.json` does not turn off this warning. Import one file with `as`.
+- **You have a `.md` file with the marker in another form, for example `type: mds # note` or `"type": mds`:**
+  `mds lint`, `mds fmt` and `mds diff` now give `mds::import` with the text `ambiguous module marker`, not `mds::not_mds`.
+  For this error, `mds fmt` and `mds diff` now exit 1. Before, they exited 2. `mds lint` still exits 2.
+  Write the line as `type: mds`, with no indent, quotes or comment.
+
 ### Added
 
 - MDS gives a [warning](spec.md#replaced-names) if an import or a `@define` replaces an imported or defined name (#595).
@@ -2621,7 +2637,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/dean0x/markdown-script/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/dean0x/mdscript/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/dean0x/mdscript/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/dean0x/mdscript/compare/v0.9.0...v0.10.0
