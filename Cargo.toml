@@ -54,7 +54,7 @@ pythonize = "=0.29.0"
 # ISC and Zlib are permissive and MIT-compatible; no copyleft or contamination risk.
 # All three families are explicitly accepted here.
 # See deny.toml for the license policy that CI applies (#136).
-notify = "8"
+notify = "9"
 ctrlc = "3.5"
 # similar: pure-Rust diffing (mds-cli `fmt --diff`). Apache-2.0 (MIT-compatible, no
 # copyleft). 3.2.0 released 2026-08-17 (20d soak at 2026-09-06) — within the one-off
