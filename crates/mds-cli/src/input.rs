@@ -9,7 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use mds::MdsError;
+use mds::{MdsError, ModuleRef, NativeFs};
+
+use crate::output::safe_path;
 
 /// Check the directory argument `typed` of a directory-mode subcommand and return its
 /// canonical form (#413).
@@ -46,6 +48,27 @@ pub(crate) fn resolve_directory_argument(typed: &Path) -> Result<PathBuf, MdsErr
         return Err(refusal(typed, "must not be the filesystem root"));
     }
     Ok(canonical)
+}
+
+/// Refuse the file argument `path`, whose text is `source`, unless it is an MDS file: the
+/// checks the resolver makes on an entry, in its order (#599). `mds fmt` formats raw text,
+/// which has no file name to judge. `mds lint` runs them before it reads `mds.json`, so
+/// that a config error does not hide that the file is no MDS file.
+///
+/// A directory run needs no such check: its walk takes only `.mds` files.
+///
+/// The extension is judged on the name on disk, so `Page.MD` typed for `page.md` is taken
+/// as `mds check` takes it (#408). An error frame shows the typed directory (#390).
+pub(crate) fn check_is_mds(path: &Path, source: &str) -> Result<(), MdsError> {
+    let canonical = NativeFs::check_symlink(path)?;
+    let on_disk = canonical
+        .file_name()
+        .map_or_else(|| path.to_path_buf(), |name| path.with_file_name(name));
+    let key = safe_path(&on_disk);
+    let typed = path.to_string_lossy();
+    let module = ModuleRef::keyed(&key).typed(&typed);
+    mds::check_marker_agreement(module, source)?;
+    mds::check_module_type(module, source)
 }
 
 /// Whether `path` is a filesystem root: `/` on Unix; on Windows a drive root (`C:\`),

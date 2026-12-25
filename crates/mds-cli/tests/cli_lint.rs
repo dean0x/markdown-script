@@ -847,6 +847,32 @@ fn lint_nonexistent_non_mds_json_mode_reports_file_not_found() {
     );
 }
 
+/// A file that is no MDS file is reported as that, also next to an `mds.json` that can not
+/// be read. The control: an MDS file there reports the config.
+#[test]
+fn lint_non_mds_file_next_to_a_broken_config_reports_not_mds() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("mds.json"), "{ invalid json }").unwrap();
+    for (name, expected, other) in [
+        ("notes.txt", "mds::not_mds", "mds.json"),
+        ("page.mds", "mds.json", "mds::not_mds"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "Hello!\n").unwrap();
+        for args in [&[][..], &["--format", "json"], &["--fix"]] {
+            let out = lint_path(&path, args);
+            let shown = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.code(), Some(2), "{name} {args:?}: {shown}");
+            assert!(shown.contains(expected), "{name} {args:?}: {shown}");
+            assert!(!shown.contains(other), "{name} {args:?}: {shown}");
+        }
+    }
+}
+
 // ── L-CLI-FIX3: block-spanning --fix refusal (TEST-3) ────────────────────────
 //
 // Exercises the KB gotcha "block-spanning Tier A fixes are always refused":

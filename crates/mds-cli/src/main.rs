@@ -485,6 +485,7 @@ fn run_check(
             output::ewriteln!("OK: {STDIN_DISPLAY_LABEL}");
         }
     } else {
+        build::ensure_existing_file(&input).map_err(miette::Error::from)?;
         let ((), warnings) = mds::check_collecting_warnings_opts(&input, runtime_vars, options)
             .map_err(miette::Error::from)?;
         if !quiet {

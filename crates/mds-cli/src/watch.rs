@@ -2129,6 +2129,7 @@ pub(crate) fn run_watch(args: WatchArgs) -> Result<()> {
             session_args,
         )
     } else {
+        crate::build::ensure_existing_file(&resolved_input).map_err(miette::Error::from)?;
         // Reject a symlinked entry (build parity — PF-004); plain canonicalize would
         // silently follow it. check_symlink returns the canonical path for
         // non-symlinks, preserving FSEvents path-matching.

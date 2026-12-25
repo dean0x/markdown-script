@@ -7,6 +7,7 @@ use miette::Result;
 
 use super::admit::{admit_output, EntryPaths};
 use super::config::{compile_inputs, load_config, run_reads, ProjectConfig};
+use super::ensure_existing_file;
 use super::flags::{effective_build_flags, warn_build_flags};
 use super::lock::{LockCheck, VariantDisk};
 use super::manifest::{
@@ -71,6 +72,7 @@ impl BuildRun {
 
 pub(super) fn run_build_single(input: PathBuf, args: RuntimeVarArgs, run: &BuildRun) -> Result<()> {
     let entry = (input != Path::new("-")).then_some(input.as_path());
+    entry.map(ensure_existing_file).transpose()?;
     // Stdin has no project config. Its imports resolve from the current directory.
     let config = entry.map(load_config).transpose()?.flatten();
     let selected = run

@@ -166,9 +166,10 @@ pub(crate) fn run_cache_clear(directory: Option<&Path>, quiet: bool) -> Result<(
 /// like `NativeFs::check_symlink`'s, so a hostile file argument reports the same
 /// error whether or not the file exists.
 ///
-/// Callers run it before that rule, so that a user pointing at a non-existent path
-/// without `.mds` receives a "file not found" error rather than the confusing "not an
-/// MDS file" error (C4/F6).
+/// Every subcommand runs it on a file argument before that rule, so that a user pointing
+/// at a non-existent path without `.mds` receives a "file not found" error rather than the
+/// confusing "not an MDS file" error (C4/F6). It also refuses `page.mds/`: the operating
+/// system does not take a file through a trailing slash, but the core path check drops it.
 pub(crate) fn ensure_existing_file(path: &Path) -> Result<(), MdsError> {
     crate::output::reject_forbidden_output_path("path", path.as_os_str())?;
     let lossy = path.to_string_lossy();
