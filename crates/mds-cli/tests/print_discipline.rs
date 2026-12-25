@@ -783,7 +783,7 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
          `safe_inline` beside the value itself.",
     ),
     (
-        "fmt.rs",
+        "input.rs",
         "check_is_mds",
         1,
         "Hands the typed path to mds-core's file type checks, which escape it as it \

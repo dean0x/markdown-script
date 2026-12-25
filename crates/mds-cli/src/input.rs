@@ -52,8 +52,8 @@ pub(crate) fn resolve_directory_argument(typed: &Path) -> Result<PathBuf, MdsErr
 
 /// Refuse the file argument `path`, whose text is `source`, unless it is an MDS file: the
 /// checks the resolver makes on an entry, in its order (#599). `mds fmt` formats raw text,
-/// which has no file name to judge. `mds lint` runs them before it reads `mds.json`, so
-/// that a config error does not hide that the file is no MDS file.
+/// which has no file name to judge. `mds lint` gets them from `mds::lint`'s check gate, and
+/// runs them here only after `mds.json` failed to load.
 ///
 /// A directory run needs no such check: its walk takes only `.mds` files.
 ///
