@@ -29,12 +29,29 @@ These are **not** automated and must be done before the first release:
 
 1. **Register the `@mdscript` npm organization** (or scope) so the scoped packages
    can be published.
-2. **Configure npm publish auth** — either:
-   - npm **trusted publisher / OIDC** for this repo's `release.yml` (preferred; no
-     long-lived token), or
-   - add an `NPM_TOKEN` repo secret with publish rights to `@mdscript/*`.
-   Provenance requires the `id-token: write` permission (already set on the
-   publish job) plus publishing from GitHub Actions.
+2. **Make an npm trusted publisher for each npm package.** The release has no npm token.
+   Each package needs its own record. The list is in the `Verify npm trusted publishers`
+   step of `release.yml`: seven platform packages and eight workspace packages.
+   You need npm 11.15 or later, write access to the packages, and 2FA on the account.
+   For each package, run:
+
+   ```bash
+   npx npm@11.21.3 trust github <package> --file release.yml \
+     --repo dean0x/markdown-script --allow-publish --yes
+   ```
+
+   - Wait 2 seconds between two packages. The first call asks for 2FA. Select the option
+     that skips 2FA for the next 5 minutes.
+   - Do not set an environment. The `publish-npm` job has no `environment:` field.
+   - **A new record expires if its first publish does not occur within 2 days.** Make the
+     records on the day of the release. An expired record stays in the list, but npm refuses it.
+     To replace it, run `npm trust list <package>`, then
+     `npm trust revoke <package> --id <id>`, then make the record again.
+   - After the first publish, a record does not expire. If you rename the repository or
+     `release.yml`, make each record again.
+   - A package must be on npm before it can have a record. Before the first release of a
+     new package, publish it once by hand. Then make its record.
+   - `repository.url` in each `package.json` must name this repository exactly.
 3. **Add the `CARGO_REGISTRY_TOKEN` repo secret** with publish rights to
    `mds-core`, `mds-fetch` and `mds-cli` on crates.io. The workflow cannot probe this token
    (crates.io has no read-only endpoint that accepts a scoped token — see the
@@ -341,9 +358,15 @@ gh workflow run release.yml          # workflow_dispatch — builds the 7-target
 The dry-run workflow runs **Credential probe** before `Version gate`.
 What each registry check proves:
 
-- **npm** (`npm whoami`): proves the token is accepted by the npm registry
-  (authentication). Does NOT prove publish rights to the `@mdscript` scope —
-  a read-only or wrongly-scoped token passes this check but fails at publish time.
+- **npm**: the OIDC token exchange that `npm publish` does, one time for each package
+  (`exchangeOidcToken` in the [npm API](https://api-docs.npmjs.com/)). It proves that npm
+  accepts this workflow for that package. It publishes nothing, and the token expires unused.
+  It does NOT prove that the record allows `npm publish`: a record that allows only
+  `npm stage publish` can pass here and fail at publish time.
+  HTTP 404 (`package not found`) can mean that the package has no record, or that its record
+  is expired or names another repository or workflow file. GitHub gives this repository the
+  immutable OIDC subject format. [npm/cli#9969](https://github.com/npm/cli/issues/9969)
+  reports that npm refuses that format for some repositories, also with HTTP 404.
 - **PyPI**: the OIDC mint-token exchange (`pypi.org/_/oidc/mint-token`) proves the
   trusted-publisher record matches the workflow. The minted token expires unused —
   the probe is free and safe.
@@ -370,8 +393,11 @@ What each registry check proves:
   is tracked in #368; #345 is closed as won't-fix-as-filed with this finding.
 
 The registry checks run on tag push and manual dispatch. On PR runs,
-`Credential probe` reports a notice and passes. The npm and crates.io publish
-steps receive only the registry inputs that they use.
+`Credential probe` reports a notice and passes. Each check runs after a failed check,
+so one run shows all faults. The job also installs the pinned npm (`NPM_CLI_VERSION`),
+because `publish-npm` installs it after crates.io is live. `CARGO_REGISTRY_TOKEN` is the
+only registry secret. Only the crates.io check in this job and the crates.io publish steps
+receive it.
 
 `Version gate` rejects a PR that touches the release surface when the actor or
 the PR author is `dependabot[bot]`, when the head repository is a fork, or when
@@ -503,6 +529,9 @@ The release is driven by pushing a `vX.Y.Z` tag. This is how all versions have s
 1. **Bump versions:** Run `node scripts/bump-version.mjs X.Y.Z`. The script
    updates the release manifests and workspace member versions in both lockfiles.
    It stamps the CHANGELOG and opens a fresh `[Unreleased]` section.
+   - **Use a plain version that is higher than each published version.** The release cannot publish
+     a prerelease (`X.Y.Z-rc.1`) or a patch of an older line. npm 11 refuses both without `--tag`,
+     and that error comes after crates.io is live.
    - **Refresh NOTICE:** Run the install block under [Check NOTICE freshness](#check-notice-freshness-136).
      Define `refresh_notice` as shown there. Run this block from the repository root.
      Include any changes to both NOTICE copies in the version bump pull request.
@@ -590,7 +619,7 @@ the failed job tells you what has already happened: nothing publishes before
 
 | Failed job | Already irreversible | Recovery |
 |---|---|---|
-| `Credential probe` — a registry check failed | Nothing | Correct the registry setup. Run `gh run rerun <run-id> --failed`. |
+| `Credential probe` — a registry check failed | Nothing | Correct each registry that the log names (prerequisites 2, 3 and 5). Run `gh run rerun <run-id> --failed`. |
 | `Version gate` — version mismatch, CI-history gate on a still-running CI run, source hygiene | Nothing | Fix the cause. CI still running or just finished: wait for it, then `gh run rerun <run-id> --failed`. Wrong commit tagged (version mismatch, hygiene): delete the tag (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`), land the fix via PR, wait for its CI, re-tag. |
 | `Version gate` — stale NOTICE (#136) | Nothing | Run `refresh_notice` from [Check NOTICE freshness](#check-notice-freshness-136). Copy the result to both NOTICE paths in a pull request. If no registry has the version, move the tag to the corrected commit after CI passes. |
 | `Version gate` — cargo-about install or version check fails (#136) | Nothing | If the archive host failed temporarily, run `gh run rerun <run-id> --failed`. If the pin or archive is wrong, fix it in a pull request. Verify the local install and the release dry run. If no registry has the version, move the tag to the corrected commit after CI passes. |
@@ -598,12 +627,15 @@ the failed job tells you what has already happened: nothing publishes before
 | `Publish to crates.io` at `Publish mds-core` — the v0.4.0 case: HTTP 403 from a revoked token, run 33569514359 | Nothing | Fix the secret or cause, then `gh run rerun <run-id> --failed`. |
 | `Publish to crates.io` after `mds-core` is live — index poll timeout, `Publish mds-fetch` failure | `mds-core@X.Y.Z` on crates.io (cannot be deleted; `cargo yank` only hides it from new resolutions) | Transient: `gh run rerun <run-id> --failed` — the `mds-core` step treats "already uploaded" as success and proceeds to `mds-fetch`. A new-crate scope error on the first `mds-fetch` release: fix the token scope (prerequisite 3), then rerun. Defect in `mds-fetch`: the version is consumed for the whole workspace (one coordinated version); land the fix, bump to the next patch, optionally `cargo yank --version X.Y.Z mds-core`, and say so in the GitHub Release body. |
 | `Publish to crates.io` after `mds-fetch` is live — index poll timeout, `Publish mds-cli` failure | `mds-core@X.Y.Z` and `mds-fetch@X.Y.Z` on crates.io | Transient: `gh run rerun <run-id> --failed` — the `mds-core` and `mds-fetch` steps treat "already uploaded" as success and proceed to `mds-cli`. Defect in `mds-cli`: land the fix, bump to the next patch, optionally yank both crates at X.Y.Z, and say so in the GitHub Release body. |
-| `Publish to npm` — any point | All three crates on crates.io. Zero or more `@mdscript/*` packages at X.Y.Z can be on npm. If a NOTICE or pack-list check fails, the run makes no new npm writes. | `gh run rerun <run-id> --failed`: `napi prepublish` tolerates E403 for platform packages already published and `publish_if_absent` skips versions `npm view` already sees. **Do not publish from a workstation** — a laptop `npm publish` carries no OIDC provenance attestation, and that gap is permanent for the version. If a code or workflow change is required for the re-run to succeed: bump to the next patch; npm unpublish is restricted by registry policy and leaves the version number consumed either way, so retire a partial set with `npm deprecate` rather than trying to remove it. |
+| `Publish to npm` — any point | All three crates on crates.io. Zero or more `@mdscript/*` packages at X.Y.Z can be on npm. If a NOTICE or pack-list check fails, the run makes no new npm writes. | `gh run rerun <run-id> --failed`: `napi prepublish` skips platform packages already published. Each other error stops the step. An E403 can mean that a trusted publisher does not allow `npm publish`: make the record again with `--allow-publish`, then rerun. If packages stay unpublished for 2 days after you made their records, make those records again before the rerun. The next step's `publish_if_absent` skips versions `npm view` already sees. **Do not publish from a workstation** — a laptop `npm publish` carries no OIDC provenance attestation, and that gap is permanent for the version. If a code or workflow change is required for the re-run to succeed: bump to the next patch; npm unpublish is restricted by registry policy and leaves the version number consumed either way, so retire a partial set with `npm deprecate` rather than trying to remove it. |
 | `Publish to PyPI` — the v0.4.1 case: `manifest unknown` on an annotated-tag-object pin (#350) | crates.io and the npm packages at X.Y.Z; `GitHub Release` was skipped | Transient: `gh run rerun <run-id> --failed` (`skip-existing: true` makes the upload re-run safe). Workflow or pin defect: per the tag-immutability rule above, the fix goes to a new commit rather than the tagged one, so land it and bump to the next patch (v0.4.2 was that release), then create the partial version's GitHub Release by hand so the tag is not left bare — `gh release create vX.Y.Z --title vX.Y.Z --generate-notes --latest=false` — with a body line naming which registries the version reached (v0.4.1 was backfilled this way on 2026-09-04). |
 | `GitHub Release` | Everything is published | `gh run rerun <run-id> --failed`, or by hand: `gh release create vX.Y.Z --title vX.Y.Z --generate-notes` (the job itself falls back to `gh release edit`). |
 
 Across rows:
 
+- `--failed` does not run a passed `Credential probe` again. If crates.io is not live and the
+  npm records are new and near 2 days old, make the records again (prerequisite 2). Then run
+  `gh run rerun <run-id>` without `--failed`, so that the probe checks them first.
 - Recover with `gh run rerun <run-id> --failed`, not by re-pushing the tag while a
   run is in flight: the `release-<ref>` concurrency group has
   `cancel-in-progress: false`, a second push queues behind the first, and a

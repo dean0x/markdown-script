@@ -45,6 +45,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # npm trusted publishing needs npm 11.5.1 or later, and Node 22 has npm 10.
+  # Credential probe and publish-npm install this version with the same script.
+  NPM_CLI_VERSION: "11.21.3"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -55,40 +58,101 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # Each check runs after a failed check, so that one run shows all faults.
       - uses: actions/setup-node@v7
-        if: github.event_name != 'pull_request'
-        with: { node-version: 22, registry-url: "https://registry.npmjs.org" }
-      - name: Verify npm and crates.io registry inputs
-        if: github.event_name != 'pull_request'
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        with: { node-version: 22 }
+      # publish-npm runs this script after the irreversible crates.io publish.
+      # A pin that does not install must stop the release here.
+      - name: Install the pinned npm
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        shell: bash
+        run: &install-pinned-npm |
+          set -euo pipefail
+          PREFIX="$RUNNER_TEMP/npm-cli"
+          npm install --prefix "$PREFIX" --ignore-scripts --no-audit --no-fund "npm@${NPM_CLI_VERSION}"
+          GOT=$("$PREFIX/node_modules/.bin/npm" --version)
+          [ "$GOT" = "$NPM_CLI_VERSION" ] || {
+            echo "::error::Expected npm ${NPM_CLI_VERSION}, found ${GOT}."
+            exit 1
+          }
+          echo "$PREFIX/node_modules/.bin" >> "$GITHUB_PATH"
+      # This is the token exchange that `npm publish` does. It publishes nothing.
+      # The npm CLI hides a failed exchange, so the script calls the registry API:
+      # https://api-docs.npmjs.com/ (exchangeOidcToken). Each package has its own
+      # record. The exchange does not show if a record allows `npm publish`.
+      # S35 keeps this list equal to the packages that publish-npm publishes.
+      - name: Verify npm trusted publishers
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACKAGES=(
+            @mdscript/mds-napi-darwin-arm64
+            @mdscript/mds-napi-darwin-x64
+            @mdscript/mds-napi-linux-x64-gnu
+            @mdscript/mds-napi-linux-x64-musl
+            @mdscript/mds-napi-linux-arm64-gnu
+            @mdscript/mds-napi-linux-arm64-musl
+            @mdscript/mds-napi-win32-x64-msvc
+            @mdscript/mds-napi
+            @mdscript/mds-wasm
+            @mdscript/mds
+            @mdscript/bundler-utils
+            @mdscript/vite-plugin
+            @mdscript/rollup-plugin
+            @mdscript/webpack-loader
+            @mdscript/rspack-loader
+          )
+          EXCHANGE_LOG=$(mktemp)
+          trap 'rm -f "$EXCHANGE_LOG"' EXIT
+          FAILED=0
+          for PKG in "${PACKAGES[@]}"; do
+            # 15 packages with 2 calls of 10 s each stay below the job limit.
+            RESP=$(curl -fsS --connect-timeout 5 --max-time 10 \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm:registry.npmjs.org" \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") || RESP=''
+            if ! TOK=$(jq -er 'objects | .value | strings' <<< "$RESP" 2>/dev/null); then
+              FAILED=$((FAILED + 1))
+              echo "::error::GitHub gave no OIDC token for ${PKG}."
+              continue
+            fi
+            : > "$EXCHANGE_LOG"
+            CODE=$(curl -sS --connect-timeout 5 --max-time 10 -o "$EXCHANGE_LOG" -w '%{http_code}' \
+              -X POST "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${PKG/\//%2f}" \
+              -H "Authorization: Bearer ${TOK}") || true
+            if [[ "$CODE" == 2?? ]] &&
+               jq -e 'objects | .token | strings | length > 0' "$EXCHANGE_LOG" >/dev/null 2>&1; then
+              echo "npm trusted publisher OK: ${PKG}"
+              continue
+            fi
+            FAILED=$((FAILED + 1))
+            echo "::error::npm refused the trusted publisher of ${PKG} (HTTP ${CODE})."
+            if MESSAGE=$(jq -er 'objects | .message | strings' "$EXCHANGE_LOG" 2>/dev/null); then
+              MESSAGE=${MESSAGE//"$TOK"/[redacted]}
+              MESSAGE=${MESSAGE//"$ACTIONS_ID_TOKEN_REQUEST_TOKEN"/[redacted]}
+              printf '::error::npm response: %s\n' "$(printf '%s' "$MESSAGE" | jq -Rs @json)"
+            fi
+          done
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::The npm check failed for ${FAILED} of ${#PACKAGES[@]} packages. See the npm trusted publisher step in RELEASING.md."
+            exit 1
+          fi
+      # crates.io has no read-only check for this input. See #345.
+      - name: Verify the crates.io input
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           CARGO_REG_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::Set NPM_TOKEN before release."
-            exit 1
-          fi
-          # crates.io has no read-only check for this input. See #345.
           if [ -z "$CARGO_REG_TOKEN" ]; then
             echo "::error::Set CARGO_REGISTRY_TOKEN before release."
             exit 1
           fi
-          # This check does not verify publish rights for the @mdscript scope.
-          WHO_LOG=$(mktemp)
-          trap 'rm -f "$WHO_LOG"' EXIT
-          if ! npm whoami --registry https://registry.npmjs.org >"$WHO_LOG" 2>&1; then
-            WHO=$(<"$WHO_LOG")
-            WHO=${WHO//"$NODE_AUTH_TOKEN"/[redacted]}
-            WHO=${WHO//"$CARGO_REG_TOKEN"/[redacted]}
-            printf '::error::npm whoami failed. Verify NPM_TOKEN before release. %s\n' \
-              "$(printf '%s' "$WHO" | jq -Rs @json)"
-            exit 1
-          fi
-          echo "npm whoami and crates.io input checks passed."
+          echo "crates.io input is set."
       - name: Verify PyPI trusted publisher
-        if: github.event_name != 'pull_request'
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1540,7 +1604,9 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
-  # A7/B4/D3 — publish all npm packages with provenance (OIDC).
+  # A7/B4/D3 — publish all npm packages with trusted publishing (OIDC) and provenance.
+  # No npm token exists. Each npm trusted publisher names this file and no environment.
+  # A new file name or an `environment:` field here makes npm refuse the publish.
   # NPM_CONFIG_PROVENANCE=true makes every `npm publish` (including the ones napi
   # prepublish runs for the platform packages) emit a provenance attestation.
   # ---------------------------------------------------------------------------
@@ -1550,7 +1616,7 @@ jobs:
     if: ${{ !cancelled() && needs.stage-and-verify-napi.result == 'success' && needs.publish-crates.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
-      id-token: write # OIDC for npm provenance
+      id-token: write # OIDC for npm trusted publishing and provenance
       contents: read
     env:
       NPM_CONFIG_PROVENANCE: "true"
@@ -1594,6 +1660,10 @@ jobs:
         run: |
           npm run build -w @mdscript/mds-wasm
           npm run build --workspaces --if-present
+      # The pack check uses the npm that publishes.
+      - name: Install the pinned npm
+        shell: bash
+        run: *install-pinned-npm
       - name: Assert npm pack contents
         run: node scripts/verify-pack-contents.mjs
       # performance-01 / PF-021: defence-in-depth size guard on the ACTUAL
@@ -1619,35 +1689,15 @@ jobs:
               exit 1
             fi
           done
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          registry-url: "https://registry.npmjs.org"
       - name: Publish platform packages (napi prepublish)
         working-directory: crates/mds-napi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          # Idempotency: a re-run finds already-published platform packages and
-          # returns E403. Tolerate E403-only failures; any other error fails loudly.
-          # Do NOT use continue-on-error: it converts a hard failure into a silent
-          # partial release unrecoverable without a manual laptop publish (which
-          # loses OIDC provenance). PF-023.
-          if OUTPUT=$(npx napi prepublish -t npm 2>&1); then
-            echo "$OUTPUT"
-          else
-            NON_E403=$(echo "$OUTPUT" | grep -i "npm error" | grep -vi "E403" || true)
-            if [ -n "$NON_E403" ]; then
-              echo "::error::napi prepublish failed with non-E403 errors"
-              echo "$OUTPUT"
-              exit 1
-            fi
-            echo "::notice::All platform packages already published (E403) — idempotent re-run, skipping"
-            echo "$OUTPUT"
-          fi
+        # Idempotency: napi skips each platform package that npm already has at this
+        # version. Each other error must stop the job, also an E403: npm gives it when
+        # a trusted publisher does not allow `npm publish`. Do NOT use
+        # continue-on-error: it converts a hard failure into a silent partial release
+        # unrecoverable without a manual laptop publish (which loses OIDC provenance). PF-023.
+        run: npx napi prepublish -t npm
       - name: Publish npm packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           # Idempotency: publish_if_absent checks npm view before publishing so
           # a re-run skips already-published versions without swallowing genuine
