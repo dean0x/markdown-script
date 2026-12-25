@@ -5,11 +5,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dean0x/mdscript.git",
+    "url": "git+https://github.com/dean0x/markdown-script.git",
     "directory": "packages/bundler-utils"
   },
-  "homepage": "https://github.com/dean0x/mdscript#readme",
-  "bugs": "https://github.com/dean0x/mdscript/issues",
+  "homepage": "https://github.com/dean0x/markdown-script#readme",
+  "bugs": "https://github.com/dean0x/markdown-script/issues",
   "keywords": [
     "mds",
     "bundler",

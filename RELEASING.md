@@ -48,7 +48,7 @@ These are **not** automated and must be done before the first release:
 5. **Configure PyPI trusted publisher** for `markdown-script` at
    [pypi.org/manage/account/publishing](https://pypi.org/manage/account/publishing/):
    - Project name: `markdown-script`
-   - Owner / repository: `dean0x/mdscript`
+   - Owner / repository: `dean0x/markdown-script`
    - Workflow filename: `release.yml` (must match exactly)
    - Environment name: **leave blank** — the `publish-python` job has no
      `environment:` field; a named environment would cause PyPI to reject the
@@ -67,7 +67,7 @@ These are **not** automated and must be done before the first release:
 6. **Configure TestPyPI trusted publisher** (optional, needed for `testpypi: true`
    dispatch runs) at [test.pypi.org/manage/account/publishing](https://test.pypi.org/manage/account/publishing/):
    - Project name: `markdown-script`
-   - Owner / repository: `dean0x/mdscript`
+   - Owner / repository: `dean0x/markdown-script`
    - Workflow filename: `release.yml`
    - Environment name: **leave blank**
 
@@ -654,8 +654,8 @@ from 15 to 16 required contexts.
    context that never reports blocks every PR.
 2. **Save the current protection** before changing it:
    ```bash
-   gh api repos/dean0x/mdscript/branches/main/protection > protection-saved.json
-   gh api repos/dean0x/mdscript/branches/main/protection/required_status_checks \
+   gh api repos/dean0x/markdown-script/branches/main/protection > protection-saved.json
+   gh api repos/dean0x/markdown-script/branches/main/protection/required_status_checks \
      --jq '{strict: .strict, checks: [.checks[] | {context, app_id}]}' > checks-saved.json
    ```
 3. **PATCH only `required_status_checks`** — once the PR head is fully green,
@@ -663,22 +663,22 @@ from 15 to 16 required contexts.
    checks plus the new one, each with `app_id` 15368 (GitHub Actions), and keep
    `strict` as it is:
    ```bash
-   gh api repos/dean0x/mdscript/branches/main/protection/required_status_checks \
+   gh api repos/dean0x/markdown-script/branches/main/protection/required_status_checks \
      --jq '{strict: .strict, checks: ([.checks[] | {context, app_id}]
             + [{context: "Rust — clippy, test (windows-latest)", app_id: 15368}])}' \
      > checks-new.json
-   gh api --method PATCH repos/dean0x/mdscript/branches/main/protection/required_status_checks \
+   gh api --method PATCH repos/dean0x/markdown-script/branches/main/protection/required_status_checks \
      --input checks-new.json
    ```
-   Never use the whole-protection `PUT repos/dean0x/mdscript/branches/main/protection`:
+   Never use the whole-protection `PUT repos/dean0x/markdown-script/branches/main/protection`:
    it replaces the entire object and resets every field it is not sent — the
    pull-request review rules included. The scoped endpoint leaves `enforce_admins`
    untouched.
 4. **GET-verify** the count, the names and `enforce_admins`:
    ```bash
-   gh api repos/dean0x/mdscript/branches/main/protection/required_status_checks \
+   gh api repos/dean0x/markdown-script/branches/main/protection/required_status_checks \
      --jq '(.checks | length), .strict, (.checks[].context)'
-   gh api repos/dean0x/mdscript/branches/main/protection/enforce_admins --jq .enabled
+   gh api repos/dean0x/markdown-script/branches/main/protection/enforce_admins --jq .enabled
    ```
    Expect the old count plus one (16 for #147), `strict` unchanged, the new name
    exactly as the job reports it, and `false`.
@@ -688,7 +688,7 @@ from 15 to 16 required contexts.
 **Rollback**: PATCH the saved checks back and GET-verify the old count:
 
 ```bash
-gh api --method PATCH repos/dean0x/mdscript/branches/main/protection/required_status_checks \
+gh api --method PATCH repos/dean0x/markdown-script/branches/main/protection/required_status_checks \
   --input checks-saved.json
 ```
 

@@ -25,6 +25,13 @@
 //! automatically injected by merge imports. The entries of the `data` mapping
 //! are checked one by one, with "data entry" text.
 //!
+//! ## Agent, command and skill files
+//!
+//! In the frontmatter of a coding-agent file, a documented field with its documented
+//! type is not flagged: the agent tool reads it. All other keys are checked as usual.
+//! `lint/agent_fields.rs` has the fields and tells which frontmatter is that of such
+//! a file.
+//!
 //! ## Tier C: report-only
 //!
 //! Frontmatter keys may affect YAML output (when compiled with `---` pass-through)
@@ -64,8 +71,9 @@ pub(crate) fn check(
     }
 
     for fv in &ctx.frontmatter_vars {
-        // A key is "used" if it appears in any body expression as a variable or member object.
-        let is_used = ctx.used_vars.contains(&fv.name);
+        // A key is "used" if it appears in any body expression as a variable or member
+        // object, or if an agent tool reads it.
+        let is_used = fv.agent_field || ctx.used_vars.contains(&fv.name);
         let (message, help) = match fv.kind {
             FmVarKind::Key => (
                 format!(
@@ -182,6 +190,121 @@ mod tests {
             !diags.iter().any(|d| d.rule == RULE),
             "reserved keys must not be flagged; got: {:?}",
             diags
+        );
+    }
+
+    /// The names that the rule reports for a file with this frontmatter.
+    fn reported(frontmatter: &str) -> Vec<String> {
+        lint_src(&format!("---\n{frontmatter}---\nHello!\n"))
+            .iter()
+            .filter(|d| d.rule == RULE)
+            .map(|d| d.message.split('\'').nth(1).unwrap().to_owned())
+            .collect()
+    }
+
+    /// The documented fields of agent, command and skill files are not flagged.
+    #[test]
+    fn agent_file_fields_not_flagged() {
+        for (label, frontmatter) in [
+            (
+                "agent",
+                "name: helper\ndescription: Reviews changes.\ntools: Read, Grep\nmodel: sonnet\n",
+            ),
+            (
+                "agent with all fields",
+                "name: helper\ndescription: Reviews changes.\ntools: [Read, Grep]\n\
+                 disallowedTools: Write\nmodel: inherit\npermissionMode: plan\nmaxTurns: 5\n\
+                 autoCompactWindow: 100000\nskills:\n  - notes\nmcpServers:\n  - docs\n\
+                 hooks:\n  Stop: []\nmemory: project\nbackground: true\nomitClaudeMd: false\n\
+                 effort: low\nisolation: worktree\ncolor: blue\ninitialPrompt: Start.\n\
+                 experimental:\n  cacheTtl: 1h\n",
+            ),
+            (
+                "command",
+                "description: Makes a note.\nallowed-tools: Bash(git status:*), Read\n\
+                 argument-hint: [topic]\nmodel: haiku\n",
+            ),
+            (
+                "command with no description",
+                "allowed-tools: Read\nmodel: haiku\n",
+            ),
+            (
+                "command with a description only",
+                "description: Makes a note.\n",
+            ),
+            (
+                "skill with no description",
+                "name: notes\nwhen_to_use: For notes.\ncontext: fork\nagent: helper\n",
+            ),
+            (
+                "skill",
+                "name: notes\ndescription: Use for notes.\nwhen_to_use: For notes.\n\
+                 arguments: [topic]\ndisable-model-invocation: true\nuser-invocable: no\n\
+                 disallowed-tools: Write\ncontext: fork\nagent: helper\npaths: src/**\n\
+                 shell: bash\nlicense: MIT\ncompatibility: Needs git\nmetadata:\n  owner: docs\n",
+            ),
+        ] {
+            assert_eq!(reported(frontmatter), Vec::<String>::new(), "{label}");
+        }
+    }
+
+    /// A key that is not a documented field is still flagged in an agent file.
+    #[test]
+    fn unknown_key_in_agent_file_flagged() {
+        let agent = "name: helper\ndescription: Reviews changes.\n";
+        for key in ["import", "extend", "tool", "allowed_tools", "greeting"] {
+            assert_eq!(reported(&format!("{agent}{key}: Read\n")), [key]);
+        }
+    }
+
+    /// A documented field with a wrong type is still flagged in an agent file.
+    #[test]
+    fn agent_field_with_wrong_type_flagged() {
+        let agent = "description: Reviews changes.\n";
+        for (key, value) in [
+            ("name", "5"),
+            ("model", "[sonnet]"),
+            ("tools", "true"),
+            ("tools", "[{name: Read}]"),
+            ("maxTurns", "many"),
+            ("background", "later"),
+            ("background", "2"),
+            ("hooks", "[]"),
+            ("mcpServers", "docs"),
+        ] {
+            assert_eq!(
+                reported(&format!("{agent}{key}: {value}\n")),
+                [key],
+                "{key}: {value}"
+            );
+        }
+    }
+
+    /// The field names stay variables in a file that is not an agent file. A
+    /// `description` of a wrong type does not identify an agent file.
+    #[test]
+    fn agent_field_names_flagged_in_other_files() {
+        assert_eq!(
+            reported("name: World\nmodel: sonnet\ntools: Read\n"),
+            ["name", "model", "tools"]
+        );
+        assert_eq!(
+            reported("name: World\ndescription: 5\n"),
+            ["name", "description"]
+        );
+        assert_eq!(
+            reported("name: World\nmy-key: text\nallowed-tools: 5\n"),
+            ["name", "my-key", "allowed-tools"]
+        );
+    }
+
+    /// The limit of the file test: a `description` makes the documented fields quiet in
+    /// a general template too, but no other key.
+    #[test]
+    fn description_in_a_general_file_hides_documented_fields_only() {
+        assert_eq!(
+            reported("title: X\nmodel: sonnet\ndescription: A summary prompt.\naudience: all\n"),
+            ["title", "audience"]
         );
     }
 

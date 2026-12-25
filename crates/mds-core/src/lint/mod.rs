@@ -26,6 +26,7 @@
 //! - Per-file fresh resolve (v1): no cross-file ModuleCache "optimization".
 //! - Non-generic rule dispatch: no monomorphization per rule.
 
+mod agent_fields;
 pub mod config;
 pub mod diagnostic;
 pub(crate) mod facts;

@@ -1,6 +1,6 @@
 # MDS - Markdown Script
 
-[![CI](https://github.com/dean0x/mdscript/actions/workflows/ci.yml/badge.svg)](https://github.com/dean0x/mdscript/actions/workflows/ci.yml)
+[![CI](https://github.com/dean0x/markdown-script/actions/workflows/ci.yml/badge.svg)](https://github.com/dean0x/markdown-script/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/mds-cli.svg)](https://crates.io/crates/mds-cli)
 [![npm](https://img.shields.io/npm/v/@mdscript/mds.svg)](https://www.npmjs.com/package/@mdscript/mds)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -619,7 +619,7 @@ Rules (configure via `mds.json` `lint.rules`; severities differ per rule):
 
 | Rule | Severity | Description |
 |------|----------|-------------|
-| `unused-variable` | warn | Frontmatter variable defined but never referenced in the body |
+| `unused-variable` | warn | Frontmatter variable defined but never referenced in the body. Documented fields of [agent, command and skill files](spec.md#agent-command-and-skill-files) are not reported. |
 | `unused-import` | warn | `@import` that is never referenced (Tier B: report-only in practice — no `fix_removals` wired; a file with imports is never structural-standalone) |
 | `unused-function` | warn | `@define` function that is never called (Tier B: auto-fixed only for standalone files) |
 | `shadow-variable` | off/info | Inner-scope variable shadows an outer-scope variable (must be enabled via `mds.json`) |
@@ -832,7 +832,7 @@ workflow and quality gates. By participating you agree to the
 ## Security
 
 Please report vulnerabilities privately via GitHub's
-[private vulnerability reporting](https://github.com/dean0x/mdscript/security/advisories/new),
+[private vulnerability reporting](https://github.com/dean0x/markdown-script/security/advisories/new),
 not public issues. See [SECURITY.md](SECURITY.md) for the security model, built-in
 resource limits, and supported versions.
 

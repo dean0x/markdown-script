@@ -36,9 +36,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/dean0x/mdscript"
-Repository = "https://github.com/dean0x/mdscript"
-Issues = "https://github.com/dean0x/mdscript/issues"
+Homepage = "https://github.com/dean0x/markdown-script"
+Repository = "https://github.com/dean0x/markdown-script"
+Issues = "https://github.com/dean0x/markdown-script/issues"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

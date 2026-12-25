@@ -18,6 +18,7 @@ use crate::ast::{
 };
 use crate::error::MdsError;
 use crate::limits::MAX_NESTING_DEPTH;
+use crate::lint::agent_fields::{is_agent_field, is_agent_frontmatter};
 
 // ── Fact types ─────────────────────────────────────────────────────────────────
 
@@ -97,6 +98,9 @@ pub struct FmVarFact {
     pub name: String,
     /// The kind of frontmatter name.
     pub kind: FmVarKind,
+    /// The key is a documented field of an agent, command or skill file (`agent_fields`).
+    /// Another tool reads it, so it is not a fault if the body does not.
+    pub agent_field: bool,
     /// Approximate byte offset in the source (from FM content + substring search).
     /// `None` when the key cannot be located via substring search.
     pub approx_offset: Option<usize>,
@@ -354,8 +358,9 @@ fn collect_frontmatter_vars(
     // Find the byte offset of the frontmatter content in the source.
     // Frontmatter starts after the first `---\n` line.
     let fm_content_start = find_frontmatter_content_start(source);
+    let agent_frontmatter = is_agent_frontmatter(mapping);
 
-    for (key, _) in mapping {
+    for (key, value) in mapping {
         let serde_yaml_ng::Value::String(key_str) = key else {
             continue;
         };
@@ -370,6 +375,7 @@ fn collect_frontmatter_vars(
         ctx.frontmatter_vars.push(FmVarFact {
             name: key_str.clone(),
             kind: FmVarKind::Key,
+            agent_field: agent_frontmatter && is_agent_field(key_str, value),
             approx_offset,
         });
     }
@@ -436,6 +442,7 @@ fn collect_data_entries(
         ctx.frontmatter_vars.push(FmVarFact {
             name: entry.name,
             kind: FmVarKind::DataEntry,
+            agent_field: false,
             approx_offset,
         });
     }
