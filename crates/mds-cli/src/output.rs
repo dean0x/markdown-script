@@ -6102,6 +6102,8 @@ mod tests {
         }
         if child_process::is_child(NAME) {
             install_panic_hook();
+            // An `extern "C"` function is not `FnOnce`, so the closure is necessary.
+            #[allow(clippy::redundant_closure)]
             let _ = catch_panic(|| cannot_unwind());
             let _ = write_stdout(b"the run went on\n");
             exit(0);
