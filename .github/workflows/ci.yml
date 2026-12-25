@@ -277,16 +277,16 @@ jobs:
           #   - toolchain or wasm-bindgen drift with no source change: +7,011 B
           #     (PR #401), and the 600K -> 650K raise (2026-06);
           #   - a new dependency path: serde_json's text parser was about 30 KB (#426).
-          # The limit uses the CI size of PR #582 (1,110,909 B raw) plus 10,000 B,
-          # rounded up to the next 1,000 B. On main, the size of 1,101,859 B leaves
-          # 19,141 B of headroom. With PR #582, 10,091 B stays. That is below
+          # The limit uses the CI size of PR #597 (1,155,587 B raw) plus 10,000 B,
+          # rounded up to the next 1,000 B. On main, the size of 1,153,738 B leaves
+          # 12,262 B of headroom. With PR #597, 10,413 B stays. That is below
           # the design margin of 18,851 B. That margin
           # covers one large feature PR (+11,840 B, PR #294) plus one toolchain
           # update (+7,011 B, PR #401). It does not cover a lost codegen setting.
           # If a PR would leave less than the design margin, state its size cost
           # in the PR body. Raise the limit only in a separate PR with a ledger
           # entry. Keep the limit equal in release.yml; the WASM parity test checks it.
-          WASM_SIZE_LIMIT=1154000
+          WASM_SIZE_LIMIT=1166000
           for f in crates/mds-wasm/pkg/mds_wasm_bg.wasm crates/mds-wasm/pkg-web/mds_wasm_bg.wasm; do
             if [ ! -f "$f" ]; then
               echo "::error::WASM file missing: $f"
@@ -408,6 +408,19 @@ jobs:
             #   approved the raise inside PR #582 (2026-12-12), not in a separate
             #   PR. Guard RAISED 1,104,000 -> 1,121,000 (CI size + 10,000 B):
             #   10,091 bytes headroom with PR #582.
+            #   PR #584 (2026-12-12, #567) logged no entry. CI baseline at a2e179d:
+            #   1,114,037 bytes raw. PR #584 at 83ab589: 1,144,289 bytes raw. Delta:
+            #   +30,252 bytes (+2.72%): OKF page collections. Guard RAISED 1,121,000
+            #   -> 1,154,000 (CI size + 10,000 B) inside PR #584.
+            #   ci/wasm-limit-1166k (2026-12-25, for PR #597): no change to the WASM
+            #   source. CI baseline at ff3824e: 1,153,738 bytes raw, 486,334 bytes
+            #   gzipped (run 51556250668). PRs #585-#596 logged no entry. PR #597 at
+            #   1dba2fb: 1,155,587 bytes raw, 487,143 bytes gzipped (run 51687000259).
+            #   Delta: +1,849 bytes (+0.16%): the field table of agent, command and
+            #   skill files in the unused-variable lint rule. One table in place of a
+            #   match cut the PR from 1,156,347 bytes. The founder approved the raise
+            #   (2026-12-25). Guard RAISED 1,154,000 -> 1,166,000 (CI size +
+            #   10,000 B): 10,413 bytes headroom with PR #597.
             if [ "$raw" -gt "$WASM_SIZE_LIMIT" ]; then
               echo "::error::WASM binary exceeds the ${WASM_SIZE_LIMIT}-byte limit: ${label} is ${raw} bytes"
               exit 1
