@@ -228,6 +228,11 @@ mod tests {
                 "command with no description",
                 "allowed-tools: Read\nmodel: haiku\n",
             ),
+            ("command with a model only", "model: haiku\n"),
+            (
+                "command with a model and the MDS marker",
+                "type: mds\nmodel: haiku\n",
+            ),
             (
                 "command with a description only",
                 "description: Makes a note.\n",
@@ -288,6 +293,9 @@ mod tests {
             reported("name: World\nmodel: sonnet\ntools: Read\n"),
             ["name", "model", "tools"]
         );
+        assert_eq!(reported("model: haiku\ntopic: notes\n"), ["model", "topic"]);
+        assert_eq!(reported("model: 5\n"), ["model"]);
+        assert_eq!(reported("name: World\n"), ["name"]);
         assert_eq!(
             reported("name: World\ndescription: 5\n"),
             ["name", "description"]
