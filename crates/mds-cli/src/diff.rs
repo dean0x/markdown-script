@@ -141,6 +141,16 @@ fn compare_revisions(
     ])
 }
 
+/// Refuse the entry `typed` if no text can make a file of its name an MDS file.
+///
+/// The Git tree read keeps only the files that a compile can read, so it drops any other
+/// file and the compile would report the entry as absent. The compile judges a `.md`
+/// entry by its text in each revision (#599).
+fn refuse_a_name_of_no_module(typed: &str) -> Result<(), MdsError> {
+    const MARKED: &str = "---\ntype: mds\n---\n";
+    mds::check_module_type(mds::ModuleRef::keyed(typed).typed(typed), MARKED)
+}
+
 /// Use an existing directory to find the repository, not to open the entry.
 fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     reject_forbidden_output_path("path", entry.as_os_str())?;
@@ -152,6 +162,7 @@ fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     {
         return Err(file_required());
     }
+    refuse_a_name_of_no_module(text)?;
     let no_dir = || MdsError::Io {
         message: format!("cannot determine Git directory for {}", safe_path(entry)),
     };

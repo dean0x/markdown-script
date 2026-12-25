@@ -760,12 +760,14 @@ fn cache_replay_uses_each_tree_config_without_a_new_request() {
 }
 
 /// The entry is judged by the rule of `mds build`, on its text in each revision: a `.md`
-/// module compares, and a `.md` file that is no module is `mds::not_mds` (#599).
+/// module compares, and any other file is `mds::not_mds`, though both revisions hold it
+/// (#599).
 #[test]
 fn revision_diff_takes_an_md_module() {
     let fixture = Fixture::new();
     fixture.write("module.md", "---\ntype: mds\n---\nOld\n");
     fixture.write("plain.md", "Old\n");
+    fixture.write("notes.txt", "Old\n");
     fixture.commit("first");
     fixture.write("module.md", "---\ntype: mds\n---\nNew\n");
     fixture.write("plain.md", "New\n");
@@ -777,7 +779,14 @@ fn revision_diff_takes_an_md_module() {
     assert_eq!(code, Some(4), "{}", stderr_of(&out));
     assert!(patch.contains("-Old\n+New\n"), "{patch}");
 
-    let out = fixture.diff("plain.md", revs).output().unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
-    assert!(stderr_of(&out).contains("mds::not_mds"));
+    for entry in ["plain.md", "notes.txt"] {
+        let out = fixture.diff(entry, revs).output().unwrap();
+        let stderr = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(2), "{entry}: {stderr}");
+        assert!(stderr.contains("mds::not_mds"), "{entry}: {stderr}");
+        assert!(
+            !stderr.contains("mds::module_not_found"),
+            "{entry}: {stderr}"
+        );
+    }
 }

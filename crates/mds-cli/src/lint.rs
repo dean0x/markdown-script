@@ -2,7 +2,7 @@
 //!
 //! # Input modes
 //!
-//! - File path: lint a single `.mds` file (base_dir = file's parent).
+//! - File path: lint a single MDS file (base_dir = file's parent).
 //! - Directory: recursively lint every `.mds` file INCLUDING partials, accumulate
 //!   and continue past per-file failures, exit = max severity across all files.
 //! - `-` (stdin): read from stdin, report diagnostics to stderr, exit by severity.
