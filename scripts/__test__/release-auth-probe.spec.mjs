@@ -9,13 +9,13 @@
  *
  * Ordering invariant:
  *   credential-probe → version-gate → build-napi → stage-and-verify-napi → publish-crates
- * A revoked or absent NPM_TOKEN must fail in credential-probe — before any
+ * A missing npm trusted publisher must fail in credential-probe — before any
  * cargo publish makes a crates.io release irreversible.
  *
- * What npm whoami proves and does NOT prove:
- *   Proves  — the token is accepted by the npm registry (authentication).
- *   Does NOT prove — publish rights to the @mdscript scope. A read-only or
- *   wrongly-scoped token passes whoami but would fail at publish time.
+ * What the npm token exchange proves and does NOT prove:
+ *   Proves  — npm accepts the identity of this workflow for that package.
+ *   Does NOT prove — that the record allows `npm publish`. A record that allows
+ *   only a staged publish can pass the exchange and then fail at publish time.
  */
 
 import { test, describe } from 'node:test';
@@ -24,6 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PKG_PATHS } from '../release-manifest.mjs';
 import {
   RELEASE_SURFACE,
   RELEASE_SURFACE_CONTEXTS,
@@ -144,33 +145,35 @@ function cargoPublishJobIds(source) {
 
 describe('registry checks in credential-probe', () => {
 
-  // -------------------------------------------------------------------------
-  // S1: setup-node sets the registry before npm whoami.
-  // -------------------------------------------------------------------------
-  test('S1: credential-probe sets the npm registry before npm whoami', () => {
-    const section = extractJobSection(yml, 'credential-probe');
-    assert.ok(section, 'credential-probe must exist');
-    const registryBeforeWhoami = source => {
-      const steps = jobSteps(source);
-      const setup = stepMatching(steps, /^      - uses: actions\/setup-node@/m);
-      const probe = stepMatching(steps, /^          if ! npm whoami --registry /m);
-      return setup && probe && setup.index < probe.index &&
-        /registry-url: "https:\/\/registry\.npmjs\.org"/.test(setup.body);
-    };
-    assert.ok(registryBeforeWhoami(section), 'setup-node must set the registry before npm whoami');
-    const noRegistry = section.replace('registry-url:', 'unused:');
-    assert.ok(!registryBeforeWhoami(noRegistry));
+  test('S1: no job uses an npm token', () => {
+    const check = source => assert.doesNotMatch(stripCommentLines(source),
+      /NPM_TOKEN|NODE_AUTH_TOKEN|_authToken|registry-url:/, 'release.yml must not use an npm token');
+    check(yml);
+    for (const plant of [
+      '          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n',
+      '          registry-url: "https://registry.npmjs.org"\n',
+    ]) {
+      assert.throws(() => check(`${yml}\n${plant}`), /must not use an npm token/);
+    }
   });
 
-  test('S2: npm whoami has its registry value in step env', () => {
-    const section = extractJobSection(yml, 'credential-probe');
-    assert.ok(section, 'credential-probe must exist');
-    const hasNpmProbe = source => jobSteps(source).some(({ body }) =>
-      /^          if ! npm whoami --registry /m.test(body) &&
-      stepEnv(body).includes('NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}'));
-    assert.ok(hasNpmProbe(section), 'npm whoami must have a step env binding');
-    const withInput = section.replace('        env:\n', '        with:\n');
-    assert.ok(!hasNpmProbe(withInput));
+  test('S2: credential-probe and publish-npm install the same pinned npm', () => {
+    assert.match(yml, /^ {2}NPM_CLI_VERSION: "\d+\.\d+\.\d+"$/m, 'the npm version must be an exact pin');
+    const [major, minor, patch] = /NPM_CLI_VERSION: "(\d+)\.(\d+)\.(\d+)/.exec(yml).slice(1).map(Number);
+    assert.ok(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))),
+      'trusted publishing needs npm 11.5.1 or later');
+    const check = source => {
+      const probe = namedStep(jobSteps(extractJobSection(source, 'credential-probe')), installNpm);
+      const publish = namedStep(jobSteps(extractJobSection(source, 'publish-npm')), installNpm);
+      assert.match(probe?.body ?? '', /^ {8}run: &install-pinned-npm \|$/m, 'the probe must rehearse the npm install');
+      assert.match(publish?.body ?? '', /^ {8}run: \*install-pinned-npm$/m, 'publish-npm must run the rehearsed install');
+      assert.match(probe.body, /"npm@\$\{NPM_CLI_VERSION\}"/, 'the install must use the pin');
+      assert.match(probe.body, /^ {10}echo "\$PREFIX\/node_modules\/\.bin" >> "\$GITHUB_PATH"$/m, 'later steps must use the pinned npm');
+    };
+    check(yml);
+    assert.throws(() => check(yml.replace('run: *install-pinned-npm', 'run: npm install -g npm')), /rehearsed install/);
+    assert.throws(() => check(yml.replace('"npm@${NPM_CLI_VERSION}"', 'npm@latest')), /must use the pin/);
+    assert.throws(() => check(yml.replace(/^ {10}echo "\$PREFIX.*\n/m, '')), /later steps must use the pinned npm/);
   });
 
   // -------------------------------------------------------------------------
@@ -2002,31 +2005,30 @@ function assertCargoPublishEnv(section) {
     'cargo publish must not use a token flag');
 }
 
+const installNpm = 'Install the pinned npm';
 const platformPublish = 'Publish platform packages (napi prepublish)';
 const npmPublish = 'Publish npm packages';
 
-function assertNpmPublishEnv(section) {
-  assertPublishEnv(section, [platformPublish, npmPublish],
-    'NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}');
+function assertNpmPublishIdentity(section) {
+  assert.doesNotMatch(stripCommentLines(section), secretRef, 'publish-npm must not reference secrets');
+  assert.doesNotMatch(yamlOutsideRunBlocks(section), /^ {4}environment:/m,
+    'the npm trusted publishers name no environment');
+  assert.match(yamlOutsideRunBlocks(section), /^ {6}NPM_CONFIG_PROVENANCE: "true"$/m,
+    'publish-npm must keep provenance');
 }
 
-function assertNpmRegistryOrder(section) {
+function assertNpmPublishOrder(section) {
   const steps = jobSteps(section);
-  const setupNode = steps.filter(step => /^      - uses: actions\/setup-node@/m.test(step.body));
-  const registrySteps = steps.filter(step => /\bregistry-url:/.test(step.body));
-  assert.ok(setupNode.length === 2 && registrySteps.length === 1 &&
-    registrySteps[0] === setupNode[1] &&
-    /registry-url: "https:\/\/registry\.npmjs\.org"/.test(setupNode[1].body) &&
-    !/\bcache:/.test(setupNode[1].body),
-    'only the second setup-node step must set the npm registry, without cache');
   const install = stepMatching(steps, /^      - run: npm ci$/m);
   const build = namedStep(steps, 'Build WASM + TS packages');
+  const pinned = namedStep(steps, installNpm);
+  const pack = namedStep(steps, 'Assert npm pack contents');
   const platform = namedStep(steps, platformPublish);
   const npm = namedStep(steps, npmPublish);
-  assert.ok(install && build && platform && npm && setupNode[0].index < install.index &&
-    install.index < build.index && build.index < setupNode[1].index &&
-    setupNode[1].index + 1 === platform.index,
-    'registry setup directly precedes platform publish');
+  assert.ok(install && build && pinned && pack && platform && npm &&
+    install.index < build.index && build.index < pinned.index &&
+    pinned.index < pack.index && pack.index < platform.index,
+    'the pinned npm installs after the build, before the pack check and the publishes');
   assert.equal(platform.index + 1, npm.index, 'no step may separate the two npm publishes');
 }
 
@@ -2116,37 +2118,39 @@ test('S24: only the three Cargo publish steps bind registry values', () => {
   assert.throws(() => assertCargoPublishEnv(withoutBinding), /Publish mds-core must bind/);
 });
 
-test('S25: only the two npm publish steps bind registry values', () => {
+test('S25: publish-npm uses OIDC with no secret and no environment, and keeps provenance', () => {
   const section = extractJobSection(yml, 'publish-npm');
-  assertNpmPublishEnv(section);
+  assertNpmPublishIdentity(section);
   const withJobEnv = section.replace('    env:\n',
     '    env:\n      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n');
-  assert.throws(() => assertNpmPublishEnv(withJobEnv), /only publish step env/);
-  const withoutBinding = section.replace('          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n', '');
-  assert.throws(() => assertNpmPublishEnv(withoutBinding), /Publish platform packages .* must bind/);
+  assert.throws(() => assertNpmPublishIdentity(withJobEnv), /must not reference secrets/);
+  const withEnvironment = section.replace('    env:\n', '    environment: npm\n    env:\n');
+  assert.throws(() => assertNpmPublishIdentity(withEnvironment), /name no environment/);
+  const withoutProvenance = section.replace('      NPM_CONFIG_PROVENANCE: "true"\n', '');
+  assert.throws(() => assertNpmPublishIdentity(withoutProvenance), /must keep provenance/);
 });
 
-test('S26: npm registry setup runs after the build and directly before publish', () => {
+test('S26: the pinned npm installs after the build, before the pack check and the publishes', () => {
   const section = extractJobSection(yml, 'publish-npm');
-  assertNpmRegistryOrder(section);
-  const earlyRegistry = section.replace('          cache: npm\n',
-    '          cache: npm\n          registry-url: "https://registry.npmjs.org"\n');
-  assert.throws(() => assertNpmRegistryOrder(earlyRegistry), /only the second setup-node/);
-  const separated = section.replace(`      - name: ${platformPublish}`,
-    `      - run: npm ci\n      - name: ${platformPublish}`);
-  assert.throws(() => assertNpmRegistryOrder(separated), /directly precedes/);
+  assertNpmPublishOrder(section);
+  const installStep = namedStep(jobSteps(section), installNpm).body;
+  const late = section.replace(`${installStep}\n`, '') + `\n${installStep}`;
+  assert.notEqual(late, section);
+  assert.throws(() => assertNpmPublishOrder(late), /before the pack check/);
   const separatedPublishes = section.replace(`      - name: ${npmPublish}`,
     `      - run: ':'\n      - name: ${npmPublish}`);
   assert.notEqual(separatedPublishes, section);
-  assert.throws(() => assertNpmRegistryOrder(separatedPublishes), /no step may separate/);
+  assert.throws(() => assertNpmPublishOrder(separatedPublishes), /no step may separate/);
   const stepOnNextLine = section.replace(`      - name: ${npmPublish}`,
     `      -\n        run: ':'\n      - name: ${npmPublish}`);
   assert.notEqual(stepOnNextLine, section);
-  assert.throws(() => assertNpmRegistryOrder(stepOnNextLine), /no step may separate/);
+  assert.throws(() => assertNpmPublishOrder(stepOnNextLine), /no step may separate/);
 });
 
 const nonPrGuard = "github.event_name != 'pull_request'";
 const prGuard = "github.event_name == 'pull_request'";
+// A probe step also runs after a failed probe step, so that one run shows all faults.
+const probeGuard = `\${{ !cancelled() && ${nonPrGuard} }}`;
 
 function stepIf(step) {
   return /^(?: {8}| {6}- )if: (.+)$/m.exec(step)?.[1];
@@ -2210,7 +2214,9 @@ function assertProbeGuards(section) {
   assert.ok(notices.length === 1 && /^        run: echo "::notice::[^"\n]+"\s*$/m.test(notices[0].body) &&
     !secretRef.test(notices[0].body), 'PR runs must execute only a notice');
   for (const step of steps) {
-    if (step !== notices[0]) assert.equal(stepIf(step.body), nonPrGuard, 'each probe step must skip on PRs');
+    if (step !== notices[0]) {
+      assert.equal(stepIf(step.body), probeGuard, 'each probe step must skip on PRs and run after a failed step');
+    }
   }
   const mint = stepMatching(steps, /https:\/\/pypi\.org\/_\/oidc\/mint-token/);
   assert.ok(mint && /\[ "\$CODE" = "200" \]/.test(mint.body), 'PyPI probe must require HTTP 200');
@@ -2221,13 +2227,16 @@ test('S29: Credential probe reports on PRs without checkout or registry calls', 
   assertProbeGuards(section);
   const unguarded = section.replace('    steps:\n', '    steps:\n      - run: curl https://pypi.org/_/oidc/mint-token\n');
   assert.throws(() => assertProbeGuards(unguarded), /each probe step must skip on PRs/);
+  const stopsEarly = section.replace(`        if: ${probeGuard}\n`, `        if: ${nonPrGuard}\n`);
+  assert.notEqual(stopsEarly, section);
+  assert.throws(() => assertProbeGuards(stopsEarly), /run after a failed step/);
   const skipped = section.replace('    steps:\n', `    if: ${nonPrGuard}\n    steps:\n`);
   assert.throws(() => assertProbeGuards(skipped), /must have no job if/);
   const extraGrant = section.replace('      id-token: write\n', '      id-token: write\n      contents: read\n');
   assert.throws(() => assertProbeGuards(extraGrant), /must grant only id-token write/);
   const jobEnv = section.replace('    permissions:\n', '    env:\n      FIXTURE: ${{ secrets.PROBE }}\n    permissions:\n');
   assert.throws(() => assertProbeGuards(jobEnv), /must bind registry values only in steps/);
-  const checkout = section.replace('    steps:\n', `    steps:\n      - uses: actions/checkout@v7\n        if: ${nonPrGuard}\n`);
+  const checkout = section.replace('    steps:\n', `    steps:\n      - uses: actions/checkout@v7\n        if: ${probeGuard}\n`);
   assert.throws(() => assertProbeGuards(checkout), /must not check out code/);
   assert.throws(() => assertProbeGuards(section.replace(prGuard, nonPrGuard)), /must execute only a notice/);
   assert.throws(() => assertProbeGuards(section.replace('"$CODE" = "200"', '"$CODE" = "404"')), /must require HTTP 200/);
@@ -2334,6 +2343,113 @@ describe('S32: Credential probe has time limits', () => {
       if (result === 'CODE') assert.doesNotMatch(command, /\s--retry(?:[\s=]|$)/);
     });
   }
+});
+
+const npmProbe = 'Verify npm trusted publishers';
+
+function probePackages(run) {
+  const list = /^ {10}PACKAGES=\(\n((?: {12}\S+\n)+) {10}\)$/m.exec(run)?.[1] ?? '';
+  return list.split('\n').map(line => line.trim()).filter(Boolean);
+}
+
+describe('S35: Credential probe asks npm for a token exchange for each published package', () => {
+  const run = stepRun(namedStep(jobSteps(extractJobSection(yml, 'credential-probe')), npmProbe)?.body ?? '');
+  const packages = probePackages(run);
+
+  test('the list has each platform package and each workspace package', () => {
+    const loader = readFileSync(join(ROOT, 'crates/mds-napi/index.js'), 'utf8');
+    const platform = [...loader.matchAll(/'(@mdscript\/mds-napi-[a-z0-9-]+)'/g)].map(match => match[1]);
+    const { targets } = JSON.parse(readFileSync(join(ROOT, 'crates/mds-napi/package.json'), 'utf8')).napi;
+    assert.equal(new Set(platform).size, targets.length, 'the loader must name one package for each napi target');
+    const workspace = PKG_PATHS.map(path => JSON.parse(readFileSync(join(ROOT, path), 'utf8')).name);
+    const publishRun = stepRun(namedStep(jobSteps(extractJobSection(yml, 'publish-npm')), npmPublish).body);
+    const published = [...publishRun.matchAll(/^ {10}publish_if_absent "([^"]+)"$/gm)].map(match => match[1]);
+    assert.deepEqual([...published].sort(), [...workspace].sort(), 'publish-npm must publish each workspace package');
+    assert.deepEqual([...packages].sort(), [...new Set(platform), ...workspace].sort());
+  });
+
+  // The stub answers the GitHub request, then gives each npm exchange the planned result.
+  function probe({ noIdToken = false, refuse = '', code = '404', body = '{"message":"no match for id-token-value"}' } = {}) {
+    const stub = `curl() {
+      local out='' url='' arg prev=''
+      for arg in "$@"; do
+        if [ "$prev" = '-o' ]; then out="$arg"; fi
+        case "$arg" in https://*) url="$arg" ;; esac
+        prev="$arg"
+      done
+      case "$url" in
+        https://github.invalid/*audience=npm:registry.npmjs.org)
+          [ -z "$NO_ID_TOKEN" ] || return 22
+          printf '{"value":"id-token-value"}' ;;
+        https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@mdscript%2f*)
+          case "$*" in *'-X POST '*'Authorization: Bearer id-token-value'*) ;; *) return 9 ;; esac
+          if [ -n "$REFUSE" ] && [ "\${url##*%2f}" = "$REFUSE" ]; then
+            printf '%s' "$BODY" > "$out"; printf '%s' "$CODE_STUB"
+          else
+            printf '{"token":"npm-token-value"}' > "$out"; printf 201
+          fi ;;
+        *) return 9 ;;
+      esac
+    }\n`;
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-c', stub + run], {
+      env: {
+        PATH: process.env.PATH,
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'https://github.invalid/token?v=1',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token-value',
+        NO_ID_TOKEN: noIdToken ? '1' : '', REFUSE: refuse, CODE_STUB: code, BODY: body,
+      },
+      encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL',
+    });
+    assert.ifError(result.error);
+    assert.doesNotMatch(result.stdout + result.stderr, /(?:id|npm|request)-token-value/, 'no token may reach the log');
+    return result;
+  }
+
+  test('passes when npm accepts each package', () => {
+    const { status, stdout, stderr } = probe();
+    assert.equal(status, 0, stderr);
+    assert.equal(stdout.match(/^npm trusted publisher OK: /gm)?.length, packages.length);
+  });
+
+  for (const [label, plan] of [
+    ['refuses the exchange', {}],
+    ['gives a success code without a token', { code: '201', body: '{}' }],
+    ['gives a success code with a body that is not JSON', { code: '200', body: '<html>' }],
+  ]) {
+    test(`fails when npm ${label}, and still checks the other packages`, () => {
+      const { status, stdout } = probe({ refuse: 'mds-wasm', ...plan });
+      assert.equal(status, 1);
+      assert.match(stdout, /^::error::npm refused the trusted publisher of @mdscript\/mds-wasm \(HTTP \d+\)\.$/m);
+      assert.match(stdout, /^::error::The npm check failed for 1 of 15 packages\./m);
+      assert.equal(stdout.match(/^npm trusted publisher OK: /gm)?.length, packages.length - 1);
+    });
+  }
+
+  test('reports each package when GitHub gives no OIDC token', () => {
+    const { status, stdout } = probe({ noIdToken: true });
+    assert.equal(status, 1);
+    assert.equal(stdout.match(/^::error::GitHub gave no OIDC token for /gm)?.length, packages.length);
+  });
+
+  test('each request has connection and total time limits', () => {
+    const calls = run.replaceAll('\\\n', '').split('\n').filter(line => /\$\(curl /.test(line));
+    assert.equal(calls.length, 2);
+    for (const call of calls) {
+      assert.match(call, / --connect-timeout 5 --max-time 10 /);
+    }
+  });
+});
+
+test('S36: each failure of the platform publish stops publish-npm', () => {
+  const check = section => {
+    assert.match(namedStep(jobSteps(section), platformPublish).body, /^ {8}run: npx napi prepublish -t npm$/m,
+      'the platform publish must not hide a failure');
+    assert.doesNotMatch(yamlOutsideRunBlocks(section), /\bcontinue-on-error:/, 'publish-npm must stop on a failure');
+  };
+  const section = extractJobSection(yml, 'publish-npm');
+  check(section);
+  assert.throws(() => check(section.replace('prepublish -t npm', 'prepublish -t npm || true')), /must not hide/);
+  assert.throws(() => check(section.replace('    steps:\n', '    continue-on-error: true\n    steps:\n')), /must stop/);
 });
 
 for (const [job, name, variable] of [

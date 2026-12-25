@@ -77,14 +77,16 @@ publishes nothing.
   `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
   The tag fires `release.yml`; build+publish run from the tag.
 - **Dry run**: `gh workflow run release.yml` takes no version input and publishes nothing.
-  `Credential probe` checks the registries, including the PyPI trusted publisher.
+  `Credential probe` checks the registries, including the npm and PyPI trusted publishers.
   `Version gate` then runs before the 7-target napi build and the Python wheel and sdist builds.
   The run also includes the A3 gate. **Limitation**: A branch dispatch does not run tag-only steps.
 - **Recovery**: Publishes are idempotent (crates.io matches "already uploaded/exists"; npm
-  pre-checks `npm view <pkg>@<ver>` and tolerates E403 on `napi prepublish`). A partial failure
+  pre-checks `npm view <pkg>@<ver>` and `napi prepublish` skips published platform packages). A partial failure
   is recoverable with `gh run rerun --failed <run-id>`. Never re-tag.
-- **Known gap (crates.io token)**: `Credential probe` runs `npm whoami` for npm.
-  It verifies the npm account, not publish rights. For crates.io, it only checks
+- **npm trusted publishers**: npm has no token. Each of the 15 packages has its own record.
+  A new record expires if its first publish does not occur within 2 days. `Credential probe`
+  does the npm token exchange for each package, before crates.io.
+- **Known gap (crates.io token)**: For crates.io, `Credential probe` only checks
   that `CARGO_REGISTRY_TOKEN` is not empty. The crates.io API has no read route
   that accepts a scoped token. `Publish mds-core` detects an invalid token after
   the builds and before any upload. Recover with `gh run rerun --failed`.

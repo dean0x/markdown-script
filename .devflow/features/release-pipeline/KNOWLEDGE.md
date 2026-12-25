@@ -229,10 +229,12 @@ subject from the current branch at execution time).
 
 ### credential-probe
 
-On tag push and manual dispatch, this job runs `npm whoami`, checks the crates.io
-input, and checks the PyPI trusted publisher. On a PR run, only its notice step
-runs. The npm and crates.io publish steps receive only the registry inputs that
-they use.
+On tag push and manual dispatch, this job installs the pinned npm, does the npm OIDC
+token exchange for each of the 15 packages, checks the crates.io input, and checks the
+PyPI trusted publisher. Each check runs after a failed check. On a PR run, only its
+notice step runs. `CARGO_REGISTRY_TOKEN` is the only registry secret. Only the crates.io
+check in this job and the crates.io publish steps receive it. S35 keeps the package list
+equal to the published packages.
 
 ### version-gate
 
@@ -309,8 +311,8 @@ days unused.
 
 The first successful crates.io publish is the first permanent registry change.
 `Publish mds-core` accepts a version that already exists. The crates.io index
-poll has a bound of 20 attempts. In `publish-npm`, `napi prepublish` tolerates
-E403 for platform packages, and `publish_if_absent` skips versions that npm can
+poll has a bound of 20 attempts. In `publish-npm`, `napi prepublish` skips
+published platform packages and stops on each other error, and `publish_if_absent` skips versions that npm can
 already find. After a partial release, rerun the failed jobs on the same tag.
 
 ### build-python — wheel cache setup (#351)
@@ -683,10 +685,11 @@ The "WHY THIS LIMIT EXISTS" comment in the `ci.yml` step is the rule for a chang
   debug namespace to enable, and the wrapper-cache presence check (wrappers found under
   `~/.cache/cargo-zigbuild/0.23.0/wrappers/` by the post-build step) is the run-proof that
   cargo-zigbuild 0.23.0 actually executed in the job.
-- **`NPM_TOKEN` has a lifetime of about 60 days**. The 2026-09-24 rotation put
-  the next due date near 2026-11-20. Run the branch dry run before the tag push.
-  `Credential probe` skips `npm whoami` on PR runs. If npm uses OIDC trusted
-  publishing, this manual rotation is not necessary.
+- **An npm trusted publisher expires if its first publish does not occur within 2 days**.
+  npm then answers the exchange with 404 (`package not found`), as for a missing record.
+  Make the records on the day of the release. A record that published once stays valid.
+- **The npm CLI hides a failed OIDC exchange** (verbose log only) and then reports
+  `ENEEDAUTH` or `E404`. The probe calls the registry API to get the real answer.
 - **Dependabot may retarget a superseded PR instead of closing it**: when a newer
   Dependabot PR supersedes an older one for the same dependency, Dependabot can rebase
   the OLD PR onto the new target rather than closing it, leaving its title and branch
