@@ -791,6 +791,113 @@ jobs:
             -v "${FIX}:/w:ro" "${ALPINE_IMAGE}" node /w/probe.cjs "${PLATFORM}"
 
   # ---------------------------------------------------------------------------
+  # Build and pack all npm packages (#516). This job runs the build tools and the
+  # dependencies of the repo, so it has no OIDC permission: only publish-npm can
+  # publish. It has no tag guard, so each PR and dry run builds the 15 tarballs.
+  # publish-crates needs this job: a build or pack failure stops the release
+  # before the irreversible crates.io publish.
+  # ---------------------------------------------------------------------------
+  build-npm:
+    name: Build npm packages
+    needs: [stage-and-verify-napi]
+    if: ${{ !cancelled() && needs.stage-and-verify-napi.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      # Use the CI compiler for the published WASM so the size check applies to the release.
+      # Before a bump here, update the CI pin and measure the WASM size again.
+      # This SHA ignores the input. The input keeps the version after a move to a stable SHA.
+      - uses: dtolnay/rust-toolchain@01ba1edad32c6f80dbcce879d3e0fa5a00b2a84e  # 1.96.0
+        with: { toolchain: 1.96.0, targets: wasm32-unknown-unknown }
+      # Single-leg job: the automatic job-id key is already unique; no per-leg key (#352).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - uses: ./.github/actions/setup-wasm
+      - run: npm ci
+      - name: Restore staged napi tree (.node + npm/ platform dirs)
+        uses: actions/download-artifact@v8
+        with:
+          name: napi-staged
+          path: crates/mds-napi
+      # A4 — regenerate index.d.ts on the publish host (hand-written index.js is
+      # preserved by --no-js); the stray host .node is not in the package `files`.
+      - name: Generate napi types
+        working-directory: crates/mds-napi
+        run: npx napi build --platform --release --no-js
+      - name: Assert restored platform packages contain NOTICE
+        shell: bash
+        run: *assert-platform-notice
+      - name: Re-run A3 gate against the restored tree
+        run: node scripts/verify-napi-names.mjs
+      - name: Build WASM + TS packages
+        run: |
+          npm run build -w @mdscript/mds-wasm
+          npm run build --workspaces --if-present
+      # The npm that publishes also makes and checks the tarballs.
+      - name: Install the pinned npm
+        shell: bash
+        run: *install-pinned-npm
+      - name: Assert npm pack contents
+        run: node scripts/verify-pack-contents.mjs
+      # performance-01 / PF-021: defence-in-depth size guard on the ACTUAL
+      # published artifact (built above by the pinned 1.96.0 toolchain). A bloated
+      # binary stops the release before anything reaches a registry. The limit and
+      # its reason live in ci.yml's wasm job ("WHY THIS LIMIT EXISTS"); this value
+      # must stay equal to it (scripts/__test__/wasm-build-parity.spec.mjs checks
+      # it). See the #128 catch-up entry in that job's size ledger for the current
+      # CI baseline.
+      - name: "Assert WASM binary size limit (PF-021)"
+        run: |
+          WASM_SIZE_LIMIT=1166000
+          for f in packages/mds-wasm/dist/node/mds_wasm_bg.wasm \
+                   packages/mds-wasm/dist/web/mds_wasm_bg.wasm; do
+            if [ ! -f "$f" ]; then
+              echo "::error::WASM file missing: $f"
+              exit 1
+            fi
+            raw=$(wc -c < "$f" | tr -d ' ')
+            echo "::notice::WASM ${f}: ${raw} bytes"
+            if [ "$raw" -gt "$WASM_SIZE_LIMIT" ]; then
+              echo "::error::WASM binary exceeds the ${WASM_SIZE_LIMIT}-byte limit: ${f} is ${raw} bytes"
+              exit 1
+            fi
+          done
+      # This publishes nothing. It checks each platform package and writes the seven
+      # platform packages into `optionalDependencies` of @mdscript/mds-napi.
+      - name: Add the platform packages to mds-napi
+        working-directory: crates/mds-napi
+        run: |
+          npx napi prepublish -t npm --skip-optional-publish --no-gh-release
+          jq -e '.optionalDependencies | length == 7' package.json
+      - name: Pack npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          OUT="$RUNNER_TEMP/npm-packages"
+          mkdir "$OUT"
+          for dir in crates/mds-napi/npm/*/; do
+            npm pack --ignore-scripts --pack-destination "$OUT" "./$dir"
+          done
+          npm pack --ignore-scripts --pack-destination "$OUT" --workspaces
+          tarballs=("$OUT"/*.tgz)
+          # 7 platform packages and 8 workspace packages.
+          [ "${#tarballs[@]}" -eq 15 ] || { echo "::error::Expected 15 npm tarballs, found ${#tarballs[@]}."; exit 1; }
+      - name: Upload npm packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages/*.tgz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
   # Alpine musl load test on native arm64 — docker run from host job (ADR-013).
   # Public repos get free native ubuntu-24.04-arm runners (no ubuntu-latest-arm
   # label). Job-level container: is rejected by the runner on arm64: "JavaScript
@@ -1474,13 +1581,15 @@ jobs:
     # crates.io is already live at the new version).
     # load-test-musl-arm64 is listed here so the Alpine dlopen test on the
     # native arm64 runner must pass before the irreversible crates.io publish.
+    # build-npm is listed here so that all 15 npm tarballs exist before the
+    # irreversible crates.io publish (#516).
     # Because the condition starts with !cancelled(), the implicit
     # success-of-dependencies gate is gone and the needs list is ordering-only;
     # every dependency's result must be enumerated as an if-conjunct. A needs
     # entry without its conjunct would let a failed load test reach cargo publish,
     # which is irreversible (PF-023, PF-047).
-    needs: [version-gate, stage-and-verify-napi, load-test-musl-arm64, build-python, rehearse-publish-python]
-    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.stage-and-verify-napi.result == 'success' && needs.load-test-musl-arm64.result == 'success' && needs.build-python.result == 'success' && needs.rehearse-publish-python.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [version-gate, stage-and-verify-napi, build-npm, load-test-musl-arm64, build-python, rehearse-publish-python]
+    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.stage-and-verify-napi.result == 'success' && needs.build-npm.result == 'success' && needs.load-test-musl-arm64.result == 'success' && needs.build-python.result == 'success' && needs.rehearse-publish-python.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1607,125 +1716,88 @@ jobs:
   # A7/B4/D3 — publish all npm packages with trusted publishing (OIDC) and provenance.
   # No npm token exists. Each npm trusted publisher names this file and no environment.
   # A new file name or an `environment:` field here makes npm refuse the publish.
-  # NPM_CONFIG_PROVENANCE=true makes every `npm publish` (including the ones napi
-  # prepublish runs for the platform packages) emit a provenance attestation.
+  # GitHub grants OIDC to a job, not to a step. So this job only installs the pinned
+  # npm and uploads the tarballs of build-npm: no checkout, no build, no dependency
+  # of the repo (#516).
   # ---------------------------------------------------------------------------
   publish-npm:
     name: Publish to npm
-    needs: [stage-and-verify-napi, publish-crates]
-    if: ${{ !cancelled() && needs.stage-and-verify-napi.result == 'success' && needs.publish-crates.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [build-npm, publish-crates]
+    if: ${{ !cancelled() && needs.build-npm.result == 'success' && needs.publish-crates.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write # OIDC for npm trusted publishing and provenance
-      contents: read
     env:
       NPM_CONFIG_PROVENANCE: "true"
       NPM_CONFIG_ACCESS: "public"
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.ref }}
       - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      # Use the CI compiler for the published WASM so the size check applies to the release.
-      # Before a bump here, update the CI pin and measure the WASM size again.
-      # This SHA ignores the input. The input keeps the version after a move to a stable SHA.
-      - uses: dtolnay/rust-toolchain@01ba1edad32c6f80dbcce879d3e0fa5a00b2a84e  # 1.96.0
-        with: { toolchain: 1.96.0, targets: wasm32-unknown-unknown }
-      # Single-leg job: the automatic job-id key is already unique; no per-leg key (#352).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - uses: ./.github/actions/setup-wasm
-      - run: npm ci
-      - name: Restore staged napi tree (.node + npm/ platform dirs)
-        uses: actions/download-artifact@v8
-        with:
-          name: napi-staged
-          path: crates/mds-napi
-      # A4 — regenerate index.d.ts on the publish host (hand-written index.js is
-      # preserved by --no-js); the stray host .node is not in the package `files`.
-      - name: Generate napi types
-        working-directory: crates/mds-napi
-        run: npx napi build --platform --release --no-js
-      - name: Assert restored platform packages contain NOTICE
-        shell: bash
-        run: *assert-platform-notice
-      - name: Re-run A3 gate against the restored tree
-        run: node scripts/verify-napi-names.mjs
-      # Build all artifacts BEFORE the first irreversible publish. A tsc/wasm-opt
-      # failure after any npm publish leaves partial state that cannot be healed
-      # without a manual laptop publish (which loses OIDC provenance).
-      - name: Build WASM + TS packages
-        run: |
-          npm run build -w @mdscript/mds-wasm
-          npm run build --workspaces --if-present
-      # The pack check uses the npm that publishes.
+        with: { node-version: 22 }
       - name: Install the pinned npm
         shell: bash
         run: *install-pinned-npm
-      - name: Assert npm pack contents
-        run: node scripts/verify-pack-contents.mjs
-      # performance-01 / PF-021: defence-in-depth size guard on the ACTUAL
-      # published artifact (built above by the pinned 1.96.0 toolchain). Runs
-      # BEFORE any irreversible npm publish so a bloated binary aborts before
-      # anything reaches the registry. The limit and its reason live in ci.yml's
-      # wasm job ("WHY THIS LIMIT EXISTS"); this value must stay equal to it
-      # (scripts/__test__/wasm-build-parity.spec.mjs checks it). See the #128
-      # catch-up entry in that job's size ledger for the current CI baseline.
-      - name: "Assert WASM binary size limit (PF-021)"
+      - name: Download npm packages
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: npm-packages
+      - name: Publish npm packages
+        shell: bash
+        working-directory: npm-packages
+        # Idempotency: a rerun skips a version that npm already has. Each other error
+        # must stop the job, also an E403: npm gives it when a trusted publisher does
+        # not allow `npm publish`. Do NOT use continue-on-error: it converts a hard
+        # failure into a silent partial release unrecoverable without a manual laptop
+        # publish (which loses OIDC provenance). PF-023.
         run: |
-          WASM_SIZE_LIMIT=1166000
-          for f in packages/mds-wasm/dist/node/mds_wasm_bg.wasm \
-                   packages/mds-wasm/dist/web/mds_wasm_bg.wasm; do
-            if [ ! -f "$f" ]; then
-              echo "::error::WASM file missing: $f"
-              exit 1
-            fi
-            raw=$(wc -c < "$f" | tr -d ' ')
-            echo "::notice::WASM ${f}: ${raw} bytes"
-            if [ "$raw" -gt "$WASM_SIZE_LIMIT" ]; then
-              echo "::error::WASM binary exceeds the ${WASM_SIZE_LIMIT}-byte limit: ${f} is ${raw} bytes"
+          set -euo pipefail
+          shopt -s nullglob
+          VER="$GITHUB_REF_NAME"
+          VER="${VER#v}"
+          # The platform packages come first: @mdscript/mds-napi needs them.
+          PACKAGES=(
+            @mdscript/mds-napi-darwin-arm64
+            @mdscript/mds-napi-darwin-x64
+            @mdscript/mds-napi-linux-x64-gnu
+            @mdscript/mds-napi-linux-x64-musl
+            @mdscript/mds-napi-linux-arm64-gnu
+            @mdscript/mds-napi-linux-arm64-musl
+            @mdscript/mds-napi-win32-x64-msvc
+            @mdscript/mds-napi
+            @mdscript/mds-wasm
+            @mdscript/mds
+            @mdscript/bundler-utils
+            @mdscript/vite-plugin
+            @mdscript/rollup-plugin
+            @mdscript/webpack-loader
+            @mdscript/rspack-loader
+          )
+          tarball() {
+            local name="${1#@}"
+            printf './%s-%s.tgz' "${name/\//-}" "$VER"
+          }
+          # Check the full set before the first publish.
+          FOUND=(*.tgz)
+          [ "${#FOUND[@]}" -eq "${#PACKAGES[@]}" ] || {
+            echo "::error::Expected ${#PACKAGES[@]} npm tarballs, found ${#FOUND[@]}."
+            exit 1
+          }
+          for PKG in "${PACKAGES[@]}"; do
+            [ -f "$(tarball "$PKG")" ] || { echo "::error::No tarball for ${PKG}@${VER}."; exit 1; }
+          done
+          for PKG in "${PACKAGES[@]}"; do
+            if npm view "${PKG}@${VER}" version >/dev/null 2>&1; then
+              echo "::notice::${PKG}@${VER} is already published. Skipped."
+            elif OUTPUT=$(npm publish "$(tarball "$PKG")" --access public 2>&1); then
+              echo "$OUTPUT"
+            elif [[ "$OUTPUT" == *"You cannot publish over the previously published versions"* ]]; then
+              echo "::notice::${PKG}@${VER} is already published. Skipped."
+            else
+              echo "::error::${PKG}@${VER} publish failed"
+              echo "$OUTPUT"
               exit 1
             fi
           done
-      - name: Publish platform packages (napi prepublish)
-        working-directory: crates/mds-napi
-        # Idempotency: napi skips each platform package that npm already has at this
-        # version. Each other error must stop the job, also an E403: npm gives it when
-        # a trusted publisher does not allow `npm publish`. Do NOT use
-        # continue-on-error: it converts a hard failure into a silent partial release
-        # unrecoverable without a manual laptop publish (which loses OIDC provenance). PF-023.
-        run: npx napi prepublish -t npm
-      - name: Publish npm packages
-        run: |
-          # Idempotency: publish_if_absent checks npm view before publishing so
-          # a re-run skips already-published versions without swallowing genuine
-          # failures. Never use continue-on-error — it masks partial state. PF-023.
-          VER="$GITHUB_REF_NAME"
-          VER="${VER#v}"
-          publish_if_absent() {
-            local pkg="$1"
-            if npm view "${pkg}@${VER}" version >/dev/null 2>&1; then
-              echo "::notice::${pkg}@${VER} already published — idempotent re-run, skipping"
-              return 0
-            fi
-            if OUTPUT=$(npm publish -w "${pkg}" --access public 2>&1); then
-              echo "$OUTPUT"
-            else
-              echo "::error::${pkg}@${VER} publish failed"
-              echo "$OUTPUT"
-              exit 1
-            fi
-          }
-          publish_if_absent "@mdscript/mds-napi"
-          publish_if_absent "@mdscript/mds-wasm"
-          publish_if_absent "@mdscript/mds"
-          publish_if_absent "@mdscript/bundler-utils"
-          publish_if_absent "@mdscript/vite-plugin"
-          publish_if_absent "@mdscript/rollup-plugin"
-          publish_if_absent "@mdscript/webpack-loader"
-          publish_if_absent "@mdscript/rspack-loader"
 
   # ---------------------------------------------------------------------------
   # PyPI — Python wheels + sdist (OIDC trusted publishing, PEP 740 attestations).

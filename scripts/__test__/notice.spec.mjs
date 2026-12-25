@@ -268,34 +268,30 @@ function listingProblems(step) {
 function platformOrderIsValid(workflow) {
   const jobs = jobBlocks(workflow.split(/^jobs:\s*$/m)[1]);
   const stage = jobs.get('stage-and-verify-napi');
-  const publish = jobs.get('publish-npm');
+  const build = jobs.get('build-npm');
   const indexes = (job, ...names) => {
     const headers = stepHeaders(job).map(match => match[0]);
     return names.map(name => headers.indexOf(`      - name: ${name}`));
   };
   const inOrder = steps => steps.every((index, i) => index >= 0 && (i === 0 || index > steps[i - 1]));
-  const [restored, a3, platforms, workspace] = indexes(publish, 'Assert restored platform packages contain NOTICE',
-    'Re-run A3 gate against the restored tree', 'Publish platform packages (napi prepublish)', 'Publish npm packages');
   return stage.includes('needs: [build-napi]')
     && stage.includes("needs.build-napi.result == 'success'")
     && inOrder(indexes(stage, 'Add LICENSE and NOTICE to each platform package', 'Assert platform packages contain NOTICE',
       'A3 — name <-> loader verification gate', 'Upload staged napi tree'))
-    && inOrder([restored, a3, platforms, workspace])
-    && platforms + 1 === workspace
+    && inOrder(indexes(build, 'Assert restored platform packages contain NOTICE',
+      'Re-run A3 gate against the restored tree', 'Pack npm packages', 'Upload npm packages'))
     && namedStep(stage, 'Assert platform packages contain NOTICE').includes('run: &assert-platform-notice |')
-    && namedStep(publish, 'Assert restored platform packages contain NOTICE').includes('run: *assert-platform-notice');
+    && namedStep(build, 'Assert restored platform packages contain NOTICE').includes('run: *assert-platform-notice');
 }
 
-test('The platform list checks precede A3 and the npm publishes are adjacent (#136)', () => {
+test('The platform list checks precede A3 and the npm pack step (#136)', () => {
   assert.equal(platformOrderIsValid(release), true);
   assert.equal(platformOrderIsValid(release.replace('needs: [build-napi]', 'needs: [build-napi, build-python]')), false);
   assert.equal(platformOrderIsValid(release.replace('name: Assert restored platform packages contain NOTICE', 'name: Removed')), false);
-  const publish = '      - name: Publish npm packages\n';
-  for (const step of ['      - if: always()\n        run: \':\'\n', '      -\n        run: \':\'\n']) {
-    const separated = release.replace(publish, step + publish);
-    assert.notEqual(separated, release);
-    assert.equal(platformOrderIsValid(separated), false);
-  }
+  const pack = '      - name: Pack npm packages\n';
+  const late = release.replace(pack, '      - name: Removed\n');
+  assert.notEqual(late, release);
+  assert.equal(platformOrderIsValid(late), false);
 });
 
 const packLine = 'npm pack --dry-run --json --ignore-scripts "$1" > "$2.json" &&';
