@@ -21,7 +21,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2015,6 +2015,8 @@ function assertCargoPublishEnv(section) {
 const installNpm = 'Install the pinned npm';
 const platformVersions = 'Add the platform packages to mds-napi';
 const npmPack = 'Pack npm packages';
+const npmCheck = 'Check the npm tarballs';
+const npmUpload = 'Upload npm packages';
 const npmPublish = 'Publish npm packages';
 
 function assertNpmPublishIdentity(section) {
@@ -2023,8 +2025,8 @@ function assertNpmPublishIdentity(section) {
     'the npm trusted publishers name no environment');
   assert.match(yamlOutsideRunBlocks(section), /^ {6}NPM_CONFIG_PROVENANCE: "true"$/m,
     'publish-npm must keep provenance');
-  assert.match(yamlOutsideRunBlocks(section), /^ {4}permissions:\n {6}id-token: write[^\n]*\n {4}\S/m,
-    'publish-npm must grant only id-token write');
+  assert.match(yamlOutsideRunBlocks(section), /^ {4}permissions:\n {6}id-token: write[^\n]*\n {6}contents: read\n {4}\S/m,
+    'publish-npm must grant only id-token write and contents read');
 }
 
 function assertNpmBuildOrder(section) {
@@ -2032,23 +2034,27 @@ function assertNpmBuildOrder(section) {
   const order = [
     stepMatching(steps, /^      - run: npm ci$/m),
     ...['Build WASM + TS packages', installNpm, 'Assert npm pack contents', platformVersions, npmPack,
-      'Upload npm packages'].map(name => namedStep(steps, name)),
+      npmCheck, npmUpload].map(name => namedStep(steps, name)),
   ];
   assert.ok(order.every((step, n) => step && (n === 0 || step.index > order[n - 1].index)),
-    'build-npm must build, install the pinned npm, check the pack lists, then pack and upload');
+    'build-npm must build, install the pinned npm, check the pack lists, then pack, check and upload');
+  assert.match(order.at(-1).body, /^          name: npm-packages$/m, 'build-npm must upload npm-packages');
+  assert.match(order.at(-1).body, /^          if-no-files-found: error$/m, 'an empty upload must fail');
+  assert.doesNotMatch(yamlOutsideRunBlocks(section), /\bcontinue-on-error:/, 'build-npm must stop on a failure');
 }
 
 // GitHub grants OIDC to a whole job, so each step of publish-npm can publish (#516).
 function assertNpmPublishSteps(section) {
   const steps = jobSteps(section);
-  assert.equal(steps.length, 4, 'publish-npm must have only its four steps');
+  assert.equal(steps.length, 5, 'publish-npm must have only its five steps');
   assert.match(steps[0].body, /^      - uses: actions\/setup-node@\S+\n        with: \{ node-version: 22 \}\s*$/,
     'publish-npm must set up Node with no cache');
-  for (const [n, name] of [installNpm, 'Download npm packages', npmPublish].entries()) {
+  for (const [n, name] of [installNpm, 'Download npm packages', npmCheck, npmPublish].entries()) {
     assert.ok(steps[n + 1].body.startsWith(`      - name: ${name}\n`), `step ${n + 2} of publish-npm must be ${name}`);
   }
   assert.match(steps[2].body, /^        uses: actions\/download-artifact@\S+\n        with:\n          name: npm-packages\n/m,
     'publish-npm must take the tarballs of build-npm');
+  assert.match(steps[3].body, /^        run: \*check-npm-tarballs$/m, 'publish-npm must run the check of build-npm');
 }
 
 // The crates publish in dependency order. Each crate publishes directly after a bounded
@@ -2162,14 +2168,19 @@ test('S26: build-npm packs with no publish permission, and publish-npm only uplo
   const packStep = namedStep(jobSteps(build), npmPack).body;
   const early = build.replace(`${packStep}\n`, '').replace('      - run: npm ci\n', `${packStep}\n      - run: npm ci\n`);
   assert.notEqual(early, build);
-  assert.throws(() => assertNpmBuildOrder(early), /then pack and upload/);
+  assert.throws(() => assertNpmBuildOrder(early), /then pack, check and upload/);
+  const renamed = build.replace('          name: npm-packages\n', '          name: other\n');
+  assert.throws(() => assertNpmBuildOrder(renamed), /must upload npm-packages/);
+  const hidden = build.replace('      - name: Assert npm pack contents\n', '      - name: Assert npm pack contents\n        continue-on-error: true\n');
+  assert.notEqual(hidden, build);
+  assert.throws(() => assertNpmBuildOrder(hidden), /must stop on a failure/);
 
   const publish = extractJobSection(yml, 'publish-npm');
   assertNpmPublishSteps(publish);
   for (const step of ['      - uses: actions/checkout@v7\n', '      - run: npm ci\n', "      -\n        run: ':'\n"]) {
     const extra = publish.replace(`      - name: ${npmPublish}\n`, `${step}      - name: ${npmPublish}\n`);
     assert.notEqual(extra, publish);
-    assert.throws(() => assertNpmPublishSteps(extra), /only its four steps/);
+    assert.throws(() => assertNpmPublishSteps(extra), /only its five steps/);
   }
   const withCache = publish.replace('{ node-version: 22 }', '{ node-version: 22, cache: npm }');
   assert.throws(() => assertNpmPublishSteps(withCache), /no cache/);
@@ -2391,6 +2402,10 @@ describe('S32: Credential probe has time limits', () => {
 
 const npmProbe = 'Verify npm trusted publishers';
 
+// The first line of this run block is a YAML anchor.
+const checkRun = stepRun(namedStep(jobSteps(extractJobSection(yml, 'build-npm')), npmCheck)
+  .body.replace('run: &check-npm-tarballs |', 'run: |'));
+
 function probePackages(run) {
   const list = /^ {10}PACKAGES=\(\n((?: {12}\S+\n)+) {10}\)$/m.exec(run)?.[1] ?? '';
   return list.split('\n').map(line => line.trim()).filter(Boolean);
@@ -2406,9 +2421,8 @@ describe('S35: Credential probe asks npm for a token exchange for each published
     const { targets } = JSON.parse(readFileSync(join(ROOT, 'crates/mds-napi/package.json'), 'utf8')).napi;
     assert.equal(new Set(platform).size, targets.length, 'the loader must name one package for each napi target');
     const workspace = PKG_PATHS.map(path => JSON.parse(readFileSync(join(ROOT, path), 'utf8')).name);
-    const publishRun = stepRun(namedStep(jobSteps(extractJobSection(yml, 'publish-npm')), npmPublish).body);
     assert.deepEqual([...packages].sort(), [...new Set(platform), ...workspace].sort());
-    const published = probePackages(publishRun);
+    const published = probePackages(checkRun);
     assert.deepEqual(published, packages, 'publish-npm must publish each package that the probe checks');
     assert.ok(published.slice(0, targets.length).every(name => platform.includes(name)),
       'the platform packages must come first');
@@ -2486,29 +2500,48 @@ describe('S35: Credential probe asks npm for a token exchange for each published
   });
 });
 
-describe('S36: publish-npm uploads each tarball once and stops on a failure', () => {
+describe('S36: publish-npm checks and uploads each tarball once, and stops on a failure', () => {
   const section = extractJobSection(yml, 'publish-npm');
-  const run = stepRun(namedStep(jobSteps(section), npmPublish).body);
-  const packages = probePackages(run);
+  const publishRun = stepRun(namedStep(jobSteps(section), npmPublish).body);
+  const packages = probePackages(checkRun);
   const tarball = name => `${name.slice(1).replace('/', '-')}-1.2.3.tgz`;
+  const manifest = name => ({ name, version: '1.2.3' });
+  const good = packages.map(name => [tarball(name), manifest(name)]);
 
   // The stub records each publish. It fails for one package with the planned text.
-  function publish({ files = packages.map(tarball), present = '', refuse = '', text = '' } = {}) {
+  function publish({ files = good, present = '', refuse = '', text = '', extra = '', refType = 'tag' } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'npm-publish-'));
+    const run = (command, args, options) => {
+      const result = spawnSync(command, args, { encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', ...options });
+      assert.ifError(result.error);
+      return result;
+    };
     try {
-      for (const file of files) writeFileSync(join(dir, file), '');
+      const cwd = join(dir, 'npm-packages');
+      const source = join(dir, 'source');
+      mkdirSync(cwd);
+      mkdirSync(join(source, 'package'), { recursive: true });
+      if (extra) writeFileSync(join(source, extra), '{}');
+      for (const [file, content] of files) {
+        writeFileSync(join(source, 'package/package.json'), JSON.stringify(content));
+        assert.equal(run('tar', ['-czf', join(cwd, file), '-C', source, 'package/package.json', ...(extra ? [extra] : [])]).status, 0);
+      }
       const stub = `npm() {
         if [ "$1" = view ]; then [ "$2" = "$PRESENT@1.2.3" ]; return; fi
         [ "$1 $3 $4" = 'publish --access public' ] && [ -f "$2" ] || return 9
         if [ "$2" = "./$REFUSE" ]; then echo "$TEXT"; return 1; fi
         echo "uploaded $2"
       }\n`;
-      const result = spawnSync('bash', ['--noprofile', '--norc', '-c', stub + run], {
-        cwd: dir,
-        env: { PATH: process.env.PATH, GITHUB_REF_NAME: 'v1.2.3', PRESENT: present, REFUSE: refuse, TEXT: text },
-        encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL',
-      });
-      assert.ifError(result.error);
+      const env = {
+        PATH: process.env.PATH, RUNNER_TEMP: dir, GITHUB_REF_TYPE: refType,
+        GITHUB_REF_NAME: refType === 'tag' ? 'v1.2.3' : '602/merge', PRESENT: present, REFUSE: refuse, TEXT: text,
+      };
+      let result = { status: 0, stdout: '', stderr: '' };
+      for (const script of [checkRun, stub + publishRun]) {
+        const next = run('bash', ['--noprofile', '--norc', '-c', script], { cwd, env });
+        result = { status: next.status, stdout: result.stdout + next.stdout, stderr: result.stderr + next.stderr };
+        if (next.status !== 0) break;
+      }
       const uploaded = [...result.stdout.matchAll(/^uploaded \.\/(\S+)$/gm)].map(match => match[1]);
       return { ...result, uploaded };
     } finally {
@@ -2517,10 +2550,12 @@ describe('S36: publish-npm uploads each tarball once and stops on a failure', ()
   }
 
   test('uploads all packages in the order of the list', () => {
-    const { status, stderr, uploaded } = publish();
-    assert.equal(status, 0, stderr);
-    assert.equal(uploaded.length, 15);
-    assert.deepEqual(uploaded, packages.map(tarball));
+    for (const refType of ['tag', 'branch']) {
+      const { status, stdout, stderr, uploaded } = publish({ refType });
+      assert.equal(status, 0, stdout + stderr);
+      assert.equal(uploaded.length, 15);
+      assert.deepEqual(uploaded, packages.map(tarball));
+    }
   });
 
   test('skips a version that npm already has', () => {
@@ -2541,15 +2576,25 @@ describe('S36: publish-npm uploads each tarball once and stops on a failure', ()
     assert.deepEqual(uploaded, packages.slice(0, 2).map(tarball));
   });
 
-  test('uploads nothing if a tarball is missing, extra or of another version', () => {
-    const all = packages.map(tarball);
-    for (const files of [all.slice(1), [...all, 'extra-1.2.3.tgz'], [...all.slice(1), all[0].replace('1.2.3', '1.2.4')]]) {
-      const { status, stdout, uploaded } = publish({ files });
+  // The fault is in the last package, so an upload before the full check would show.
+  const last = packages.at(-1);
+  const withLast = content => [...good.slice(0, -1), [tarball(last), content]];
+  for (const [label, plan, error] of [
+    ['is missing', { files: good.slice(0, -1) }, /Expected 15 npm tarballs, found 14/],
+    ['is extra', { files: [...good, ['extra-1.2.3.tgz', manifest('extra')]] }, /Expected 15 npm tarballs, found 16/],
+    ['has another file version', { files: [...good.slice(0, -1), [tarball(last).replace('1.2.3', '1.2.4'), manifest(last)]] }, /No tarball for/],
+    ['has another name in its manifest', { files: withLast(manifest('@mdscript/other')) }, /The manifest in/],
+    ['has another version in its manifest', { files: withLast({ name: last, version: '9.9.9' }) }, /The manifest in/],
+    ['has a publishConfig', { files: withLast({ ...manifest(last), publishConfig: { registry: 'http://127.0.0.1:9/' } }) }, /The manifest in/],
+    ['has a file outside package/', { extra: 'package.json' }, /no file outside package/],
+  ]) {
+    test(`uploads nothing if a tarball ${label}`, () => {
+      const { status, stdout, uploaded } = publish(plan);
       assert.equal(status, 1, stdout);
-      assert.match(stdout, /^::error::(?:Expected 15 npm tarballs|No tarball for )/m);
+      assert.match(stdout, error);
       assert.deepEqual(uploaded, []);
-    }
-  });
+    });
+  }
 
   test('no step hides a failure', () => {
     const check = text => assert.doesNotMatch(yamlOutsideRunBlocks(text), /\bcontinue-on-error:/, 'publish-npm must stop on a failure');
@@ -2560,11 +2605,11 @@ describe('S36: publish-npm uploads each tarball once and stops on a failure', ()
 
 for (const [job, name, variable] of [
   ['publish-crates', 'Verify tag matches workspace version', 'TAG'],
-  ['publish-npm', npmPublish, 'VER'],
+  ['build-npm', npmCheck, 'VER'],
 ]) {
   test(`S33: ${job} reads the tag name from env`, () => {
     const step = namedStep(jobSteps(extractJobSection(yml, job)), name);
-    const run = stepRun(step.body);
+    const run = stepRun(step.body.replace(/run: &\S+ \|/, 'run: |'));
     assert.ok(run.split('\n').some(line => line.trim() === `${variable}="$GITHUB_REF_NAME"`));
     assert.doesNotMatch(run, /\$\{\{\s*github\.ref_name\s*\}\}/);
   });

@@ -395,7 +395,7 @@ What each registry check proves:
 The registry checks run on tag push and manual dispatch. On PR runs,
 `Credential probe` reports a notice and passes. Each check runs after a failed check,
 so one run shows all faults. The job also installs the pinned npm (`NPM_CLI_VERSION`),
-because `publish-npm` installs it after crates.io is live. `CARGO_REGISTRY_TOKEN` is the
+because `build-npm` and `publish-npm` install it. `CARGO_REGISTRY_TOKEN` is the
 only registry secret. Only the crates.io check in this job and the crates.io publish steps
 receive it.
 
@@ -603,7 +603,8 @@ The `credential-probe` job checks the registry inputs first. After it passes,
       bounded poll, then `mds-cli`. Spec S34 in
       `scripts/__test__/release-auth-probe.spec.mjs` pins this order.
    8. **publish-npm**, then **publish-python** (`publish-python` `needs` `publish-npm`).
-      The npm job only installs the pinned npm and uploads the tarballs of `build-npm`, platform packages first.
+      The npm job only installs the pinned npm, checks the manifest in each tarball of `build-npm`, and uploads them.
+      The platform packages go first.
       It has no checkout, because GitHub grants the publish permission to the whole job (#516).
       The Python job publishes `markdown-script` with OIDC, PEP 740 attestations, and `skip-existing: true`.
    9. **github-release** — `gh release create` with generated notes; runs only

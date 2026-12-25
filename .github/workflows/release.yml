@@ -46,7 +46,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # npm trusted publishing needs npm 11.5.1 or later, and Node 22 has npm 10.
-  # Credential probe and publish-npm install this version with the same script.
+  # Credential probe, build-npm and publish-npm install this version with the same script.
   NPM_CLI_VERSION: "11.21.3"
 
 jobs:
@@ -826,7 +826,7 @@ jobs:
         with:
           name: napi-staged
           path: crates/mds-napi
-      # A4 — regenerate index.d.ts on the publish host (hand-written index.js is
+      # A4 — regenerate index.d.ts on this host (hand-written index.js is
       # preserved by --no-js); the stray host .node is not in the package `files`.
       - name: Generate napi types
         working-directory: crates/mds-napi
@@ -887,9 +887,61 @@ jobs:
             npm pack --ignore-scripts --pack-destination "$OUT" "./$dir"
           done
           npm pack --ignore-scripts --pack-destination "$OUT" --workspaces
-          tarballs=("$OUT"/*.tgz)
-          # 7 platform packages and 8 workspace packages.
-          [ "${#tarballs[@]}" -eq 15 ] || { echo "::error::Expected 15 npm tarballs, found ${#tarballs[@]}."; exit 1; }
+      # publish-npm runs the same check. Here, a fault stops the release before crates.io.
+      - name: Check the npm tarballs
+        shell: bash
+        working-directory: ${{ runner.temp }}/npm-packages
+        run: &check-npm-tarballs |
+          set -euo pipefail
+          shopt -s nullglob
+          VER="$GITHUB_REF_NAME"
+          VER="${VER#v}"
+          # Only a tag names the version. A PR and a dry run take it from the tarballs.
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            VER=$(tar -xOzf ./mdscript-mds-wasm-*.tgz package/package.json | jq -r .version)
+          fi
+          # The platform packages come first: @mdscript/mds-napi needs them.
+          PACKAGES=(
+            @mdscript/mds-napi-darwin-arm64
+            @mdscript/mds-napi-darwin-x64
+            @mdscript/mds-napi-linux-x64-gnu
+            @mdscript/mds-napi-linux-x64-musl
+            @mdscript/mds-napi-linux-arm64-gnu
+            @mdscript/mds-napi-linux-arm64-musl
+            @mdscript/mds-napi-win32-x64-msvc
+            @mdscript/mds-napi
+            @mdscript/mds-wasm
+            @mdscript/mds
+            @mdscript/bundler-utils
+            @mdscript/vite-plugin
+            @mdscript/rollup-plugin
+            @mdscript/webpack-loader
+            @mdscript/rspack-loader
+          )
+          FOUND=(*.tgz)
+          [ "${#FOUND[@]}" -eq "${#PACKAGES[@]}" ] || {
+            echo "::error::Expected ${#PACKAGES[@]} npm tarballs, found ${#FOUND[@]}."
+            exit 1
+          }
+          # npm publishes what the manifest in the tarball says, not the file name. A
+          # `publishConfig` there can also change the registry. So check each manifest.
+          : > "$RUNNER_TEMP/npm-publish-list"
+          for PKG in "${PACKAGES[@]}"; do
+            NAME="${PKG#@}"
+            FILE="./${NAME/\//-}-${VER}.tgz"
+            [ -f "$FILE" ] && [ ! -L "$FILE" ] || { echo "::error::No tarball for ${PKG}@${VER}."; exit 1; }
+            ENTRIES=$(tar -tzf "$FILE")
+            MANIFESTS=$(awk '!/^package\// { bad = 1 } /^package\/+package\.json$/ { n++ } END { print bad ? 0 : n + 0 }' <<< "$ENTRIES")
+            [ "$MANIFESTS" -eq 1 ] || { echo "::error::${FILE} must have one package/package.json and no file outside package/."; exit 1; }
+            tar -xOzf "$FILE" package/package.json |
+              jq -e --arg name "$PKG" --arg ver "$VER" \
+                '.name == $name and .version == $ver and (has("publishConfig") | not)' >/dev/null || {
+              echo "::error::The manifest in ${FILE} is not that of ${PKG}@${VER}, or it has a publishConfig."
+              exit 1
+            }
+            echo "${PKG}@${VER} ${FILE}" >> "$RUNNER_TEMP/npm-publish-list"
+          done
+          echo "npm tarballs OK: ${#PACKAGES[@]} packages at ${VER}"
       - name: Upload npm packages
         uses: actions/upload-artifact@v7
         with:
@@ -1727,6 +1779,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       id-token: write # OIDC for npm trusted publishing and provenance
+      contents: read
     env:
       NPM_CONFIG_PROVENANCE: "true"
       NPM_CONFIG_ACCESS: "public"
@@ -1741,6 +1794,10 @@ jobs:
         with:
           name: npm-packages
           path: npm-packages
+      - name: Check the npm tarballs
+        shell: bash
+        working-directory: npm-packages
+        run: *check-npm-tarballs
       - name: Publish npm packages
         shell: bash
         working-directory: npm-packages
@@ -1751,53 +1808,20 @@ jobs:
         # publish (which loses OIDC provenance). PF-023.
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          VER="$GITHUB_REF_NAME"
-          VER="${VER#v}"
-          # The platform packages come first: @mdscript/mds-napi needs them.
-          PACKAGES=(
-            @mdscript/mds-napi-darwin-arm64
-            @mdscript/mds-napi-darwin-x64
-            @mdscript/mds-napi-linux-x64-gnu
-            @mdscript/mds-napi-linux-x64-musl
-            @mdscript/mds-napi-linux-arm64-gnu
-            @mdscript/mds-napi-linux-arm64-musl
-            @mdscript/mds-napi-win32-x64-msvc
-            @mdscript/mds-napi
-            @mdscript/mds-wasm
-            @mdscript/mds
-            @mdscript/bundler-utils
-            @mdscript/vite-plugin
-            @mdscript/rollup-plugin
-            @mdscript/webpack-loader
-            @mdscript/rspack-loader
-          )
-          tarball() {
-            local name="${1#@}"
-            printf './%s-%s.tgz' "${name/\//-}" "$VER"
-          }
-          # Check the full set before the first publish.
-          FOUND=(*.tgz)
-          [ "${#FOUND[@]}" -eq "${#PACKAGES[@]}" ] || {
-            echo "::error::Expected ${#PACKAGES[@]} npm tarballs, found ${#FOUND[@]}."
-            exit 1
-          }
-          for PKG in "${PACKAGES[@]}"; do
-            [ -f "$(tarball "$PKG")" ] || { echo "::error::No tarball for ${PKG}@${VER}."; exit 1; }
-          done
-          for PKG in "${PACKAGES[@]}"; do
-            if npm view "${PKG}@${VER}" version >/dev/null 2>&1; then
-              echo "::notice::${PKG}@${VER} is already published. Skipped."
-            elif OUTPUT=$(npm publish "$(tarball "$PKG")" --access public 2>&1); then
+          # The check step writes one line for each package: the package, then its tarball.
+          while read -r SPEC FILE <&3; do
+            if npm view "$SPEC" version >/dev/null 2>&1; then
+              echo "::notice::${SPEC} is already published. Skipped."
+            elif OUTPUT=$(npm publish "$FILE" --access public 2>&1); then
               echo "$OUTPUT"
             elif [[ "$OUTPUT" == *"You cannot publish over the previously published versions"* ]]; then
-              echo "::notice::${PKG}@${VER} is already published. Skipped."
+              echo "::notice::${SPEC} is already published. Skipped."
             else
-              echo "::error::${PKG}@${VER} publish failed"
+              echo "::error::${SPEC} publish failed"
               echo "$OUTPUT"
               exit 1
             fi
-          done
+          done 3< "$RUNNER_TEMP/npm-publish-list"
 
   # ---------------------------------------------------------------------------
   # PyPI — Python wheels + sdist (OIDC trusted publishing, PEP 740 attestations).
