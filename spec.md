@@ -4786,6 +4786,9 @@ For a resolved `.md` entry, import, re-export or `@extends` base, MDS compares t
 A difference gives `mds::import` with `ambiguous module marker`.
 A malformed header on a line-marked file reports its header error. A parser limit gives `mds::resource_limit`.
 The native resolver and the Node WASM file scanner make this check before they scan the body for imports.
+`mds build`, `mds check`, `mds lint`, `mds fmt` and `mds diff` use this rule for a file argument.
+See `check_build_lint_and_fmt_agree_on_what_an_mds_file_is`, `variant_diff_takes_an_md_module` and
+`revision_diff_takes_an_md_module`. A directory argument takes only `.mds` files.
 If neither marker identifies a module, a [page alias import](#okf-page-imports) or a [page collection](#okf-page-collections) can accept the file as a page.
 
 The bundler plugins use a separate regex on the first 512 bytes to decide whether to transform a `.md` entry.

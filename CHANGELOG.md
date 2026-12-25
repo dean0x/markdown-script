@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A key that is not a documented field, or a field with a wrong type, still gives a warning.
   A general template with a text `description` also gets no finding for these fields.
   [The spec](spec.md#agent-command-and-skill-files) lists the fields, the file test and its limits.
+- `mds lint` and `mds fmt` use the rule of `mds check` for what an MDS file is (#599).
+  Before, they refused a `.md` file with `type: mds` in its frontmatter (`mds::not_mds`), also with `--fix`, `--check` and `--diff`.
+  `mds diff` accepts these files too. A `.md` file without `type: mds` still gives the error.
+  If the line and the YAML value do not agree, for example `type: mds # note`, the error is now `mds::import`, as in `mds check`.
+  The commands read the file before they judge it. If they can not read it, the error is the read error, as in `mds check`.
+  A directory run does not change: `check`, `lint` and `fmt` take only the `.mds` files.
 - The package metadata and the internal compiler error message have the present address of the repository.
 
 ## [0.12.0] — 2026-12-13

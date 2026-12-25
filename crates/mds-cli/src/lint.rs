@@ -2,7 +2,7 @@
 //!
 //! # Input modes
 //!
-//! - File path: lint a single `.mds` file (base_dir = file's parent).
+//! - File path: lint a single MDS file (base_dir = file's parent).
 //! - Directory: recursively lint every `.mds` file INCLUDING partials, accumulate
 //!   and continue past per-file failures, exit = max severity across all files.
 //! - `-` (stdin): read from stdin, report diagnostics to stderr, exit by severity.
@@ -83,8 +83,8 @@ use mds::{effective_parent, FileSystem, MdsError, NativeFs, Severity};
 use miette::Result;
 
 use crate::build::{
-    build_runtime_vars, emit_duplicate_var_warnings, ensure_existing_mds_file, load_config,
-    read_stdin, resolve_input, ProjectConfig, RuntimeVarArgs,
+    build_runtime_vars, emit_duplicate_var_warnings, ensure_existing_file, load_config, read_stdin,
+    resolve_input, ProjectConfig, RuntimeVarArgs,
 };
 use crate::lint_sink::{HumanSink, JsonSink, ResultSink};
 use crate::output::{
@@ -171,10 +171,10 @@ impl<'a> LintSource<'a> {
     /// A file argument, named by its file name.
     ///
     /// `mds::io` when the path has no file name in UTF-8, which cannot happen once
-    /// `mds::lint` has accepted the path: [`ensure_existing_mds_file`] accepted it, so it
-    /// ends in a file name with the `.mds` extension, and `mds::lint` refuses a path that
-    /// is not valid UTF-8 before it reads anything. [`read_source_file`] is not enough:
-    /// it validates the canonical path it opens, not the path as typed.
+    /// `mds::lint` has accepted the path: it takes only a file whose name has the `.mds`
+    /// or `.md` extension, and refuses a path that is not valid UTF-8 before it reads
+    /// anything. [`read_source_file`] is not enough: it validates the canonical path it
+    /// opens, not the path as typed.
     fn file(typed: &'a Path) -> std::result::Result<Self, MdsError> {
         let name = typed
             .file_name()
@@ -338,11 +338,12 @@ fn do_lint(args: LintArgs, sink: &mut impl ResultSink) -> Result<i32> {
     }
 
     // Single-file mode.
-    // Check existence first, then extension (C4/F6): a non-existent path must report
-    // mds::file_not_found, not mds::not_mds, regardless of the extension.
+    // Check existence first (C4/F6): a non-existent path must report
+    // mds::file_not_found, not mds::not_mds, regardless of the extension. `mds::lint`'s
+    // check gate judges whether the file is an MDS file, as `mds check` does (#599).
     // Shown as an analysis failure, so --format json produces the error envelope. Do NOT
     // use `?` here.
-    if let Err(mds_err) = ensure_existing_mds_file(&input) {
+    if let Err(mds_err) = ensure_existing_file(&input) {
         return Ok(analysis_failed(sink, &mds_err, None));
     }
     Ok(run_lint_file(&input, flags, runtime_vars, sink))

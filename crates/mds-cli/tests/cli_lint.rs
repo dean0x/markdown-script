@@ -766,8 +766,8 @@ fn json_format_nonexistent_path_emits_error_envelope() {
 // ── C4/F6: existence-before-extension ordering for lint ──────────────────────
 
 /// A non-existent path that also lacks the `.mds` extension must report
-/// `mds::file_not_found`, NOT `mds::not_mds` (C4/F6): `ensure_existing_mds_file`
-/// checks existence before the extension.
+/// `mds::file_not_found`, NOT `mds::not_mds` (C4/F6): `ensure_existing_file`
+/// checks existence before the file type is judged.
 ///
 /// Positive control (PF-013): once the same path exists it IS refused as
 /// `mds::not_mds`, `not an MDS file`, so the absence check looks for the code and text

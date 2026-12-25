@@ -49,7 +49,7 @@ enum Commands {
         after_help = "Examples:\n  mds build                                  Auto-detect the .mds file in current dir\n  mds build template.mds                     Compile to template.md (next to source)\n  mds build chat.mds                         Compile @message template to chat.json\n  mds build template.mds -o -               Compile to stdout\n  mds build template.mds -o output.md       Compile to specific file\n  mds build template.mds --out-dir dist     Compile to dist/template.md or dist/template.json\n  mds build template.mds --vars vars.json   With variable overrides\n  mds build template.mds --set name=Alice   Set a single variable\n  mds build template.mds --allow-net api.example  Fetch URL data entries from api.example\n  mds build template.mds --allow-net api.example --allow-methods POST  Also send POST requests to api.example\n  mds build template.mds --allow-net api.example --cache  Use the cache for URL data entries with a cache rule\n  echo \"Hello {{name}}!\" | mds build -       Compile from stdin (writes to stdout)"
     )]
     Build {
-        /// Input .mds file (use "-" for stdin; omit to auto-detect in current directory)
+        /// Input .mds file, or .md file with `type: mds` (use "-" for stdin; omit to auto-detect in current directory)
         input: Option<PathBuf>,
         /// Output destination: a file path, or "-" for stdout.
         /// Defaults to `<name>.md` or `<name>.json` next to the source file, based on output kind.
@@ -160,7 +160,7 @@ enum Commands {
     },
     /// Compare compiled output from two variants or Git revisions. Write no files.
     Diff {
-        /// Input .mds file
+        /// Input .mds file, or .md file with `type: mds`
         entry: PathBuf,
         /// Variant from mds.json. Give this option twice, in comparison order.
         #[arg(
@@ -203,7 +203,7 @@ enum Commands {
         after_help = "Examples:\n  mds check                                  Auto-detect the .mds file in current dir\n  mds check template.mds                     Validate a specific file\n  mds check template.mds --set name=Alice    Validate with variable overrides"
     )]
     Check {
-        /// Input .mds file (use "-" for stdin; omit to auto-detect in current directory)
+        /// Input .mds file, or .md file with `type: mds` (use "-" for stdin; omit to auto-detect in current directory)
         input: Option<PathBuf>,
         /// JSON file with runtime variable overrides (a repeated key warns; the last value wins)
         #[arg(long)]
@@ -231,7 +231,7 @@ enum Commands {
         after_help = "Examples:\n  mds fmt                             Auto-detect and format the .mds file in current dir\n  mds fmt template.mds                Format a file in place\n  mds fmt .                           Format every .mds file recursively (incl. partials)\n  mds fmt --check template.mds        Exit 1 if the file would change; writes nothing\n  mds fmt --diff template.mds         Print a unified diff of pending changes; writes nothing\n  mds fmt --check --diff .            Show diffs for every file that would change, exit 1 if any would\n  printf '@if ready:   \\nGo\\n@end\\n' | mds fmt -  Format from stdin, write to stdout; creates no file"
     )]
     Fmt {
-        /// Input .mds file, directory, or "-" for stdin (omit to auto-detect in current directory)
+        /// Input .mds file, .md file with `type: mds`, directory, or "-" for stdin (omit to auto-detect in current directory)
         input: Option<PathBuf>,
         /// Read-only: exit non-zero if any file would change; never writes
         #[arg(long)]
@@ -271,7 +271,7 @@ enum Commands {
         after_help = "Examples:\n  mds lint template.mds               Lint a single file\n  mds lint .                          Lint all .mds files recursively\n  mds lint --fix template.mds         Fix auto-fixable issues in place\n  mds lint --fix --check template.mds Preview fixes (exit 1 if any would apply)\n  mds lint --fix --diff template.mds  Show diff of pending fixes\n  mds lint --format json template.mds Machine-readable JSON output\n  mds lint --quiet .                  Directory lint: silent on clean/warn-only; summary prints on errors or resource limits\n  mds lint --quiet template.mds       Suppress output; exits 1 on warnings, 2 on errors\n  cat template.mds | mds lint -       Lint from stdin\n  cat template.mds | mds lint --fix - Fix from stdin, write fixed source to stdout"
     )]
     Lint {
-        /// Input .mds file, directory, or `-` for stdin (omit to auto-detect)
+        /// Input .mds file, .md file with `type: mds`, directory, or `-` for stdin (omit to auto-detect)
         input: Option<PathBuf>,
         /// Apply auto-fixable issues in place (Tier A always; Tier B when standalone)
         #[arg(long)]

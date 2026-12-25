@@ -10,7 +10,7 @@ use miette::Result;
 
 use crate::build::{
     build_runtime_vars_for_variants, check_relative_key, compile_pinned_to_content,
-    compile_virtual_to_content, emit_duplicate_var_warnings, ensure_existing_mds_file, exit_code,
+    compile_virtual_to_content, emit_duplicate_var_warnings, ensure_existing_file, exit_code,
     load_config, named_variant, parse_config, readset, CompileOutput, NetFlags, NetRun,
     RuntimeVarArgs, RuntimeVars,
 };
@@ -98,7 +98,7 @@ fn compare_variants(
     net_flags: &NetFlags,
     quiet: bool,
 ) -> Result<Compared> {
-    ensure_existing_mds_file(entry)?;
+    ensure_existing_file(entry)?;
     if !entry.is_file() {
         return Err(file_required().into());
     }
@@ -141,6 +141,16 @@ fn compare_revisions(
     ])
 }
 
+/// Refuse the entry `typed` if no text can make a file of its name an MDS file.
+///
+/// The Git tree read keeps only the files that a compile can read, so it drops any other
+/// file and the compile would report the entry as absent. The compile judges a `.md`
+/// entry by its text in each revision (#599).
+fn refuse_a_name_of_no_module(typed: &str) -> Result<(), MdsError> {
+    const MARKED: &str = "---\ntype: mds\n---\n";
+    mds::check_module_type(mds::ModuleRef::keyed(typed).typed(typed), MARKED)
+}
+
 /// Use an existing directory to find the repository, not to open the entry.
 fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     reject_forbidden_output_path("path", entry.as_os_str())?;
@@ -152,9 +162,7 @@ fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     {
         return Err(file_required());
     }
-    if entry.extension() != Some(std::ffi::OsStr::new("mds")) {
-        return Err(MdsError::not_mds_file(safe_path(entry)));
-    }
+    refuse_a_name_of_no_module(text)?;
     let no_dir = || MdsError::Io {
         message: format!("cannot determine Git directory for {}", safe_path(entry)),
     };

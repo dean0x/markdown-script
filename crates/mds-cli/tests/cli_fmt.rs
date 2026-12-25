@@ -1507,8 +1507,8 @@ fn fmt_directory_esc_byte_in_syntax_error_is_sanitized_on_stderr() {
 // ── C4/F6: existence-before-extension ordering for fmt ───────────────────────
 
 /// A non-existent path that also lacks the `.mds` extension must report
-/// `mds::file_not_found` (exit 2), NOT `mds::not_mds` (exit 2): `ensure_existing_mds_file`
-/// checks existence before the extension.
+/// `mds::file_not_found` (exit 2), NOT `mds::not_mds` (exit 2): `ensure_existing_file`
+/// checks existence before the file type is judged.
 ///
 /// Positive control (PF-013): once the same path exists it IS refused as
 /// `mds::not_mds`, `not an MDS file`, so the absence check looks for the code and text

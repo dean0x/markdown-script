@@ -154,20 +154,22 @@ pub(crate) fn run_cache_clear(directory: Option<&Path>, quiet: bool) -> Result<(
 
 // ── Input-validation helpers ──────────────────────────────────────────────────
 
-/// Validate `path` for single-file fmt/lint: a forbidden path character is
-/// refused first (→ `mds::io`, exit 2, #265), then existence is checked (→
-/// `mds::file_not_found`, exit 2) and then the `.mds` extension (→
-/// `mds::not_mds`, exit 2).
+/// Validate `path` for single-file fmt/lint and `mds diff --variant`: a forbidden path
+/// character is refused first (→ `mds::io`, exit 2, #265), then existence is checked (→
+/// `mds::file_not_found`, exit 2).
+///
+/// Whether the file is an MDS file is not judged here: mds-core has the one rule
+/// ([`mds::check_module_type`]), which needs the file's text for a `.md` file (#599).
 ///
 /// Every error names the path as the user typed it, escaped with
 /// [`mds::escape_path_for_message`] (#417). The refusal comes first and is worded
 /// like `NativeFs::check_symlink`'s, so a hostile file argument reports the same
 /// error whether or not the file exists.
 ///
-/// Existence-before-extension ordering is required so that a user pointing at a
-/// non-existent path without `.mds` receives a "file not found" error rather than
-/// the confusing "not an MDS file" error (C4/F6).
-pub(crate) fn ensure_existing_mds_file(path: &Path) -> Result<(), MdsError> {
+/// Callers run it before that rule, so that a user pointing at a non-existent path
+/// without `.mds` receives a "file not found" error rather than the confusing "not an
+/// MDS file" error (C4/F6).
+pub(crate) fn ensure_existing_file(path: &Path) -> Result<(), MdsError> {
     crate::output::reject_forbidden_output_path("path", path.as_os_str())?;
     let lossy = path.to_string_lossy();
     let shown = mds::escape_path_for_message(&lossy);
@@ -183,9 +185,6 @@ pub(crate) fn ensure_existing_mds_file(path: &Path) -> Result<(), MdsError> {
             span: None,
             src: None,
         });
-    }
-    if path.extension().and_then(|e| e.to_str()) != Some("mds") {
-        return Err(MdsError::not_mds_file(shown.into_owned()));
     }
     Ok(())
 }
