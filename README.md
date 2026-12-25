@@ -564,6 +564,9 @@ mds fmt --check --diff .        # show diffs for every file that would change; e
 printf '@if ready:   \nGo\n@end\n' | mds fmt -   # format from stdin, write to stdout; creates no file
 ```
 
+A file argument can also be a `.md` file with `type: mds` in its frontmatter, as for `mds check`.
+A directory run takes only `.mds` files.
+
 What it normalizes:
 
 - Removes CRs outside raw `@message` and `@define` content.
@@ -599,6 +602,8 @@ mds lint --format json .        # machine-readable JSON output (stdout)
 mds lint --quiet template.mds   # suppress output; exits 1 on warnings, 2 on errors
 mds lint --quiet .              # directory lint: silent on clean/warn-only; summary prints on errors or resource limits
 ```
+
+A file argument can also be a `.md` file with `type: mds` in its frontmatter, as for `mds check`.
 
 Directory mode (`mds lint <dir>`) lints every `.mds` file recursively (partials included) and
 prints one summary line to stderr after processing all files:

@@ -758,3 +758,26 @@ fn cache_replay_uses_each_tree_config_without_a_new_request() {
     );
     assert_eq!(server.stop().connections, 1);
 }
+
+/// The entry is judged by the rule of `mds build`, on its text in each revision: a `.md`
+/// module compares, and a `.md` file that is no module is `mds::not_mds` (#599).
+#[test]
+fn revision_diff_takes_an_md_module() {
+    let fixture = Fixture::new();
+    fixture.write("module.md", "---\ntype: mds\n---\nOld\n");
+    fixture.write("plain.md", "Old\n");
+    fixture.commit("first");
+    fixture.write("module.md", "---\ntype: mds\n---\nNew\n");
+    fixture.write("plain.md", "New\n");
+    fixture.commit("second");
+
+    let revs = ["first", "second"];
+    let out = fixture.diff("module.md", revs).output().unwrap();
+    let (code, patch) = code_and_stdout(&out);
+    assert_eq!(code, Some(4), "{}", stderr_of(&out));
+    assert!(patch.contains("-Old\n+New\n"), "{patch}");
+
+    let out = fixture.diff("plain.md", revs).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("mds::not_mds"));
+}

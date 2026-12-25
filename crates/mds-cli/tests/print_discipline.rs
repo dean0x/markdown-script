@@ -783,12 +783,18 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
          `safe_inline` beside the value itself.",
     ),
     (
+        "fmt.rs",
+        "check_is_mds",
+        1,
+        "Hands the typed path to mds-core's file type checks, which escape it as it \
+         enters a message (`mds::escape_path_for_message`).",
+    ),
+    (
         "build.rs",
-        "ensure_existing_mds_file",
-        2,
+        "ensure_existing_file",
+        1,
         "Binds the lossy typed path and escapes it at once \
-         (`mds::escape_path_for_message`); every message in the function names that. \
-         `to_str` compares the extension with `mds`.",
+         (`mds::escape_path_for_message`); every message in the function names that.",
     ),
     (
         "entry.rs",

@@ -10,7 +10,7 @@ use miette::Result;
 
 use crate::build::{
     build_runtime_vars_for_variants, check_relative_key, compile_pinned_to_content,
-    compile_virtual_to_content, emit_duplicate_var_warnings, ensure_existing_mds_file, exit_code,
+    compile_virtual_to_content, emit_duplicate_var_warnings, ensure_existing_file, exit_code,
     load_config, named_variant, parse_config, readset, CompileOutput, NetFlags, NetRun,
     RuntimeVarArgs, RuntimeVars,
 };
@@ -98,7 +98,7 @@ fn compare_variants(
     net_flags: &NetFlags,
     quiet: bool,
 ) -> Result<Compared> {
-    ensure_existing_mds_file(entry)?;
+    ensure_existing_file(entry)?;
     if !entry.is_file() {
         return Err(file_required().into());
     }
@@ -151,9 +151,6 @@ fn revision_location(entry: &Path) -> Result<(PathBuf, PathBuf), MdsError> {
     ) || entry.file_name().is_none()
     {
         return Err(file_required());
-    }
-    if entry.extension() != Some(std::ffi::OsStr::new("mds")) {
-        return Err(MdsError::not_mds_file(safe_path(entry)));
     }
     let no_dir = || MdsError::Io {
         message: format!("cannot determine Git directory for {}", safe_path(entry)),

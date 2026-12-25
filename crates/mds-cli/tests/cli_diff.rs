@@ -313,3 +313,22 @@ fn a_cache_hit_supplies_both_variants_without_a_new_connection() {
         )
     );
 }
+
+/// The entry is judged by the rule of `mds build`: a `.md` module compares, and a `.md`
+/// file that is no module is `mds::not_mds` (#599).
+#[test]
+fn variant_diff_takes_an_md_module() {
+    let dir = project(&[
+        ("mds.json", CONFIG),
+        ("module.md", "---\ntype: mds\n---\n{{name}}\n"),
+        ("plain.md", "{{name}}\n"),
+    ]);
+    let out = diff(dir.path(), "module.md", &[]);
+    let (code, patch) = code_and_stdout(&out);
+    assert_eq!(code, Some(4), "{}", stderr_of(&out));
+    assert!(patch.contains("-one\n+two\n"), "{patch}");
+
+    let out = diff(dir.path(), "plain.md", &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("mds::not_mds"));
+}

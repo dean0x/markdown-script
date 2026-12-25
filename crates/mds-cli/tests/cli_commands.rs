@@ -1324,3 +1324,161 @@ fn d4_watch_var_conflict_exits_1_with_code() {
         "R4: stderr must carry the diagnostic code; got: {stderr}"
     );
 }
+
+// ── #599: one rule for what an MDS file is ───────────────────────────────────
+
+/// `check`, `build`, `lint` and `fmt` run on the file argument `name` in `dir`: the exit
+/// code and stderr of each, with the command as its label. No command writes the file.
+fn read_only_runs(dir: &std::path::Path, name: &str) -> Vec<(&'static str, Option<i32>, String)> {
+    [
+        "check",
+        "build -o -",
+        "lint",
+        "lint --fix --check",
+        "lint --fix --diff",
+        "fmt --check",
+        "fmt --diff",
+    ]
+    .into_iter()
+    .map(|command| {
+        let out = mds_bin()
+            .current_dir(dir)
+            .args(command.split(' '))
+            .arg(name)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (command, out.status.code(), stderr)
+    })
+    .collect()
+}
+
+/// A module that `mds lint --fix` changes (a duplicate export) and `mds fmt` changes
+/// (spaces after a directive).
+const UNTIDY_BODY: &str = "@define greet():  \nHi\n@end\n@export greet\n@export greet\n";
+
+/// `lint` and `fmt` take a file argument for an MDS file exactly when `check` and `build`
+/// do, and refuse any other with the same error code (#599).
+#[test]
+fn check_build_lint_and_fmt_agree_on_what_an_mds_file_is() {
+    let marked = |line: &str| format!("---\n{line}\n---\n{UNTIDY_BODY}");
+    let accepted = [
+        ("a.mds", UNTIDY_BODY.to_owned()),
+        ("bare.md", marked("type: mds")),
+        ("quoted.md", marked("type: \"mds\"")),
+        ("single.md", marked("type: 'mds'")),
+        ("crlf.md", marked("type: mds").replace('\n', "\r\n")),
+        ("_partial.md", marked("type: mds")),
+    ];
+    let refused = [
+        ("plain.md", UNTIDY_BODY.to_owned(), "mds::not_mds"),
+        ("other.md", marked("type: Rule"), "mds::not_mds"),
+        ("nested.md", marked("a:\n  type: mds"), "mds::not_mds"),
+        ("notes.txt", marked("type: mds"), "mds::not_mds"),
+        ("noext", marked("type: mds"), "mds::not_mds"),
+        // The line and the YAML value do not agree.
+        ("comment.md", marked("type: mds # note"), "mds::import"),
+        (
+            "open.md",
+            "---\ntype: mds\n\n---x\n".to_owned(),
+            "mds::syntax",
+        ),
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in &accepted {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        for (command, code, stderr) in read_only_runs(dir.path(), name) {
+            // A duplicate export is an error-severity finding; the rest is not.
+            let expected = match command {
+                "check" | "build -o -" | "fmt --diff" => 0,
+                "lint" => 2,
+                _ => 1,
+            };
+            assert_eq!(code, Some(expected), "{command} {name}: {stderr}");
+            assert!(
+                !stderr.contains("mds::not_mds"),
+                "{command} {name}: {stderr}"
+            );
+        }
+        assert_eq!(&std::fs::read_to_string(&path).unwrap(), source, "{name}");
+    }
+    for (name, source, error) in &refused {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        for (command, code, stderr) in read_only_runs(dir.path(), name) {
+            assert_ne!(code, Some(0), "{command} {name}: {stderr}");
+            assert!(stderr.contains(error), "{command} {name}: {stderr}");
+        }
+        for command in ["lint --fix", "fmt"] {
+            let out = mds_bin()
+                .current_dir(dir.path())
+                .args(command.split(' '))
+                .arg(name)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{command} {name}: {stderr}");
+            assert!(stderr.contains(error), "{command} {name}: {stderr}");
+        }
+        assert_eq!(&std::fs::read_to_string(&path).unwrap(), source, "{name}");
+    }
+}
+
+/// `mds lint --fix` and `mds fmt` rewrite a `.md` module in place (#599).
+#[test]
+fn lint_fix_and_fmt_rewrite_an_md_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("module.md");
+    std::fs::write(&path, format!("---\ntype: mds\n---\n{UNTIDY_BODY}")).unwrap();
+    for (command, status) in [("lint --fix", "Fixed:"), ("fmt", "Formatted:")] {
+        let out = mds_bin()
+            .current_dir(dir.path())
+            .args(command.split(' '))
+            .arg("module.md")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{command}: {stderr}");
+        assert!(stderr.contains(status), "{command}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "---\ntype: mds\n---\n@define greet():\nHi\n@end\n@export greet\n"
+    );
+}
+
+/// A directory argument takes only `.mds` files, under `check` as under `lint` and `fmt`:
+/// a `.md` module below it is not read, so its fault is not reported (#599).
+#[test]
+fn directory_runs_take_no_md_module() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.mds"), "Hi\n").unwrap();
+    std::fs::write(dir.path().join("b.md"), "---\ntype: mds\n---\n@if\n").unwrap();
+    for (command, summary) in [
+        ("check", "1 passed, 0 failed"),
+        ("lint", "1 clean, 0 with warnings, 0 with errors"),
+        ("fmt --check", "0 would reformat, 1 unchanged, 0 failed"),
+    ] {
+        let run = |input: &str| {
+            let out = mds_bin()
+                .current_dir(dir.path())
+                .args(command.split(' '))
+                .arg(input)
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (code, stderr) = run(".");
+        assert_eq!(code, Some(0), "{command} .: {stderr}");
+        assert!(stderr.contains(summary), "{command} .: {stderr}");
+        // Control: named, the same file is read and its fault is reported.
+        let (code, stderr) = run("b.md");
+        assert_ne!(code, Some(0), "{command} b.md: {stderr}");
+        assert!(stderr.contains("mds::syntax"), "{command} b.md: {stderr}");
+    }
+}

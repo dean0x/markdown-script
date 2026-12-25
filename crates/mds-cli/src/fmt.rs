@@ -19,7 +19,7 @@
 //! - 1: `--check` found something that would change (after printing the
 //!   summary), OR a format/parse error (`MdsError` non-io, including
 //!   `FormatterInvariant`) via `Err` -> `exit_code`
-//! - 2: file not found / not `.mds` / I/O / bad UTF-8 — a rewrite or a stdout write
+//! - 2: file not found / not an MDS file / I/O / bad UTF-8 — a rewrite or a stdout write
 //!   that fails included, in directory mode too, where one such file makes the run
 //!   exit 2 (#157); a closed stdout is not a failure. So is a rewrite that lands in a
 //!   directory it cannot then sync (#160): given the file, the failed sync is reported in
@@ -32,10 +32,10 @@
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
-use mds::effective_parent;
+use mds::{effective_parent, MdsError, ModuleRef, NativeFs};
 use miette::Result;
 
-use crate::build::{ensure_existing_mds_file, load_config, read_stdin, resolve_input};
+use crate::build::{ensure_existing_file, load_config, read_stdin, resolve_input};
 use crate::output::{
     catch_compile, collect_mds_files_detailed, render_unified_diff, safe_path, stdout_failure,
     walked_pin, write_stdout, Panicked, RootPaths, StdoutOutcome, WriteTarget,
@@ -88,7 +88,7 @@ pub(crate) fn run_fmt(args: FmtArgs) -> Result<()> {
         return run_fmt_directory(&input, &canonical, flags);
     }
 
-    ensure_existing_mds_file(&input).map_err(miette::Error::from)?;
+    ensure_existing_file(&input).map_err(miette::Error::from)?;
     run_fmt_file(&input, flags)
 }
 
@@ -101,6 +101,26 @@ pub(crate) fn run_fmt(args: FmtArgs) -> Result<()> {
 /// as an `MdsError`, which `exit_code` maps to exit 2 (#217).
 fn read_source_file(path: &Path, pin: Option<mds::EntryPin>) -> Result<String> {
     crate::lint::read_source_file(path, pin).map_err(miette::Error::from)
+}
+
+/// Refuse the file argument `path`, whose text is `source`, unless it is an MDS file: the
+/// checks the resolver makes on an entry, in its order (#599). `mds lint` gets them from
+/// `mds::lint`'s check gate; `fmt` formats raw text, which has no file name to judge.
+///
+/// A directory run needs no such check: its walk takes only `.mds` files.
+///
+/// The extension is judged on the name on disk, so `Page.MD` typed for `page.md` is taken
+/// as `mds check` takes it (#408). An error frame shows the typed directory (#390).
+fn check_is_mds(path: &Path, source: &str) -> Result<(), MdsError> {
+    let canonical = NativeFs::check_symlink(path)?;
+    let on_disk = canonical
+        .file_name()
+        .map_or_else(|| path.to_path_buf(), |name| path.with_file_name(name));
+    let key = safe_path(&on_disk);
+    let typed = path.to_string_lossy();
+    let module = ModuleRef::keyed(&key).typed(&typed);
+    mds::check_marker_agreement(module, source)?;
+    mds::check_module_type(module, source)
 }
 
 /// The result of formatting one file's content: whether it changed, and the
@@ -161,6 +181,7 @@ fn run_fmt_stdin(flags: FmtFlags) -> Result<()> {
 fn run_fmt_file(path: &Path, flags: FmtFlags) -> Result<()> {
     let FmtFlags { check, diff, quiet } = flags;
     let source = read_source_file(path, None)?;
+    check_is_mds(path, &source).map_err(miette::Error::from)?;
     // effective_parent maps "" (bare filename) to "." so that resolve_base_dir
     // (called by format_str_named → assert_equivalent) receives a canonicalisable
     // path and does not silently fall through to the structural_equivalent fallback
@@ -453,55 +474,22 @@ fn show_synced(synced: Synced<&Path>, quiet: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mds::MdsError;
 
+    /// Existence is checked whatever the extension, so a missing `.txt` is not found, not
+    /// "not an MDS file" (C4/F6).
     #[test]
-    fn ensure_existing_mds_file_accepts_existing_mds() {
+    fn ensure_existing_file_judges_existence_and_not_the_type() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("foo.mds");
-        std::fs::write(&p, "").unwrap();
-        assert!(
-            ensure_existing_mds_file(&p).is_ok(),
-            "existing .mds file must pass"
-        );
-    }
-
-    #[test]
-    fn ensure_existing_mds_file_rejects_non_mds_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("foo.txt");
-        std::fs::write(&p, "").unwrap();
-        let err = ensure_existing_mds_file(&p).expect_err("existing .txt file must be rejected");
-        // Extension error (not existence error).
-        assert!(
-            matches!(err, MdsError::NotMdsFile { .. }),
-            "error must be NotMdsFile for existing .txt; got: {err:?}"
-        );
-    }
-
-    #[test]
-    fn ensure_existing_mds_file_rejects_missing_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("nonexistent.mds");
-        let err = ensure_existing_mds_file(&p).expect_err("nonexistent file must be rejected");
-        // Existence error (not extension error) — even though extension is .mds.
-        assert!(
-            matches!(err, MdsError::FileNotFound { .. }),
-            "error must be FileNotFound for missing path; got: {err:?}"
-        );
-    }
-
-    #[test]
-    fn ensure_existing_mds_file_missing_non_mds_reports_not_found() {
-        // Non-existent path with wrong extension must still report FileNotFound (C4/F6):
-        // existence is checked before extension.
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("nonexistent.txt");
-        let err = ensure_existing_mds_file(&p).expect_err("nonexistent .txt file must be rejected");
-        assert!(
-            matches!(err, MdsError::FileNotFound { .. }),
-            "must be FileNotFound (not NotMdsFile) for non-existent path; got: {err:?}"
-        );
+        for name in ["foo.mds", "foo.md", "foo.txt"] {
+            let p = dir.path().join(name);
+            let err = ensure_existing_file(&p).expect_err("a missing file must be rejected");
+            assert!(
+                matches!(err, MdsError::FileNotFound { .. }),
+                "{name}: got: {err:?}"
+            );
+            std::fs::write(&p, "").unwrap();
+            assert!(ensure_existing_file(&p).is_ok(), "{name}: exists");
+        }
     }
 
     #[test]
