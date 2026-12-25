@@ -4639,16 +4639,18 @@ This applies only to a file that has one of these fields with its type:
 
 - `description` or `when_to_use`
 - a field with a hyphen in its name, for example `allowed-tools`
+- `model`, if it is the only key apart from the reserved MDS keys, for example `type`
 
 The file name and the directory have no effect. In all other files, a field name such as `name` or `model` is a usual variable name, and the rule reports it.
 In an agent file, the rule still reports each other key, for example `import` or `tool`, and a field with a wrong type.
 
-This check has two limits:
+This check has three limits:
 
 - A general template with a text `description` also gets no finding for these fields. To get a finding for `name` or `model` there, use another key than `description`.
+- A general template that has only a text `model` gets no finding for it.
 - The rule does not tell the kinds of file apart. For example, it does not report `allowed-tools` in a subagent file, although a subagent uses `tools`.
 
-A file with none of the identifying fields still gets a finding, for example a command that has only `model`.
+A file with none of the identifying fields still gets a finding, for example a command that has only `model` and `effort`.
 Put quotes around a hint that YAML can not read, for example `argument-hint: "[file] [format]"`.
 
 See `agent_file_fields_not_flagged`, `description_in_a_general_file_hides_documented_fields_only`, `unknown_key_in_agent_file_flagged`, `agent_field_with_wrong_type_flagged` and `agent_field_names_flagged_in_other_files` in `crates/mds-core/src/lint/rules/unused_variable.rs`.

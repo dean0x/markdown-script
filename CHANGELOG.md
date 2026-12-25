@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `mds check`, `mds build` and `mds watch` refuse a file argument with a slash at the end, for example `page.mds/`.
+  `mds lint` and `mds fmt` did this before. The error is the same in all of them, and the exit code is 2.
+- `mds lint notes.txt` reports `mds::not_mds` also if the `mds.json` next to the file has an error.
+  Before, it reported the error of `mds.json`. The exit code does not change.
+- `mds lint` does not report `model` as `unused-variable` if it is the only field of the frontmatter, as in a short command file.
+
 ## [0.13.0] — 2026-12-25
 
 ### Before you upgrade

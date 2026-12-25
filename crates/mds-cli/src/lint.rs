@@ -86,6 +86,7 @@ use crate::build::{
     build_runtime_vars, emit_duplicate_var_warnings, ensure_existing_file, load_config, read_stdin,
     resolve_input, ProjectConfig, RuntimeVarArgs,
 };
+use crate::input::check_is_mds;
 use crate::lint_sink::{HumanSink, JsonSink, ResultSink};
 use crate::output::{
     catch_compile, collect_mds_files_detailed, eprint_warning, render_unified_diff, safe_inline,
@@ -339,8 +340,9 @@ fn do_lint(args: LintArgs, sink: &mut impl ResultSink) -> Result<i32> {
 
     // Single-file mode.
     // Check existence first (C4/F6): a non-existent path must report
-    // mds::file_not_found, not mds::not_mds, regardless of the extension. `mds::lint`'s
-    // check gate judges whether the file is an MDS file, as `mds check` does (#599).
+    // mds::file_not_found, not mds::not_mds, regardless of the extension.
+    // `mds::lint`'s check gate judges whether the file is an MDS file, as `mds check`
+    // does (#599).
     // Shown as an analysis failure, so --format json produces the error envelope. Do NOT
     // use `?` here.
     if let Err(mds_err) = ensure_existing_file(&input) {
@@ -1615,12 +1617,18 @@ fn run_lint_file(
 ) -> i32 {
     // effective_parent maps "" (a bare filename's parent) to ".", the working directory.
     let base_dir = effective_parent(path);
-    // mds.json load/parse failure → the JSON envelope in --format json mode.
+    // mds.json load/parse failure → the JSON envelope in --format json mode. It comes before
+    // each failure of the file (#309), with one exception: a file that is no MDS file has no
+    // use for a config, so that is the error to show.
     let config = match load_lint_config(base_dir, flags.quiet) {
         Ok(c) => c,
         Err(e) => {
-            let mds_err = MdsError::Io {
-                message: format!("{e}"),
+            let judged = read_source_file(path, None).and_then(|s| check_is_mds(path, &s));
+            let mds_err = match judged {
+                Err(not_mds @ MdsError::NotMdsFile { .. }) => not_mds,
+                _ => MdsError::Io {
+                    message: format!("{e}"),
+                },
             };
             return analysis_failed(sink, &mds_err, None);
         }

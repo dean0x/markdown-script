@@ -323,7 +323,7 @@ pub(super) fn collect_facts(
 // SYNC POINT: audit `RESERVED_OUTPUT_KEYS` in lib.rs (stripper and proof),
 // `RESERVED_MERGE_KEYS` in resolver/frontmatter.rs, `build_scope_from_frontmatter` in
 // resolver/module_scope.rs, `is_scope_key` in data/resolve.rs and `RESERVED_NAMES` in data/decl.rs.
-const RESERVED: &[&str] = &[
+pub(super) const RESERVED: &[&str] = &[
     "imports",
     "type",
     "extends",

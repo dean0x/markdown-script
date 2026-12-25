@@ -1357,6 +1357,47 @@ fn read_only_runs(dir: &std::path::Path, name: &str) -> Vec<(&'static str, Optio
 /// (spaces after a directive).
 const UNTIDY_BODY: &str = "@define greet():  \nHi\n@end\n@export greet\n@export greet\n";
 
+/// A file argument with a slash at its end names no file: every command refuses it with
+/// the same error and writes nothing. A directory argument takes the slash.
+#[test]
+fn every_command_refuses_a_file_argument_with_a_slash_at_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("page.mds"), "Hello!\n").unwrap();
+    let run = |args: &str| {
+        let out = mds_bin()
+            .current_dir(dir.path())
+            .args(args.split(' '))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+
+    let (code, expected) = run("lint page.mds/");
+    assert_eq!(code, Some(2), "{expected}");
+    assert!(expected.contains("page.mds/"), "{expected}");
+    #[cfg(unix)]
+    assert!(expected.contains("mds::io"), "{expected}");
+    for command in [
+        "check page.mds/",
+        "build page.mds/",
+        "build page.mds/ -o -",
+        "watch page.mds/",
+        "fmt page.mds/",
+        "fmt --check page.mds/",
+    ] {
+        let (code, stderr) = run(command);
+        assert_eq!(code, Some(2), "{command}: {stderr}");
+        assert_eq!(stderr, expected, "{command}");
+    }
+    assert!(!dir.path().join("page.md").exists(), "build wrote a file");
+
+    for control in ["check page.mds", "check ./"] {
+        let (code, stderr) = run(control);
+        assert_eq!(code, Some(0), "{control}: {stderr}");
+    }
+}
+
 /// `lint` and `fmt` take a file argument for an MDS file exactly when `check` and `build`
 /// do, and refuse any other with the same error code (#599).
 #[test]

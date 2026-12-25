@@ -81,7 +81,7 @@ publishes nothing.
   `Version gate` then runs before the 7-target napi build and the Python wheel and sdist builds.
   The run also includes the A3 gate. **Limitation**: A branch dispatch does not run tag-only steps.
 - **Recovery**: Publishes are idempotent (crates.io matches "already uploaded/exists"; npm
-  pre-checks `npm view <pkg>@<ver>` and `napi prepublish` skips published platform packages). A partial failure
+  pre-checks `npm view <pkg>@<ver>` for all 15 packages). A partial failure
   is recoverable with `gh run rerun --failed <run-id>`. Never re-tag.
 - **npm trusted publishers**: npm has no token. Each of the 15 packages has its own record.
   A new record expires if its first publish does not occur within 2 days. `Credential probe`
@@ -94,7 +94,8 @@ publishes nothing.
 - **Flow (tag-push)**: version-gate → build-napi (7 targets) + build-python (7 wheels + sdist,
   parallel) → stage+verify (A3 gate, then the x64 Alpine load test) → load-test-musl-arm64
   (arm64 Alpine load test). rehearse-publish-python (pin, GHCR manifest, pull, `twine check`;
-  uploads nothing) needs only build-python. publish-crates needs all of them → publish-npm →
+  uploads nothing) needs only build-python. build-npm (packs the 15 npm tarballs, no OIDC) needs
+  only stage+verify. publish-crates needs all of them → publish-npm (uploads the tarballs) →
   publish-python → github-release
 - **Critical gate**: A3 name↔loader verification (`scripts/verify-napi-names.mjs`)
 - **Toolchain pins**: Unpinned inputs that have broken release builds: stable rustc (1.98.0 added

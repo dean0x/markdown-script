@@ -21,7 +21,8 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PKG_PATHS } from '../release-manifest.mjs';
@@ -157,21 +158,27 @@ describe('registry checks in credential-probe', () => {
     }
   });
 
-  test('S2: credential-probe and publish-npm install the same pinned npm', () => {
+  test('S2: credential-probe, build-npm and publish-npm install the same pinned npm', () => {
     assert.match(yml, /^ {2}NPM_CLI_VERSION: "\d+\.\d+\.\d+"$/m, 'the npm version must be an exact pin');
     const [major, minor, patch] = /NPM_CLI_VERSION: "(\d+)\.(\d+)\.(\d+)/.exec(yml).slice(1).map(Number);
     assert.ok(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))),
       'trusted publishing needs npm 11.5.1 or later');
     const check = source => {
       const probe = namedStep(jobSteps(extractJobSection(source, 'credential-probe')), installNpm);
-      const publish = namedStep(jobSteps(extractJobSection(source, 'publish-npm')), installNpm);
       assert.match(probe?.body ?? '', /^ {8}run: &install-pinned-npm \|$/m, 'the probe must rehearse the npm install');
-      assert.match(publish?.body ?? '', /^ {8}run: \*install-pinned-npm$/m, 'publish-npm must run the rehearsed install');
+      for (const job of ['build-npm', 'publish-npm']) {
+        const install = namedStep(jobSteps(extractJobSection(source, job)), installNpm);
+        assert.match(install?.body ?? '', /^ {8}run: \*install-pinned-npm$/m, `${job} must run the rehearsed install`);
+      }
       assert.match(probe.body, /"npm@\$\{NPM_CLI_VERSION\}"/, 'the install must use the pin');
       assert.match(probe.body, /^ {10}echo "\$PREFIX\/node_modules\/\.bin" >> "\$GITHUB_PATH"$/m, 'later steps must use the pinned npm');
     };
     check(yml);
-    assert.throws(() => check(yml.replace('run: *install-pinned-npm', 'run: npm install -g npm')), /rehearsed install/);
+    for (const job of ['build-npm', 'publish-npm']) {
+      const section = extractJobSection(yml, job);
+      const unpinned = section.replace('run: *install-pinned-npm', 'run: npm install -g npm');
+      assert.throws(() => check(yml.replace(section, () => unpinned)), new RegExp(`${job} must run the rehearsed install`));
+    }
     assert.throws(() => check(yml.replace('"npm@${NPM_CLI_VERSION}"', 'npm@latest')), /must use the pin/);
     assert.throws(() => check(yml.replace(/^ {10}echo "\$PREFIX.*\n/m, '')), /later steps must use the pinned npm/);
   });
@@ -2006,7 +2013,10 @@ function assertCargoPublishEnv(section) {
 }
 
 const installNpm = 'Install the pinned npm';
-const platformPublish = 'Publish platform packages (napi prepublish)';
+const platformVersions = 'Add the platform packages to mds-napi';
+const npmPack = 'Pack npm packages';
+const npmCheck = 'Check the npm tarballs';
+const npmUpload = 'Upload npm packages';
 const npmPublish = 'Publish npm packages';
 
 function assertNpmPublishIdentity(section) {
@@ -2015,21 +2025,36 @@ function assertNpmPublishIdentity(section) {
     'the npm trusted publishers name no environment');
   assert.match(yamlOutsideRunBlocks(section), /^ {6}NPM_CONFIG_PROVENANCE: "true"$/m,
     'publish-npm must keep provenance');
+  assert.match(yamlOutsideRunBlocks(section), /^ {4}permissions:\n {6}id-token: write[^\n]*\n {6}contents: read\n {4}\S/m,
+    'publish-npm must grant only id-token write and contents read');
 }
 
-function assertNpmPublishOrder(section) {
+function assertNpmBuildOrder(section) {
   const steps = jobSteps(section);
-  const install = stepMatching(steps, /^      - run: npm ci$/m);
-  const build = namedStep(steps, 'Build WASM + TS packages');
-  const pinned = namedStep(steps, installNpm);
-  const pack = namedStep(steps, 'Assert npm pack contents');
-  const platform = namedStep(steps, platformPublish);
-  const npm = namedStep(steps, npmPublish);
-  assert.ok(install && build && pinned && pack && platform && npm &&
-    install.index < build.index && build.index < pinned.index &&
-    pinned.index < pack.index && pack.index < platform.index,
-    'the pinned npm installs after the build, before the pack check and the publishes');
-  assert.equal(platform.index + 1, npm.index, 'no step may separate the two npm publishes');
+  const order = [
+    stepMatching(steps, /^      - run: npm ci$/m),
+    ...['Build WASM + TS packages', installNpm, 'Assert npm pack contents', platformVersions, npmPack,
+      npmCheck, npmUpload].map(name => namedStep(steps, name)),
+  ];
+  assert.ok(order.every((step, n) => step && (n === 0 || step.index > order[n - 1].index)),
+    'build-npm must build, install the pinned npm, check the pack lists, then pack, check and upload');
+  assert.match(order.at(-1).body, /^          name: npm-packages$/m, 'build-npm must upload npm-packages');
+  assert.match(order.at(-1).body, /^          if-no-files-found: error$/m, 'an empty upload must fail');
+  assert.doesNotMatch(yamlOutsideRunBlocks(section), /\bcontinue-on-error:/, 'build-npm must stop on a failure');
+}
+
+// GitHub grants OIDC to a whole job, so each step of publish-npm can publish (#516).
+function assertNpmPublishSteps(section) {
+  const steps = jobSteps(section);
+  assert.equal(steps.length, 5, 'publish-npm must have only its five steps');
+  assert.match(steps[0].body, /^      - uses: actions\/setup-node@\S+\n        with: \{ node-version: 22 \}\s*$/,
+    'publish-npm must set up Node with no cache');
+  for (const [n, name] of [installNpm, 'Download npm packages', npmCheck, npmPublish].entries()) {
+    assert.ok(steps[n + 1].body.startsWith(`      - name: ${name}\n`), `step ${n + 2} of publish-npm must be ${name}`);
+  }
+  assert.match(steps[2].body, /^        uses: actions\/download-artifact@\S+\n        with:\n          name: npm-packages\n/m,
+    'publish-npm must take the tarballs of build-npm');
+  assert.match(steps[3].body, /^        run: \*check-npm-tarballs$/m, 'publish-npm must run the check of build-npm');
 }
 
 // The crates publish in dependency order. Each crate publishes directly after a bounded
@@ -2130,21 +2155,51 @@ test('S25: publish-npm uses OIDC with no secret and no environment, and keeps pr
   assert.throws(() => assertNpmPublishIdentity(withoutProvenance), /must keep provenance/);
 });
 
-test('S26: the pinned npm installs after the build, before the pack check and the publishes', () => {
-  const section = extractJobSection(yml, 'publish-npm');
-  assertNpmPublishOrder(section);
-  const installStep = namedStep(jobSteps(section), installNpm).body;
-  const late = section.replace(`${installStep}\n`, '') + `\n${installStep}`;
-  assert.notEqual(late, section);
-  assert.throws(() => assertNpmPublishOrder(late), /before the pack check/);
-  const separatedPublishes = section.replace(`      - name: ${npmPublish}`,
-    `      - run: ':'\n      - name: ${npmPublish}`);
-  assert.notEqual(separatedPublishes, section);
-  assert.throws(() => assertNpmPublishOrder(separatedPublishes), /no step may separate/);
-  const stepOnNextLine = section.replace(`      - name: ${npmPublish}`,
-    `      -\n        run: ':'\n      - name: ${npmPublish}`);
-  assert.notEqual(stepOnNextLine, section);
-  assert.throws(() => assertNpmPublishOrder(stepOnNextLine), /no step may separate/);
+test('S26: build-npm packs with no publish permission, and publish-npm only uploads (#516)', () => {
+  const build = extractJobSection(yml, 'build-npm');
+  assertNpmBuildOrder(build);
+  assert.match(yamlOutsideRunBlocks(build), /^ {4}permissions:\n {6}contents: read\n {4}\S/m,
+    'build-npm must grant only contents read');
+  assert.doesNotMatch(stripCommentLines(build), secretRef, 'build-npm must not reference secrets');
+  assert.doesNotMatch(stripCommentLines(build), /\bnpm publish\b/, 'build-npm must not publish');
+  assert.match(namedStep(jobSteps(build), platformVersions).body,
+    /^ {10}npx napi prepublish -t npm --skip-optional-publish --no-gh-release$/m,
+    'the platform step must not publish');
+  const packStep = namedStep(jobSteps(build), npmPack).body;
+  const early = build.replace(`${packStep}\n`, '').replace('      - run: npm ci\n', `${packStep}\n      - run: npm ci\n`);
+  assert.notEqual(early, build);
+  assert.throws(() => assertNpmBuildOrder(early), /then pack, check and upload/);
+  const renamed = build.replace('          name: npm-packages\n', '          name: other\n');
+  assert.throws(() => assertNpmBuildOrder(renamed), /must upload npm-packages/);
+  const hidden = build.replace('      - name: Assert npm pack contents\n', '      - name: Assert npm pack contents\n        continue-on-error: true\n');
+  assert.notEqual(hidden, build);
+  assert.throws(() => assertNpmBuildOrder(hidden), /must stop on a failure/);
+
+  const publish = extractJobSection(yml, 'publish-npm');
+  assertNpmPublishSteps(publish);
+  for (const step of ['      - uses: actions/checkout@v7\n', '      - run: npm ci\n', "      -\n        run: ':'\n"]) {
+    const extra = publish.replace(`      - name: ${npmPublish}\n`, `${step}      - name: ${npmPublish}\n`);
+    assert.notEqual(extra, publish);
+    assert.throws(() => assertNpmPublishSteps(extra), /only its five steps/);
+  }
+  const withCache = publish.replace('{ node-version: 22 }', '{ node-version: 22, cache: npm }');
+  assert.throws(() => assertNpmPublishSteps(withCache), /no cache/);
+});
+
+test('S37: the npm tarballs exist before the crates.io publish (#516, PF-047)', () => {
+  const check = source => {
+    for (const job of ['publish-crates', 'publish-npm']) {
+      const section = extractJobSection(source, job);
+      assert.ok(extractNeeds(section).includes('build-npm'), `${job} must need build-npm`);
+      assert.ok(extractJobIf(section).includes("needs.build-npm.result == 'success'"),
+        `the if of ${job} must check build-npm`);
+    }
+    assert.doesNotMatch(extractJobIf(extractJobSection(source, 'build-npm')), /refs\/tags|inputs\./,
+      'build-npm must run on each PR and dry run');
+  };
+  check(yml);
+  assert.throws(() => check(yml.replace('stage-and-verify-napi, build-npm, ', 'stage-and-verify-napi, ')), /publish-crates must need/);
+  assert.throws(() => check(yml.replaceAll("needs.build-npm.result == 'success' && ", '')), /must check build-npm/);
 });
 
 const nonPrGuard = "github.event_name != 'pull_request'";
@@ -2347,6 +2402,10 @@ describe('S32: Credential probe has time limits', () => {
 
 const npmProbe = 'Verify npm trusted publishers';
 
+// The first line of this run block is a YAML anchor.
+const checkRun = stepRun(namedStep(jobSteps(extractJobSection(yml, 'build-npm')), npmCheck)
+  .body.replace('run: &check-npm-tarballs |', 'run: |'));
+
 function probePackages(run) {
   const list = /^ {10}PACKAGES=\(\n((?: {12}\S+\n)+) {10}\)$/m.exec(run)?.[1] ?? '';
   return list.split('\n').map(line => line.trim()).filter(Boolean);
@@ -2362,10 +2421,11 @@ describe('S35: Credential probe asks npm for a token exchange for each published
     const { targets } = JSON.parse(readFileSync(join(ROOT, 'crates/mds-napi/package.json'), 'utf8')).napi;
     assert.equal(new Set(platform).size, targets.length, 'the loader must name one package for each napi target');
     const workspace = PKG_PATHS.map(path => JSON.parse(readFileSync(join(ROOT, path), 'utf8')).name);
-    const publishRun = stepRun(namedStep(jobSteps(extractJobSection(yml, 'publish-npm')), npmPublish).body);
-    const published = [...publishRun.matchAll(/^ {10}publish_if_absent "([^"]+)"$/gm)].map(match => match[1]);
-    assert.deepEqual([...published].sort(), [...workspace].sort(), 'publish-npm must publish each workspace package');
     assert.deepEqual([...packages].sort(), [...new Set(platform), ...workspace].sort());
+    const published = probePackages(checkRun);
+    assert.deepEqual(published, packages, 'publish-npm must publish each package that the probe checks');
+    assert.ok(published.slice(0, targets.length).every(name => platform.includes(name)),
+      'the platform packages must come first');
   });
 
   // The stub answers the GitHub request, then gives each npm exchange the planned result.
@@ -2440,25 +2500,116 @@ describe('S35: Credential probe asks npm for a token exchange for each published
   });
 });
 
-test('S36: each failure of the platform publish stops publish-npm', () => {
-  const check = section => {
-    assert.match(namedStep(jobSteps(section), platformPublish).body, /^ {8}run: npx napi prepublish -t npm$/m,
-      'the platform publish must not hide a failure');
-    assert.doesNotMatch(yamlOutsideRunBlocks(section), /\bcontinue-on-error:/, 'publish-npm must stop on a failure');
-  };
+describe('S36: publish-npm checks and uploads each tarball once, and stops on a failure', () => {
   const section = extractJobSection(yml, 'publish-npm');
-  check(section);
-  assert.throws(() => check(section.replace('prepublish -t npm', 'prepublish -t npm || true')), /must not hide/);
-  assert.throws(() => check(section.replace('    steps:\n', '    continue-on-error: true\n    steps:\n')), /must stop/);
+  const publishRun = stepRun(namedStep(jobSteps(section), npmPublish).body);
+  const packages = probePackages(checkRun);
+  const tarball = name => `${name.slice(1).replace('/', '-')}-1.2.3.tgz`;
+  const manifest = name => ({ name, version: '1.2.3' });
+  const good = packages.map(name => [tarball(name), manifest(name)]);
+
+  // The stub records each publish. It fails for one package with the planned text.
+  function publish({ files = good, present = '', refuse = '', text = '', extra = '', refType = 'tag' } = {}) {
+    const dir = mkdtempSync(join(tmpdir(), 'npm-publish-'));
+    const run = (command, args, options) => {
+      const result = spawnSync(command, args, { encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', ...options });
+      assert.ifError(result.error);
+      return result;
+    };
+    try {
+      const cwd = join(dir, 'npm-packages');
+      const source = join(dir, 'source');
+      mkdirSync(cwd);
+      mkdirSync(join(source, 'package'), { recursive: true });
+      if (extra) writeFileSync(join(source, extra), '{}');
+      for (const [file, content] of files) {
+        writeFileSync(join(source, 'package/package.json'), JSON.stringify(content));
+        assert.equal(run('tar', ['-czf', join(cwd, file), '-C', source, 'package/package.json', ...(extra ? [extra] : [])]).status, 0);
+      }
+      const stub = `npm() {
+        if [ "$1" = view ]; then [ "$2" = "$PRESENT@1.2.3" ]; return; fi
+        [ "$1 $3 $4" = 'publish --access public' ] && [ -f "$2" ] || return 9
+        if [ "$2" = "./$REFUSE" ]; then echo "$TEXT"; return 1; fi
+        echo "uploaded $2"
+      }\n`;
+      const env = {
+        PATH: process.env.PATH, RUNNER_TEMP: dir, GITHUB_REF_TYPE: refType,
+        GITHUB_REF_NAME: refType === 'tag' ? 'v1.2.3' : '602/merge', PRESENT: present, REFUSE: refuse, TEXT: text,
+      };
+      let result = { status: 0, stdout: '', stderr: '' };
+      for (const script of [checkRun, stub + publishRun]) {
+        const next = run('bash', ['--noprofile', '--norc', '-c', script], { cwd, env });
+        result = { status: next.status, stdout: result.stdout + next.stdout, stderr: result.stderr + next.stderr };
+        if (next.status !== 0) break;
+      }
+      const uploaded = [...result.stdout.matchAll(/^uploaded \.\/(\S+)$/gm)].map(match => match[1]);
+      return { ...result, uploaded };
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  }
+
+  test('uploads all packages in the order of the list', () => {
+    for (const refType of ['tag', 'branch']) {
+      const { status, stdout, stderr, uploaded } = publish({ refType });
+      assert.equal(status, 0, stdout + stderr);
+      assert.equal(uploaded.length, 15);
+      assert.deepEqual(uploaded, packages.map(tarball));
+    }
+  });
+
+  test('skips a version that npm already has', () => {
+    const others = packages.filter(name => name !== '@mdscript/mds').map(tarball);
+    const text = 'npm error You cannot publish over the previously published versions: 1.2.3.';
+    for (const plan of [{ present: '@mdscript/mds' }, { refuse: tarball('@mdscript/mds'), text }]) {
+      const { status, stdout, uploaded } = publish(plan);
+      assert.equal(status, 0, stdout);
+      assert.match(stdout, /^::notice::@mdscript\/mds@1\.2\.3 is already published\. Skipped\.$/m);
+      assert.deepEqual(uploaded, others);
+    }
+  });
+
+  test('stops at the first other failure and shows its text', () => {
+    const { status, stdout, uploaded } = publish({ refuse: tarball(packages[2]), text: 'npm error code E403' });
+    assert.equal(status, 1);
+    assert.match(stdout, /^::error::@mdscript\/\S+@1\.2\.3 publish failed\nnpm error code E403$/m);
+    assert.deepEqual(uploaded, packages.slice(0, 2).map(tarball));
+  });
+
+  // The fault is in the last package, so an upload before the full check would show.
+  const last = packages.at(-1);
+  const withLast = content => [...good.slice(0, -1), [tarball(last), content]];
+  for (const [label, plan, error] of [
+    ['is missing', { files: good.slice(0, -1) }, /Expected 15 npm tarballs, found 14/],
+    ['is extra', { files: [...good, ['extra-1.2.3.tgz', manifest('extra')]] }, /Expected 15 npm tarballs, found 16/],
+    ['has another file version', { files: [...good.slice(0, -1), [tarball(last).replace('1.2.3', '1.2.4'), manifest(last)]] }, /No tarball for/],
+    ['has another name in its manifest', { files: withLast(manifest('@mdscript/other')) }, /The manifest in/],
+    ['has another version in its manifest', { files: withLast({ name: last, version: '9.9.9' }) }, /The manifest in/],
+    ['has a publishConfig', { files: withLast({ ...manifest(last), publishConfig: { registry: 'http://127.0.0.1:9/' } }) }, /The manifest in/],
+    ['has a file outside package/', { extra: 'package.json' }, /no file outside package/],
+  ]) {
+    test(`uploads nothing if a tarball ${label}`, () => {
+      const { status, stdout, uploaded } = publish(plan);
+      assert.equal(status, 1, stdout);
+      assert.match(stdout, error);
+      assert.deepEqual(uploaded, []);
+    });
+  }
+
+  test('no step hides a failure', () => {
+    const check = text => assert.doesNotMatch(yamlOutsideRunBlocks(text), /\bcontinue-on-error:/, 'publish-npm must stop on a failure');
+    check(section);
+    assert.throws(() => check(section.replace('    steps:\n', '    continue-on-error: true\n    steps:\n')), /must stop/);
+  });
 });
 
 for (const [job, name, variable] of [
   ['publish-crates', 'Verify tag matches workspace version', 'TAG'],
-  ['publish-npm', npmPublish, 'VER'],
+  ['build-npm', npmCheck, 'VER'],
 ]) {
   test(`S33: ${job} reads the tag name from env`, () => {
     const step = namedStep(jobSteps(extractJobSection(yml, job)), name);
-    const run = stepRun(step.body);
+    const run = stepRun(step.body.replace(/run: &\S+ \|/, 'run: |'));
     assert.ok(run.split('\n').some(line => line.trim() === `${variable}="$GITHUB_REF_NAME"`));
     assert.doesNotMatch(run, /\$\{\{\s*github\.ref_name\s*\}\}/);
   });

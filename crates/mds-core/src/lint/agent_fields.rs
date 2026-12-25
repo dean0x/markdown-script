@@ -11,6 +11,8 @@
 
 use serde_yaml_ng::{Mapping, Value};
 
+use super::facts::RESERVED;
+
 // The value types that a field accepts, one bit each.
 const TEXT: u8 = 1;
 /// A list of texts.
@@ -95,14 +97,19 @@ pub(super) fn is_agent_field(name: &str, value: &Value) -> bool {
 /// Such a file has a text `description`, a text `when_to_use`, or a documented field
 /// with a hyphen in its name. A hyphen can not be part of an MDS variable name, so that
 /// field can only be for another tool. Other field names, such as `name` and `model`,
-/// are also common variable names, so they do not identify the file.
+/// are also common variable names, so they do not identify the file. One exception: a
+/// text `model` that is the only key, reserved MDS keys apart, is that of a command.
 ///
 /// The kinds of file are not told apart: the same fields can be correct in one kind and
 /// have no effect in another, and `name` with `description` fits an agent and a skill.
 pub(super) fn is_agent_frontmatter(frontmatter: &Mapping) -> bool {
+    let is_reserved = |key: &Value| key.as_str().is_some_and(|name| RESERVED.contains(&name));
+    let only_key = frontmatter.keys().filter(|key| !is_reserved(key)).count() == 1;
     frontmatter.iter().any(|(key, value)| {
         key.as_str().is_some_and(|name| {
-            (matches!(name, "description" | "when_to_use") || name.contains('-'))
+            (matches!(name, "description" | "when_to_use")
+                || name.contains('-')
+                || (only_key && name == "model"))
                 && is_agent_field(name, value)
         })
     })
