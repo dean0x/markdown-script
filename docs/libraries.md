@@ -135,7 +135,7 @@ lists).
 | Bundler plugins | the `network` plugin option | none |
 
 ```ts
-import { init, compileAsync, compileStep, createNetSession } from '@mdscript/mds';
+import { init, compileAsync, compileStep, createNetSession, type NetworkOptions } from '@mdscript/mds';
 
 await init();
 
@@ -157,7 +157,7 @@ let step = compileStep(source, { network: { allow: ['api.example'], runKey } });
 // An effect method then needs allowRepeatedMethods, and an unchanged effect request is sent
 // once in the session: the later compiles get its recorded answer.
 const session = createNetSession();
-const network = { allow: ['api.example'], allowMethods: ['POST'], allowRepeatedMethods: true };
+const network: NetworkOptions = { allow: ['api.example'], allowMethods: ['POST'], allowRepeatedMethods: true };
 await compileAsync(source, { network, session });
 ```
 

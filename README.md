@@ -97,7 +97,7 @@ Compiled to .claude/agents/tester.md
 2 built, 0 failed
 ```
 
-Open Claude Code and type: `Use the reviewer agent to look at my last commit.` Your shared rules are already in its prompt. Change one line in `_rules.mds`, build again, and both agents have the new rule.
+Open Claude Code and type: `Use the reviewer agent to look at my last commit.` Your shared rules are already in its prompt.
 
 ## A real language that still reads like Markdown
 
@@ -108,9 +108,9 @@ Open Claude Code and type: `Use the reviewer agent to look at my last commit.` Y
 | A section only for one model | `@if model == "claude-sonnet":` |
 | One line for each tool | `@for tool in tools:` |
 | A base agent that others specialize | `@extends "./base-agent.mds"` |
-| Fresh facts in every build, from JSON, YAML or an API | `data:` then `team: ./team.json` in the frontmatter |
+| Fresh facts in every build, from JSON, YAML or an API you allow | `data:` then `team: ./team.json` in the frontmatter |
 
-Start from the ready-made [prompt library](https://github.com/dean0x/markdown-script/tree/main/examples/prompt-library) or the [base agent](https://github.com/dean0x/markdown-script/tree/main/examples/inheritance). See it all in the [language reference](https://github.com/dean0x/markdown-script/blob/main/spec.md).
+Import from the ready-made [prompt library](https://github.com/dean0x/markdown-script/tree/main/examples/prompt-library), or start from the [base agent](https://github.com/dean0x/markdown-script/tree/main/examples/inheritance). See it all in the [language reference](https://github.com/dean0x/markdown-script/blob/main/spec.md).
 
 ## Broken prompts never ship
 
@@ -140,7 +140,7 @@ Put `{ "build": { "output_dir": ".claude/agents", "manifest": { "path": "ship.js
 | Command | What you get |
 |---|---|
 | `mds watch agents` | A rebuild on every save, for each prompt that imports the file you changed |
-| `mds diff agents/reviewer.mds --rev HEAD~1 --rev HEAD` | The exact lines your last commit changed in the finished prompt, shared rules included |
+| `mds diff agents/reviewer.mds --rev HEAD~1 --rev HEAD` | The exact lines your last commit changed in the finished prompt, shared rules included (Git 2.45+) |
 | `mds build agents --tokens` | A token estimate for each prompt. Set a budget, and a prompt over it fails the build |
 | `mds build agents --locked` | No prompt changes by surprise: CI stops when a prompt differs from your last recorded build |
 
