@@ -1,0 +1,482 @@
+# Command line reference
+
+The complete rules are in [spec §7](../spec.md#7-cli-interface). This page gives the commands, their options and their behavior.
+
+- [Install the CLI](#install-the-cli)
+- [Create a starter template](#create-a-starter-template)
+- [Commands and options](#commands-and-options)
+- [Failures and exit codes](#failures-and-exit-codes)
+- [Outputs that MDS does not replace](#outputs-that-mds-does-not-replace)
+- [Directory mode](#directory-mode)
+- [Live preview with `mds watch`](#live-preview-with-mds-watch)
+- [Formatting with `mds fmt`](#formatting-with-mds-fmt)
+- [Static analysis with `mds lint`](#static-analysis-with-mds-lint)
+- [Project root](#project-root)
+
+Other pages: [data files, URLs and the response cache](data.md), [manifests, budgets, variants and diffs](release-checks.md), [libraries and bundlers](libraries.md).
+
+## Install the CLI
+
+```bash
+cargo install mds-cli
+```
+
+You need Rust 1.88 or later. The crate `mds-cli` gives the `mds` command.
+The npm package `@mdscript/mds` and the Python package `markdown-script` are libraries. They have no `mds` command.
+
+## Create a starter template
+
+```bash
+mds init
+mds build hello.mds
+mds build hello.mds -o -
+```
+
+`mds init` creates `hello.mds`. The first build writes `hello.md`. The second build writes to stdout.
+To use a different name, give it: `mds init my-prompt.mds`.
+`mds init` does not replace a file. Use `--force` to replace it.
+See [spec §7.6](../spec.md#76-mds-init).
+
+## Commands and options
+
+```
+mds build [FILE|DIR] [OPTIONS]  Compile an MDS template or directory to Markdown / JSON
+mds diff FILE --variant OLD --variant NEW  Compare two compiled variants
+mds diff FILE --rev OLD --rev NEW          Compare two compiled Git revisions
+mds watch [FILE|DIR] [OPTIONS]  Watch and auto-recompile on save
+mds check [FILE|DIR] [OPTIONS]  Validate without rendering (--pages inspects OKF collections)
+mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safety-gated)
+mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (15 rules; --fix, --format json)
+mds init [FILENAME]             Create a starter MDS file
+mds cache clear [--cache-dir <DIR>]  Remove recognized response cache entries
+
+Global options:
+  -q, --quiet                 Suppress status and diagnostic output; errors always print; exit codes unaffected
+
+Build and watch options (--vars, --set and --set-string also work with check, diff and lint):
+  -o, --output <PATH>         Output file, or "-" for stdout (build and single-file watch only;
+                              rejected in directory watch mode: use --out-dir instead)
+  --out-dir <DIR>             Output directory (a file: <stem>.md or <stem>.json;
+                              a directory: mirrors the source subtree)
+  --vars <FILE>               JSON file with variable overrides (watch reloads it for each rebuild)
+                              A key repeated at any depth warns with its path; the last value wins.
+  --set KEY=VALUE             Set a single variable (repeatable); value coerced to number/bool/null/array when possible
+                              Repeating a key warns; the last value wins.
+  --set-string KEY=VALUE      Set a single variable as a string, bypassing type coercion (repeatable)
+                              Repeating a key warns; the last value wins.
+
+Build-only options:
+  --source-map                Write a Source Map v3 sidecar (<output-file>.map, e.g. -o out.md → out.md.map); output is
+                              byte-identical to a no-flag build. Ignored for messages-mode
+                              templates (no renderable output). See "Privacy" below.
+  --inline                    Embed the source map as a sourceMappingURL data-URI comment
+                              at the end of the output; no sidecar is written.
+                              Requires --source-map.
+  --no-source-map             Suppress source-map generation for this invocation, even when
+                              build.source_map=true is set in mds.json.
+  --embed-sources             Include original source text in the map's sourcesContent field.
+                              Requires --source-map. See "Privacy" below. Do not use it if
+                              templates contain secrets or PII.
+  --manifest <PATH>           Write a build manifest to PATH, or read it with --locked.
+  --locked                    Check the build against the manifest. See release-checks.md.
+  --variant <NAME>            Build a named variant from mds.json. Repeat to select more than one.
+  --all-variants              Build every variant. Use for variant manifests and lock checks.
+  --tokens                    Report an approximate token count for each output on stderr.
+  --allow-net <ORIGINS>       Send GET and HEAD requests to these origins only (comma-separated)
+  --allow-net-imports         Let URL entries of imported modules send too. Requires --allow-net
+  --secret NAME=env:VAR@ORIGIN  A host secret for a header, sent to ORIGIN only (repeatable).
+                              Requires --allow-net
+  --tls-root <FILE>           Extra PEM trust roots (repeatable). Requires --allow-net
+  --allow-methods <METHODS>   Let the entry module send these effect methods: POST, PUT, PATCH,
+                              DELETE, OPTIONS (comma-separated). Requires --allow-net
+  --allow-repeated-methods    Let a directory or variant build send the methods of --allow-methods.
+                              The run sends an unchanged effect request once. Requires --allow-methods
+  --strict-origins            Refuse a request with a secret header or an effect method that
+                              uses a runtime value or a value of another origin.
+                              Requires --allow-net
+  --cache                     Use the disk response cache. Off by default. Requires --allow-net
+  --refresh                   Skip entries from earlier runs. Requires --cache. Conflicts with --offline
+  --offline                   Use fresh entries and send no requests. Requires --cache. Conflicts with --refresh
+  --cache-dir <DIR>           Use this folder for entries. Requires --cache
+
+Watch-only options:
+  --clear                     Clear terminal before the first line each rebuild prints
+                              (only when stderr is a TTY)
+  --debounce <MS>             Quiet period in milliseconds before a rebuild (default: 100).
+                              Each file change restarts the window, so a save burst longer
+                              than MS still coalesces into a single rebuild. The window is
+                              capped at max(10 × MS, 1000) ms, so a file written to
+                              continuously still rebuilds. 0 disables coalescing (every
+                              event rebuilds). Values above 60000 are clamped. At any
+                              value, a rebuild waits while a watched file is empty after
+                              having had content (as during a truncate-then-write save)
+                              until it is written, or for about 1000 ms, after which the
+                              empty file is compiled; longer only while a debounce window
+                              opened before then is still collecting events, by at most
+                              that window's cap.
+  --poll-interval <MS>        Liveness-probe interval in milliseconds (default: 1000).
+                              0 disables self-heal (native events only). Clamped to ≥50ms.
+                              The watcher self-heals after a watched dir/root is deleted and
+                              recreated; --poll-interval controls how quickly it detects recovery.
+
+Fmt options:
+  --check                     Read-only: exit non-zero if any file would change; never writes
+  --diff                      Read-only: print a unified diff of pending changes; never writes
+                              (colorized only when stdout is a terminal). Combines with --check:
+                              --diff controls what's printed, --check controls the exit code.
+
+Lint options:
+  --fix                       Apply the fixes that lint can make, in place
+  --check                     With --fix: exit 1 if any file would change; never writes
+  --diff                      With --fix: print a unified diff of pending changes; never writes
+  --format <human|json>       human (default) goes to stderr, json goes to stdout
+
+Check options:
+  --pages                     Inspect page collections without reading data files or URLs
+
+Diff options:
+  --variant <NAME>            A variant from mds.json. Give it twice, in comparison order
+  --rev <REV>                 A Git revision. Give it twice, in comparison order
+  --from-cache <ORIGINS>      Read cached URL data for these origins; sends no requests
+  --cache-dir <DIR>           Read from this cache folder instead of the per-user folder
+
+Init options:
+  --force                     Overwrite an existing file
+```
+
+**Privacy.** `--embed-sources` puts the full template text in the source map. Do not use it if a template holds secrets or personal data.
+MDS comments (`@#`) do not reach the compiled Markdown or the message JSON. Embedded sources and diagnostic frames can show them. Do not put secrets in comments.
+
+The output extension comes from the template: `.md` for Markdown templates, `.json` for templates with `@message` blocks.
+
+If you give no file, `mds build`, `mds check`, `mds fmt`, `mds lint` and `mds watch` use the one `.mds` file of the current directory.
+If there is no `.mds` file or more than one, the command stops with an error. See [spec §7.7](../spec.md#77-auto-detection).
+
+## Failures and exit codes
+
+```
+  0   Success (or clean Ctrl+C in watch mode; or a clean `fmt --check` / `fmt --diff` preview)
+  1   Template error (syntax, undefined variable, arity mismatch), or `fmt --check` found a
+      file that would change
+  2   I/O error (file not found, not an MDS file, a source that cannot be read, an output
+      that cannot be written, an output directory that cannot be created, a stale `.map`
+      sidecar or `.json` that cannot be read or removed, stdin that cannot be read or is not
+      UTF-8), or invalid CLI argument (clap parse error)
+  3   Resource limit exceeded (stdin over 10 MiB included; a directory run exits 3 when
+      any of its files exceeds one)
+  4   `mds build --locked` found a difference from the manifest
+  5   An output of `mds build` is over `build.token_budget`
+  101 Internal compiler error: a panic, a bug in mds. It wins over every other code. A panic
+      while one file of a directory run or a watch session compiles fails that file alone:
+      the run goes on, and `mds watch` keeps watching; both exit 101 when they end
+
+When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 4 > 5 > 0.
+```
+
+`mds lint` uses its own table: see [its exit codes](#lint-exit-codes).
+
+A closed pipe never changes the exit code of `mds build`, `mds check`, `mds fmt`, `mds init` or
+`mds lint`: `mds build page.mds -o - | head -n 1` exits 0 once `head` has read its line, and a
+closed stderr does not stop a write. The failures listed under exit code 2 give exit code 2
+unless a higher-ranked code applies. CLI write, delete and stdin failures report `mds::io`.
+
+In directory mode, `mds check`, `mds fmt` and `mds lint` continue after an individual file error.
+If a [directory build or watch read check](../spec.md#directory-build-and-watch-read-checks) fails,
+the build or watch batch writes and removes nothing. If the checks pass, a build continues after
+an individual compile or write error. A build with `--locked` uses a separate read-only path.
+A directory run with only template errors exits 1. If `mds build`, `mds check`, `mds fmt` or
+`mds lint` finds a resource limit error, exit 3 takes precedence over exit 2.
+
+`mds lint` exits at least 2 for an I/O failure: a failed `--fix` rewrite, stdin that cannot be
+read, and a stdout write that fails other than by a closed pipe. The stdout failure is reported
+once, as `mds::io`, and lifts even a clean run. In directory mode each file whose
+`--fix --diff` diff it lost counts under `with errors`, as `mds fmt --diff <dir>` counts it
+failed. A failed `--fix` rewrite (of a file argument or of a file in a directory) and a stdin
+read failure are `mds::io` too.
+
+A source over 10 MiB (stdin, a file argument or a file in a directory) is `mds::resource_limit`,
+exit 3, in every mode and format, except that `mds lint --fix --format json -` refuses stdin
+before reading it; a directory still lints its other files. A `--vars` file over 10 MiB is
+`mds::resource_limit`, exit 3, too. A file argument's `mds.json`, and in directory mode each
+file's, loads before the file is read, so a malformed one is that file's `mds::io` error even
+when the file is also unreadable or over the cap.
+
+Under `--format json`, every exit except a usage error or a panic that ends the run prints
+exactly one JSON document on stdout. For a failure that stops the run, such as a `--vars` file
+that cannot load or a directory with nothing to lint, it is the error document.
+`--fix --diff` prints its diffs before the document.
+
+## Outputs that MDS does not replace
+
+`mds build` and `mds watch` never write an output over an MDS module that a template can import
+(a `.mds` file, or a `.md` file whose frontmatter declares `type: mds`), nor over a file the run
+reads: the entry, a module it imports, a data file it reads, the `--vars` file or the `mds.json`
+in force. An example is `mds build chat.mds --vars chat.json`, a messages template whose output is
+`chat.json`. In directory mode, the `mds.json` nearest each source counts too, which `mds build
+<source>` would hold in force. In directory mode, this input rule applies per source: its own
+compile's entry, imported modules and data files. The `--vars` file and the `mds.json` files named
+above count too.
+
+MDS refuses such an output and leaves the file as it is. The error is `mds::io`, with
+`cannot write <file>: refusing to replace an MDS module (an output that declares type: mds is a generated module, and is rebuilt from its source)`
+or `… refusing to replace a file this run reads`. `mds build <file>` exits 2,
+`mds build <dir>` goes on with the other files and exits 2, and `mds watch` reports it and
+keeps watching. Any other file at the output path is written over.
+
+An output whose own frontmatter declares `type: mds` (a template that generates a module) is a
+module itself, so it rewrites its output on every build and rebuild, and replaces a module written
+by hand at that path the same way; it is never written over a file the run reads either.
+A generator can replace a module that another source of the same directory run imports.
+
+## Directory mode
+
+`mds build <dir>` and `mds check <dir>` compile every non-partial `.mds` file under the directory.
+
+- Two exclusions are automatic: directories whose name starts with `.` (e.g. `.git`, `.github`, `.claude`, `.cursor`) and `node_modules` are skipped during traversal.
+- `_`-prefixed files are partials: tracked as dependencies but never emitted to their own output.
+- Output mirrors the source subtree (e.g. `src/a/b/foo.mds` → `dist/a/b/foo.md`).
+- Symlinks are rejected.
+- Checks continue after a file error. A build continues after individual compile or write errors only after the directory read checks pass.
+- The summary is `N built, N failed` or `N passed, N failed`. Any file failure gives a non-zero exit.
+- Under `--quiet`, the summary is suppressed on a fully-successful run but is always emitted when any file fails, so the non-zero exit is never unexplained.
+
+**A directory with nothing to build.** Each case below exits 1, even under `--quiet`:
+
+- Every `.mds` file is under a default-excluded directory. The command prints a diagnostic with the skip count. Without this rule, CI passes with no message for a prompt library stored under `.github/prompts/`, `.claude/` or `.cursor/rules/`.
+- The directory has no `.mds` files. The command prints `no .mds files found in <dir>; nothing was built` (`…checked` for `check`).
+- All `.mds` files are `_`-prefixed partials. The command prints `<n> .mds file(s) found in <dir> but all are _-prefixed partials; nothing was built` (`…checked`). `mds fmt` and `mds lint` are unaffected, since they format and lint partials.
+
+`mds watch <dir>` is the exception: it starts on an empty tree and compiles files created later.
+
+**When a file's kind changes.** `mds build <dir>` with `--out-dir` (or `build.output_dir`) removes the old `.json` only while it holds exactly the messages output mds writes, and never removes the old `.md`; anything else at that name is kept, with a warning. `mds watch <dir>` removes the output of a deleted source, and the old output of a file whose kind changed, only when that session wrote the file and it is unchanged; any other file is kept, with a notice.
+
+**Directory read checks.** Before a directory build or watch batch writes output, MDS checks the static import graphs.
+If one graph check fails, the build or batch writes and removes nothing, even in a project with no pages.
+The same rule applies if an output conflicts with a page or index path, even an absent index path.
+Choose a separate output directory if the source and output paths overlap.
+MDS checks generated modules before it writes them. Other sources then read the new modules.
+The [directory read checks](../spec.md#directory-build-and-watch-read-checks) add a second read and parse of each source graph.
+A `--locked` build skips these checks and writes nothing.
+
+`mds fmt <dir>` walks the directory tree and skips symlinks inside it. It rejects a symlink as the directory argument.
+It formats `_`-prefixed **partials too**. If one file fails, it continues with the other files and reports a failure summary.
+
+## Live preview with `mds watch`
+
+Watch a single file and recompile whenever it (or any of its imports) changes:
+
+| Command | Result |
+|---|---|
+| `mds watch system.mds` | Recompiles to `system.md` on every save |
+| `mds watch system.mds -o -` | Streams the output to stdout |
+| `mds watch system.mds --clear` | Clears the terminal before each rebuild |
+| `mds watch system.mds --vars vars.json` | Uses variable overrides |
+
+Watch an entire directory:
+
+| Command | Result |
+|---|---|
+| `mds watch src/` | Compiles each `.mds` file next to its source |
+| `mds watch src/ --out-dir dist` | Mirrors the source subtree under `dist/`: `src/a/b/foo.mds` → `dist/a/b/foo.md`, not `dist/foo.md` |
+
+`mds watch src/` starts even when `src/` has no `.mds` files yet; files created later are
+compiled as they appear (unlike `build`/`check`/`fmt`/`lint`, which exit non-zero on an empty
+tree).
+
+**Single-file mode** tracks transitive imports: editing any `@import`-ed file triggers a
+recompile of the entry. **Directory mode** tracks a reverse-dependency graph: editing a
+shared partial rebuilds **all transitive importers** automatically.
+
+- `_`-prefixed files are **partials**: tracked in the dependency graph and their importers
+  are rebuilt when edited, but the partial itself never emits its own `.md` output.
+- **Data files**: a `.json`, `.yaml` or `.yml` file that a `data:` entry reads is a dependency
+  too, in both modes. One edit of it rebuilds each source that reads it once. A data file never
+  gets an output of its own.
+- **Cross-root imports**: if a file imports a partial located outside the watched root
+  (e.g. `../shared/_x.mds`), editing that external partial rebuilds its in-root importers.
+  The external file is never compiled to its own output.
+- **`.md` modules**: a `.md` file whose frontmatter says `type: mds`, which a source
+  imports, is a dependency like a partial, below the directory or outside it. Editing it
+  rebuilds its importers at once, under `--poll-interval 0` too, and it never gets an
+  output of its own. If the module marker disappears, the importer must accept the file as an OKF page or report an error.
+- **OKF pages**: In both modes, a change to an imported page or a new bundle index rebuilds the importer.
+  A new page or subdirectory in a collection can also rebuild the importer.
+  If a directory batch fails its read checks, watch keeps the outputs and retries on the next change.
+  If a previously non-empty file reads empty in preflight, the whole batch waits.
+- **Removals**: In directory mode, watch keeps an old output that another source reads, with one notice.
+  Otherwise `mds watch` removes only an output it wrote in this session, and only while
+  it still holds exactly what was written: when its source is deleted (directory mode), or
+  when an edit changes the template's kind and the output moves to `<name>.json` or
+  `<name>.md` (both modes; an explicit `-o` keeps its path). A hand-written `todo.json`
+  beside `todo.mds`, or an output you edited, is kept, with
+  `Kept <file>: not written by this session` or `Kept <file>: changed since it was written`.
+  Each file is the output of the source it was last written for: beside their sources
+  `a.b.mds` and `a.mds` both write `a.md`, and deleting one keeps the `a.md` written for
+  the other, with `Kept <file>: not written by this source`.
+  A partial has no output, so a `_p.md` beside a deleted `_p.mds` is left as it is, and
+  nothing is printed for it.
+  A save that unlinks the source and creates it again within one batch (some editors,
+  `git checkout`, `git stash`) is an edit and removes nothing.
+- **Change of kind**: when an edit changes the template's kind mid-session, the new kind's
+  output is written only where nothing is, or over the file this session wrote there for
+  that template while it is unchanged (both modes). A hand-written `chat.md` beside
+  `chat.mds` is never overwritten: it is kept with `Kept <file>: not written by this
+  session; not overwritten`, the old output stays as it was, and the next save tries
+  again. The startup write, and `-o`, write over whatever is there but an MDS module or a
+  file the session reads, as `mds build` does.
+- **Truncating saves**: an editor that saves by truncating the file and then writing it
+  leaves it empty for a moment. While a watched file (the entry, an import, the `--vars`
+  file, any source of a watched directory) is empty after having content, rebuilds wait
+  (in directory mode, the whole batch waits), at every `--debounce`: nothing is compiled
+  or printed until the file is written, so no empty output is published in between. A
+  file still empty one second after the watcher first saw it emptied is compiled as it
+  is, however many events arrive meanwhile and under `--poll-interval 0` too; later only
+  while a debounce window opened before that second ended is still collecting events, by
+  at most the window's cap of max(10 × `--debounce`, 1000) ms. A rebuild
+  that empties an output it had written with content prints
+  `Wrote an empty output: <file>` (not under `--quiet`).
+- **Lost events**: when the operating system says it lost events (an overflowed inotify
+  queue, a macOS event stream that must rescan), a directory watch looks at once for what
+  they would have said (a source created or removed, a watched file or the `--vars` file
+  changed) and rebuilds with it, under `--poll-interval 0` too.
+
+- Status lines and warnings go to stderr (pipe-safe). Compiled content only goes to stdout when `-o -`.
+- `--quiet` suppresses status lines and the warnings of a compile. Compile errors and failure
+  reports still print (`warning: could not remove …`, `warning: failed to watch …`,
+  `warning: watch error …`), and the watcher keeps running.
+- Ctrl+C exits with code 0 and prints `Stopped watching.` The exit code is 101 when a compile
+  panicked during the session: the watcher takes that as a failed compile and keeps watching.
+- With `-o -`, a reader that goes away ends the session: `mds watch page.mds -o - | head -n 1`
+  prints `Stopped watching (stdout closed).` (not under `--quiet`) and exits 0 at the next write,
+  unless that is the startup write and stderr has also failed for another reason than a closed
+  pipe: the session was not watching yet, so it exits 2, as the other commands do.
+  A stdout write that fails for another reason is reported as `mds::io` (once however many writes
+  in a row it fails, and again if stdout fails anew after a write has landed), and watching
+  continues; the next rebuild writes again, even when its output has not changed. A closed stderr
+  does not stop the watcher, and once it is watching, no output failure changes its exit code.
+- `--vars` file is reloaded from disk on every rebuild; edits to it trigger a recompile.
+
+## Formatting with `mds fmt`
+
+`mds fmt` checks the order and text of directive and comment lines after the permitted whitespace changes.
+It also compares compiled output when available. If data is pending or a later compile step fails, it compares token structure.
+The mark check cannot detect a comment that moves across ordinary prose. See the [rewrite checks](../spec.md#74-mds-fmt).
+
+| Command | Result |
+|---|---|
+| `mds fmt template.mds` | Formats a file in place |
+| `mds fmt .` | Formats every `.mds` file recursively (partials included) |
+| `mds fmt --check template.mds` | Exits 1 if the file would change; never writes. Use it in CI |
+| `mds fmt --diff template.mds` | Prints a unified diff of pending changes; never writes |
+| `mds fmt --check --diff .` | Shows diffs for every file that would change; exits 1 if any would |
+
+To format stdin, use `-`. The result goes to stdout, and the command creates no file:
+
+```bash
+printf '@if ready:   \nGo\n@end\n' | mds fmt -
+```
+
+A file argument can also be a `.md` file with `type: mds` in its frontmatter, as for `mds check`.
+A directory run takes only `.mds` files.
+
+What it normalizes:
+
+- Removes CRs outside raw `@message` and `@define` content.
+- Keeps directive and comment lines but trims their trailing whitespace. It also removes CRs from these lines inside raw bodies.
+- Sets one final LF. An empty or whitespace-only source gives an empty file.
+
+What it preserves:
+
+- Trailing whitespace on body text, such as two spaces for a Markdown hard line break.
+- Interior blank lines in the body, frontmatter and code fences.
+- Raw `@message` and `@define` content byte for byte, except for the directive and comment lines above.
+
+Directory mode formats every `.mds` file recursively, **including `_`-prefixed partials**,
+continuing past per-file errors and printing a summary
+(`N formatted, M unchanged, K failed`, or `N would reformat, M unchanged, K failed` under `--check`). A file
+is only written (and its mtime touched) when its content actually changes. Status lines and
+summaries go to stderr; `--diff` output and stdin filter-mode content go to stdout; `--quiet`
+suppresses status but never errors. A directory with no `.mds` files exits 1 with
+`no .mds files found in <dir>; nothing was formatted`, even under `--quiet`.
+Reads a `fmt` section from `mds.json`
+(`{"fmt": {"sort_frontmatter_keys": true}}`) for forward compatibility. The field doesn't drive
+any formatting behavior yet; frontmatter key sorting is deferred to a future version.
+
+## Static analysis with `mds lint`
+
+Check templates for common errors and style problems with 15 rules:
+
+| Command | Result |
+|---|---|
+| `mds lint template.mds` | Lints a single file |
+| `mds lint .` | Lints all `.mds` files recursively (partials included) |
+| `mds lint --fix template.mds` | Fixes fixable issues in place |
+| `mds lint --format json .` | Gives machine-readable JSON output on stdout |
+| `mds lint --quiet template.mds` | Suppresses output; exits 1 on warnings, 2 on errors |
+| `mds lint --quiet .` | Directory lint: silent on clean or warn-only runs; the summary prints on errors or resource limits |
+
+A file argument can also be a `.md` file with `type: mds` in its frontmatter, as for `mds check`.
+
+Directory mode (`mds lint <dir>`) lints every `.mds` file recursively (partials included) and
+prints one summary line to stderr after processing all files:
+`N clean, N with warnings, N with errors, N resource-limited`.
+A directory with no `.mds` files exits 2 (lint's usage-error code) with
+`no .mds files found in <dir>; nothing was linted` on stderr (under `--format json`, the error
+document on stdout instead), even under `--quiet`, and prints no summary.
+Under `--quiet`, the summary is suppressed when the worst outcome is warnings or clean; it is
+always printed when any file has errors or hits a resource limit, so the non-zero exit is never
+unexplained in those cases. Two exits are deliberately left unexplained under `--quiet`, because
+in both the signal is status output rather than an error: a warn-only run (`mds lint --quiet
+<dir>`) exits 1 with no diagnostics or summary on stderr, and `mds lint --fix --check --quiet
+<dir>` with pending fixes exits 1 with zero stderr bytes. One known limitation: the depth-limit
+warning for directory trees deeper than 64 levels is emitted regardless of `--quiet`. The JSON
+stdout envelope is unchanged in directory mode (no `"summary"` key added).
+
+Rules (configure via `mds.json` `lint.rules`; severities differ per rule):
+
+| Rule | Severity | Description |
+|------|----------|-------------|
+| `unused-variable` | warn | Frontmatter variable defined but never referenced in the body. Documented fields of [agent, command and skill files](../spec.md#agent-command-and-skill-files) are not reported. |
+| `unused-import` | warn | `@import` that is never referenced (Tier B: report-only in practice, no `fix_removals` wired; a file with imports is never structural-standalone) |
+| `unused-function` | warn | `@define` function that is never called (Tier B: auto-fixed only for standalone files) |
+| `shadow-variable` | off/info | Inner-scope variable shadows an outer-scope variable (must be enabled via `mds.json`) |
+| `empty-block` | warn | A block body has no content other than whitespace or comments. `--fix` keeps blocks whose removal would delete a comment. |
+| `legacy-interpolation` | warn | Single-brace `{x}` syntax from MDS v0.x; migrates to `{{x}}` automatically (auto-fixable) |
+| `literal-directive` | warn | Literal conditional lines and `@#` comment look-alikes (report-only). The `mds` fence label suppresses the rule in that fence. See the [rule catalog](../spec.md#8-lint-rule-catalog). |
+| `insecure-data-origin` | warn | A request map of a URL data entry names an `http://` URL (report-only) |
+| `literal-credential-header` | warn | A URL data entry sets a credential header such as `X-Auth-Token` to literal text; use the secret form (report-only) |
+| `cross-origin-reference` | warn | A URL data entry with a secret header or an effect method uses a URL entry of another origin or a runtime value; the strict origin option refuses the same use (report-only) |
+| `redundant-else` | warn | `@else` body is structurally identical to the `@if`/`@elseif` then-body |
+| `unreachable-branch` | **error** | Branch condition is always-true or always-false (auto-fixable) |
+| `duplicate-import` | **error** | Same file imported more than once (auto-fixable) |
+| `duplicate-export` | **error** | Same export name defined more than once (auto-fixable) |
+| `import-name-conflict` | warn | An import, a re-export or a `@define` replaces a name that an earlier one gave; import one file with `as` to keep both (report-only) |
+
+### Lint exit codes
+
+`0` = clean, `1` = warnings only, `2` = errors, analysis failure or I/O failure, `3` = resource limit, `101` = internal compiler error (a panic). With `--quiet`, diagnostics and status output are suppressed (the directory summary still prints when any file has errors or hits a resource limit); exit codes are unaffected. `info`-severity findings (e.g. `shadow-variable`) never raise the exit code regardless of `--quiet`.
+JSON output shape: `{"files":[{"file":"…","diagnostics":[…]}],"truncated":false,"version":1}`.
+
+## Project root
+
+The compiler enforces import containment: every resolved import path must stay inside
+the **project root**. The root is discovered by walking upward from the template's
+directory until a `.git` or `.mdsroot` marker is found. In most repositories the
+`.git` directory already serves as the marker.
+
+**When imports are rejected with a containment error**, the likely cause is that the
+inferred root is too narrow. This happens when your template sits in a subdirectory
+that has its own marker closer to it than the repository's `.git`. To pin the root to
+a specific directory, create a `.mdsroot` marker there:
+
+```bash
+touch .mdsroot
+```
+
+An empty file works. A common pattern is to place `.mdsroot` at the root of a prompt
+library that lives inside a larger monorepo, so that templates can freely import from
+any directory in the library.
+
+The nearest-ancestor marker wins, regardless of which kind it is: placing `.mdsroot`
+in a subdirectory narrows the boundary rather than widening it. If you need a wider
+boundary, place `.mdsroot` higher up.
