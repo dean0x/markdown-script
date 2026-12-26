@@ -13,7 +13,7 @@ mds build examples/ai-agent/system-prompt.mds -o -
 # Safety-gated formatter — rewrites directive lines only, never body text
 mds fmt --check examples/
 
-# Static analysis — 11 rules, human and JSON output, --fix --diff preview
+# Static analysis — 15 rules, human and JSON output, --fix --diff preview
 mds lint examples/linting/
 
 # Literal conditional lines in an unmarked fence

@@ -1,6 +1,6 @@
 # @mdscript/mds
 
-JavaScript/TypeScript bindings for the [MDS](../../README.md) compiler.
+JavaScript/TypeScript bindings for the [MDS](https://github.com/dean0x/markdown-script) compiler.
 
 ## Installation
 

@@ -259,5 +259,5 @@ Compiled to /tmp/messages-demo.json
 
 The warning fires exactly once (v0.4.0 deduplication), and the exit code is 0.
 
-See also [Project root](../../README.md#project-root) for how the `.git` / `.mdsroot`
+See also [Project root](../../docs/cli-reference.md#project-root) for how the `.git` / `.mdsroot`
 marker determines the root-relative path anchor used by binding surfaces for `sources[]`.
