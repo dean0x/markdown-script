@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-27
+
 ### Fixed
 
 - `mds check`, `mds build` and `mds watch` refuse a file argument with a slash at the end, for example `page.mds/`.
@@ -14,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mds lint notes.txt` reports `mds::not_mds` also if the `mds.json` next to the file has an error.
   Before, it reported the error of `mds.json`. The exit code does not change.
 - `mds lint` does not report `model` as `unused-variable` if it is the only field of the frontmatter, as in a short command file.
+- `mds lint --help` gives the correct number of rules: 15. Before, it gave 11.
+- The READMEs of `@mdscript/mds`, `@mdscript/mds-napi` and `@mdscript/mds-wasm` use full addresses for their links,
+  so the links do not depend on the page that shows them. The link to `wasm-pack` opens its current site.
 
 ## [0.13.0] — 2026-12-25
 
@@ -2645,7 +2650,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/dean0x/markdown-script/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/dean0x/markdown-script/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/dean0x/mdscript/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/dean0x/mdscript/compare/v0.10.0...v0.11.0

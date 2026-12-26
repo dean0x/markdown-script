@@ -243,7 +243,7 @@ enum Commands {
     },
     /// Check MDS files for style and correctness issues beyond `mds check`
     ///
-    /// Runs 11 static-analysis rules (3 error-level, 7 warning-level, 1 default-off) on the file
+    /// Runs 15 static-analysis rules (3 error-level, 11 warning-level, 1 default-off) on the file
     /// without executing it. Partials and imported files are included in directory mode.
     ///
     /// A conditional line (`@if`, `@elseif`, `@else:`, `@end`) inside a code fence is a

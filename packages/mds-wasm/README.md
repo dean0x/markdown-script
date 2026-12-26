@@ -106,10 +106,10 @@ Give the need form to the sender only. Do not log or stringify it.
 npm run build -w @mdscript/mds-wasm
 ```
 
-Requires [`wasm-pack`](https://rustwasm.github.io/wasm-pack/) and the
+Requires [`wasm-pack`](https://wasm-bindgen.github.io/wasm-pack/) and the
 `wasm32-unknown-unknown` Rust target. Output is written to `dist/node` and
 `dist/web`.
 
 ## License
 
-MIT. See [LICENSE](./LICENSE).
+MIT. See [LICENSE](https://github.com/dean0x/markdown-script/blob/main/LICENSE).

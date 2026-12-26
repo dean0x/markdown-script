@@ -83,10 +83,10 @@ of `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`), `repeatedBuild`, `allowRepea
 keeps its own record of the effect requests that it sent. A `NetRequest` has a `body` getter
 that is not enumerable: the body bytes as a `Buffer`, or `null`. `send` answers a request whose
 method its own grant does not hold with the failure `method-refused`, and opens no connection.
-See [spec §4.12](../../spec.md#412-data-sources-data) "Binding hosts" for the forms and rules.
+See [spec §4.12](https://github.com/dean0x/markdown-script/blob/main/spec.md#412-data-sources-data) "Binding hosts" for the forms and rules.
 
 See `index.d.ts` for the full typed surface.
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT — see [LICENSE](https://github.com/dean0x/markdown-script/blob/main/LICENSE).
