@@ -155,5 +155,5 @@ attribute `lr.lint_warnings` always returns a list (empty when clean).
 - **cross-surface parity** — for the same input, the `mappings` string and
   `sources` list are byte-identical to the CLI, napi, and WASM surfaces.
 
-See also [Project root](../../README.md#project-root) for how the `.git` / `.mdsroot`
+See also [Project root](../../docs/cli-reference.md#project-root) for how the `.git` / `.mdsroot`
 marker governs root-relative `sources[]` paths in file compiles.

@@ -9,16 +9,6 @@ the Node.js / WASM bindings. Output is byte-identical across every binding.
 pip install markdown-script
 ```
 
-> **Not yet on PyPI** — the `markdown-script` name registration and PyPI publishing are
-> tracked in [#292] (rename + registration) and [#132] (wheel matrix + PyPI publishing
-> pipeline). For now, build from source: `pip install ./crates/mds-python` (or `maturin
-> build -m crates/mds-python/Cargo.toml` to produce a wheel), with a Rust toolchain, a C
-> compiler (for the TLS code of the network sender) and `python3` on `PATH`. Once published,
-> wheels ship as `cp311-abi3` (CPython 3.11+, one wheel per platform).
-
-[#292]: https://github.com/dean0x/markdown-script/issues/292
-[#132]: https://github.com/dean0x/markdown-script/issues/132
-
 ## Quick start
 
 ```python
