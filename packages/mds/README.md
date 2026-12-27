@@ -291,7 +291,7 @@ of one session share one run key and one record: an unchanged effect request is 
 the later compiles get its recorded answer from memory. A session records at most 64 effect
 requests and 10 MiB of answer bodies; past a bound, the compile fails with
 `mds::resource_limit`. The fetch state form, the run key rules and the other limits are in
-[spec §4.12](../../spec.md#412-data-sources-data) "Network access" and "Binding hosts".
+[spec §4.12](https://github.com/dean0x/markdown-script/blob/main/spec.md#412-data-sources-data) "Network access" and "Binding hosts".
 
 **Source maps:** for string-source compiles (`compile`) the source string is named
 `"input.mds"` in the generated map's `sources` (`"<stdin>"` for stdin builds via the
