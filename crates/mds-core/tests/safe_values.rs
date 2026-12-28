@@ -973,3 +973,34 @@ fn answers_keep_data_provenance_when_printed_or_passed() {
     let error = mds::compile_str_with_deps_opts(source, None, None, opts()).unwrap_err();
     assert_eq!(error.serialize().code, "mds::data");
 }
+
+#[test]
+fn shared_safe_value_vectors_match_the_core() {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/safe-value-vectors.json")).unwrap();
+    assert!(rows.len() >= 20);
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let mut opts = CompileOptions::default();
+        if let Some(ask) = row.get("ask") {
+            opts = opts.with_answers(serde_json::from_value(ask.clone()).unwrap());
+        }
+        let opts = match row["today"].as_str() {
+            Some(day) => opts.with_today(day),
+            None => Ok(opts),
+        };
+        let result = opts.and_then(|opts| {
+            mds::compile_str_with_deps_opts(row["source"].as_str().unwrap(), None, None, opts)
+        });
+        if let Some(code) = row["code"].as_str() {
+            let error = result.unwrap_err().serialize();
+            assert_eq!(error.code, code, "{name}");
+            if let Some(message) = row["message"].as_str() {
+                assert_eq!(error.message, message, "{name}");
+            }
+        } else {
+            let result = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(result.into_markdown().unwrap(), row["output"], "{name}");
+        }
+    }
+}
