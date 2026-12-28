@@ -187,16 +187,44 @@ fn directory_delivers_answers_only_to_entries_with_questions() {
 }
 
 #[test]
-fn folder_does_not_hide_extra_answers_from_a_page_with_questions() {
+fn folder_shares_answers_and_names_only_unused_questions() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.mds"), ASK).unwrap();
-    fs::write(dir.path().join("b.mds"), "---\nask: {x: text}\n---\nBody\n").unwrap();
+    fs::write(
+        dir.path().join("b.mds"),
+        "---\nask: {x: text}\n---\n{{ ask.x }}\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        command(dir.path(), "build", ".")
+            .args(["--ask", "n=5", "--ask", "x=yes"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    check(&run(&[]), 0);
+    assert_eq!(fs::read_to_string(dir.path().join("a.md")).unwrap(), "5\n");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b.md")).unwrap(),
+        "yes\n"
+    );
+    let stderr = check(&run(&["--ask", "tyop=value-marker"]), 1);
+    assert_eq!(stderr.matches("mds::ask").count(), 1, "{stderr}");
+    assert!(stderr.contains("tyop"), "{stderr}");
+    assert!(!stderr.contains("value-marker"), "{stderr}");
+}
+
+#[test]
+fn folder_does_not_add_an_unused_answer_error_when_a_page_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("bad.mds"), "{{ unknown_variable }}\n").unwrap();
     let out = command(dir.path(), "build", ".")
-        .args(["--ask", "n=5", "--ask", "x=yes"])
+        .args(["--ask", "tyop=value-marker"])
         .output()
         .unwrap();
     let stderr = check(&out, 1);
-    assert_eq!(stderr.matches("mds::ask").count(), 2, "{stderr}");
+    assert!(stderr.contains("unknown_variable"), "{stderr}");
+    assert!(!stderr.contains("tyop"), "{stderr}");
 }
 
 #[test]

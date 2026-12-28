@@ -35,6 +35,7 @@ pub struct PageReadSet {
     path_bytes: usize,
     pending: Option<String>,
     project_root: Option<String>,
+    pub(super) asked: Vec<String>,
 }
 
 impl PageReadSet {
@@ -54,6 +55,11 @@ impl PageReadSet {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn record_project_root(&mut self, root: Option<String>) {
         self.project_root = root;
+    }
+
+    /// The entry's declared question names in header order. Merges do not change them.
+    pub fn asked(&self) -> &[String] {
+        &self.asked
     }
 
     /// Canonical keys of the entry and the modules read by the walk.

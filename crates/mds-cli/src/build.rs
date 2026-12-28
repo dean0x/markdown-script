@@ -209,6 +209,7 @@ pub(crate) struct CompileOutput {
     pub(crate) source_map: Option<mds::SourceMap>,
     remote_inputs: Vec<mds::RemoteInput>,
     pub(crate) pages: Vec<mds::PageRecord>,
+    pub(crate) asked: Vec<String>,
     pub(crate) watch_paths: Vec<String>,
     pub(crate) dependency_dirs: Vec<mds::DependencyDir>,
 }
@@ -363,6 +364,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
         source_map,
         remote_inputs: result.remote_inputs,
         pages: result.pages,
+        asked: result.asked,
         watch_paths: result.watch_paths,
         dependency_dirs: result.dependency_dirs,
     })
@@ -627,6 +629,7 @@ fn run_build_directory(
     let (dir, setup) = (run.dir, run.setup);
     let sources = setup.sources();
     let mut summary = DirectorySummary::default();
+    let mut questions = FolderQuestions::new(run.runtime);
     let quiet = writer.quiet;
     let (local, shared) = match network {
         DirectoryNet::Local(flags, config) => (Some((flags, config)), None),
@@ -639,8 +642,13 @@ fn run_build_directory(
             .transpose()?
             .flatten();
         for &file in &sources {
-            let result =
-                run.compile_directory_file(file, &mut writer, net.as_ref().or(shared), None)?;
+            let result = run.compile_directory_file(
+                file,
+                &mut writer,
+                net.as_ref().or(shared),
+                &mut questions,
+                None,
+            )?;
             let outcome = result.map_or_else(|outcome| outcome, |_| directory::WriteOutcome::Built);
             if matches!(
                 outcome,
@@ -658,7 +666,6 @@ fn run_build_directory(
                 return Ok(BuildPass::Stop(error));
             }
         }
-        run.questions.check()?;
         NetRun::print_cache_notes(net.as_ref(), quiet);
     } else {
         let (mut reads, targets) = if let Some(admitted) = admitted {
@@ -671,7 +678,6 @@ fn run_build_directory(
                 Ok(reads) => reads,
                 Err(verdict) => return Ok(BuildPass::Finished(verdict)),
             };
-            run.questions.check()?;
             let targets = (|| {
                 let roots = crate::output::RootPaths {
                     typed: dir,
@@ -700,11 +706,19 @@ fn run_build_directory(
             crate::output::pause_after_admission();
             (reads, targets)
         };
+        // A wrong answer name must not publish outputs. Still compile the pages so
+        // a page error can take precedence over the folder-wide diagnostic.
+        let question_check =
+            questions.check_after(reads.by_source.values().map(|reads| Some(reads.asked())));
+        let publish = question_check.is_ok();
         let DirectoryTargets {
-            generators,
+            mut generators,
             unproved_modules,
         } = targets;
 
+        if !publish {
+            generators.clear();
+        }
         // No writable cache setup before admission and the generator proof.
         let mut net = local
             .map(|(flags, config)| NetRun::from_flags(flags, config, true, !generators.is_empty()))
@@ -722,6 +736,7 @@ fn run_build_directory(
                     file,
                     &mut writer,
                     net.as_ref().or(shared),
+                    &mut questions,
                     Some(admission),
                 )? {
                     Ok((output, text)) => {
@@ -807,10 +822,14 @@ fn run_build_directory(
                 file,
                 &mut writer,
                 net.as_ref().or(shared),
+                &mut questions,
                 Some(admission),
             )?;
             let outcome = match result {
-                Ok((output, text)) => directory::publish_output(output, text, &mut writer),
+                Ok((output, text)) if publish => {
+                    directory::publish_output(output, text, &mut writer)
+                }
+                Ok(_) => directory::WriteOutcome::Built,
                 Err(outcome) => outcome,
             };
             if let Err(error) = summary.add_outcome(outcome) {
@@ -818,7 +837,12 @@ fn run_build_directory(
             }
         }
         NetRun::print_cache_notes(net.as_ref(), quiet);
+        if summary.fail_count == 0 {
+            questions.check()?;
+            question_check?;
+        }
     }
+    questions.check()?;
 
     let DirectorySummary {
         ok_count,
@@ -904,7 +928,6 @@ impl DirectorySummary {
 
 struct DirectoryCompile<'a> {
     runtime: &'a RuntimeInputs,
-    questions: &'a FolderQuestions,
     dir: &'a Path,
     setup: &'a directory::DirectoryWalk,
     vars: Option<HashMap<String, mds::Value>>,
@@ -968,12 +991,8 @@ impl<'a> DirectoryBoundary<'a> {
 
 impl DirectoryCompile<'_> {
     fn pinned_directory_fs(&self, file: &Path) -> Result<mds::NativeFs, MdsError> {
-        crate::output::walked_pin(&self.setup.walk, file, self.dir, &self.setup.canonical_dir).map(
-            |pin| {
-                self.questions
-                    .probe(mds::NativeFs::new().with_entry_pin(pin))
-            },
-        )
+        crate::output::walked_pin(&self.setup.walk, file, self.dir, &self.setup.canonical_dir)
+            .map(|pin| mds::NativeFs::new().with_entry_pin(pin))
     }
 
     fn preflight_directory<'a>(
@@ -1100,13 +1119,14 @@ impl DirectoryCompile<'_> {
         file: &Path,
         writer: &mut directory::DirectoryWriter,
         net: Option<&NetRun>,
+        questions: &mut FolderQuestions,
         admission: Option<&Arc<mds::PageReadSet>>,
     ) -> Result<RecordedFile> {
         use directory::WriteOutcome;
         let base = crate::output::output_base_no_ext(file, self.dir, writer.output_base);
         let opts = self
             .runtime
-            .compile_options()
+            .folder_compile_options()
             .with_source_map(writer.source_map)
             .with_include_sources_content(self.embed_sources)
             .with_source_map_base(base.parent().map(Path::to_path_buf));
@@ -1142,8 +1162,15 @@ impl DirectoryCompile<'_> {
                     capture.as_mut(),
                 )
             }),
-        )
-        .map(|compiled| {
+        );
+        questions.observe(
+            compiled
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref().ok())
+                .map(|out| out.asked.as_slice()),
+        );
+        let compiled = compiled.map(|compiled| {
             let record = capture
                 .zip(writer.manifest.as_ref())
                 .map(|(capture, manifest)| manifest.finish_compile(capture, compiled.as_ref().ok()))

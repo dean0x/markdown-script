@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 use mds::MdsError;
 use miette::Result;
@@ -470,6 +467,12 @@ impl RuntimeInputs {
         options.today = self.today;
         options
     }
+
+    pub(crate) fn folder_compile_options(&self) -> mds::CompileOptions {
+        let mut options = self.compile_options();
+        options.shared_answers = true;
+        options
+    }
 }
 
 #[derive(Debug)]
@@ -493,56 +496,57 @@ impl miette::Diagnostic for CliAnswerError {
     }
 }
 
-/// Inspect the text that the native entry read already holds.
-/// Let the core report invalid headers with their normal diagnostics.
-#[derive(Default)]
-pub(crate) struct FolderQuestions(Option<Arc<AtomicBool>>);
+/// Answers still unused by the entries in a folder.
+#[derive(Clone, Default)]
+pub(crate) struct FolderQuestions(BTreeSet<String>);
 
 impl FolderQuestions {
-    pub(crate) fn fresh(&self) -> Self {
-        Self(self.0.as_ref().map(|_| Arc::new(AtomicBool::new(false))))
-    }
-
     pub(crate) fn new(inputs: &RuntimeInputs) -> Self {
         Self(
             inputs
                 .answers
-                .as_ref()
-                .map(|_| Arc::new(AtomicBool::new(false))),
+                .iter()
+                .flat_map(|map| map.keys())
+                .cloned()
+                .collect(),
         )
     }
 
-    pub(crate) fn probe(&self, fs: mds::NativeFs) -> mds::NativeFs {
-        let Some(seen) = self.0.clone() else {
-            return fs;
-        };
-        fs.with_entry_question_probe(move |source| {
-            if !mds::inspect_runtime_header(source).is_ok_and(|header| !header.has_ask) {
-                seen.store(true, Ordering::Relaxed);
-                return true;
+    pub(crate) fn observe(&mut self, asked: Option<&[String]>) {
+        if let Some(asked) = asked {
+            for name in asked {
+                self.0.remove(name);
             }
-            false
-        })
-    }
-
-    pub(crate) fn seen(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_none_or(|seen| seen.load(Ordering::Relaxed))
+        } else {
+            // The compile already reported its error. Do not guess what it uses.
+            self.0.clear();
+        }
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        self.check_after(|| false)
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .0
+            .iter()
+            .map(crate::output::safe_inline)
+            .collect::<Vec<_>>();
+        Err(CliAnswerError(format!("No page declares ask: for {}.", names.join(", "))).into())
     }
 
-    pub(crate) fn check_after(
+    pub(crate) fn check_after<'a>(
         &self,
-        other_page_has_questions: impl FnOnce() -> bool,
+        pages: impl IntoIterator<Item = Option<&'a [String]>>,
     ) -> Result<()> {
-        if !self.seen() && !other_page_has_questions() {
-            return Err(CliAnswerError("No page declares ask: in this folder.".into()).into());
+        let mut remaining = self.clone();
+        for asked in pages {
+            remaining.observe(asked);
+            if remaining.0.is_empty() {
+                break;
+            }
         }
-        Ok(())
+        remaining.check()
     }
 }
 

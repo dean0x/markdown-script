@@ -152,12 +152,6 @@ pub trait FileSystem: Send + Sync {
     /// Read the content of a normalized key.
     fn read(&self, normalized: &str) -> Result<String, MdsError>;
 
-    /// Inspect the validated entry text. Return false to omit host answers for this entry.
-    #[doc(hidden)]
-    fn entry_uses_answers(&self, _source: &str) -> bool {
-        true
-    }
-
     /// Read UTF-8 data from a data file key that the compile resolved through
     /// [`FileSystem::normalize_in_dir`] and the data path rules.
     ///
@@ -1365,7 +1359,6 @@ pub struct NativeFs {
     entry_pin: Option<EntryPin>,
     read_log: Option<Arc<ReadLog>>,
     read_admission: Option<Arc<crate::PageReadSet>>,
-    entry_question_probe: Option<EntryQuestionProbe>,
     retry_source_reads: bool,
     #[cfg(debug_assertions)]
     entry_resolved_hook: Option<fn()>,
@@ -1375,14 +1368,6 @@ pub struct NativeFs {
     before_retry_resolve: Option<fn(&Path)>,
     #[cfg(all(test, unix))]
     before_retry_read: Option<fn(&Path)>,
-}
-
-struct EntryQuestionProbe(Box<dyn Fn(&str) -> bool + Send + Sync>);
-
-impl std::fmt::Debug for EntryQuestionProbe {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("EntryQuestionProbe")
-    }
 }
 
 #[derive(Debug)]
@@ -1587,7 +1572,6 @@ impl NativeFs {
             entry_pin: None,
             read_log: None,
             read_admission: None,
-            entry_question_probe: None,
             retry_source_reads: false,
             #[cfg(debug_assertions)]
             entry_resolved_hook: None,
@@ -1598,16 +1582,6 @@ impl NativeFs {
             #[cfg(all(test, unix))]
             before_retry_read: None,
         }
-    }
-
-    /// Decide whether an entry takes host answers without another source read.
-    /// Both an entry preflight and a compile can call the probe. Imports do not call it.
-    pub fn with_entry_question_probe(
-        mut self,
-        probe: impl Fn(&str) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        self.entry_question_probe = Some(EntryQuestionProbe(Box::new(probe)));
-        self
     }
 
     /// Set a test hook that runs after entry resolution and before the read.
@@ -2216,12 +2190,6 @@ impl FileSystem for NativeFs {
             )));
         }
         self.read_text(normalized, MAX_FILE_SIZE, ReadRule::for_module(normalized))
-    }
-
-    fn entry_uses_answers(&self, source: &str) -> bool {
-        self.entry_question_probe
-            .as_ref()
-            .is_none_or(|probe| (probe.0)(source))
     }
 
     fn read_data(&self, normalized: &str) -> Result<String, MdsError> {

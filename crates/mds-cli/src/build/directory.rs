@@ -18,7 +18,7 @@ use super::record::{ArtifactError, CompileRecord, DirectoryRecord, RunRecord};
 use super::single::BuildRun;
 use super::source_map::write_sidecar_map;
 use super::tokens::{CheckedOutput, TokenCheck};
-use super::vars::{FolderQuestions, RuntimeVarArgs, RuntimeVars};
+use super::vars::{RuntimeVarArgs, RuntimeVars};
 use super::{
     readset, refuse_directory_run, run_build_directory, run_variants, BuildPass, CompileOutput,
     DirectoryAdmission, DirectoryBoundary, DirectoryCompile, DirectoryNet, SelectedVariants,
@@ -66,7 +66,6 @@ pub(super) fn build_directory_mode(
     let mut lock = LockCheck::load_if_locked(run.locked, target.as_ref())?;
     let mut record = target.map(RunRecord::new);
     let vars = run.load_vars(args, record.is_some())?;
-    let questions = FolderQuestions::new(&vars.runtime);
     let flags = effective_build_flags(
         config.as_ref(),
         run.flag_source_map,
@@ -107,7 +106,6 @@ pub(super) fn build_directory_mode(
             &setup,
             (selected, dir),
             &vars,
-            &questions,
             record.as_ref().map(|record| &record.target),
             flags.use_source_map && !run.inline,
         )?,
@@ -140,7 +138,6 @@ pub(super) fn build_directory_mode(
             run_build_directory(
                 DirectoryCompile {
                     runtime: &vars.runtime,
-                    questions: &questions,
                     dir: &input,
                     setup: &setup,
                     vars: vars.vars,
@@ -223,7 +220,6 @@ fn admit_directory_variants<'a, 'config>(
     setup: &'a DirectoryWalk,
     (selected, dir): (&SelectedVariants<'config>, &VariantOutputDir<'_>),
     vars: &RuntimeVars,
-    questions: &FolderQuestions,
     manifest: Option<&ManifestTarget>,
     sidecars: bool,
 ) -> Result<HashMap<&'config str, DirectoryAdmission<'a>>> {
@@ -234,7 +230,6 @@ fn admit_directory_variants<'a, 'config>(
     for &(name, variant) in selected {
         let pass = DirectoryCompile {
             runtime: &vars.runtime,
-            questions,
             dir: input,
             setup,
             vars: vars.with_variant(&variant.vars)?.vars,
@@ -249,7 +244,6 @@ fn admit_directory_variants<'a, 'config>(
         }
         passes.push((name, reads));
     }
-    questions.check()?;
     let roots = RootPaths {
         typed: input,
         walked: &setup.canonical_dir,

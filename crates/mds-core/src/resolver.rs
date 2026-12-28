@@ -838,17 +838,6 @@ impl ModuleCache {
         let is_md = self.fs.is_markdown(key);
         is_page_target(&*self.fs, entry, &source, ImportForm::Entry)?;
 
-        let without_answers;
-        let opts = if opts.answers.is_some() && !self.fs.entry_uses_answers(&source) {
-            without_answers = CompileOptions {
-                answers: None,
-                ..opts.clone()
-            };
-            &without_answers
-        } else {
-            opts
-        };
-
         let (mark, read) = self.begin_module(key, runtime_vars, source.capacity());
         let result = read.and_then(|()| {
             let base_dir_owned = self.fs.parent_dir(key);

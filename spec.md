@@ -3336,8 +3336,10 @@ mds build template.mds --all-variants --out-dir dist --manifest ship.json
 
 Use `--ask <name>=<value>` to answer a [question](#questions-and-the-utc-day). Repeat the flag for each answer.
 Only the first `=` separates the name from the text. If a name repeats, MDS warns once and uses its last value.
-In a folder, only a page with `ask:` gets the answers. Each such page gets the complete map.
-If no page in a folder has `ask:`, the build rejects supplied answers.
+In a folder, each page gets only the answers to the questions it declares.
+For each answer that no page uses, the build reports its question name, not its value.
+If a page fails to compile, the build does not add an unused-answer error.
+A single-file build still rejects an answer to an undeclared question.
 Use `--today YYYY-MM-DD` to set the same UTC day for the compiles in the run.
 A malformed flag value exits 2. An answer that does not satisfy a question gives `mds::ask` and exits 1.
 See the [documented example command](examples/README.md#a-decision-with-a-date-and-an-answer).

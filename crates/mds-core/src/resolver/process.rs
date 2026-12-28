@@ -373,6 +373,18 @@ impl DataGraphWalk<'_> {
         drop(tokens);
         let (mapping, _) = parse_frontmatter_mapping(module.frontmatter.as_ref(), mem)?;
         crate::ask::check_entry(mapping.as_ref(), supplied_dir.is_some())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(set) = self
+            .read_set
+            .as_deref_mut()
+            .filter(|_| supplied_dir.is_some())
+        {
+            set.asked = crate::ask::Questions::new(mapping.as_ref(), key)
+                .into_iter()
+                .flat_map(crate::ask::Questions::names)
+                .map(str::to_owned)
+                .collect();
+        }
         let imports = mapping
             .as_ref()
             .and_then(|m| m.get("imports"))
@@ -617,7 +629,6 @@ impl ModuleCache {
         let source = read_walk_text(&*self.fs, overlay, &key)?;
         let entry = super::ModuleRef::keyed(&key).typed(path);
         is_page_target(&*self.fs, entry, &source, ImportForm::Entry)?;
-        self.fs.entry_uses_answers(&source);
 
         let runtime = super::runtime_layer(vars);
         let (_mark, ready) = self.begin_module(&key, &runtime, source.capacity());

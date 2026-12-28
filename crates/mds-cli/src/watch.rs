@@ -1977,7 +1977,7 @@ impl WatchedPath {
             vars.compile_vars(),
             quiet,
             reads,
-            Some((admission, &vars.questions)),
+            Some(admission),
         )
     }
 
@@ -2042,11 +2042,11 @@ fn compile_caught(
     vars: WatchCompileVars,
     quiet: bool,
     reads: &Arc<mds::ReadLog>,
-    admission: Option<(&Arc<mds::PageReadSet>, &FolderQuestions)>,
+    admission: Option<&Arc<mds::PageReadSet>>,
 ) -> std::result::Result<CompileOutput, CompileFailure> {
     let mut fs = watch_source_fs(canonical, reads);
-    if let Some((admission, questions)) = admission {
-        fs = questions.probe(fs.with_read_admission(Arc::clone(admission)));
+    if let Some(admission) = admission {
+        fs = fs.with_read_admission(Arc::clone(admission));
     }
     pause_before_compile();
     #[cfg(debug_assertions)]
@@ -4795,7 +4795,7 @@ impl<'a> BatchVars<'a> {
     fn of(resolved: &'a RuntimeVars) -> Self {
         Self {
             map: &resolved.vars,
-            options: resolved.runtime.compile_options(),
+            options: resolved.runtime.folder_compile_options(),
             questions: FolderQuestions::new(&resolved.runtime),
             unreported: Some(resolved),
         }
@@ -4920,6 +4920,7 @@ fn compile_one_source(
                 state.hold_back(src, kept_before, read_empty, root);
                 return;
             }
+            state.admission_reads.record_asked(src, None);
             let report = state.report_compile_failure(src, failure, &reads);
             settle(SettleInto::Dir(state), report, Settle::MarkErrored(src));
             return;
@@ -4930,8 +4931,11 @@ fn compile_one_source(
         pause_after_read();
     }
 
+    state
+        .admission_reads
+        .record_asked(src, Some(compiled.asked));
     // Partials (DD2): refresh graph edges but do NOT write output.
-    if is_partial(src) {
+    if is_partial(src) || !run.publish {
         state.record_success(src, watch, root, None, None);
         return;
     }
@@ -6184,7 +6188,10 @@ mod dir_startup {
         ) {
             let log = Arc::new(mds::ReadLog::new());
             match run.compile_admitted_source(key, &ctx, &log) {
-                Ok((compiled, log, _)) => {
+                Ok((mut compiled, log, _)) => {
+                    state
+                        .admission_reads
+                        .record_asked(key, Some(std::mem::take(&mut compiled.asked)));
                     let WatchInputs {
                         deps: dep_paths,
                         pages,
@@ -6223,7 +6230,7 @@ mod dir_startup {
                     }
 
                     // Partials (DD2): track in graph but don't emit their own output.
-                    if !is_partial(key) {
+                    if run.publish && !is_partial(key) {
                         // Derive the output path from the compiled kind (intrinsic extension).
                         //
                         // Invariant: `key` is `graph_key(source)` for a source the walker
@@ -6254,10 +6261,19 @@ mod dir_startup {
                     }
                 }
                 Err(failure) => {
+                    state.admission_reads.record_asked(key, None);
                     // `key` is new to the graph — each source is compiled once here — so the
                     // errored source's dependency set is the empty one.
                     settle_startup_error(StartupInto::Dir(&mut state), failure.into_report(), key);
                 }
+            }
+        }
+        if let Err(report) = state.admission_reads.check_answers(&ctx, &gone) {
+            super::eprint_error(report);
+        }
+        if !run.publish {
+            for key in &sources {
+                state.record_error(key);
             }
         }
         state.external_dep_dirs = state.dep_dirs_outside(root);
@@ -6632,6 +6648,14 @@ fn process_dir_batch(
             }
             for src in &deps {
                 refresh_dependency(src, ctx, state, run);
+            }
+            if let Err(report) = state.admission_reads.check_answers(ctx, &gone) {
+                eprint_error(report);
+            }
+            if !run.publish {
+                for src in &sources {
+                    state.record_error(src);
+                }
             }
             for src in &gone {
                 if classify(root, src, &state.external_dep_dirs) == Node::ExternalDep {
@@ -9780,6 +9804,7 @@ mod tests {
             what: Watched::Root,
         };
         let questions = canonical.join("questions.mds");
+        let second = canonical.join("second.mds");
         let plain = canonical.join("plain.mds");
         std::fs::write(&plain, "Plain\n").unwrap();
         let mut state = empty_dir_state();
@@ -9787,46 +9812,43 @@ mod tests {
             vars: None,
             set_vars: Vec::new(),
             set_string_vars: Vec::new(),
-            runtime: RuntimeInputs::from_flags(vec!["n=5".into()], None).unwrap(),
+            runtime: RuntimeInputs::from_flags(vec!["n=5".into(), "x=yes".into()], None).unwrap(),
         })
         .unwrap();
         let batch = |sources, gone, state: &mut DirWatchState| {
-            admission::collect_dir_reads(
-                &sources,
-                &gone,
-                &BatchCtx {
-                    watch_root: &root,
-                    output_base: &OutputBase::NextToSource,
-                    vars: BatchVars::of(&resolved),
-                    quiet: true,
-                },
-                state,
-                true,
-            )
+            let ctx = BatchCtx {
+                watch_root: &root,
+                output_base: &OutputBase::NextToSource,
+                vars: BatchVars::of(&resolved),
+                quiet: true,
+            };
+            assert!(matches!(
+                admission::collect_dir_reads(&sources, &gone, &ctx, state, true),
+                WalkOutcome::Ready(_)
+            ));
+            state.admission_reads.check_answers(&ctx, &gone)
         };
         let only_plain = BTreeSet::from([plain.clone()]);
-        let WalkOutcome::Refused(reports) = batch(only_plain.clone(), BTreeSet::new(), &mut state)
-        else {
-            panic!("answers without questions must not be accepted");
-        };
-        assert!(reports[0].1.to_string().contains("No page declares ask:"));
+        let error = batch(only_plain.clone(), BTreeSet::new(), &mut state).unwrap_err();
+        assert!(error.to_string().contains("No page declares ask: for n, x"));
         std::fs::write(&questions, "---\nask: {n: ['5']}\n---\n{{ ask.n }}\n").unwrap();
-        assert!(matches!(
-            batch(
-                BTreeSet::from([questions.clone()]),
-                BTreeSet::new(),
-                &mut state
-            ),
-            WalkOutcome::Ready(_)
-        ));
-        assert!(matches!(
-            batch(only_plain.clone(), BTreeSet::new(), &mut state),
-            WalkOutcome::Ready(_)
-        ));
-        assert!(matches!(
-            batch(only_plain, BTreeSet::from([questions]), &mut state),
-            WalkOutcome::Refused(_)
-        ));
+        std::fs::write(&second, "---\nask: {x: text}\n---\n{{ ask.x }}\n").unwrap();
+        batch(
+            BTreeSet::from([questions.clone(), second.clone()]),
+            BTreeSet::new(),
+            &mut state,
+        )
+        .unwrap();
+        batch(only_plain.clone(), BTreeSet::new(), &mut state).unwrap();
+        let error = batch(
+            only_plain.clone(),
+            BTreeSet::from([second.clone()]),
+            &mut state,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("No page declares ask: for x."));
+        state.admission_reads.record_asked(&questions, None);
+        batch(only_plain, BTreeSet::from([second]), &mut state).unwrap();
     }
 
     /// File mode's state watching `foi`, with no baseline taken.
@@ -13601,22 +13623,23 @@ fn watch_entry_and_folder_use_text_answers_with_on_fault() {
         "5\n"
     );
 
-    let questions = FolderQuestions::new(&runtime);
-    let fs = questions.probe(watch_source_fs(&canonical, &log));
+    let fs = watch_source_fs(&canonical, &log);
     let (reads, verdict) = crate::build::readset::walk_read_set(fs, &path, None, None).unwrap();
     verdict.unwrap();
-    assert!(questions.check().is_ok());
-    let questions = FolderQuestions::new(&runtime);
+    assert_eq!(reads.asked(), ["n"]);
     std::fs::write(&path, "Plain\n").unwrap();
     let compiled = compile_caught(
         &path,
         &canonical,
-        compile_vars(),
+        WatchCompileVars {
+            map: None,
+            options: runtime.folder_compile_options(),
+        },
         true,
         &log,
-        Some((&Arc::new(reads), &questions)),
+        Some(&Arc::new(reads)),
     )
     .unwrap();
     assert_eq!(compiled.content, "Plain\n");
-    assert!(questions.check().is_err());
+    assert!(compiled.asked.is_empty());
 }
