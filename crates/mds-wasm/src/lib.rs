@@ -562,7 +562,7 @@ fn extract_answers(ask: &JsValue) -> Result<HashMap<String, String>, JsValue> {
     let mut answers = HashMap::new();
     for index in 0..keys.length() {
         let key = keys.get(index);
-        let name = key.as_string().ok_or_else(&not_map)?;
+        let name = key.as_string().ok_or_else(not_map)?;
         let text = Reflect::get(obj, &key)
             .ok()
             .and_then(|value| value.as_string())
