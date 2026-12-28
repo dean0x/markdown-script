@@ -1,0 +1,263 @@
+//! Command-line answers and UTC dates.
+
+mod common;
+#[allow(dead_code)]
+mod git_fixture;
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use common::{diagnostic_contains, mds_bin};
+
+const ASK: &str = "---\nask: {n: ['5', 'a=b']}\n---\n{{ ask.n }}\n";
+const DAY: &str = "{{ today }}\n";
+const CONFIG: &str = r#"{"variants":{"a":{"vars":{}},"b":{"vars":{}}}}"#;
+const ANSWER_HELP: &str = "--ask <name>=<value>";
+
+fn command(dir: &Path, mode: &str, file: &str) -> Command {
+    let mut cmd = mds_bin();
+    cmd.current_dir(dir).args([mode, file]);
+    if mode == "diff" {
+        cmd.args(["--variant", "a", "--variant", "b"]);
+    }
+    cmd
+}
+
+fn check(out: &Output, code: i32) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(code), "{stderr}");
+    stderr.into_owned()
+}
+
+#[test]
+fn build_and_diff_list_questions_and_accept_text_and_day() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("mds.json"), CONFIG).unwrap();
+    fs::write(dir.path().join("ask.mds"), ASK).unwrap();
+    fs::write(dir.path().join("day.mds"), DAY).unwrap();
+    for mode in ["build", "diff"] {
+        let missing = command(dir.path(), mode, "ask.mds").output().unwrap();
+        let text = check(&missing, 1);
+        for expected in ["mds::ask", "n: 5, a=b", ANSWER_HELP] {
+            assert!(diagnostic_contains(&text, expected), "{mode}: {text}");
+        }
+        let missing = command(dir.path(), mode, "day.mds").output().unwrap();
+        let text = check(&missing, 2);
+        assert!(diagnostic_contains(&text, "--today YYYY-MM-DD"));
+        for (file, args) in [
+            ("ask.mds", ["--ask", "n=5"]),
+            ("day.mds", ["--today", "2024-02-29"]),
+        ] {
+            check(
+                &command(dir.path(), mode, file).args(args).output().unwrap(),
+                0,
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path().join("ask.md")).unwrap(),
+        "5\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("day.md")).unwrap(),
+        "2024-02-29\n"
+    );
+}
+
+#[test]
+fn duplicate_answers_warn_and_last_value_keeps_the_first_equals_after_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.mds"), ASK).unwrap();
+    let out = command(dir.path(), "build", "main.mds")
+        .args(["-o", "-", "--ask", "n=5", "--ask", "n=a=b"])
+        .output()
+        .unwrap();
+    let stderr = check(&out, 0);
+    assert!(stderr.contains("more than once in --ask"), "{stderr}");
+    assert_eq!(out.stdout, b"a=b\n");
+}
+
+#[test]
+fn bad_day_precedes_any_input_read_or_output_write() {
+    let dir = tempfile::tempdir().unwrap();
+    for mode in ["build", "diff"] {
+        for invalid in ["2023-02-29", "2024-01-01T00:00:00Z"] {
+            let out = command(dir.path(), mode, "absent.mds")
+                .args(["--today", invalid])
+                .output()
+                .unwrap();
+            let stderr = check(&out, 2);
+            assert!(stderr.contains("YYYY-MM-DD"), "{stderr}");
+            assert!(!stderr.contains("not found"), "{stderr}");
+        }
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn check_lint_fmt_accept_pending_values_but_refuse_the_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [("ask.mds", ASK), ("day.mds", DAY)] {
+        fs::write(dir.path().join(file), source).unwrap();
+        let flags = if file == "ask.mds" {
+            ["--ask", "n=5"]
+        } else {
+            ["--today", "2024-02-29"]
+        };
+        for mode in ["check", "lint", "fmt"] {
+            check(&command(dir.path(), mode, file).output().unwrap(), 0);
+            let out = command(dir.path(), mode, file)
+                .args(flags)
+                .output()
+                .unwrap();
+            let stderr = check(&out, 2);
+            assert!(stderr.contains("unexpected argument"), "{stderr}");
+        }
+    }
+    assert!(fs::read_to_string(dir.path().join("ask.mds"))
+        .unwrap()
+        .contains("ask:"));
+    assert!(fs::read_to_string(dir.path().join("day.mds"))
+        .unwrap()
+        .contains("today"));
+}
+
+#[test]
+fn watch_help_lists_answers_but_the_command_refuses_a_day_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = command(dir.path(), "watch", "--help").output().unwrap();
+    check(&help, 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--ask <NAME=VALUE>"));
+    let out = command(dir.path(), "watch", "missing.mds")
+        .args(["--today", "2024-02-29"])
+        .output()
+        .unwrap();
+    let stderr = check(&out, 2);
+    assert!(stderr.contains("unexpected argument"), "{stderr}");
+}
+
+#[test]
+fn directory_delivers_answers_only_to_entries_with_questions() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("plain.mds"), "Plain\n").unwrap();
+    let run = || {
+        command(dir.path(), "build", ".")
+            .args(["--ask", "n=5"])
+            .output()
+            .unwrap()
+    };
+    let stderr = check(&run(), 1);
+    assert!(
+        diagnostic_contains(&stderr, "No page declares ask:"),
+        "{stderr}"
+    );
+    assert!(!dir.path().join("plain.md").exists());
+    fs::write(dir.path().join("questions.mds"), ASK).unwrap();
+    check(&run(), 0);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("plain.md")).unwrap(),
+        "Plain\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("questions.md")).unwrap(),
+        "5\n"
+    );
+}
+
+#[test]
+fn folder_does_not_hide_extra_answers_from_a_page_with_questions() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.mds"), ASK).unwrap();
+    fs::write(dir.path().join("b.mds"), "---\nask: {x: text}\n---\nBody\n").unwrap();
+    let out = command(dir.path(), "build", ".")
+        .args(["--ask", "n=5", "--ask", "x=yes"])
+        .output()
+        .unwrap();
+    let stderr = check(&out, 1);
+    assert_eq!(stderr.matches("mds::ask").count(), 2, "{stderr}");
+}
+
+#[test]
+fn file_and_stdin_leave_extra_answer_checks_to_the_core() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.mds"), "Plain\n").unwrap();
+    let out = command(dir.path(), "build", "main.mds")
+        .args(["--ask", "n=5"])
+        .output()
+        .unwrap();
+    assert!(check(&out, 1).contains("mds::ask"));
+    for (answer, code) in [("n=5", 0), ("other=5", 1)] {
+        let mut child = command(dir.path(), "build", "-")
+            .args(["--ask", answer])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(ASK.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = check(&out, code);
+        if code == 0 {
+            assert_eq!(out.stdout, b"5\n");
+        } else {
+            assert!(diagnostic_contains(&text, ANSWER_HELP), "{text}");
+        }
+    }
+}
+
+#[test]
+fn revision_diff_supplies_identical_runtime_inputs_to_both_sides() {
+    let repo = git_fixture::Repo::new();
+    repo.write("main.mds", format!("{ASK}{DAY}"));
+    repo.commit("first");
+    repo.write("main.mds", format!("{ASK}{DAY}New\n"));
+    repo.commit("second");
+    let mut cmd = mds_bin();
+    repo.git_env(&mut cmd);
+    let out = cmd
+        .current_dir(&repo.repo)
+        .args([
+            "diff",
+            "main.mds",
+            "--rev",
+            "first",
+            "--rev",
+            "second",
+            "--ask",
+            "n=5",
+            "--today",
+            "2024-02-29",
+        ])
+        .output()
+        .unwrap();
+    check(&out, 4);
+    let patch = String::from_utf8(out.stdout).unwrap();
+    assert!(patch.contains(" 5\n 2024-02-29\n+New\n"), "{patch}");
+}
+
+#[test]
+fn answer_errors_do_not_echo_controls_or_long_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.mds"), ASK).unwrap();
+    let long = "bad".repeat(1024);
+    for value in [
+        format!("n=bad{}line\nnext", char::from(0x1b)),
+        format!("n={long}"),
+    ] {
+        let out = command(dir.path(), "build", "main.mds")
+            .args(["--ask", &value])
+            .output()
+            .unwrap();
+        let stderr = check(&out, 1);
+        assert!(!out.stderr.contains(&0x1b));
+        assert!(!stderr.contains("\nnext") && !stderr.contains(&long));
+        assert!(diagnostic_contains(&stderr, ANSWER_HELP), "{stderr}");
+    }
+}

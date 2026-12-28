@@ -285,6 +285,7 @@ fn do_lint(args: LintArgs, sink: &mut impl ResultSink) -> Result<i32> {
         vars,
         set_vars,
         set_string_vars,
+        runtime: Default::default(),
     }) {
         Ok(r) => r,
         Err(e) => {

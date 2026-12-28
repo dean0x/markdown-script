@@ -98,8 +98,8 @@ use mds::MdsError;
 use crate::build::{
     admit_output, auto_detect_mds_file, build_runtime_vars_logged, compile_inputs,
     compile_native_to_content, resolve_dir_as_created, resolve_output_path_for_kind, source_inputs,
-    warn_over_budget, write_output, CompileOutput, EntryPaths, OutputKind, ProjectConfig,
-    RuntimeVarArgs, RuntimeVars,
+    warn_over_budget, write_output, CompileOutput, EntryPaths, FolderQuestions, OutputKind,
+    ProjectConfig, RuntimeInputs, RuntimeVarArgs, RuntimeVars,
 };
 use crate::output::{
     collect_mds_files, eprint_error, eprint_warning, is_partial, is_within_default_excluded_dir,
@@ -114,6 +114,7 @@ use crate::write::{
 // ── Public args struct ────────────────────────────────────────────────────────
 
 pub(crate) struct WatchArgs {
+    pub(crate) runtime: RuntimeInputs,
     pub(crate) input: Option<PathBuf>,
     /// `-o/--output` as given; `reject_forbidden_output_flags` turns it into text.
     pub(crate) output: Option<std::ffi::OsString>,
@@ -1845,6 +1846,21 @@ struct WatchedPath {
     what: Watched,
 }
 
+#[derive(Default)]
+struct WatchCompileVars {
+    map: Option<HashMap<String, mds::Value>>,
+    options: mds::CompileOptions,
+}
+
+impl WatchCompileVars {
+    fn take(resolved: &mut RuntimeVars) -> Self {
+        Self {
+            map: resolved.vars.take(),
+            options: resolved.runtime.compile_options(),
+        }
+    }
+}
+
 impl WatchedPath {
     /// The entry in the form [`admit_output`] takes, typed first, so the two forms
     /// cannot be handed over swapped.
@@ -1897,22 +1913,15 @@ impl WatchedPath {
     /// Compile the entry, or a source, by its typed path once
     /// [`ensure_unmoved`](Self::ensure_unmoved) has confirmed that it still leads to the
     /// file being watched. `mds watch` writes no source maps, so the compile takes the
-    /// default options. A panic in the compile is caught: the session goes on (#389).
+    /// session does not supply a day. A panic in the compile is caught (#389).
     fn compile(
         &self,
-        runtime_vars: Option<HashMap<String, mds::Value>>,
+        vars: WatchCompileVars,
         quiet: bool,
         reads: &Arc<mds::ReadLog>,
     ) -> std::result::Result<CompileOutput, CompileFailure> {
         self.ensure_unmoved().map_err(miette::Error::from)?;
-        compile_caught(
-            &self.typed,
-            &self.canonical,
-            runtime_vars,
-            quiet,
-            reads,
-            None,
-        )
+        compile_caught(&self.typed, &self.canonical, vars, quiet, reads, None)
     }
 
     /// The root in the two forms an output below it is resolved and named by: walked
@@ -1956,13 +1965,20 @@ impl WatchedPath {
     fn compile_source(
         &self,
         src: &Path,
-        runtime_vars: Option<HashMap<String, mds::Value>>,
+        vars: &BatchVars<'_>,
         quiet: bool,
         reads: &Arc<mds::ReadLog>,
         admission: &Arc<mds::PageReadSet>,
     ) -> std::result::Result<CompileOutput, CompileFailure> {
         let path = self.dir_source_route(src)?;
-        compile_caught(&path, src, runtime_vars, quiet, reads, Some(admission))
+        compile_caught(
+            &path,
+            src,
+            vars.compile_vars(),
+            quiet,
+            reads,
+            Some((admission, &vars.questions)),
+        )
     }
 
     fn dir_source_route(&self, src: &Path) -> Result<PathBuf> {
@@ -2016,21 +2032,21 @@ fn watch_source_fs(canonical: &Path, reads: &Arc<mds::ReadLog>) -> mds::NativeFs
         .with_read_log(Arc::clone(reads))
 }
 
-/// Compile the file at `path` with the default options: `mds watch` writes no source
+/// Compile the file at `path` without source
 /// maps. Every file the compile reads is recorded in `reads` with its byte count
 /// ([`mds::ReadLog`]), for the late look ([`held_after_look`]). The one place a watch
 /// compile runs, so the one place a panic in it is caught and the session goes on (#389).
 fn compile_caught(
     path: &Path,
     canonical: &Path,
-    runtime_vars: Option<HashMap<String, mds::Value>>,
+    vars: WatchCompileVars,
     quiet: bool,
     reads: &Arc<mds::ReadLog>,
-    admission: Option<&Arc<mds::PageReadSet>>,
+    admission: Option<(&Arc<mds::PageReadSet>, &FolderQuestions)>,
 ) -> std::result::Result<CompileOutput, CompileFailure> {
     let mut fs = watch_source_fs(canonical, reads);
-    if let Some(admission) = admission {
-        fs = fs.with_read_admission(Arc::clone(admission));
+    if let Some((admission, questions)) = admission {
+        fs = questions.probe(fs.with_read_admission(Arc::clone(admission)));
     }
     pause_before_compile();
     #[cfg(debug_assertions)]
@@ -2039,15 +2055,7 @@ fn compile_caught(
         .with_import_resolved_hook(batch_pause_trigger::pause_after_import_resolve);
     let compiled = crate::output::catch_compile(
         path,
-        AssertUnwindSafe(|| {
-            compile_native_to_content(
-                fs,
-                path,
-                runtime_vars,
-                quiet,
-                mds::CompileOptions::default(),
-            )
-        }),
+        AssertUnwindSafe(|| compile_native_to_content(fs, path, vars.map, quiet, vars.options)),
     );
     compiled
         .map_err(|Panicked| CompileFailure::Panicked)?
@@ -2058,6 +2066,7 @@ fn compile_caught(
 
 pub(crate) fn run_watch(args: WatchArgs) -> Result<()> {
     let WatchArgs {
+        runtime,
         input,
         output,
         out_dir,
@@ -2103,6 +2112,7 @@ pub(crate) fn run_watch(args: WatchArgs) -> Result<()> {
     let tick_opt: Option<Duration> = clamp_poll_interval(poll_interval);
 
     let session_args = SessionArgs {
+        runtime,
         out_dir,
         vars,
         set_vars,
@@ -2150,6 +2160,7 @@ pub(crate) fn run_watch(args: WatchArgs) -> Result<()> {
 /// What a watch session runs with besides what it watches, as `mds watch`'s options give
 /// it (#256).
 struct SessionArgs {
+    runtime: RuntimeInputs,
     /// `--out-dir`.
     out_dir: Option<PathBuf>,
     /// `--vars`, as typed.
@@ -2524,7 +2535,7 @@ fn compile_and_write(
     out_dir: &Option<PathBuf>,
     config: &Option<ProjectConfig>,
     reads: &[PathBuf],
-    runtime_vars: Option<HashMap<String, mds::Value>>,
+    runtime_vars: WatchCompileVars,
     quiet: bool,
 ) -> Result<CompileWriteOutcome> {
     let log = Arc::new(mds::ReadLog::new());
@@ -2607,6 +2618,7 @@ struct FileCompileCtx {
     reads: Vec<PathBuf>,
     static_set_vars: Vec<(String, String)>,
     static_set_string_vars: Vec<(String, String)>,
+    runtime: RuntimeInputs,
     token_budget: Option<NonZeroU64>,
     quiet: bool,
 }
@@ -3286,6 +3298,7 @@ fn load_and_compile<'a>(
             vars: ctx.vars_path_typed.clone(),
             set_vars: ctx.static_set_vars.clone(),
             set_string_vars: ctx.static_set_string_vars.clone(),
+            runtime: ctx.runtime.clone(),
         },
         reads,
     )
@@ -3294,7 +3307,7 @@ fn load_and_compile<'a>(
     // `runtime_vars` by value, and the emitter in `run_file_rebuild` only ever reads
     // `resolved.vars_file` / `duplicate_vars_file_keys` /
     // `duplicate_vars_file_keys_omitted` — none of which need `.vars`.
-    let runtime_vars = resolved.vars.take();
+    let runtime_vars = WatchCompileVars::take(&mut resolved);
 
     let started = Instant::now();
     let entry = &ctx.entry;
@@ -3516,7 +3529,8 @@ mod file_startup {
 
     use crate::build::{
         admit_output, build_runtime_vars, emit_duplicate_var_warnings, load_config,
-        resolve_output_path_for_kind, run_reads, OutputKind, ProjectConfig, RuntimeVarArgs,
+        resolve_output_path_for_kind, run_reads, OutputKind, ProjectConfig, RuntimeInputs,
+        RuntimeVarArgs,
     };
     use crate::output::{notify_cause, safe_inline, safe_path, WriteTarget};
 
@@ -3526,7 +3540,7 @@ mod file_startup {
         settle_startup_error, shown_watched_dir, snapshot_state, startup_race_probe,
         vars_dir_paths, written_path, CompileWriteOutcome, EmptyHold, FileCompileCtx,
         FileEventAction, FileWatchState, Msg, OutDirAnchor, OutputKey, OutputRoute, SessionArgs,
-        StampMap, StartupInto, StopReason, WatchInputs, WatchedPath, WorkingDir,
+        StampMap, StartupInto, StopReason, WatchCompileVars, WatchInputs, WatchedPath, WorkingDir,
     };
 
     /// The session's first watches armed and its first baseline taken, before anything is
@@ -3545,6 +3559,7 @@ mod file_startup {
         vars_path_typed: Option<PathBuf>,
         static_set_vars: Vec<(String, String)>,
         static_set_string_vars: Vec<(String, String)>,
+        runtime: RuntimeInputs,
         quiet: bool,
         clear: bool,
         debounce_ms: u64,
@@ -3610,6 +3625,7 @@ mod file_startup {
     ) -> Result<Armed> {
         // Build runtime vars from the set_vars statics (vars file is reloaded each rebuild).
         let SessionArgs {
+            runtime,
             out_dir,
             vars,
             set_vars: static_set_vars,
@@ -3736,6 +3752,7 @@ mod file_startup {
             vars_path_typed,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             quiet,
             clear,
             debounce_ms,
@@ -3764,6 +3781,7 @@ mod file_startup {
             vars_path_typed,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             quiet,
             ..
         } = &armed;
@@ -3773,13 +3791,14 @@ mod file_startup {
         // For explicit -o / --out-dir the path is determined by the flag.
         // For the default case (no explicit flag), the path depends on the output kind,
         // which is only known after compilation — so we compile first, then derive.
-        let resolved = build_runtime_vars(RuntimeVarArgs {
+        let mut resolved = build_runtime_vars(RuntimeVarArgs {
             vars: vars_path_typed.clone(),
             set_vars: static_set_vars.clone(),
             set_string_vars: static_set_string_vars.clone(),
+            runtime: runtime.clone(),
         })?;
         emit_duplicate_var_warnings(&resolved, quiet);
-        let runtime_vars = resolved.vars;
+        let runtime_vars = WatchCompileVars::take(&mut resolved);
 
         // Load project config (for output_dir) — used if no explicit -o / --out-dir. By
         // the typed path, so a config error names `mds.json` as the input reaches it
@@ -3893,6 +3912,7 @@ mod file_startup {
             vars_path_typed,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             quiet,
             clear,
             debounce_ms,
@@ -4043,6 +4063,7 @@ mod file_startup {
             reads,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             token_budget: config.as_ref().and_then(|c| c.config.build.token_budget),
             quiet,
         };
@@ -4760,6 +4781,8 @@ struct LivenessState {
 /// such as one of the batches a single save at `--debounce 0` starts after the first, or
 /// the idle tick's for the same edit, which find the output unchanged.
 struct BatchVars<'a> {
+    options: mds::CompileOptions,
+    questions: FolderQuestions,
     /// The variables, given to every compile of the batch.
     map: &'a Option<HashMap<String, mds::Value>>,
     /// What the variables were resolved from, while the duplicate keys of its `--vars` file
@@ -4772,6 +4795,8 @@ impl<'a> BatchVars<'a> {
     fn of(resolved: &'a RuntimeVars) -> Self {
         Self {
             map: &resolved.vars,
+            options: resolved.runtime.compile_options(),
+            questions: FolderQuestions::new(&resolved.runtime),
             unreported: Some(resolved),
         }
     }
@@ -4781,7 +4806,16 @@ impl<'a> BatchVars<'a> {
     fn map_only(map: &'a Option<HashMap<String, mds::Value>>) -> Self {
         Self {
             map,
+            options: mds::CompileOptions::default(),
+            questions: FolderQuestions::default(),
             unreported: None,
+        }
+    }
+
+    fn compile_vars(&self) -> WatchCompileVars {
+        WatchCompileVars {
+            map: self.map.clone(),
+            options: self.options.clone(),
         }
     }
 
@@ -5043,6 +5077,7 @@ struct DirWatchCtx {
     vars_path_typed: Option<PathBuf>,
     static_set_vars: Vec<(String, String)>,
     static_set_string_vars: Vec<(String, String)>,
+    runtime: RuntimeInputs,
     output_base: OutputBase,
     exclude_prefix: Option<PathBuf>,
     vars_dir_extra: Option<PathBuf>,
@@ -5530,6 +5565,7 @@ fn run_dir_batch(ctx: &DirWatchCtx, batch: Batch, state: &mut DirWatchState, due
             vars: ctx.vars_path_typed.clone(),
             set_vars: ctx.static_set_vars.clone(),
             set_string_vars: ctx.static_set_string_vars.clone(),
+            runtime: ctx.runtime.clone(),
         },
         &reads,
     ) {
@@ -5760,7 +5796,7 @@ mod dir_startup {
 
     use crate::build::{
         build_runtime_vars, emit_duplicate_var_warnings, load_config, run_reads, source_inputs,
-        warn_over_budget, write_output, ProjectConfig, RuntimeVarArgs,
+        warn_over_budget, write_output, ProjectConfig, RuntimeInputs, RuntimeVarArgs,
     };
     use crate::output::{
         collect_mds_files, eprint_warning, is_partial, notify_cause, output_path_for, safe_inline,
@@ -5794,6 +5830,7 @@ mod dir_startup {
         vars_path_typed: Option<PathBuf>,
         static_set_vars: Vec<(String, String)>,
         static_set_string_vars: Vec<(String, String)>,
+        runtime: RuntimeInputs,
         /// Where every output is written ([`OutputBase`]).
         output_base: OutputBase,
         /// The out-dir when it is inside the root, which the walk leaves out.
@@ -5852,6 +5889,7 @@ mod dir_startup {
     /// directory outside it, before the tree is walked or any source read.
     pub(super) fn arm_pre_read(watch_root: WatchedPath, args: SessionArgs) -> Result<Armed> {
         let SessionArgs {
+            runtime,
             out_dir,
             vars,
             set_vars,
@@ -5988,6 +6026,7 @@ mod dir_startup {
             vars_path_typed,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             output_base,
             exclude_prefix,
             vars_dir_extra,
@@ -6015,6 +6054,7 @@ mod dir_startup {
             vars_path_typed,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             output_base,
             exclude_prefix,
             ..
@@ -6056,6 +6096,7 @@ mod dir_startup {
             vars: vars_path_typed.clone(),
             set_vars: static_set_vars.clone(),
             set_string_vars: static_set_string_vars.clone(),
+            runtime: runtime.clone(),
         })?;
         emit_duplicate_var_warnings(&resolved, quiet);
 
@@ -6252,6 +6293,7 @@ mod dir_startup {
             vars_path_typed,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             output_base,
             exclude_prefix,
             vars_dir_extra,
@@ -6359,6 +6401,7 @@ mod dir_startup {
             vars_path_typed,
             static_set_vars,
             static_set_string_vars,
+            runtime,
             output_base,
             exclude_prefix,
             vars_dir_extra,
@@ -6748,7 +6791,7 @@ fn refresh_dependency(
     let log = Arc::new(mds::ReadLog::new());
     let compiled = run.admitted_dir_source(src).and_then(|reads| {
         ctx.watch_root
-            .compile_source(src, ctx.vars.map.clone(), true, &log, reads)
+            .compile_source(src, &ctx.vars, true, &log, reads)
     });
     match compiled {
         Ok(compiled) => {
@@ -7060,7 +7103,7 @@ mod tests {
         let compiled = compile_caught(
             &main,
             &main.canonicalize().unwrap(),
-            None,
+            WatchCompileVars::default(),
             true,
             &Arc::new(mds::ReadLog::new()),
             None,
@@ -9327,19 +9370,26 @@ mod tests {
             typed: entry,
             what: Watched::Entry,
         };
-        let (_written_path, deps, _content) =
-            match compile_and_write(&watched, &Some(out_str), &None, &None, &[], None, true)
-                .unwrap()
-            {
-                CompileWriteOutcome::Written(result) => result,
-                CompileWriteOutcome::CompileFailed(e) => panic!("the compile failed: {e:?}"),
-                CompileWriteOutcome::WriteFailed { failure, .. } => {
-                    panic!("the write failed: {failure:?}")
-                }
-                CompileWriteOutcome::StdoutClosed => {
-                    panic!("compile_and_write writes a file here, never stdout")
-                }
-            };
+        let (_written_path, deps, _content) = match compile_and_write(
+            &watched,
+            &Some(out_str),
+            &None,
+            &None,
+            &[],
+            WatchCompileVars::default(),
+            true,
+        )
+        .unwrap()
+        {
+            CompileWriteOutcome::Written(result) => result,
+            CompileWriteOutcome::CompileFailed(e) => panic!("the compile failed: {e:?}"),
+            CompileWriteOutcome::WriteFailed { failure, .. } => {
+                panic!("the write failed: {failure:?}")
+            }
+            CompileWriteOutcome::StdoutClosed => {
+                panic!("compile_and_write writes a file here, never stdout")
+            }
+        };
         // The entry's compile output should list helper as a dependency.
         assert!(out.exists(), "output file should be created");
         assert!(
@@ -9388,7 +9438,17 @@ mod tests {
         };
         let name = |path: &Path| path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
 
-        match compile_and_write(&watched, &None, &None, &None, &[], None, true).unwrap() {
+        match compile_and_write(
+            &watched,
+            &None,
+            &None,
+            &None,
+            &[],
+            WatchCompileVars::default(),
+            true,
+        )
+        .unwrap()
+        {
             CompileWriteOutcome::WriteFailed { deps, failure } => {
                 let dep_names: Vec<_> = deps.deps.iter().filter_map(|d| name(d)).collect();
                 assert!(
@@ -9414,7 +9474,16 @@ mod tests {
         std::fs::write(&entry, "Hello {{name\n").unwrap();
         assert!(
             matches!(
-                compile_and_write(&watched, &None, &None, &None, &[], None, true).unwrap(),
+                compile_and_write(
+                    &watched,
+                    &None,
+                    &None,
+                    &None,
+                    &[],
+                    WatchCompileVars::default(),
+                    true
+                )
+                .unwrap(),
                 CompileWriteOutcome::CompileFailed(Some(_))
             ),
             "a failed compile is reported as one"
@@ -9465,7 +9534,11 @@ mod tests {
                 canonical: canonical.to_path_buf(),
                 what: Watched::Entry,
             }
-            .compile(None, true, &Arc::new(mds::ReadLog::new()))
+            .compile(
+                WatchCompileVars::default(),
+                true,
+                &Arc::new(mds::ReadLog::new()),
+            )
             .map(|compiled| compiled.content)
             .map_err(|failure| {
                 failure
@@ -9697,6 +9770,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn folder_watch_checks_question_presence_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = WatchedPath {
+            typed: canonical.clone(),
+            canonical: canonical.clone(),
+            what: Watched::Root,
+        };
+        let questions = canonical.join("questions.mds");
+        let plain = canonical.join("plain.mds");
+        std::fs::write(&plain, "Plain\n").unwrap();
+        let mut state = empty_dir_state();
+        let resolved = crate::build::build_runtime_vars(RuntimeVarArgs {
+            vars: None,
+            set_vars: Vec::new(),
+            set_string_vars: Vec::new(),
+            runtime: RuntimeInputs::from_flags(vec!["n=5".into()], None).unwrap(),
+        })
+        .unwrap();
+        let batch = |sources, gone, state: &mut DirWatchState| {
+            admission::collect_dir_reads(
+                &sources,
+                &gone,
+                &BatchCtx {
+                    watch_root: &root,
+                    output_base: &OutputBase::NextToSource,
+                    vars: BatchVars::of(&resolved),
+                    quiet: true,
+                },
+                state,
+                true,
+            )
+        };
+        let only_plain = BTreeSet::from([plain.clone()]);
+        let WalkOutcome::Refused(reports) = batch(only_plain.clone(), BTreeSet::new(), &mut state)
+        else {
+            panic!("answers without questions must not be accepted");
+        };
+        assert!(reports[0].1.to_string().contains("No page declares ask:"));
+        std::fs::write(&questions, "---\nask: {n: ['5']}\n---\n{{ ask.n }}\n").unwrap();
+        assert!(matches!(
+            batch(
+                BTreeSet::from([questions.clone()]),
+                BTreeSet::new(),
+                &mut state
+            ),
+            WalkOutcome::Ready(_)
+        ));
+        assert!(matches!(
+            batch(only_plain.clone(), BTreeSet::new(), &mut state),
+            WalkOutcome::Ready(_)
+        ));
+        assert!(matches!(
+            batch(only_plain, BTreeSet::from([questions]), &mut state),
+            WalkOutcome::Refused(_)
+        ));
+    }
+
     /// File mode's state watching `foi`, with no baseline taken.
     fn file_state(foi: HashSet<PathBuf>) -> FileWatchState {
         FileWatchState {
@@ -9917,6 +10049,7 @@ mod tests {
             vars_path_typed: None,
             static_set_vars: Vec::new(),
             static_set_string_vars: Vec::new(),
+            runtime: RuntimeInputs::default(),
             output_base: dir_base(out.to_path_buf()),
             exclude_prefix: None,
             vars_dir_extra: None,
@@ -10963,6 +11096,7 @@ mod tests {
                 vars: Some(vars.clone()),
                 set_vars: Vec::new(),
                 set_string_vars: Vec::new(),
+                runtime: Default::default(),
             })
             .unwrap()
             .vars;
@@ -12183,6 +12317,7 @@ mod tests {
             reads: Vec::new(),
             static_set_vars: Vec::new(),
             static_set_string_vars: Vec::new(),
+            runtime: RuntimeInputs::default(),
             token_budget: None,
             quiet: true,
         };
@@ -12235,6 +12370,7 @@ mod tests {
             reads: Vec::new(),
             static_set_vars: Vec::new(),
             static_set_string_vars: Vec::new(),
+            runtime: RuntimeInputs::default(),
             token_budget: None,
             quiet: true,
         }
@@ -12792,6 +12928,7 @@ mod tests {
                 vars: Some(vars.clone()),
                 set_vars: Vec::new(),
                 set_string_vars: Vec::new(),
+                runtime: Default::default(),
             },
             &reads,
         );
@@ -12866,7 +13003,7 @@ mod tests {
         let reads = Arc::new(mds::ReadLog::new());
         for path in [&entry, &was_empty] {
             assert!(
-                compile_caught(path, path, None, true, &reads, None).is_ok(),
+                compile_caught(path, path, WatchCompileVars::default(), true, &reads, None).is_ok(),
                 "setup: {} compiles",
                 path.display()
             );
@@ -13395,4 +13532,82 @@ mod tests {
 
         assert_eq!(below_checked_out_dir(None, &target), target, "no out-dir");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_watch_compile_of_today_returns_a_recoverable_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("today.mds");
+    std::fs::write(&path, "{{ today }}\n").unwrap();
+    let canonical = mds::NativeFs::check_symlink(&path).unwrap();
+    let entry = WatchedPath {
+        typed: path.clone(),
+        canonical,
+        what: Watched::Entry,
+    };
+    let log = Arc::new(mds::ReadLog::new());
+    let CompileFailure::Error(error) = entry
+        .compile(WatchCompileVars::default(), true, &log)
+        .err()
+        .unwrap()
+    else {
+        panic!("watch must keep the compile error and continue");
+    };
+    assert!(error
+        .to_string()
+        .contains("Watch does not know the UTC day."));
+    assert!(error.to_string().contains("mds build --today YYYY-MM-DD"));
+    std::fs::write(&path, "Done\n").unwrap();
+    assert_eq!(
+        entry
+            .compile(WatchCompileVars::default(), true, &log)
+            .unwrap()
+            .content,
+        "Done\n"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn watch_entry_and_folder_use_text_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("answer.mds");
+    let source = "---\nask: {n: ['5']}\n---\n{{ ask.n }}\n";
+    std::fs::write(&path, source).unwrap();
+    let canonical = mds::NativeFs::check_symlink(&path).unwrap();
+    let entry = WatchedPath {
+        typed: path.clone(),
+        canonical: canonical.clone(),
+        what: Watched::Entry,
+    };
+    let runtime = RuntimeInputs::from_flags(vec!["n=5".into()], None).unwrap();
+    let log = Arc::new(mds::ReadLog::new());
+    let compile_vars = || WatchCompileVars {
+        map: None,
+        options: runtime.compile_options(),
+    };
+    assert_eq!(
+        entry.compile(compile_vars(), true, &log).unwrap().content,
+        "5\n"
+    );
+
+    let questions = FolderQuestions::new(&runtime);
+    let fs = questions.probe(watch_source_fs(&canonical, &log));
+    let (reads, verdict) = crate::build::readset::walk_read_set(fs, &path, None, None).unwrap();
+    verdict.unwrap();
+    assert!(questions.check().is_ok());
+    let questions = FolderQuestions::new(&runtime);
+    std::fs::write(&path, "Plain\n").unwrap();
+    let compiled = compile_caught(
+        &path,
+        &canonical,
+        compile_vars(),
+        true,
+        &log,
+        Some((&Arc::new(reads), &questions)),
+    )
+    .unwrap();
+    assert_eq!(compiled.content, "Plain\n");
+    assert!(questions.check().is_err());
 }

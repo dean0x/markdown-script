@@ -89,6 +89,12 @@ enum Commands {
         /// Set a runtime variable as a string (repeatable, no type coercion; e.g. --set-string count=3 sets count to the string "3"; repeating a key warns, last value wins)
         #[arg(long = "set-string", value_name = "KEY=VALUE", value_parser = parse_key_value)]
         set_string_vars: Vec<(String, String)>,
+        /// Give a text answer (repeatable). If a name repeats, the last answer wins.
+        #[arg(long = "ask", value_name = "NAME=VALUE")]
+        answers: Vec<String>,
+        /// Set the UTC day for this compile.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        today: Option<String>,
         /// Generate a source map alongside the compiled output (sidecar: `<output-file>`.map, e.g. -o out.md → out.md.map).
         /// Conflicts with --no-source-map.
         #[arg(long = "source-map", conflicts_with = "no_source_map")]
@@ -186,6 +192,12 @@ enum Commands {
         /// Set a runtime variable as a string (repeatable)
         #[arg(long = "set-string", value_name = "KEY=VALUE", value_parser = parse_key_value)]
         set_string_vars: Vec<(String, String)>,
+        /// Give a text answer (repeatable). If a name repeats, the last answer wins.
+        #[arg(long = "ask", value_name = "NAME=VALUE")]
+        answers: Vec<String>,
+        /// Set the UTC day for this compile.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        today: Option<String>,
         /// Read cached URL data for these origins (comma-separated or repeatable). Send no requests.
         #[arg(long, value_name = "ORIGINS", value_delimiter = ',')]
         from_cache: Vec<String>,
@@ -344,6 +356,9 @@ enum Commands {
         /// Set a runtime variable as a string (repeatable, no type coercion; e.g. --set-string count=3 sets count to the string "3"; repeating a key warns, last value wins)
         #[arg(long = "set-string", value_name = "KEY=VALUE", value_parser = parse_key_value)]
         set_string_vars: Vec<(String, String)>,
+        /// Give a text answer (repeatable). If a name repeats, the last answer wins.
+        #[arg(long = "ask", value_name = "NAME=VALUE")]
+        answers: Vec<String>,
         /// Clear the terminal before the first line each rebuild prints (only when stderr is a TTY)
         #[arg(long)]
         clear: bool,
@@ -449,6 +464,7 @@ fn run_check(
         vars,
         set_vars,
         set_string_vars,
+        runtime: Default::default(),
     })?;
     emit_duplicate_var_warnings(&resolved, quiet);
     let runtime_vars = resolved.vars;
@@ -689,6 +705,8 @@ fn run(cli: Cli) -> Result<()> {
             vars,
             set_vars,
             set_string_vars,
+            answers,
+            today,
             source_map,
             no_source_map,
             inline,
@@ -705,6 +723,7 @@ fn run(cli: Cli) -> Result<()> {
             offline,
             cache_dir,
         } => run_build(BuildArgs {
+            runtime: build::RuntimeInputs::from_flags(answers, today.as_deref())?,
             input,
             output,
             out_dir,
@@ -742,6 +761,8 @@ fn run(cli: Cli) -> Result<()> {
             vars,
             set_vars,
             set_string_vars,
+            answers,
+            today,
             from_cache,
             cache_dir,
         } => {
@@ -761,6 +782,7 @@ fn run(cli: Cli) -> Result<()> {
                     vars,
                     set_vars,
                     set_string_vars,
+                    runtime: build::RuntimeInputs::from_flags(answers, today.as_deref())?,
                 },
                 from_cache,
                 cache_dir,
@@ -825,10 +847,12 @@ fn run(cli: Cli) -> Result<()> {
             vars,
             set_vars,
             set_string_vars,
+            answers,
             clear,
             debounce,
             poll_interval,
         } => watch::run_watch(watch::WatchArgs {
+            runtime: build::RuntimeInputs::from_flags(answers, None)?,
             input,
             output,
             out_dir,

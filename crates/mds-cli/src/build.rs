@@ -50,8 +50,8 @@ pub(crate) use stdio::{read_stdin, write_output};
 pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
     build_runtime_vars, build_runtime_vars_for_variants, build_runtime_vars_logged,
-    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value,
-    vars_file_error, RuntimeVarArgs, RuntimeVars,
+    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value, runtime_error,
+    vars_file_error, FolderQuestions, RuntimeInputs, RuntimeVarArgs, RuntimeVars,
 };
 
 /// The current build does not match the lock manifest.
@@ -282,7 +282,7 @@ pub(crate) fn compile_to_content(
             net,
             record::observer(capture),
         )
-        .map_err(|e| crate::output::relabel_stdin_error(&e, &source))?;
+        .map_err(|e| runtime_error(crate::output::relabel_stdin_error(&e, &source), false))?;
         return compiled_content(result, quiet);
     }
     compile_pinned_to_content(|| Ok(fs()), input, runtime_vars, quiet, opts, net, capture)
@@ -307,7 +307,7 @@ pub(crate) fn compile_pinned_to_content(
         net,
         record::observer(capture),
     )
-    .map_err(miette::Error::from)?;
+    .map_err(|error| runtime_error(error.into(), false))?;
     compiled_content(result, quiet)
 }
 
@@ -316,7 +316,7 @@ pub(crate) fn compile_pinned_to_content(
 /// checked that the path it compiles still leads to the file it watches. A URL entry
 /// with no runtime value fails with `mds::network_denied`.
 ///
-/// The watch paths never emit maps, so they pass `mds::CompileOptions::default()`.
+/// The watch paths never emit maps.
 pub(crate) fn compile_native_to_content(
     fs: mds::NativeFs,
     input: &Path,
@@ -324,8 +324,8 @@ pub(crate) fn compile_native_to_content(
     quiet: bool,
     opts: mds::CompileOptions,
 ) -> Result<CompileOutput> {
-    let result =
-        mds::compile_native_fs(fs, input, runtime_vars, opts).map_err(miette::Error::from)?;
+    let result = mds::compile_native_fs(fs, input, runtime_vars, opts)
+        .map_err(|error| runtime_error(error.into(), true))?;
     compiled_content(result, quiet)
 }
 
@@ -336,8 +336,11 @@ pub(crate) fn compile_virtual_to_content(
     runtime_vars: Option<HashMap<String, mds::Value>>,
     quiet: bool,
     net: Option<&NetRun>,
+    opts: mds::CompileOptions,
 ) -> Result<CompileOutput> {
-    compiled_content(net::compile_virtual(files, key, runtime_vars, net)?, quiet)
+    let result = net::compile_virtual(files, key, runtime_vars, net, opts)
+        .map_err(|error| runtime_error(error.into(), false))?;
+    compiled_content(result, quiet)
 }
 
 /// Emit compile warnings and convert a core result to the CLI output format.
@@ -368,6 +371,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
 // ── Build args struct ─────────────────────────────────────────────────────────
 
 pub(crate) struct BuildArgs {
+    pub(crate) runtime: RuntimeInputs,
     pub(crate) input: Option<PathBuf>,
     /// `-o/--output` as given; [`reject_forbidden_output_flags`] turns it into text.
     pub(crate) output: Option<OsString>,
@@ -396,6 +400,7 @@ pub(crate) struct BuildArgs {
 
 pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let BuildArgs {
+        runtime,
         input,
         output,
         out_dir,
@@ -424,6 +429,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         vars,
         set_vars,
         set_string_vars,
+        runtime,
     };
 
     // Resolve the input: explicit path, or auto-detect from cwd.
@@ -649,6 +655,7 @@ fn run_build_directory(
                 return Ok(BuildPass::Stop(error));
             }
         }
+        run.questions.check()?;
         NetRun::print_cache_notes(net.as_ref(), quiet);
     } else {
         let (mut reads, targets) = if let Some(admitted) = admitted {
@@ -661,6 +668,7 @@ fn run_build_directory(
                 Ok(reads) => reads,
                 Err(verdict) => return Ok(BuildPass::Finished(verdict)),
             };
+            run.questions.check()?;
             let targets = (|| {
                 let roots = crate::output::RootPaths {
                     typed: dir,
@@ -891,6 +899,8 @@ impl DirectorySummary {
 }
 
 struct DirectoryCompile<'a> {
+    runtime: &'a RuntimeInputs,
+    questions: &'a FolderQuestions,
     dir: &'a Path,
     setup: &'a directory::DirectoryWalk,
     vars: Option<HashMap<String, mds::Value>>,
@@ -954,8 +964,12 @@ impl<'a> DirectoryBoundary<'a> {
 
 impl DirectoryCompile<'_> {
     fn pinned_directory_fs(&self, file: &Path) -> Result<mds::NativeFs, MdsError> {
-        crate::output::walked_pin(&self.setup.walk, file, self.dir, &self.setup.canonical_dir)
-            .map(|pin| mds::NativeFs::new().with_entry_pin(pin))
+        crate::output::walked_pin(&self.setup.walk, file, self.dir, &self.setup.canonical_dir).map(
+            |pin| {
+                self.questions
+                    .probe(mds::NativeFs::new().with_entry_pin(pin))
+            },
+        )
     }
 
     fn preflight_directory<'a>(
@@ -1086,7 +1100,9 @@ impl DirectoryCompile<'_> {
     ) -> Result<RecordedFile> {
         use directory::WriteOutcome;
         let base = crate::output::output_base_no_ext(file, self.dir, writer.output_base);
-        let opts = mds::CompileOptions::default()
+        let opts = self
+            .runtime
+            .compile_options()
             .with_source_map(writer.source_map)
             .with_include_sources_content(self.embed_sources)
             .with_source_map_base(base.parent().map(Path::to_path_buf));

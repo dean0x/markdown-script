@@ -22,6 +22,7 @@ pub(super) struct DirReadHistory(BTreeMap<PathBuf, SourceReads>);
 struct SourceReads {
     paths: Arc<PageReadSet>,
     complete: bool,
+    sees_questions: bool,
 }
 
 impl DirReadHistory {
@@ -101,8 +102,9 @@ pub(super) fn collect_dir_reads(
     let mut emptied = BTreeSet::new();
     for source in sources {
         let log = Arc::new(ReadLog::new());
+        let questions = ctx.vars.questions.fresh();
         let walked = ctx.watch_root.dir_source_route(source).map(|path| {
-            let fs = super::watch_source_fs(source, &log);
+            let fs = questions.probe(super::watch_source_fs(source, &log));
             readset::walk_build_read_set(fs, &path, ctx.vars.map.as_ref(), &mut listing_memo)
         });
         if !startup {
@@ -128,6 +130,7 @@ pub(super) fn collect_dir_reads(
                     SourceReads {
                         paths: Arc::new(PageReadSet::new()),
                         complete: false,
+                        sees_questions: false,
                     },
                 );
             }
@@ -152,6 +155,7 @@ pub(super) fn collect_dir_reads(
             SourceReads {
                 paths: Arc::new(paths),
                 complete,
+                sees_questions: questions.seen() && !is_partial(source),
             },
         );
     }
@@ -184,6 +188,14 @@ pub(super) fn collect_dir_reads(
     state.admission_reads.0.extend(pending);
     if refused {
         WalkOutcome::Refused(reports)
+    } else if let Err(report) = ctx.vars.questions.check_after(|| {
+        state
+            .admission_reads
+            .0
+            .iter()
+            .any(|(source, reads)| !gone.contains(source) && reads.sees_questions)
+    }) {
+        WalkOutcome::Refused(vec![(ctx.watch_root.canonical.clone(), report)])
     } else {
         WalkOutcome::Ready(union)
     }
@@ -220,9 +232,9 @@ fn hold_unchanged_output(
     };
     let start = Instant::now();
     let log = Arc::new(ReadLog::new());
-    let Ok(compiled) =
-        ctx.watch_root
-            .compile_source(source, ctx.vars.map.clone(), ctx.quiet, &log, reads)
+    let Ok(compiled) = ctx
+        .watch_root
+        .compile_source(source, &ctx.vars, ctx.quiet, &log, reads)
     else {
         return false;
     };
@@ -332,7 +344,7 @@ impl DirAdmission {
                 let log = Arc::new(ReadLog::new());
                 let mut compiled = ctx.watch_root.compile_source(
                     source,
-                    ctx.vars.map.clone(),
+                    &ctx.vars,
                     ctx.quiet,
                     &log,
                     state.admission_reads.dir_source_reads(source)?,
@@ -441,7 +453,7 @@ impl DirAdmission {
         let start = Instant::now();
         let compiled = ctx.watch_root.compile_source(
             source,
-            ctx.vars.map.clone(),
+            &ctx.vars,
             ctx.quiet,
             log,
             self.admitted_dir_source(source)?,

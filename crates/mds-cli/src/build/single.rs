@@ -260,7 +260,9 @@ fn build_single(
             compute_source_map_base(input, &run.output, &run.out_dir, config)
         })
         .transpose()?;
-    let opts = mds::CompileOptions::default()
+    let opts = vars
+        .runtime
+        .compile_options()
         .with_source_map(flags.use_source_map)
         .with_include_sources_content(flags.use_embed_sources)
         .with_source_map_base(source_map_base);
