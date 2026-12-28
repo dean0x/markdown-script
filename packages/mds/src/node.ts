@@ -117,7 +117,11 @@ function wrapWithFileOps(
         if (bpErr != null) throw bpErr;
       }
       const session = sessionOf(options?.session, options?.network);
-      const { source, opts, dataRefusals } = await prepareFileArgs(path, options, true);
+      const { ask, today, ...other } = options ?? {};
+      const compileOptions = ask == null && today == null
+        ? options
+        : { ...other, ...wasmModule.preflightRuntimeOptions({ ask, today }) };
+      const { source, opts, dataRefusals } = await prepareFileArgs(path, compileOptions, true);
       const network = options?.network;
       if (network != null) {
         // One scan: each round compiles the same module map again (known limit).

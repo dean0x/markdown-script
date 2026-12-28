@@ -42,6 +42,8 @@ import { now } from '../net/transport.js';
 type NapiCompileOpts = {
   basePath?: string;
   vars?: Record<string, unknown>;
+  ask?: Record<string, string> | null;
+  today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
 };
@@ -55,6 +57,8 @@ type NapiCheckOpts = {
 /** Options forwarded to the napi addon for compileFile (no basePath). */
 type NapiFileCompileOpts = {
   vars?: Record<string, unknown>;
+  ask?: Record<string, string> | null;
+  today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
 };

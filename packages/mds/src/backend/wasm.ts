@@ -63,6 +63,8 @@ export interface WasmModule {
     /** Other keys an import may reach a module by: the key it resolves to → the module's key. */
     moduleAliases?: Record<string, string>;
     vars?: Record<string, unknown>;
+    ask?: Record<string, string> | null;
+    today?: string | null;
     sourceMap?: boolean;
     sourcesContent?: boolean;
   }): unknown;
@@ -113,6 +115,8 @@ export interface WasmModule {
    * bytes, as for `preflightModule`.
    */
   preflightData(bytes: Uint8Array, display: string): string;
+  /** Read and copy answers and the day before the host reads files. */
+  preflightRuntimeOptions(options: object): Pick<CompileOptions, 'ask' | 'today'>;
   /**
    * One step compile: the `compile` options and `network` (with its run key), and the
    * fetch state. Returns the step form: `{ kind: 'need', requests, bodyBytesLeft }` or
@@ -440,6 +444,8 @@ function compileOpts(
   filename: string;
   modules: Record<string, string>;
   vars?: Record<string, unknown>;
+  ask?: Record<string, string> | null;
+  today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
 } {
@@ -487,6 +493,8 @@ export function fileOpts(
   modules: Record<string, string>;
   moduleAliases?: Record<string, string>;
   vars?: Record<string, unknown>;
+  ask?: Record<string, string> | null;
+  today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
 } {

@@ -580,6 +580,8 @@ describe('options-validation', () => {
     const KEY_VALUES = {
       basePath: '/some/base/path',
       vars: { k: 1 },
+      ask: { service: 'billing' },
+      today: '2026-12-28',
       sourceMap: true,
       sourcesContent: true,
       rules: { 'unused-variable': 'warn' },

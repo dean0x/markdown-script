@@ -593,6 +593,7 @@ describe('backend contract — method manifest', () => {
       'scanImportRecords',
       'preflightModule',
       'preflightData',
+      'preflightRuntimeOptions',
       'compileStep',
       'checkNetwork',
       'netLimits',
@@ -1395,4 +1396,80 @@ describe('backend contract — parity: native backend exposes BASE_METHODS + NOD
       'native backend must not have compileMessagesFile',
     );
   });
+});
+
+test('native and WASM share the runtime vectors and option errors', async () => {
+  const { readFileSync } = await import('node:fs');
+  const file = new URL('../../../crates/mds-core/tests/fixtures/safe-value-vectors.json', import.meta.url);
+  const rows = JSON.parse(readFileSync(file, 'utf8'));
+  assert.ok(rows.length >= 20);
+  const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
+  const wasm = await initWasmNode();
+  const net = { allow: ['api.example'], runKey: '0'.repeat(64) };
+  for (const { name, source, ask, today, output, code, message } of rows) {
+    const results = [createNativeBackend(napi), createWasmBackend(wasm)].map((backend) => {
+      if (code === undefined) {
+        assert.equal(backend.compile(source, { ask, today }).output, output, name);
+        if (ask !== undefined || today !== undefined) {
+          assert.equal(backend.compileStep(source, { ask, today, network: net }).result.output, output, name);
+        }
+        return undefined;
+      }
+      return assertError(backend, source, { ask, today }, code, name);
+    });
+    assert.equal(results[0], results[1], name);
+    if (message !== undefined) assert.equal(results[0], message, name);
+  }
+  for (const backend of [napi, wasm]) {
+    assert.equal(backend.compile('ok', { ask: null, today: undefined }).output, 'ok\n');
+    assert.equal(backend.compile('ok', { ask: {} }).output, 'ok\n');
+    for (const key of ['ask', 'today']) {
+      for (const method of ['check', 'lint']) {
+        assertError({ compile: backend[method] }, 'ok', { [key]: null }, 'mds::invalid_options', key);
+      }
+    }
+  }
+  for (const opts of [{ today: new Date(0) }, ...[3, [], {}, null].map((service) => ({ ask: { service } }))]) {
+    const label = Object.hasOwn(opts, 'ask') ? 'service' : 'YYYY-MM-DD';
+    const nativeMsg = assertError(napi, 'ok', opts, 'mds::invalid_options', label);
+    assert.ok(nativeMsg.includes(label), nativeMsg);
+    assert.equal(assertError(wasm, 'ok', opts, 'mds::invalid_options', label), nativeMsg);
+  }
+});
+
+function assertError(backend, source, options, code, name) {
+  let message;
+  assert.throws(() => backend.compile(source, options), (error) => {
+    message = error.message;
+    return error.code === code;
+  }, name);
+  return message;
+}
+
+test('compileFile uses answers and the day before file access on both backends', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mdl-runtime-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = path.join(root, 'entry.mds');
+  const { spawnSync } = await import('node:child_process');
+  const script = `
+    import assert from 'node:assert/strict';
+    import { compileFile, getBackend, init } from ${JSON.stringify(new URL('../dist/node.js', import.meta.url).href)};
+    await init();
+    assert.equal(getBackend(), process.env.MDS_BACKEND);
+    const [entry] = process.argv.slice(1);
+    await assert.rejects(async () => compileFile(entry + '.missing', { ask: { service: null } }),
+      { code: 'mds::invalid_options', message: /service/ });
+    await assert.rejects(async () => compileFile(entry + '.missing', { today: new Date(0) }),
+      { code: 'mds::invalid_options', message: /YYYY-MM-DD/ });
+    const result = await compileFile(entry, { ask: { service: 'billing' }, today: '2026-12-28' });
+    assert.equal(result.output, 'billing 2026-12-28\\n');
+  `;
+  await writeFile(path.join(root, '.mdsroot'), '');
+  await writeFile(entry, '---\nask: {service: text}\n---\n{{ask.service}} {{today}}');
+  for (const backend of ['native', 'wasm']) {
+    const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script, entry], {
+      env: { ...process.env, MDS_BACKEND: backend }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(proc.status, 0, proc.stderr || String(proc.error));
+  }
 });

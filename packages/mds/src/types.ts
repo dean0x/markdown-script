@@ -180,6 +180,10 @@ export interface CheckOptions {
  * The `vars` and `basePath` fields are inherited from {@link CheckOptions}.
  */
 export interface CompileOptions extends CheckOptions {
+  /** Text answers to the questions in the entry. */
+  ask?: Record<string, string> | null | undefined;
+  /** UTC day as text in YYYY-MM-DD form. */
+  today?: string | null | undefined;
   /**
    * When `true`, appends a {@link SourceMapV3} document to the result as
    * `result.sourceMap`. Ignored for `@message`-mode templates (no renderable
@@ -208,6 +212,10 @@ export interface CompileOptions extends CheckOptions {
  * a new string-surface option never implicitly appears on the file surface.
  */
 export interface CompileFileOptions {
+  /** Text answers to the questions in the entry. */
+  ask?: Record<string, string> | null | undefined;
+  /** UTC day as text in YYYY-MM-DD form. */
+  today?: string | null | undefined;
   /** Runtime variables made available for interpolation in the template. */
   vars?: Record<string, unknown> | undefined;
   /** When `true`, appends a Source Map v3 document to the result. */

@@ -127,11 +127,11 @@ type OptionsFor = {
  *   key of these two methods is the napi message with `, session` at the end.
  */
 export const METHOD_KEYS: Readonly<Record<MethodName, readonly string[]>> = {
-  compile:      keysOf<CompileOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true }),
-  compileAsync: keysOf<CompileAsyncOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true, session: true }),
-  compileStep:  keysOf<CompileStepOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true }),
+  compile:      keysOf<CompileOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, ask: true, today: true }),
+  compileAsync: keysOf<CompileAsyncOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, ask: true, today: true, network: true, session: true }),
+  compileStep:  keysOf<CompileStepOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, ask: true, today: true, network: true }),
   check:        keysOf<CheckOptions>({ basePath: true, vars: true }),
-  compileFile:  keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true, network: true, session: true }),
+  compileFile:  keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true, ask: true, today: true, network: true, session: true }),
   checkFile:    keysOf<CheckFileOptions>({ vars: true }),
   lint:         keysOf<LintOptions>({ basePath: true, vars: true, rules: true }),
   lintFile:     keysOf<LintFileOptions>({ vars: true, rules: true }),
