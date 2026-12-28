@@ -3624,3 +3624,158 @@ describe('the mds program in the release', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// The mds program in the wheels, and the install test of the finished packages
+// ---------------------------------------------------------------------------
+describe('the mds program in the wheel and the install test', () => {
+  const section = id => extractJobSection(yml, id) ?? '';
+  const steps = id => jobSteps(section(id));
+  const step = (id, name) => {
+    const found = namedStep(steps(id), name);
+    assert.ok(found, `${id} must have the step "${name}"`);
+    return found;
+  };
+  // The entries of `matrix.include` of a job, one object for each leg.
+  const legs = id => stripCommentLines(section(id)).split(/^ {10}- /m).slice(1)
+    .map(entry => Object.fromEntries([...`            ${entry}`.matchAll(/^ {12}([\w-]+): (.+)$/gm)]
+      .map(match => [match[1], match[2].replace(/^"(.*)"$/, '$1')])));
+  const programTargets = {
+    'aarch64-apple-darwin': 'aarch64-apple-darwin',
+    'x86_64-apple-darwin': 'x86_64-apple-darwin',
+    'x86_64-unknown-linux-gnu': 'x86_64-unknown-linux-musl',
+    'x86_64-unknown-linux-musl': 'x86_64-unknown-linux-musl',
+    'aarch64-unknown-linux-gnu': 'aarch64-unknown-linux-musl',
+    'aarch64-unknown-linux-musl': 'aarch64-unknown-linux-musl',
+    'x86_64-pc-windows-msvc': 'x86_64-pc-windows-msvc',
+  };
+  const DATA = 'crates/mds-python/markdown_script._markdown_script.data';
+
+  test('each wheel leg takes the program of its processor and system', () => {
+    const wheels = legs('build-python').filter(leg => leg.target);
+    assert.deepEqual(Object.fromEntries(wheels.map(leg => [leg.target, leg['program-target']])), programTargets);
+    assert.equal(legs('build-python').find(leg => leg.sdist)['program-target'], undefined);
+    assert.deepEqual(extractNeeds(section('build-python')), ['version-gate', 'build-program']);
+    assert.ok(extractJobIf(section('build-python')).includes("needs.build-program.result == 'success'"));
+  });
+
+  test('the program is in the folder that maturin packs, with the execute right', () => {
+    const download = step('build-python', 'Download the mds program');
+    assert.match(download.body, /^ {8}if: \$\{\{ !matrix\.sdist \}\}$/m);
+    assert.match(download.body, /^ {10}name: program-\$\{\{ matrix\.program-target \}\}$/m);
+    assert.ok(download.body.includes(`\n          path: ${DATA}/scripts`));
+    const right = step('build-python', 'Set the execute right on the mds program');
+    assert.ok(right.body.includes(`\n        run: chmod 755 ${DATA}/scripts/mds*`));
+    const build = step('build-python', 'Build wheel');
+    assert.ok(download.index < right.index && right.index < build.index);
+    // maturin finds this folder by the module name. A `data` key would make a
+    // missing folder an error, and a build from source has none.
+    const pyproject = readFileSync(join(ROOT, 'crates/mds-python/pyproject.toml'), 'utf8');
+    const module = /^module-name = "([^"]+)"$/m.exec(pyproject)[1];
+    assert.equal(DATA, `crates/mds-python/${module}.data`);
+    assert.doesNotMatch(pyproject, /^data\s*=/m);
+    assert.ok(readFileSync(join(ROOT, '.gitignore'), 'utf8').split('\n').includes(`${DATA}/`));
+  });
+
+  test('each wheel is checked before its upload, and the check proves that it ran', () => {
+    const gate = step('build-python', 'Assert the mds program in the wheel');
+    assert.match(gate.body, /^ {8}if: \$\{\{ !matrix\.sdist \}\}$/m);
+    assert.match(gate.body, /^ {10}TARGET: \$\{\{ matrix\.target \}\}$/m);
+    const run = stepRun(gate.body);
+    assert.match(run, /node \.\.\/scripts\/verify-pack-contents\.mjs --wheel "\$TARGET"/);
+    assert.match(run, /--wheel no-such-target \|\| rc=\$\?\n.*\[ "\$rc" -eq 2 \]/s);
+    assert.ok(step('build-python', 'Build wheel').index < gate.index);
+    assert.ok(gate.index < stepMatching(steps('build-python'), /actions\/upload-artifact@/).index);
+    // The block has an empty line, so match the whole step.
+    assert.match(step('build-python', 'Assert sdist version and NOTICE').body,
+      /grep -F -- '\.data\/' "\$work\/sdist\.txt"/);
+  });
+
+  test('the install test runs the finished packages on the seven systems', () => {
+    const job = section('install-test');
+    assert.ok(job, 'release.yml must have the job install-test');
+    const found = legs('install-test');
+    const hosts = {
+      'darwin-arm64': ['macos-latest', 'aarch64-apple-darwin'],
+      'darwin-x64': ['macos-15-intel', 'x86_64-apple-darwin'],
+      'linux-x64-gnu': ['ubuntu-latest', 'x86_64-unknown-linux-gnu'],
+      'linux-arm64-gnu': ['ubuntu-24.04-arm', 'aarch64-unknown-linux-gnu'],
+      'linux-x64-musl': ['ubuntu-latest', 'x86_64-unknown-linux-musl'],
+      'linux-arm64-musl': ['ubuntu-24.04-arm', 'aarch64-unknown-linux-musl'],
+      'win32-x64-msvc': ['windows-latest', 'x86_64-pc-windows-msvc'],
+    };
+    assert.deepEqual(found.map(leg => `@mdscript/mds-napi-${leg.platform}`).sort(), Object.keys(PROGRAM_PACKAGES).sort());
+    for (const leg of found) {
+      assert.deepEqual([leg.host, leg.wheel], hosts[leg.platform], leg.platform);
+      assert.equal(leg['program-target'], programTargets[leg.wheel], leg.platform);
+      assert.equal(leg.alpine, leg.platform.endsWith('-musl') ? 'true' : undefined, leg.platform);
+    }
+    // The name lookup of the static program: one glibc system and Alpine.
+    assert.deepEqual(found.filter(leg => leg['host-name']).map(leg => leg.platform).sort(),
+      ['linux-arm64-musl', 'linux-x64-gnu', 'linux-x64-musl']);
+    assert.doesNotMatch(extractJobIf(job), /refs\/tags|inputs\./, 'the install test must run on each PR and dry run');
+    assert.ok(!jobsWithOidcWrite(yml).includes('install-test'), 'install-test must not have OIDC write');
+    assert.match(job, /^ {4}permissions:\n {6}contents: read\n {4}steps:$/m);
+  });
+
+  test('the install test takes the finished files and builds nothing', () => {
+    const check = job => {
+      const text = stripCommentLines(job);
+      for (const name of ['npm-packages', 'python-${{ matrix.wheel }}', 'program-${{ matrix.program-target }}']) {
+        assert.ok(text.includes(`\n          name: ${name}\n`), `must download ${name}`);
+      }
+      assert.doesNotMatch(text, /\bcargo\b|maturin|napi build|npm (ci|pack|run|publish)\b/i);
+    };
+    check(section('install-test'));
+    assert.throws(() => check(`${section('install-test')}\n      - run: npm ci`));
+    const host = name => stepRun(step('install-test', name).body);
+    assert.match(host('Install the npm packages and run mds'), /node scripts\/install-test\.mjs install-test\/npm /);
+    assert.match(host('Install the wheel and run mds'), /python scripts\/install-test\.py install-test\/wheel /);
+  });
+
+  test('the Alpine legs run both halves in pinned images with no network', () => {
+    const alpine = step('install-test', 'Install both packages on Alpine and run mds');
+    assert.match(alpine.body, /^ {8}if: \$\{\{ matrix\.alpine \}\}$/m);
+    assert.match(alpine.body, /^ {10}NODE_IMAGE: node:22-alpine$/m);
+    // The oldest Python of the wheel.
+    const pyproject = readFileSync(join(ROOT, 'crates/mds-python/pyproject.toml'), 'utf8');
+    const oldest = /^requires-python = ">=(\d+\.\d+)"$/m.exec(pyproject)[1];
+    assert.ok(alpine.body.includes(`\n          PYTHON_IMAGE: python:${oldest}-alpine\n`));
+    assert.match(section('install-test'), new RegExp(`python-version: "${oldest}"`));
+    const run = stepRun(alpine.body);
+    const commands = run.replace(/\\\n\s*/g, '').split('\n').filter(line => /\bdocker run\b/.test(line));
+    assert.equal(commands.length, 2);
+    for (const command of commands) assert.match(command, / --network none --pull=never /);
+    assert.match(commands[0], / --add-host "\$HOST_NAME:127\.0\.0\.1" .*"\$NODE_IMAGE" node scripts\/install-test\.mjs .*"\$HOST_NAME"$/);
+    assert.match(commands[1], /"\$PYTHON_IMAGE" python -I scripts\/install-test\.py /);
+    assert.match(step('install-test', 'Add the host name of the test server').body,
+      /127\.0\.0\.1 %s.*"\$HOST_NAME".*\/etc\/hosts/s);
+  });
+
+  test('crates.io publish waits for the install test', () => {
+    const check = source => {
+      const install = extractJobSection(source, 'install-test');
+      assert.deepEqual(extractNeeds(install), ['build-npm', 'build-program', 'build-python']);
+      for (const need of extractNeeds(install)) {
+        assert.ok(extractJobIf(install).includes(`needs.${need}.result == 'success'`), `install-test must check ${need}`);
+      }
+      const publish = extractJobSection(source, 'publish-crates');
+      assert.ok(extractNeeds(publish).includes('install-test'), 'publish-crates must need install-test');
+      assert.ok(extractJobIf(publish).includes("needs.install-test.result == 'success'"),
+        'the if of publish-crates must check install-test');
+    };
+    check(yml);
+    assert.throws(() => check(yml.replace(" && needs.install-test.result == 'success'", '')),
+      /the if of publish-crates must check install-test/);
+    assert.throws(() => check(yml.replace('build-python, install-test,', 'build-python,')),
+      /publish-crates must need install-test/);
+  });
+
+  test('a change to a script of these jobs runs the release on the pull request', () => {
+    const scripts = new Set([...`${section('build-python')}\n${section('install-test')}`
+      .matchAll(/\b(?:node|python)(?: -I)? (?:\.\.\/)?(scripts\/[\w.-]+)/g)].map(match => match[1]));
+    assert.deepEqual([...scripts].sort(),
+      ['scripts/install-test.mjs', 'scripts/install-test.py', 'scripts/verify-pack-contents.mjs']);
+    for (const script of scripts) assert.ok(RELEASE_SURFACE.includes(script), `${script} must be on the release surface`);
+  });
+});

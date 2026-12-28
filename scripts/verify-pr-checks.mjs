@@ -225,6 +225,9 @@ export const RELEASE_SURFACE = [
   'crates/mds-python/**',
   'scripts/verify-napi-names.mjs',
   'scripts/musl-load-probe.cjs',
+  'scripts/verify-pack-contents.mjs',
+  'scripts/install-test.mjs',
+  'scripts/install-test.py',
 ];
 
 /**

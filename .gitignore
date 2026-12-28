@@ -56,6 +56,8 @@ __pycache__/
 .mypy_cache/
 .venv/
 crates/mds-python/dist/
+# The mds program that a release job puts into the wheel.
+crates/mds-python/markdown_script._markdown_script.data/
 
 # Local Cargo config (e.g. sccache workarounds, nextest job overrides) — never commit
 .cargo/

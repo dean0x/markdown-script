@@ -11,7 +11,7 @@ name: Release
 # scripts/verify-pr-checks.mjs for exactly the five enumerated job names in
 # TIER_B_EXPECTED_SKIPPED). crates/mds-core/**, Cargo.toml, and package.json
 # are excluded on purpose: they change on most PRs and ci.yml already covers
-# them; a dependency sweep that does not touch the six paths below still needs
+# them; a dependency sweep that does not touch the nine paths below still needs
 # the manual workflow_dispatch dry-run.
 on:
   push:
@@ -25,6 +25,9 @@ on:
       - 'crates/mds-python/**'
       - 'scripts/verify-napi-names.mjs'
       - 'scripts/musl-load-probe.cjs'
+      - 'scripts/verify-pack-contents.mjs'
+      - 'scripts/install-test.mjs'
+      - 'scripts/install-test.py'
   workflow_dispatch:
     inputs:
       testpypi:
@@ -1249,8 +1252,8 @@ jobs:
   # ---------------------------------------------------------------------------
   build-python:
     name: Build Python (${{ matrix.target || 'sdist' }})
-    needs: [version-gate]
-    if: ${{ !cancelled() && needs.version-gate.result == 'success' }}
+    needs: [version-gate, build-program]
+    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.build-program.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1258,37 +1261,44 @@ jobs:
           # --- manylinux (glibc) ---
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            program-target: x86_64-unknown-linux-musl
             manylinux: "2_17"
             plat-tag: manylinux_2_17_x86_64
             libc: glibc
           - host: ubuntu-latest
             target: aarch64-unknown-linux-gnu
+            program-target: aarch64-unknown-linux-musl
             manylinux: "2_17"
             plat-tag: manylinux_2_17_aarch64
             libc: glibc
           # --- musllinux ---
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
+            program-target: x86_64-unknown-linux-musl
             manylinux: musllinux_1_2
             plat-tag: musllinux_1_2_x86_64
             libc: musl
           - host: ubuntu-latest
             target: aarch64-unknown-linux-musl
+            program-target: aarch64-unknown-linux-musl
             manylinux: musllinux_1_2
             plat-tag: musllinux_1_2_aarch64
             libc: musl
           # --- macOS ---
           - host: macos-latest
             target: aarch64-apple-darwin
+            program-target: aarch64-apple-darwin
             plat-tag: macosx_.*_arm64
             expect-arch: arm64
           - host: macos-latest
             target: x86_64-apple-darwin
+            program-target: x86_64-apple-darwin
             plat-tag: macosx_.*_x86_64
             expect-arch: x86_64
           # --- Windows ---
           - host: windows-latest
             target: x86_64-pc-windows-msvc
+            program-target: x86_64-pc-windows-msvc
             plat-tag: win_amd64
           # --- sdist (source distribution, once) ---
           - host: ubuntu-latest
@@ -1324,6 +1334,20 @@ jobs:
         if: ${{ !matrix.sdist }}
         with:
           key: ${{ matrix.target }}-${{ matrix.manylinux }}
+      # --- the mds program of the wheel ---
+      # maturin packs the folder <module-name>.data beside pyproject.toml, and pip
+      # puts its scripts folder on PATH. The source package gets no program.
+      - name: Download the mds program
+        if: ${{ !matrix.sdist }}
+        uses: actions/download-artifact@v8
+        with:
+          name: program-${{ matrix.program-target }}
+          path: crates/mds-python/markdown_script._markdown_script.data/scripts
+      # An artifact keeps no execute right, and maturin takes the right from the file.
+      - name: Set the execute right on the mds program
+        if: ${{ !matrix.sdist }}
+        shell: bash
+        run: chmod 755 crates/mds-python/markdown_script._markdown_script.data/scripts/mds*
       # --- build wheel ---
       # The C cross compiler of the manylinux 2_17 aarch64 container does not define
       # the ACLE macro __ARM_ARCH, and the assembly of ring stops without it. The
@@ -1401,6 +1425,25 @@ jobs:
           [ "$WS_VER" = "$WHEEL_VER" ] \
             || { echo "::error::wheel version $WHEEL_VER != workspace version $WS_VER"; exit 1; }
           echo "Wheel version OK"
+      # --- program gate (all wheel legs) ---
+      - uses: actions/setup-node@v7
+        if: ${{ !matrix.sdist }}
+        with:
+          node-version: 22
+      - name: Assert the mds program in the wheel
+        if: ${{ !matrix.sdist }}
+        shell: bash
+        working-directory: dist
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # Control: an unknown target must end with exit code 2, so a check that
+          # did not run can not read as a pass.
+          rc=0
+          node ../scripts/verify-pack-contents.mjs --wheel no-such-target || rc=$?
+          [ "$rc" -eq 2 ] || { echo "::error::the wheel check did not run (exit $rc)"; exit 1; }
+          node ../scripts/verify-pack-contents.mjs --wheel "$TARGET"
       # --- libc linkage gate (Linux wheel legs only — readelf available) ---
       # Asserts the .so inside the wheel links the correct libc. A cross-compile
       # toolchain with no musl entry silently falls back to the host glibc
@@ -1502,6 +1545,10 @@ jobs:
             exit 1
           fi
           echo 'Sdist NOTICE control: exit 1, no match'
+          # A build from source has no program.
+          rc=0
+          grep -F -- '.data/' "$work/sdist.txt" || rc=$?
+          [ "$rc" -eq 1 ] || { echo "::error::Sdist must hold no data folder (grep exit $rc)"; exit 1; }
       # --- macOS arch gate (macOS wheel legs only — lipo available) ---
       # Darwin analogue of the Linux readelf gate (PF-038): asserts the .so inside
       # the wheel carries the expected architecture slice.
@@ -1523,6 +1570,139 @@ jobs:
           name: python-${{ matrix.target || 'sdist' }}
           path: dist/
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Install the finished packages in an empty folder on the seven systems, and
+  # run `mds` from them. It takes the tarballs of build-npm and the wheels of
+  # build-python, and builds nothing. It has no ref guard, so a pull request and
+  # a dry run test the same packages as a tag. publish-crates waits for it.
+  # On Alpine, docker runs from the host, as the Alpine load tests do.
+  # ---------------------------------------------------------------------------
+  install-test:
+    name: Install test (${{ matrix.platform }})
+    needs: [build-npm, build-program, build-python]
+    if: ${{ !cancelled() && needs.build-npm.result == 'success' && needs.build-program.result == 'success' && needs.build-python.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: macos-latest
+            platform: darwin-arm64
+            program-target: aarch64-apple-darwin
+            wheel: aarch64-apple-darwin
+            program: mds
+          - host: macos-15-intel
+            platform: darwin-x64
+            program-target: x86_64-apple-darwin
+            wheel: x86_64-apple-darwin
+            program: mds
+          - host: ubuntu-latest
+            platform: linux-x64-gnu
+            program-target: x86_64-unknown-linux-musl
+            wheel: x86_64-unknown-linux-gnu
+            program: mds
+            host-name: mds-install.test
+          - host: ubuntu-24.04-arm
+            platform: linux-arm64-gnu
+            program-target: aarch64-unknown-linux-musl
+            wheel: aarch64-unknown-linux-gnu
+            program: mds
+          - host: ubuntu-latest
+            platform: linux-x64-musl
+            program-target: x86_64-unknown-linux-musl
+            wheel: x86_64-unknown-linux-musl
+            program: mds
+            alpine: true
+            host-name: mds-install.test
+          - host: ubuntu-24.04-arm
+            platform: linux-arm64-musl
+            program-target: aarch64-unknown-linux-musl
+            wheel: aarch64-unknown-linux-musl
+            program: mds
+            alpine: true
+            host-name: mds-install.test
+          - host: windows-latest
+            platform: win32-x64-msvc
+            program-target: x86_64-pc-windows-msvc
+            wheel: x86_64-pc-windows-msvc
+            program: mds.exe
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@v7
+        if: ${{ !matrix.alpine }}
+        with:
+          node-version: 22
+      # The oldest Python of the wheel.
+      - uses: actions/setup-python@v7
+        if: ${{ !matrix.alpine }}
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: install-test/npm
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-${{ matrix.wheel }}
+          path: install-test/wheel
+      - uses: actions/download-artifact@v8
+        with:
+          name: program-${{ matrix.program-target }}
+          path: install-test/program
+      # On Alpine, docker adds the name instead.
+      - name: Add the host name of the test server
+        if: ${{ matrix.host-name && !matrix.alpine }}
+        shell: bash
+        env:
+          HOST_NAME: ${{ matrix.host-name }}
+        run: printf '127.0.0.1 %s\n' "$HOST_NAME" | sudo tee -a /etc/hosts
+      - name: Install the npm packages and run mds
+        if: ${{ !matrix.alpine }}
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          PROGRAM: ${{ matrix.program }}
+          HOST_NAME: ${{ matrix.host-name }}
+        run: |
+          set -euo pipefail
+          node scripts/install-test.mjs install-test/npm "$PLATFORM" "install-test/program/$PROGRAM" ${HOST_NAME:+"$HOST_NAME"}
+      - name: Install the wheel and run mds
+        if: ${{ !matrix.alpine }}
+        shell: bash
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: |
+          set -euo pipefail
+          python scripts/install-test.py install-test/wheel "install-test/program/$PROGRAM"
+      - name: Install both packages on Alpine and run mds
+        if: ${{ matrix.alpine }}
+        shell: bash
+        env:
+          NODE_IMAGE: node:22-alpine
+          PYTHON_IMAGE: python:3.11-alpine
+          PLATFORM: ${{ matrix.platform }}
+          HOST_NAME: ${{ matrix.host-name }}
+        run: |
+          set -euo pipefail
+          # A bounded retry, as in the Alpine load tests.
+          for image in "$NODE_IMAGE" "$PYTHON_IMAGE"; do
+            pulled=0
+            for i in 1 2 3; do
+              if timeout 300 docker pull --quiet "$image"; then pulled=1; break; fi
+              echo "::notice::docker pull attempt ${i}/3 failed for ${image}; retrying in 10 s"; sleep 10
+            done
+            [ "$pulled" -eq 1 ] || { echo "::error::docker pull failed for ${image} after 3 attempts"; exit 1; }
+          done
+          timeout 600 docker run --rm --network none --pull=never --add-host "$HOST_NAME:127.0.0.1" \
+            -v "$PWD:/w:ro" -w /w "$NODE_IMAGE" node scripts/install-test.mjs install-test/npm "$PLATFORM" install-test/program/mds "$HOST_NAME"
+          timeout 600 docker run --rm --network none --pull=never \
+            -v "$PWD:/w:ro" -w /w "$PYTHON_IMAGE" python -I scripts/install-test.py install-test/wheel install-test/program/mds
 
   # ===========================================================================
   # Rehearsal jobs — run on pull_request, workflow_dispatch, AND tag push.
@@ -1816,13 +1996,15 @@ jobs:
     # native arm64 runner must pass before the irreversible crates.io publish.
     # build-npm is listed here so that all 15 npm tarballs exist before the
     # irreversible crates.io publish (#516).
+    # install-test is listed here so the finished npm packages and wheels install
+    # and run on the seven systems before the irreversible crates.io publish.
     # Because the condition starts with !cancelled(), the implicit
     # success-of-dependencies gate is gone and the needs list is ordering-only;
     # every dependency's result must be enumerated as an if-conjunct. A needs
     # entry without its conjunct would let a failed load test reach cargo publish,
     # which is irreversible (PF-023, PF-047).
-    needs: [version-gate, stage-and-verify-napi, build-npm, load-test-musl-arm64, build-python, rehearse-publish-python]
-    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.stage-and-verify-napi.result == 'success' && needs.build-npm.result == 'success' && needs.load-test-musl-arm64.result == 'success' && needs.build-python.result == 'success' && needs.rehearse-publish-python.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [version-gate, stage-and-verify-napi, build-npm, load-test-musl-arm64, build-python, install-test, rehearse-publish-python]
+    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.stage-and-verify-napi.result == 'success' && needs.build-npm.result == 'success' && needs.load-test-musl-arm64.result == 'success' && needs.build-python.result == 'success' && needs.install-test.result == 'success' && needs.rehearse-publish-python.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
