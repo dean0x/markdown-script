@@ -62,9 +62,9 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 
-use mds::{json_type_name, parse_json_vars, Value, VarsError};
+use mds::{json_type_name, parse_json_vars, AskChoices, Value, VarsError};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyTypeError};
+use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyType};
 use pythonize::{depythonize, pythonize};
@@ -88,7 +88,9 @@ create_exception!(
     PyException,
     "Raised for every MDS compilation failure.\n\n\
      Carries structured attributes: `code` (str), `message` (str), `help` (str | None),\n\
-     `file` (str | None), and `span` (Span | None). `str(err) == err.message`."
+     `file` (str | None), `span` (Span | None), and `questions` (list[AskQuestion] | None).\n\
+     Only `mds::ask` errors have questions. The list follows source order.\n\
+     `str(err) == err.message`."
 );
 
 // ── Result / value classes ─────────────────────────────────────────────────────
@@ -167,6 +169,71 @@ impl Span {
             "line": self.line,
             "column": self.column,
         })
+    }
+}
+
+/// One question attached to an `mds::ask` error.
+///
+/// `name` is the key in the answer map. `kind` is `text`, `list`, or `pending`.
+/// `pending` means the data entry needs another answer first. Only `list` has
+/// choices. The strings in `choices` are the exact values to use as answers.
+#[pyclass(frozen, eq, skip_from_py_object, module = "markdown_script")]
+#[derive(PartialEq, Eq)]
+pub struct AskQuestion(mds::AskQuestion);
+
+#[pymethods]
+impl AskQuestion {
+    #[new]
+    fn new(name: String, kind: &str, choices: Vec<String>) -> PyResult<Self> {
+        let choices = match kind {
+            "list" => AskChoices::List(choices),
+            "text" if choices.is_empty() => AskChoices::FreeText,
+            "pending" if choices.is_empty() => AskChoices::Pending,
+            "text" | "pending" => {
+                return Err(PyValueError::new_err("only list questions have choices"))
+            }
+            _ => return Err(PyValueError::new_err("kind must be text, list, or pending")),
+        };
+        Ok(Self(mds::AskQuestion { name, choices }))
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match self.0.choices {
+            AskChoices::FreeText => "text",
+            AskChoices::List(_) => "list",
+            AskChoices::Pending => "pending",
+        }
+    }
+
+    #[getter]
+    fn choices(&self) -> &[String] {
+        match &self.0.choices {
+            AskChoices::List(choices) => choices,
+            AskChoices::FreeText | AskChoices::Pending => &[],
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AskQuestion(name={:?}, kind={:?}, choices={:?})",
+            self.name(),
+            self.kind(),
+            self.choices(),
+        )
+    }
+
+    /// Reconstruct on unpickle via `AskQuestion(name, kind, choices)`.
+    fn __reduce__<'py>(&self, py: Python<'py>) -> (Bound<'py, PyType>, (&str, &str, &[String])) {
+        (
+            py.get_type::<AskQuestion>(),
+            (self.name(), self.kind(), self.choices()),
+        )
     }
 }
 
@@ -999,8 +1066,8 @@ fn sanitize_lint_value(value: &mut serde_json::Value) {
 
 /// Convert an [`mds::MdsError`] into a raised [`MdsError`] with typed attributes.
 ///
-/// Reads `serialize()` once and attaches `code`/`message`/`help`/`file`/`span`. `help`,
-/// `file` and `span` are always set (to `None` when absent) so the attributes always exist.
+/// Reads the diagnostic fields from `serialize()` and the full question list
+/// from the typed error. Optional attributes are `None` when absent.
 /// The raised exception's message equals `serialized.message`, so `str(e) == e.message`.
 fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
     let s = err.serialize();
@@ -1025,7 +1092,20 @@ fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
         .ok()
     });
     let _ = inst.setattr("span", span);
-    pyerr
+    let questions = match err {
+        mds::MdsError::Ask { questions, .. } => Some(
+            questions
+                .iter()
+                .cloned()
+                .map(AskQuestion)
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    match inst.setattr("questions", questions) {
+        Ok(()) => pyerr,
+        Err(error) => error,
+    }
 }
 
 /// Build an [`MdsError`] carrying a synthesised (binding-only) `code`.
@@ -1037,7 +1117,10 @@ fn coded_error(py: Python<'_>, code: &str, message: &str) -> PyErr {
     let _ = inst.setattr("help", py.None());
     let _ = inst.setattr("file", py.None());
     let _ = inst.setattr("span", py.None());
-    pyerr
+    match inst.setattr("questions", py.None()) {
+        Ok(()) => pyerr,
+        Err(error) => error,
+    }
 }
 
 /// `mds::invalid_options` — malformed / type-incorrect options.
@@ -1751,6 +1834,7 @@ fn lint_virtual(
 #[pymodule(gil_used = false)]
 fn _markdown_script(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MdsError", m.py().get_type::<MdsError>())?;
+    m.add_class::<AskQuestion>()?;
     m.add_class::<Span>()?;
     m.add_class::<Message>()?;
     m.add_class::<CheckResult>()?;
