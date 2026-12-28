@@ -578,7 +578,8 @@ The `credential-probe` job checks the registry inputs first. After it passes,
       It builds from `Cargo.lock` with no `--features`, and has no OIDC permission.
       On Linux, `readelf` must find no shared library and no program interpreter, and
       the processor must be correct. A positive control runs first. On macOS, `lipo`
-      must name the processor. On Windows, `mds.exe --version` must run.
+      must name the processor. On Windows, `mds.exe` must need no C runtime DLL (with a
+      positive control), and `mds.exe --version` must run.
    4. **build-python** (after build-program) — builds `cp311-abi3` wheels for seven platforms and one sdist.
       It checks the Linux wheel linkage and the NOTICE entries in the sdist (#136).
       Each wheel leg downloads the program of its processor and system (both Linux wheel flavours
