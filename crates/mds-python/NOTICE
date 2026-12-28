@@ -1484,7 +1484,7 @@ DEALINGS IN THE SOFTWARE.
 
 === LICENSE ===
 MIT License
-Crates: adler2, async-trait, ctrlc, fastrand, itoa, linux-raw-sys, once_cell, pin-project-lite, proc-macro2, quote, rustix, rustversion, semver, serde, serde_core, serde_derive, serde_json, syn, syn, thiserror, thiserror-impl, unicode-ident, unsafe-libyaml, utf8-zero, zmij
+Crates: adler2, ctrlc, fastrand, itoa, linux-raw-sys, once_cell, pin-project-lite, proc-macro2, quote, rustix, rustversion, semver, serde, serde_core, serde_derive, serde_json, syn, syn, thiserror, thiserror-impl, unicode-ident, unsafe-libyaml, utf8-zero, zmij
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
