@@ -34,7 +34,11 @@
       }
     }
   },
+  "bin": {
+    "mds": "bin/mds.js"
+  },
   "files": [
+    "bin/",
     "dist/"
   ],
   "scripts": {
