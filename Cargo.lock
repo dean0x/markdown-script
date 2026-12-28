@@ -686,6 +686,7 @@ dependencies = [
  "libc",
  "mds-core",
  "mds-fetch",
+ "mds-runtime",
  "miette",
  "notify",
  "rcgen",
@@ -754,6 +755,12 @@ dependencies = [
 [[package]]
 name = "mds-runtime"
 version = "0.13.1"
+dependencies = [
+ "libc",
+ "mds-core",
+ "rustix",
+ "tempfile",
+]
 
 [[package]]
 name = "mds-wasm"

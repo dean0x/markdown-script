@@ -1224,7 +1224,7 @@ fn lint_input<'a>(
                 rewrite_synced,
             ),
             LintSource::DirEntry { root, path, .. } => apply_fix(
-                &WriteTarget::walked_below(RootPaths::as_typed(root), path),
+                &RootPaths::as_typed(root).target(path),
                 result,
                 text,
                 fix,
@@ -2885,7 +2885,7 @@ mod tests {
 
         /// Note how many directory syncs this thread has started.
         fn note_syncs(&mut self) {
-            #[cfg(unix)]
+            #[cfg(all(unix, debug_assertions))]
             self.syncs_seen
                 .push(crate::write::sync_probe::directory_syncs());
         }
@@ -3290,7 +3290,7 @@ mod tests {
     /// fixes, each file's findings shown in its place. When the syncs fail, each file of the
     /// directory is shown as written but not synced, once, with no `Fixed:` line, and counts
     /// by the findings it is left with — none here, so the run's verdict is clean.
-    #[cfg(unix)]
+    #[cfg(all(unix, debug_assertions))]
     #[test]
     fn a_directory_fix_syncs_each_directory_once_and_then_shows_its_files() {
         use crate::write::sync_probe::{directory_syncs, failing_with};

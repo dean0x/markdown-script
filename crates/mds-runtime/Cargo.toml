@@ -13,3 +13,18 @@ categories = ["filesystem", "template-engine"]
 # The command line's file writer. mds-core and mds-wasm never depend on this crate:
 # `crates/mds-core/tests/supply_chain.rs` fails if they do.
 [dependencies]
+mds = { package = "mds-core", path = "../mds-core", version = "0.13.1" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+# The Windows arm of the writer makes its temporary file with tempfile; the unix arm
+# uses rustix and needs none.
+[target.'cfg(windows)'.dependencies]
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

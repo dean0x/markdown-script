@@ -33,6 +33,8 @@ base64 = "=0.23.1"
 mds = { package = "mds-core", path = "../mds-core", version = "0.13.1" }
 # The sender of URL data entries for `mds build --allow-net`.
 mds-fetch = { path = "../mds-fetch", version = "0.13.1" }
+# The file writer, and the escapes of a line of text.
+mds-runtime = { path = "../mds-runtime", version = "0.13.1" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -45,11 +47,6 @@ subtle = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
-
-# The Windows arm of the write primitive makes its temporary file with tempfile (#160);
-# the unix arm uses rustix and needs none.
-[target.'cfg(windows)'.dependencies]
-tempfile = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

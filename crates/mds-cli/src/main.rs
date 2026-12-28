@@ -14,7 +14,7 @@ mod lint;
 mod lint_sink;
 mod output;
 mod watch;
-mod write;
+use mds_runtime::write;
 
 use build::{
     build_runtime_vars, emit_duplicate_var_warnings, exit_code, parse_key_value, resolve_input,

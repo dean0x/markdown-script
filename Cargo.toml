@@ -19,7 +19,7 @@ serde_json = "1"
 miette = { version = "7" }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
-# tempfile: mds-cli's Windows replace (#160) makes its temporary file with
+# tempfile: the Windows replace of the file writer (#160) makes its temporary file with
 # `Builder::make_in` (3.4.0) and keeps it with `disable_cleanup` (3.20.0).
 tempfile = "3.20"
 wasm-bindgen = "0.2"
@@ -61,13 +61,13 @@ ctrlc = "3.5"
 # 14-day flush rule for this batch. rust-version = "1.85" in its published Cargo.toml,
 # within the workspace MSRV (1.88). Only the default features ("std", "text") are used.
 similar = "3.1"
-# rustix: the directory-relative calls mds-cli's unix write primitive walks below an
+# rustix: the directory-relative calls the unix file writer walks below an
 # output's anchor with, never following a symlink there (#160): `openat`, `mkdirat`,
 # `statat`, `fstat`, `fchmod`, `fsync`, `unlinkat`, `linkat`, `renameat` and `renameat_with`
 # with `RenameFlags::NOREPLACE`. `geteuid` checks the owner of a private file or folder.
 # `OFlags::PATH` permits the search-only open of a directory
 # on Linux and Android. `renameat_with` and `RenameFlags` exist only on the targets rustix
-# cfgs as `apple` or `linux_kernel`; `rename_noreplace` in `crates/mds-cli/src/write.rs`
+# cfgs as `apple` or `linux_kernel`; `rename_noreplace` in `crates/mds-runtime/src/write.rs`
 # repeats that target list in its own `cfg` attributes, and its `SEARCH` constant repeats a
 # subset of the targets that define `OFlags::PATH`. On every rustix bump, check that each
 # call above still exists and that both target lists still match rustix's.
