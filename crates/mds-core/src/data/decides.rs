@@ -56,7 +56,7 @@ pub(crate) struct Conditions {
 }
 
 impl Conditions {
-    /// A name that holds data: a data entry, or `ask`.
+    /// The name of a data entry.
     pub(crate) fn data_name(&mut self, name: &str, mem: &mut MemBudget) -> Result<(), MdsError> {
         if !self.data.contains(name) {
             mem.charge(Part::Buffers, Some(2 * size_of::<Box<str>>() + name.len()))?;

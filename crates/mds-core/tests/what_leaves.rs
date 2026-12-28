@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use mds::{
     list_sends_virtual_fs, AllowItem, CompileOptions, EntrySends, FetchContext, FetchState,
-    MdsError, Method, NetworkPolicy, Request, Response, RunKey, Secret, SecretValue, SentSource,
-    Step, Value, VirtualFs,
+    MdsError, Method, NativeFs, NetworkPolicy, Request, Response, RunKey, Secret, SecretValue,
+    SentSource, Step, Value, VirtualFs,
 };
 
 fn files(files: &[(&str, &str)]) -> VirtualFs {
@@ -436,4 +436,35 @@ fn a_frontmatter_value_of_another_file_is_a_new_item() {
     assert_not_listed(run(child, approved), NOT_LISTED);
     let changed = list(&[base, ("main.mds", child)]).unwrap();
     assert_eq!(need(run(child, changed)).len(), 1);
+}
+
+/// A native list names a file from the project root, never by its place on this
+/// computer, and a step compile with that list needs the request.
+#[test]
+fn a_native_list_names_files_from_the_project_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("pages")).unwrap();
+    std::fs::write(root.join(".mdsroot"), "").unwrap();
+    std::fs::write(root.join("cfg.json"), r#"{"id":"1"}"#).unwrap();
+    let main = root.join("pages").join("main.mds");
+    std::fs::write(
+        &main,
+        "---\ndata:\n  cfg: ../cfg.json\n  u: https://a.example/{{cfg.id}}\n---\n{{u}}\n",
+    )
+    .unwrap();
+    let list = mds::list_sends_native_fs(NativeFs::new(), &main, None).unwrap();
+    let u = entry(&list, "u");
+    assert_eq!(u.module, "pages/main.mds");
+    assert_sources(u, &[file("cfg.json")]);
+    let ctx = FetchContext::new(policy().with_closed_list(list), RunKey::from_bytes([7; 32]));
+    let step = mds::compile_step_native_fs(
+        NativeFs::new(),
+        &main,
+        None,
+        CompileOptions::default(),
+        &ctx,
+        &FetchState::new(),
+    );
+    assert_eq!(need(step).len(), 1);
 }
