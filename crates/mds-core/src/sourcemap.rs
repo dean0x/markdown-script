@@ -865,6 +865,14 @@ impl MapBuilder {
         }
     }
 
+    /// Move the segments at or after `from` when `by` bytes go in before them.
+    pub(crate) fn shift_segments(&mut self, from: u32, by: u32) {
+        let start = self.segments.partition_point(|s| s.out < from);
+        for segment in &mut self.segments[start..] {
+            segment.out += by;
+        }
+    }
+
     /// Test shim: [`Self::new`] from owned key, display path and source text.
     #[cfg(test)]
     pub(crate) fn from_parts(

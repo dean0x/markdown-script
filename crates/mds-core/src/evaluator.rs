@@ -625,10 +625,7 @@ fn print_interpolation(
             .as_mut()
             .filter(|m| m.suppress == 0 && ctx.fn_body_owned)
         {
-            let start = map.segments.partition_point(|s| s.out < abs_out);
-            for segment in &mut map.segments[start..] {
-                segment.out += prefix.len() as u32;
-            }
+            map.shift_segments(abs_out, prefix.len() as u32);
         }
     }
     if let Some(ref mut map) = ctx.map {
@@ -2175,7 +2172,7 @@ fn evaluate_include(
         let prefix = code_prefix(out, &[], prompt_body, &mut ctx.budget.code_html)?;
         push_capped(out, prefix, &mut ctx.budget.mem)?;
         if let Some(map) = ctx.map.as_mut() {
-            map.cursor += prefix.len() as u32;
+            map.cursor = map.cursor.saturating_add(prefix.len() as u32);
         }
         ctx.emitted_code = true;
     }
