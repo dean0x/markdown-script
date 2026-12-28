@@ -152,6 +152,25 @@ fn render(source: &str, pairs: &[(&str, &str)]) -> Result<String, mds::MdsError>
 }
 
 #[test]
+fn numeric_errors_do_not_repeat_answers() {
+    for (expr, answer, reason) in [
+        ("number(ask.note)", "private-text", "cannot convert"),
+        ("number(ask.note)", "1e999", "non-finite"),
+        (
+            "slice(\"text\", number(ask.note))",
+            "100000000000000000000",
+            "too large",
+        ),
+    ] {
+        let source = format!("---\nask: {{note: text}}\n---\n{{{{{expr}}}}}");
+        let error = render(&source, &[("note", answer)]).unwrap_err().serialize();
+        assert_eq!(error.code, "mds::builtin");
+        assert!(error.message.contains(reason));
+        assert!(!error.message.contains(answer), "{expr}");
+    }
+}
+
+#[test]
 fn wrong_and_extra_answers_keep_a_typed_question_list() {
     let choices: Vec<_> = (0..21).map(|i| format!("choice{i:02}")).collect();
     let source = format!(

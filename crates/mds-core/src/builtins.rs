@@ -621,7 +621,7 @@ fn require_number_index(val: &Value, fn_name: &str, pos: &str) -> Result<usize, 
             // length and can be clamped to usize::MAX without information loss.
             if clamped > usize::MAX as f64 {
                 return Err(MdsError::builtin_error(format!(
-                    "{fn_name}() {pos} argument is too large: {n}"
+                    "{fn_name}() {pos} argument is too large"
                 )));
             }
             Ok(clamped as usize)
@@ -882,12 +882,12 @@ fn builtin_number(args: &[Value]) -> Result<Value, MdsError> {
         Value::Number(n) => Ok(Value::Number(*n)),
         Value::String(s) => {
             let n: f64 = s.trim().parse().map_err(|_| {
-                MdsError::builtin_error(format!("number() cannot convert string '{s}' to a number"))
+                MdsError::builtin_error("number() cannot convert this string to a number")
             })?;
             if !n.is_finite() {
-                return Err(MdsError::builtin_error(format!(
-                    "number() produced a non-finite value from '{s}'"
-                )));
+                return Err(MdsError::builtin_error(
+                    "number() produced a non-finite value",
+                ));
             }
             Ok(Value::Number(n))
         }
