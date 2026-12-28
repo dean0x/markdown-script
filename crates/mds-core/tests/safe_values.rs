@@ -1269,7 +1269,11 @@ fn normal_values_keep_their_text_across_fragment_boundaries() {
             (
                 "@import \"./part.mds\" as part\n@include part",
                 format!("{HEAD}{{{{x}}}}"),
-                format!("{raw}\n"),
+                if raw == r#"{"a": 1}"# {
+                    "&#123;\"a\": 1&#125;\n".to_owned()
+                } else {
+                    format!("{raw}\n")
+                },
             ),
             (
                 "@import \"./part.mds\" as part\n@include part\n- {{x}}",
@@ -1299,8 +1303,8 @@ fn braces_stay_literal_unless_the_template_proves_a_heading_tail() {
     for (body, expected) in [
         ("    # Text {{x}}", "    # Text {#id}"),
         ("# Text {{x}} tail", "# Text {#id} tail"),
-        ("- # Text {{x}}", "- # Text &#123;#id}"),
-        ("Text {{x}}\n===", "Text &#123;#id}\n==="),
+        ("- # Text {{x}}", "- # Text &#123;#id&#125;"),
+        ("Text {{x}}\n===", "Text &#123;#id&#125;\n==="),
     ] {
         check(body, json!("{#id}"), expected);
     }

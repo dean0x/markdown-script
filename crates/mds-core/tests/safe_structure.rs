@@ -202,6 +202,24 @@ const EXTENDS_END: Position = modules(
     &[("base.mds", "@block body:\nText.\n@end\n\n{{x}}({{y}})")],
 );
 const DELIMITER: Position = file("table delimiter cells", "| A | B |\n| {{x}} | {{y}} |");
+const HEADINGS: &[Position] = &[
+    file("heading one value", "# Name {{x}}"),
+    file("heading with a literal opening brace", "# Name {prefix {{x}}"),
+    file("heading adjacent values", "# Name {{x}}{{y}}"),
+    file("heading define", "@define f(a):\n{{a}}\n@end\n# Name {{f(x)}}"),
+    file("heading define pair", "@define f(a,b):\n{{a}}{{b}}\n@end\n# Name {{f(x,y)}}"),
+    file("heading nested define", "@define inner(a):\n{{a}}\n@end\n@define outer(a):\n{{inner(a)}}\n@end\n# Name {{outer(x)}}"),
+    file("setext direct", "Title {{x}}\n==="),
+    file("heading trimmed define", "@define f(a):\n\n{{a}}\n@end\n# Name {{f(x)}}"),
+    file("heading closing marks", "# Name {{x}} ###"),
+    file("setext adjacent values", "Title {{x}}{{y}}\n---"),
+    file("setext define", "@define f(a):\n{{a}}\n@end\nTitle {{f(x)}}\n==="),
+    file("setext after branch", "@if x:\nTitle {{x}}\n@end\n==="),
+    modules("setext after include", "@import \"./part.mds\" as part\n@include part\n===", &[("part.mds", "Title {{x}}\n")]),
+    modules("setext after base block", "@extends \"./base.mds\"", &[("base.mds", "@block title:\nTitle {{x}}\n@end\n===")]),
+    Position { input: Input::Message, ..file("heading in message", "@message user:\n# Name {{ask.note}}\n@end") },
+];
+
 const POSITIONS: &[Position] = &[
     file("line start", "{{x}} tail"),
     file("line middle", "Text {{x}} tail"),
@@ -311,6 +329,10 @@ const VALUES: &[&str] = &[
     "1",
     "a  ",
     "{#name .class}",
+    "{data-note=sample}",
+    "{{}",
+    "first {#id",
+    " .class}",
     "x {#name}",
     "a `b` c",
     "*a*",
@@ -475,7 +497,7 @@ fn random_value(state: &mut u64, input: Input) -> String {
         (*state >> 32) as usize
     }
     let alphabet: Vec<char> =
-        "!#-+*.):=_~|`<>&[](){}\\ax@0 \t\r\n\u{a0}\u{2003}\u{3000}\u{feff}\u{85}"
+        "!#-+*.):=_~|`<>&[](){}\\abcxyz\"@0 \t\r\n\u{a0}\u{2003}\u{3000}\u{feff}\u{85}"
             .chars()
             .collect();
     let mut value: String = (0..1 + next(state) % 24)
@@ -512,7 +534,7 @@ fn refused(at: Position, value: &str) -> bool {
 #[test]
 fn data_keeps_the_shape_of_the_page() {
     let mut bad = 0;
-    for &at in POSITIONS {
+    for &at in POSITIONS.iter().chain(HEADINGS) {
         assert_control(at);
         let pair = at.prints_pair();
         let ys = if pair { VALUES } else { &["x"] };
@@ -594,20 +616,28 @@ fn data_labels_can_refer_only_to_template_definitions() {
 }
 
 #[test]
-fn the_heading_attribute_extension_can_read_a_define_return() {
-    let at = file(
-        "define in a heading",
-        "@define f(p):\n{{p}}\n@end\n# Text {{f(x)}}",
-    );
-    let plain = structure(&at.with("x", "x"));
-    assert!(matches!(
-        plain.events.first(),
-        Some(Event::Start(Tag::Heading { id: None, .. }))
-    ));
-    let data = structure(&at.with("{#name}", "x"));
-    assert!(
-        matches!(data.events.first(), Some(Event::Start(Tag::Heading { id: Some(id), .. })) if id.as_ref() == "name")
-    );
+fn headings_do_not_take_attributes_from_data() {
+    let mut bad = 0;
+    // A quote deliberately preserves line breaks, unlike the random one-line cases.
+    let quotes = [
+        file("setext quote", "{{quote(x)}}\n> ==="),
+        file("heading quote", "# Name {{quote(x)}}"),
+    ];
+    for &at in HEADINGS.iter().chain(&quotes) {
+        assert_control(at);
+        let plain = structure(&at.with("x", "x"));
+        assert!(plain
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Start(Tag::Heading { .. }))));
+        let (x, y) = if at.prints_pair() {
+            ("first {#id", " .class}")
+        } else {
+            ("{data-note=sample}", "x")
+        };
+        bad += usize::from(!check(at, &plain, x, y, "heading attribute"));
+    }
+    assert_eq!(bad, 0, "data changed heading attributes");
 }
 
 #[test]

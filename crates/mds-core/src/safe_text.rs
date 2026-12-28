@@ -109,8 +109,7 @@ pub(crate) struct Place<'a> {
     // None is unknown. Some(None) is a known end.
     pub(crate) next: Option<Option<char>>,
     pub(crate) protect_pipe: bool,
-    pub(crate) heading_end: bool,
-    pub(crate) underline: bool,
+    pub(crate) heading: bool,
     pub(crate) list_suffix: bool,
 }
 
@@ -130,7 +129,7 @@ pub(crate) struct SafeText<'a> {
     image: Option<usize>,
     angle_tail: bool,
     bracket_context: bool,
-    attribute: Option<usize>,
+    attribute: bool,
     protect_definition: bool,
     list_digits: bool,
 }
@@ -151,7 +150,6 @@ impl<'a> SafeText<'a> {
         let block = block_mark(visible);
         let needs_before = pipe
             || place.list_suffix
-            || place.heading_end
             || text.contains(['[', ']'])
             || block.is_some()
             || text.starts_with(['(', ':', '`'])
@@ -204,9 +202,6 @@ impl<'a> SafeText<'a> {
                 .rmatch_indices(['[', ']'])
                 .find(|&(i, _)| !odd_backslashes(&line[..i]))
                 .is_some_and(|(_, mark)| mark == "[");
-        let heading = place.heading_end
-            && ((place.underline && !line.starts_with(['\t']) && !line.starts_with("    "))
-                || (start_known && atx_heading(line)));
         let brackets_at_start = text.starts_with('[')
             && (text.contains("]:")
                 || text.starts_with("[!")
@@ -257,7 +252,10 @@ impl<'a> SafeText<'a> {
             },
             angle_tail: place.next.is_none(),
             bracket_context,
-            attribute: if heading { visible.rfind('{') } else { None },
+            attribute: place.heading && {
+                let tail = visible.trim_end_matches('#').trim_end();
+                tail.ends_with('}') || tail.rfind('{') > tail.rfind('}')
+            },
             protect_definition: bracket_context || !brackets_at_start || place.next.is_none(),
             list_digits: !code
                 && place.list_suffix
@@ -312,7 +310,7 @@ impl<'a> SafeText<'a> {
             || self.image == Some(i)
             || (self.bracket_context && matches!(ch, '[' | ']'))
             || (prev == ']' && (ch == '(' || (ch == ':' && self.protect_definition)))
-            || self.attribute == Some(i)
+            || (self.attribute && matches!(ch, '{' | '}'))
             || (ch == '<'
                 && (i + 1 == self.end || word.needs_entity(self.text, i, next, self.angle_tail)))
     }
@@ -352,6 +350,7 @@ impl<'a> SafeText<'a> {
                 match ch {
                     '<' => "&lt;",
                     '{' => "&#123;",
+                    '}' => "&#125;",
                     '[' if self.bracket_context => "&#91;",
                     ']' if self.bracket_context => "&#93;",
                     _ => "",
@@ -377,6 +376,22 @@ impl<'a> SafeText<'a> {
         emit(&mut out, &mut count, limit, slashes, None, "")?;
         Ok(count)
     }
+}
+
+pub(crate) fn heading_before(before: &str, inherited: bool, underline: bool) -> bool {
+    let start = before.len().saturating_sub(PLACE_BYTES);
+    let tail = &before.as_bytes()[start..];
+    let line = if let Some(i) = tail.iter().rposition(|&b| b == b'\n') {
+        if inherited && (start != 0 || before[..start + i].trim().is_empty()) {
+            return true;
+        }
+        &before[start + i + 1..]
+    } else if start != 0 || inherited {
+        return true;
+    } else {
+        before
+    };
+    atx_heading(line) || underline && !line.starts_with(['\t']) && !line.starts_with("    ")
 }
 
 fn atx_heading(mut line: &str) -> bool {

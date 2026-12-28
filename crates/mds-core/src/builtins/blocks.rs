@@ -71,6 +71,7 @@ fn quote_lines(
             if split.is_none() {
                 place.next = tail.next;
                 place.protect_pipe = tail.protect_pipe;
+                place.heading = tail.heading;
             }
             let mut safe = SafeText::new(line, false, place);
             if !matches!(place.next, Some(None | Some('\r' | '\n'))) {

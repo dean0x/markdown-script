@@ -158,6 +158,10 @@ struct PrintState {
     emitted_code: bool,
     // The caller cannot join its text to a code span at this buffer's edges.
     span_edges: bool,
+    // A define starts on a heading line in its caller.
+    heading_first: bool,
+    // A fragment can end at a heading tail (true also permits an underline).
+    heading_after: Option<bool>,
     // Context for the last line of a directly printed quote.
     quote_tail: QuoteTail,
 }
@@ -169,6 +173,8 @@ impl PrintState {
             data_value: false,
             emitted_code: false,
             span_edges: true,
+            heading_first: false,
+            heading_after: Some(true),
             quote_tail: QuoteTail::default(),
         }
     }
@@ -257,6 +263,7 @@ pub(crate) fn evaluate_seeded(
     end_known: bool,
 ) -> Result<(), MdsError> {
     let mut ctx = EvalContext::new(file, source, warnings, *budget);
+    ctx.print.heading_first = !end_known && out.is_empty();
     let result = evaluate_region(nodes, scope, &mut ctx, out, end_known);
     ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
@@ -338,6 +345,7 @@ pub(crate) fn evaluate_with_map_seeded(
     })?;
     let mut ctx = EvalContext::new(&origin.display, &origin.source, warnings, *budget);
     ctx.map = Some(builder);
+    ctx.print.heading_first = !end_known && out.is_empty();
     let result = evaluate_region(nodes, scope, &mut ctx, out, end_known);
     ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
@@ -383,7 +391,15 @@ fn evaluate_region(
                 ctx,
                 out,
             ),
-            _ => evaluate_other_node(node, abs_out, scope, ctx, out),
+            _ => {
+                let previous = ctx.print.heading_after;
+                if matches!(node, Node::If(_) | Node::For(_) | Node::Block(_)) {
+                    ctx.print.heading_after = Some(true);
+                }
+                let result = evaluate_other_node(node, abs_out, scope, ctx, out);
+                ctx.print.heading_after = previous;
+                result
+            }
         };
         ctx.budget.mem.release_to(mark);
         result?;
@@ -508,6 +524,7 @@ fn prepare_interpolation(
     ctx: &mut EvalContext,
     out: &str,
     after: &[Node],
+    known_end: bool,
 ) -> (bool, bool, Output) {
     // S8: reset ownership flag before each call so arg-evaluation
     // side-effects from nested S8 calls don't corrupt the outer arm.
@@ -534,6 +551,9 @@ fn prepare_interpolation(
     let reaches_data = !ctx.print.held_value && scope.reaches_data();
     let define = reaches_data && is_define_call(expr, scope);
     if define {
+        ctx.print.heading_after = heading_tail(after, known_end, ctx.print.heading_after);
+        ctx.print.heading_first = ctx.print.heading_after.is_some()
+            && crate::safe_text::heading_before(out, ctx.print.heading_first, false);
         // A function body has its own buffer. Its edges qualify
         // only when the caller cannot merge either tick run.
         ctx.print.span_edges = edges && (out.is_empty() || out.ends_with("\n\n"))
@@ -565,8 +585,15 @@ fn evaluate_interpolation(
         abs_out,
     } = place;
     let outer = ctx.print.begin_expression();
-    let (reaches_data, define, output) =
-        prepare_interpolation(abs_out, &interp.expr, scope, ctx, out, &nodes[index + 1..]);
+    let (reaches_data, define, output) = prepare_interpolation(
+        abs_out,
+        &interp.expr,
+        scope,
+        ctx,
+        out,
+        &nodes[index + 1..],
+        known_end,
+    );
     if output == Output::Quote {
         ctx.print.quote_tail = quote_tail(out, &nodes[index + 1..], known_end, ctx);
     }
@@ -891,6 +918,9 @@ fn quote_tail(before: &str, after: &[Node], known_end: bool, ctx: &EvalContext) 
     QuoteTail {
         next: place.next,
         protect_pipe: place.protect_pipe,
+        heading: heading_tail(after, known_end, ctx.print.heading_after).is_some_and(|underline| {
+            underline || crate::safe_text::heading_before(before, ctx.print.heading_first, false)
+        }),
     }
 }
 
@@ -952,41 +982,59 @@ fn safe_text_place<'a>(
         }
         protect
     };
-    let mut heading_end = value.trim_end().ends_with('}') && nodes.is_empty() && end_known;
-    let mut underline = false;
-    if value.trim_end().ends_with('}') {
-        if let [Node::Text(text), ..] = nodes {
-            let sample = bounded_prefix(&text.text, PLACE_BYTES);
-            if let Some((line, rest)) = sample.split_once('\n') {
-                heading_end = line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
-                if heading_end {
-                    let (mark, complete) = rest.split_once('\n').map_or(
-                        (
-                            rest,
-                            end_known && nodes.len() == 1 && sample.len() == text.text.len(),
-                        ),
-                        |(mark, _)| (mark, true),
-                    );
-                    let mark = mark.trim_matches([' ', '\t', '\r']);
-                    underline = complete
-                        && mark.as_bytes().first().is_some_and(|b| {
-                            matches!(b, b'=' | b'-') && mark.bytes().all(|m| m == *b)
-                        });
-                }
-            } else if end_known && nodes.len() == 1 && sample.len() == text.text.len() {
-                heading_end = sample.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
-            }
-        }
-    }
+    let heading = value.contains(['{', '}'])
+        && heading_tail(nodes, end_known, ctx.print.heading_after).is_some_and(|underline| {
+            crate::safe_text::heading_before(before, ctx.print.heading_first, underline)
+        });
     Place {
         before,
         start_known,
         next,
         protect_pipe,
-        heading_end,
-        underline,
+        heading,
         list_suffix: matches!(nodes.first(), Some(Node::Text(t)) if t.text
             .strip_prefix(['.', ')']).is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n']))),
+    }
+}
+
+/// `None` rules out a trailing attribute. Otherwise report whether a Setext underline
+/// is possible. Unknown template output can end a heading or add its underline.
+#[inline(never)]
+fn heading_tail(nodes: &[Node], end_known: bool, inherited: Option<bool>) -> Option<bool> {
+    let end = if end_known { Some(false) } else { inherited };
+    let [first, ..] = nodes else { return end };
+    let Node::Text(text) = first else {
+        return Some(true);
+    };
+    use crate::safe_text::{bounded_prefix, PLACE_BYTES};
+    let sample = bounded_prefix(&text.text, PLACE_BYTES);
+    let complete = sample.len() == text.text.len() && nodes.len() == 1;
+    let (suffix, next) = sample
+        .split_once('\n')
+        .map_or((sample, None), |(a, b)| (a, Some(b)));
+    if next.is_none() && sample.len() != text.text.len() {
+        return Some(true);
+    }
+    let suffix = suffix.trim();
+    if !suffix.contains('}') && !suffix.bytes().all(|b| b == b'#') {
+        return None;
+    }
+    let Some(next) = next else {
+        return if complete { end } else { Some(true) };
+    };
+    let (line, rest) = next
+        .split_once('\n')
+        .map_or((next, None), |(a, b)| (a, Some(b)));
+    let line = line.trim_matches([' ', '\t', '\r', '>']);
+    if let Some(&mark) = line.as_bytes().first() {
+        return Some(matches!(mark, b'-' | b'=') && line.bytes().all(|b| b == mark));
+    }
+    if rest.is_some() {
+        Some(false)
+    } else if complete {
+        end
+    } else {
+        Some(true)
     }
 }
 
