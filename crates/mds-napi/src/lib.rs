@@ -655,7 +655,83 @@ fn extract_bool_direct(
     }
 }
 
-/// Extract and validate the `sourceMap` and `sourcesContent` options.
+fn apply_runtime_options(
+    env: &Env,
+    obj: &Object,
+    mut opts: mds::CompileOptions,
+) -> napi::Result<mds::CompileOptions> {
+    if obj.has_own_property("ask")? {
+        let ask: Unknown = obj.get_named_property_unchecked("ask")?;
+        match ask.get_type()? {
+            ValueType::Null | ValueType::Undefined => (),
+            _ => opts = opts.with_answers(extract_answers(env, ask)?),
+        }
+    }
+    if obj.has_own_property("today")? {
+        let day: Unknown = obj.get_named_property_unchecked("today")?;
+        match day.get_type()? {
+            ValueType::Null | ValueType::Undefined => (),
+            ValueType::String => {
+                // SAFETY: get_type checked for a string before the cast.
+                let day: String = unsafe { day.cast()? };
+                opts = opts
+                    .with_today(&day)
+                    .map_err(|err| throw_mds_error(env, err))?;
+            }
+            _ => {
+                return Err(throw_options_error(
+                    env,
+                    "Give the today option as text in YYYY-MM-DD form.",
+                ))
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn extract_answers(env: &Env, ask: Unknown<'_>) -> napi::Result<HashMap<String, String>> {
+    let not_map = || throw_options_error(env, "options.ask must be a plain object");
+    if ask.get_type()? != ValueType::Object {
+        return Err(not_map());
+    }
+    let map = Object::from_raw(env.raw(), ask.raw());
+    let proto = map.get_prototype()?;
+    if map.is_array()?
+        || (proto.get_type()? != ValueType::Null
+            && Object::from_raw(env.raw(), proto.raw())
+                .get_prototype()?
+                .get_type()?
+                != ValueType::Null)
+    {
+        return Err(not_map());
+    }
+    let keys = map.get_property_names()?;
+    let len = keys.get_array_length_unchecked()?;
+    if len as usize > MAX_OPTION_VALUES {
+        return Err(throw_options_error(env, "options.ask has too many answers"));
+    }
+    let mut answers = HashMap::new();
+    for index in 0..len {
+        let key: Unknown = keys.get_element(index)?;
+        if !map.has_own_property_js(key)? {
+            continue;
+        }
+        let value: Unknown = map.get_property_unchecked(key)?;
+        let key: String = keys.get_element(index)?;
+        if value.get_type()? != ValueType::String {
+            let key = mds::sanitize_control_chars_wire(&key);
+            return Err(throw_options_error(
+                env,
+                &format!("options.ask[{key:?}] must be text"),
+            ));
+        }
+        // SAFETY: get_type checked for a string before the cast.
+        answers.insert(key, unsafe { value.cast()? });
+    }
+    Ok(answers)
+}
+
+/// Extract and validate the compile options.
 ///
 /// Delegates the cross-field constraint check to [`mds::CompileOptions::validate`] —
 /// the single enforcement point (avoids PF-004/PF-005).
@@ -672,7 +748,7 @@ fn extract_compile_options_direct(env: &Env, obj: &Object) -> napi::Result<mds::
             "option \"sourcesContent\" requires \"sourceMap\" to be true",
         )
     })?;
-    Ok(opts)
+    apply_runtime_options(env, obj, opts)
 }
 
 /// Parse options for `compile` and `check` (source-string variants).
@@ -686,10 +762,17 @@ type CompileOpts = (
 );
 
 /// The option keys of `compile`. `compileStep` takes these keys and `network`.
-const COMPILE_KEYS: [&str; 4] = ["basePath", "vars", "sourceMap", "sourcesContent"];
+const COMPILE_KEYS: [&str; 6] = [
+    "basePath",
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+    "ask",
+    "today",
+];
 
 /// The option keys of `compileFile`. `compileFileStep` takes these keys and `network`.
-const COMPILE_FILE_KEYS: [&str; 3] = ["vars", "sourceMap", "sourcesContent"];
+const COMPILE_FILE_KEYS: [&str; 5] = ["vars", "sourceMap", "sourcesContent", "ask", "today"];
 
 fn parse_compile_opts(env: &Env, opts: Option<Object>) -> napi::Result<CompileOpts> {
     let Some(opts_obj) = opts else {

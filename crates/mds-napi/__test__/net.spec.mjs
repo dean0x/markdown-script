@@ -353,11 +353,11 @@ test('TP-122 (napi part): the known-key lists hold network and its keys in one o
   const granted = { network: stepNetwork(['a.example']) };
   assertOptionsError(
     () => compileStep(source, { ...granted, extra: 1 }, START),
-    'unknown option key "extra"; recognised keys are: basePath, vars, sourceMap, sourcesContent, network',
+    'unknown option key "extra"; recognised keys are: basePath, vars, sourceMap, sourcesContent, ask, today, network',
   );
   assertOptionsError(
     () => compileFileStep('main.mds', { ...granted, basePath: '.' }, START),
-    'unknown option key "basePath"; recognised keys are: vars, sourceMap, sourcesContent, network',
+    'unknown option key "basePath"; recognised keys are: vars, sourceMap, sourcesContent, ask, today, network',
   );
   assertOptionsError(
     () => compileStep(source, { network: { ...granted.network, extra: 1 } }, START),
@@ -366,11 +366,11 @@ test('TP-122 (napi part): the known-key lists hold network and its keys in one o
   // `compile` and the other sync exports refuse the network key (their lists do not change).
   assertOptionsError(
     () => compile(source, granted),
-    'unknown option key "network"; recognised keys are: basePath, vars, sourceMap, sourcesContent',
+    'unknown option key "network"; recognised keys are: basePath, vars, sourceMap, sourcesContent, ask, today',
   );
   assertOptionsError(
     () => compileFile('main.mds', granted),
-    'unknown option key "network"; recognised keys are: vars, sourceMap, sourcesContent',
+    'unknown option key "network"; recognised keys are: vars, sourceMap, sourcesContent, ask, today',
   );
   for (const call of [
     () => check(source, granted),

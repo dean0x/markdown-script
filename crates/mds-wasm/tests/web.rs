@@ -3459,7 +3459,7 @@ fn compile_step_lists_all_recognised_keys_in_order() {
         mds_wasm::compile_step(ONE, to_js_object(&options), to_js_object(&start_state())),
         concat!(
             r#"unknown option key "extra"; recognised keys are: "#,
-            "filename, modules, moduleAliases, vars, sourceMap, sourcesContent, network",
+            "filename, modules, moduleAliases, vars, sourceMap, sourcesContent, ask, today, network",
         ),
     );
 }
@@ -3477,7 +3477,7 @@ fn without_a_network_option_no_export_asks_for_a_request() {
     let granted = serde_json::json!({ "network": step_network(&["a.example"]) });
     assert_options_error(
         mds_wasm::compile(ONE, to_js_object(&granted)),
-        r#"unknown option key "network"; recognised keys are: filename, modules, moduleAliases, vars, sourceMap, sourcesContent"#,
+        r#"unknown option key "network"; recognised keys are: filename, modules, moduleAliases, vars, sourceMap, sourcesContent, ask, today"#,
     );
     for result in [
         mds_wasm::check(ONE, to_js_object(&granted)),
@@ -4006,4 +4006,33 @@ fn net_limits_are_the_core_constants() {
         limits["userAgent"],
         concat!("mds-fetch/", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[wasm_bindgen_test]
+fn shared_safe_value_vectors_match_wasm() {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../mds-core/tests/fixtures/safe-value-vectors.json"
+    ))
+    .unwrap();
+    assert!(rows.len() >= 20);
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let options = js_sys::JSON::parse(
+            &serde_json::json!({
+                "ask": row["ask"], "today": row["today"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let result = mds_wasm::compile(row["source"].as_str().unwrap(), options);
+        if let Some(code) = row["code"].as_str() {
+            let error = result.unwrap_err();
+            assert_eq!(get_str(&error, "code"), code, "{name}");
+            if let Some(message) = row["message"].as_str() {
+                assert_eq!(get_str(&error, "message"), message, "{name}");
+            }
+        } else {
+            assert_eq!(get_str(&result.unwrap(), "output"), row["output"], "{name}");
+        }
+    }
 }

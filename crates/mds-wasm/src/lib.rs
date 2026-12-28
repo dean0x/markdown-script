@@ -211,10 +211,7 @@ struct ParsedOptions {
     /// Other keys imports may reach a module by (`moduleAliases`).
     module_aliases: HashMap<String, String>,
     vars: Option<HashMap<String, Value>>,
-    /// Whether to generate a Source Map v3 document (`sourceMap` option).
-    source_map: bool,
-    /// Whether to embed source file contents in the map (`sourcesContent` option).
-    include_sources_content: bool,
+    compile_opts: mds::CompileOptions,
 }
 
 impl Default for ParsedOptions {
@@ -224,8 +221,7 @@ impl Default for ParsedOptions {
             extra_modules: HashMap::new(),
             module_aliases: HashMap::new(),
             vars: None,
-            source_map: false,
-            include_sources_content: false,
+            compile_opts: mds::CompileOptions::default(),
         }
     }
 }
@@ -509,7 +505,86 @@ fn extract_bool_wasm(obj: &js_sys::Object, key: &str, default_val: bool) -> Resu
     })
 }
 
-/// Extract and validate the `sourceMap` and `sourcesContent` options.
+fn apply_runtime_options(
+    obj: &js_sys::Object,
+    mut opts: mds::CompileOptions,
+) -> Result<mds::CompileOptions, JsValue> {
+    let own = |key: &str| {
+        let name = JsValue::from_str(key);
+        if js_sys::Object::has_own(obj, &name) {
+            Reflect::get(obj, &name)
+                .map_err(|_| options_error(&format!("cannot read options.{key}")))
+        } else {
+            Ok(JsValue::UNDEFINED)
+        }
+    };
+    let ask = own("ask")?;
+    if !ask.is_null() && !ask.is_undefined() {
+        opts = opts.with_answers(extract_answers(&ask)?);
+    }
+    let day = own("today")?;
+    if !day.is_null() && !day.is_undefined() {
+        let day = day
+            .as_string()
+            .ok_or_else(|| options_error("Give the today option as text in YYYY-MM-DD form."))?;
+        opts = opts.with_today(&day).map_err(mds_error_to_js)?;
+    }
+    Ok(opts)
+}
+
+fn extract_answers(ask: &JsValue) -> Result<HashMap<String, String>, JsValue> {
+    let not_map = || options_error("options.ask must be a plain object");
+    if !ask.is_object() || js_sys::Array::is_array(ask) {
+        return Err(not_map());
+    }
+    let obj: &js_sys::Object = ask.unchecked_ref();
+    let proto = Reflect::get_prototype_of(ask).map_err(|_| not_map())?;
+    if !proto.is_null()
+        && !Reflect::get_prototype_of(&proto)
+            .map_err(|_| not_map())?
+            .is_null()
+    {
+        return Err(not_map());
+    }
+    let keys = js_sys::Object::keys(obj);
+    if keys.length() > 1_000_000 {
+        return Err(options_error("options.ask has too many answers"));
+    }
+    let mut answers = HashMap::new();
+    for index in 0..keys.length() {
+        let key = keys.get(index);
+        let name = key.as_string().ok_or_else(&not_map)?;
+        let text = Reflect::get(obj, &key)
+            .ok()
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| {
+                let name = mds::sanitize_control_chars_wire(&name);
+                options_error(&format!("options.ask[{name:?}] must be text"))
+            })?;
+        answers.insert(name, text);
+    }
+    Ok(answers)
+}
+
+/// Read and copy host inputs before the Node wrapper reads any file.
+#[wasm_bindgen(js_name = preflightRuntimeOptions)]
+pub fn preflight_runtime_options(options: &js_sys::Object) -> Result<js_sys::Object, JsValue> {
+    let opts = apply_runtime_options(options, mds::CompileOptions::default())?;
+    let copy = js_sys::Object::new();
+    if let Some(day) = opts.today {
+        set_prop(&copy, "today", &JsValue::from_str(&day.to_string()));
+    }
+    if let Some(answers) = opts.answers {
+        let map: js_sys::Object = js_sys::Object::create(JsValue::NULL.unchecked_ref());
+        for (key, value) in answers.iter() {
+            set_prop(&map, key, &JsValue::from_str(value));
+        }
+        set_prop(&copy, "ask", &map);
+    }
+    Ok(copy)
+}
+
+/// Extract and validate the compile options.
 ///
 /// Delegates the cross-field constraint check to [`mds::CompileOptions::validate`] —
 /// the single enforcement point (avoids PF-004/PF-005).
@@ -522,7 +597,7 @@ fn extract_compile_options_wasm(obj: &js_sys::Object) -> Result<mds::CompileOpti
     opts.validate().map_err(|_| {
         options_error("option \"sourcesContent\" requires \"sourceMap\" to be true")
     })?;
-    Ok(opts)
+    apply_runtime_options(obj, opts)
 }
 
 /// Parse the JS options argument into structured Rust data.
@@ -554,13 +629,15 @@ fn parse_options(options: JsValue) -> Result<ParsedOptions, JsValue> {
 
 /// The keys of the `compile` options. The `network` key is not one of them: a plain
 /// compile never opens the network.
-const COMPILE_KEYS: [&str; 6] = [
+const COMPILE_KEYS: [&str; 8] = [
     "filename",
     "modules",
     "moduleAliases",
     "vars",
     "sourceMap",
     "sourcesContent",
+    "ask",
+    "today",
 ];
 
 /// Read the `compile` options of `obj`, whose keys the caller has checked.
@@ -576,21 +653,22 @@ fn read_compile_options(obj: &js_sys::Object) -> Result<ParsedOptions, JsValue> 
         extra_modules,
         module_aliases,
         vars,
-        source_map: compile_opts.source_map,
-        include_sources_content: compile_opts.include_sources_content,
+        compile_opts,
     })
 }
 
 // ── Step options ──────────────────────────────────────────────────────────────
 
 /// The keys of the `compileStep` options: the `compile` keys and `network`.
-const COMPILE_STEP_KEYS: [&str; 7] = [
+const COMPILE_STEP_KEYS: [&str; 9] = [
     "filename",
     "modules",
     "moduleAliases",
     "vars",
     "sourceMap",
     "sourcesContent",
+    "ask",
+    "today",
     "network",
 ];
 
@@ -778,8 +856,7 @@ fn parse_lint_options(options: JsValue) -> Result<ParsedLintOptions, JsValue> {
             extra_modules,
             module_aliases,
             vars,
-            source_map: false,
-            include_sources_content: false,
+            compile_opts: mds::CompileOptions::default(),
         },
         lint_config,
         lint_warnings,
@@ -820,8 +897,7 @@ fn parse_check_options(options: JsValue) -> Result<ParsedOptions, JsValue> {
         extra_modules,
         module_aliases,
         vars,
-        source_map: false,
-        include_sources_content: false,
+        compile_opts: mds::CompileOptions::default(),
     })
 }
 
@@ -856,8 +932,7 @@ fn parse_lint_virtual_options(options: JsValue) -> Result<ParsedLintOptions, JsV
             extra_modules: HashMap::new(),
             module_aliases: HashMap::new(),
             vars,
-            source_map: false,
-            include_sources_content: false,
+            compile_opts: mds::CompileOptions::default(),
         },
         lint_config,
         lint_warnings,
@@ -983,12 +1058,9 @@ pub fn compile(source: &str, options: JsValue) -> Result<JsValue, JsValue> {
 
     catch_panic(AssertUnwindSafe(move || {
         let opts = parse_options(options)?;
-        let compile_opts = mds::CompileOptions::default()
-            .with_source_map(opts.source_map)
-            .with_include_sources_content(opts.include_sources_content);
         let modules = build_modules(source, &opts.filename, opts.extra_modules)?;
         let fs = virtual_fs(modules, opts.module_aliases)?;
-        let result = mds::compile_virtual_fs(fs, &opts.filename, opts.vars, compile_opts)
+        let result = mds::compile_virtual_fs(fs, &opts.filename, opts.vars, opts.compile_opts)
             .map_err(mds_error_to_js)?;
 
         build_canonical_js(result)
@@ -1051,14 +1123,17 @@ pub fn compile_step(source: &str, options: JsValue, state: JsValue) -> Result<Js
         let (opts, ctx) = parse_step_options(options)?;
         let state =
             mds::FetchState::from_json(&step_json(&state, "state")?).map_err(mds_error_to_js)?;
-        let compile_opts = mds::CompileOptions::default()
-            .with_source_map(opts.source_map)
-            .with_include_sources_content(opts.include_sources_content);
         let modules = build_modules(source, &opts.filename, opts.extra_modules)?;
         let fs = virtual_fs(modules, opts.module_aliases)?;
-        let step =
-            mds::compile_step_virtual_fs(fs, &opts.filename, opts.vars, compile_opts, &ctx, &state)
-                .map_err(mds_error_to_js)?;
+        let step = mds::compile_step_virtual_fs(
+            fs,
+            &opts.filename,
+            opts.vars,
+            opts.compile_opts,
+            &ctx,
+            &state,
+        )
+        .map_err(mds_error_to_js)?;
 
         to_js(&step.to_canonical_json(&state))
     }))
