@@ -3325,6 +3325,21 @@ fn compile_step_prints_module_shaped_url_data_on_one_line() {
     assert_eq!(done["result"]["output"], "--- type: mds --- Body\n");
 }
 
+#[wasm_bindgen_test]
+fn compile_step_refuses_module_output_from_a_url_entry() {
+    let source = "---\ntype: mds\ndata: {remote: 'https://a.example/value'}\n---\n---\ntype: {{remote}}\n---\nText.\n";
+    let options = serde_json::json!({ "network": step_network(&["a.example"]) });
+    let need = compile_step(source, &options, &start_state()).unwrap();
+    assert_eq!(need["kind"], "need");
+    let resume = |body| compile_step(source, &options, &answer_each(&need, &ok_answer(body)));
+    // Base64 for the JSON strings "Rule" and "mds".
+    let done = resume("IlJ1bGUi").unwrap();
+    assert_eq!(done["result"]["output"], "---\ntype: Rule\n---\nText.\n");
+    let error = resume("Im1kcyI=").unwrap_err();
+    assert_eq!(get_str(&error, "code"), "mds::data");
+    assert!(get_str(&error, "message").contains("cannot produce an MDS module"));
+}
+
 /// The shared encoder vector file of the Rust, napi, Python and WASM step tests.
 const VECTORS: &str = include_str!("../../mds-core/tests/fixtures/encode-vectors.json");
 
@@ -4019,7 +4034,7 @@ fn shared_safe_value_vectors_match_wasm() {
         let name = row["name"].as_str().unwrap();
         let options = js_sys::JSON::parse(
             &serde_json::json!({
-                "ask": row["ask"], "today": row["today"]
+                "ask": row["ask"], "today": row["today"], "modules": row["modules"]
             })
             .to_string(),
         )

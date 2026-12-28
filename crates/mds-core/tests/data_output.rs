@@ -227,6 +227,7 @@ fn a_data_file_binding_refuses_a_literal_module_header() {
 #[test]
 fn a_resumed_url_value_cannot_make_the_final_markdown_a_module() {
     let main = "---\ndata: {remote: 'https://fixture.example/value'}\n---\n{{remote}}";
+    let typed = "---\ntype: mds\ndata: {remote: 'https://fixture.example/value'}\n---\n---\ntype: {{remote}}\n---\nText.\n";
     let policy = NetworkPolicy::new(vec![AllowItem::parse("fixture.example").unwrap()]).unwrap();
     let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
     let run =
@@ -250,6 +251,34 @@ fn a_resumed_url_value_cannot_make_the_final_markdown_a_module() {
         panic!("expected a finished compile");
     };
     assert_eq!(result.into_markdown().unwrap(), "--- type: mds --- Text.\n");
+
+    let run_typed =
+        |state: &FetchState| compile_step_str(typed, None, None, Default::default(), &ctx, state);
+    let Step::Need(requests) = run_typed(&FetchState::new()).unwrap() else {
+        panic!("expected the URL request");
+    };
+    let resume = |value| {
+        let state = FetchState::new()
+            .with_response(
+                requests[0].id(),
+                Response::http(200, Vec::new(), serde_json::to_vec(value).unwrap()),
+            )
+            .unwrap();
+        run_typed(&state)
+    };
+    let Step::Done(result) = resume("Rule").unwrap() else {
+        panic!("expected a finished compile");
+    };
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        "---\ntype: Rule\n---\nText.\n"
+    );
+    let Err(error) = resume("mds") else {
+        panic!("expected a module output refusal");
+    };
+    let error = error.serialize();
+    assert_eq!(error.code, "mds::data");
+    assert!(error.message.contains("cannot produce an MDS module"));
 }
 
 #[test]
