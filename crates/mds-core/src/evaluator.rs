@@ -438,7 +438,8 @@ fn evaluate_nodes(
                                 matches!(node, Node::Text(t) if (t.text.len() > 1 || index + 2 == nodes.len())
                                     && crate::safe_text::code_span(out, &t.text))
                             });
-                        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code);
+                        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code)
+                            .protect_link(out, !edges);
                         let prefix = text.prefix_slash(out);
                         let len = text.render(prefix, MAX_OUTPUT_SIZE - out.len(), None)?;
                         reserve_capped(out, len, &mut ctx.budget.mem)?;

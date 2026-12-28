@@ -367,6 +367,10 @@ fn a_runtime_replacement_passes_the_data_character_check() {
         rendered(compile(&files, runtime("\n# New\nline"))),
         "\\# New line\n"
     );
+    assert_eq!(
+        rendered(compile(&[("main.mds", "{{x}}")], runtime("bad\x1b"))),
+        "bad\x1b\n"
+    );
     let error = compile(&files, runtime("bad\x1b")).unwrap_err();
     assert_eq!(error.serialize().code, "mds::data");
     assert!(error.to_string().contains("forbidden character"));

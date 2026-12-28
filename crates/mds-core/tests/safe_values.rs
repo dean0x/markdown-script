@@ -93,9 +93,9 @@ fn adjacent_values_and_template_backslashes_do_not_join_marks() {
 
 #[test]
 fn only_proven_template_code_spans_use_code_text() {
-    let raw = json!("\n a`b|c <tag>");
-    check("`{{x}}`", raw.clone(), "`a'b|c <tag>`");
-    let escaped = r"a\`b\|c \<tag>";
+    let raw = json!("\n a`bc <tag>");
+    check("`{{x}}`", raw.clone(), "`a'bc <tag>`");
+    let escaped = r"a\`bc \<tag>";
     check(
         "`closed` {{x}}",
         raw.clone(),
@@ -110,7 +110,7 @@ fn only_proven_template_code_spans_use_code_text() {
     check(
         "`previous`\n\n`{{x}}`",
         raw.clone(),
-        "`previous`\n\n`a'b|c <tag>`",
+        "`previous`\n\n`a'bc <tag>`",
     );
     check(
         "@define f(p):\n{{p}}\n@end\n`{{f(x)}}`",
@@ -396,8 +396,8 @@ fn source_map_counts_escaped_bytes_before_the_next_text() {
 fn a_define_can_prove_a_code_span_when_the_caller_starts_a_paragraph() {
     check(
         "@define f(p):\n`{{p}}`\n@end\n{{f(x)}}",
-        json!("a`b|c"),
-        "`a'b|c`",
+        json!("a`bc"),
+        "`a'bc`",
     );
 }
 
@@ -456,4 +456,64 @@ fn every_expression_form_has_an_output_row() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn a_pipe_cannot_leave_a_template_code_span_in_a_table() {
+    let template = "| a | `{{x}}` |";
+    check(
+        template,
+        json!("a | <em>outside</em> | b"),
+        r"| a | `a \| \<em>outside\</em> \| b` |",
+    );
+    check(
+        template,
+        json!("a <em>inside</em>"),
+        "| a | `a <em>inside</em>` |",
+    );
+}
+
+#[test]
+fn data_cannot_complete_a_link_or_definition_from_template_brackets() {
+    for (raw, escaped) in [("(place)", r"\(place)"), (": place", r"\: place")] {
+        check("[note]{{x}}", json!(raw), &format!("[note]{escaped}"));
+        check("{{x}}", json!(raw), raw);
+        check(r"[note\]{{x}}", json!(raw), &format!(r"[note\]{raw}"));
+        check(r"[note\\]{{x}}", json!(raw), &format!(r"[note\\]{escaped}"));
+    }
+}
+
+#[test]
+fn a_define_with_no_caller_boundary_proof_cannot_complete_a_link() {
+    let defines = "@define inner(p, blank):\n{{blank}}{{p}}\n@end\n@define outer(p, blank):\n{{inner(p, blank)}}\n@end\n";
+    for call in ["inner", "outer"] {
+        for (raw, escaped) in [("(place)", r"\(place)"), (": place", r"\: place")] {
+            let value = json!({"text": raw, "blank": " \n "});
+            let body = format!("{defines}[note]{{{{{call}(x.text, x.blank)}}}}");
+            check(&body, value.clone(), &format!("[note]{escaped}"));
+            let body = format!("{defines}{{{{{call}(x.text, x.blank)}}}}");
+            check(&body, value, raw);
+        }
+    }
+    check(
+        "@define f(p):\n{{trim(\" \")}} {{p}}\n@end\n[note]{{f(x)}}",
+        json!("(place)"),
+        r"[note]\(place)",
+    );
+}
+
+#[test]
+fn code_span_proof_requires_balanced_earlier_lines() {
+    let data = json!("<em>data</em>");
+    check(
+        "a `b\nc ` d `{{x}}`",
+        data.clone(),
+        "a `b\nc ` d `\\<em>data\\</em>`",
+    );
+    check(
+        "a `b\n# c ` d `{{x}}`",
+        data.clone(),
+        "a `b\n# c ` d `\\<em>data\\</em>`",
+    );
+    check("a `b`\nc d `{{x}}`", data, "a `b`\nc d `<em>data</em>`");
 }

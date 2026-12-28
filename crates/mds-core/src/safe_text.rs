@@ -53,21 +53,26 @@ pub(crate) fn code_span(before: &str, after: &str) -> bool {
     }
     let cut = before.len().saturating_sub(1024);
     let mut lines = before.as_bytes()[cut..].rsplit(|&b| b == b'\n').peekable();
-    let mut ticks = 0;
+    let mut current = true;
     while let Some(line) = lines.next() {
         if line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
-            return ticks % 2 != 0 && (cut == 0 || lines.peek().is_some());
+            return !current && (cut == 0 || lines.peek().is_some());
         }
+        let mut odd = false;
         for (i, &b) in line.iter().enumerate() {
             if b == b'`' {
                 if i > 0 && matches!(line[i - 1], b'`' | b'\\') {
                     return false;
                 }
-                ticks += 1;
+                odd = !odd;
             }
         }
+        if odd != current {
+            return false;
+        }
+        current = false;
     }
-    cut == 0 && ticks % 2 != 0
+    cut == 0
 }
 
 /// One safe line. Count and check its length before reserving output, then write
@@ -81,11 +86,27 @@ pub(crate) struct SafeText<'a> {
 impl<'a> SafeText<'a> {
     pub(crate) fn new(text: &'a str, code: bool) -> Self {
         let text = text.trim_start_matches(|ch| matches!(ch, ' ' | '\t') || line_break(ch));
+        // Tables split cells before the inline parser can read their code spans.
+        let code = code && !text.contains('|');
         Self {
             text,
             block: if code { None } else { block_mark(text) },
             code,
         }
+    }
+
+    /// Protect a mark that could complete a link from the preceding output.
+    pub(crate) fn protect_link(mut self, before: &str, uncertain_start: bool) -> Self {
+        if !self.code
+            && self.text.starts_with(['(', ':'])
+            && (before
+                .strip_suffix(']')
+                .is_some_and(|text| !odd_backslashes(text))
+                || uncertain_start && before.trim_end().is_empty())
+        {
+            self.block = Some(0);
+        }
+        self
     }
 
     pub(crate) fn prefix_slash(&self, before: &str) -> bool {
