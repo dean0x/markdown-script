@@ -17,7 +17,7 @@ use super::refs::{pieces, Piece};
 use crate::error::{data_location, MdsError};
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::limits::{MAX_HEADER_VALUE_BYTES, MAX_REQUEST_BODY_BYTES, MAX_URL_BYTES};
-use crate::value::{check_number, Value};
+use crate::value::{check_number, Value, MAX_EXACT_INTEGER};
 
 /// Where a reference value goes in a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +124,7 @@ pub(crate) fn scalar_text<'v>(
 }
 
 fn is_exact_integer(number: f64) -> bool {
-    check_number(number).is_ok() && number.fract() == 0.0
+    check_number(number, MAX_EXACT_INTEGER).is_ok() && number.fract() == 0.0
 }
 
 /// Encode a value for one URL path segment. Every byte outside the RFC 3986 unreserved

@@ -178,8 +178,6 @@ pub enum Expr {
     StringLiteral(String),
     /// A numeric literal used in condition comparisons: `42`, `3.14`
     NumberLiteral(f64),
-    /// A numeric operand whose text exceeds the limit but rounds to it.
-    NumericLiteralOverflow,
     /// A boolean literal used in condition comparisons: `true`, `false`
     BooleanLiteral(bool),
     /// The null literal used in condition comparisons: `null`

@@ -828,7 +828,6 @@ fn extract_expr_refs(expr: &Expr, ctx: &mut AnalysisContext) {
         }
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
-        | Expr::NumericLiteralOverflow
         | Expr::BooleanLiteral(_)
         | Expr::NullLiteral => {}
     }

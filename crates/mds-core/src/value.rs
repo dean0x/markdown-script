@@ -14,12 +14,11 @@ pub(crate) enum NumberFault {
     OutOfRange,
 }
 
-pub(crate) fn check_number(number: f64) -> Result<f64, NumberFault> {
+pub(crate) fn check_number(number: f64, limit: u64) -> Result<f64, NumberFault> {
     if !number.is_finite() {
         return Err(NumberFault::NonFinite);
     }
-    // Every finite binary64 value with a greater magnitude is a whole number.
-    if number.abs() > MAX_EXACT_INTEGER as f64 {
+    if number.abs() > limit as f64 {
         return Err(NumberFault::OutOfRange);
     }
     Ok(number)
@@ -34,19 +33,18 @@ pub(crate) fn check_yaml_number(number: &serde_yaml_ng::Number) -> Result<f64, N
     if magnitude.is_some_and(|n| n > MAX_EXACT_INTEGER) {
         return Err(NumberFault::OutOfRange);
     }
-    check_number(number.as_f64().ok_or(NumberFault::NonFinite)?)
+    check_number(
+        number.as_f64().ok_or(NumberFault::NonFinite)?,
+        MAX_EXACT_INTEGER,
+    )
 }
 
 impl NumberFault {
     pub(crate) fn calculation(self, nonfinite: &'static str) -> MdsError {
-        match self {
-            Self::NonFinite => MdsError::calculation(nonfinite),
-            Self::OutOfRange => Self::range_calculation(),
-        }
-    }
-
-    pub(crate) fn range_calculation() -> MdsError {
-        MdsError::calculation("Number exceeds the allowed range of -2^53 to 2^53.")
+        MdsError::calculation(match self {
+            Self::NonFinite => nonfinite,
+            Self::OutOfRange => "Number exceeds the allowed range of -2^53 + 1 to 2^53 - 1.",
+        })
     }
 }
 
@@ -135,7 +133,7 @@ impl DataContext<'_> {
                 self.check_crlf(text)?;
             }
             Value::Number(n) => {
-                check_number(*n).map_err(|fault| self.number_error(fault))?;
+                check_number(*n, MAX_EXACT_INTEGER).map_err(|fault| self.number_error(fault))?;
             }
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {

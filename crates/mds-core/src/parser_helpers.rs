@@ -25,7 +25,6 @@ use crate::ast::{
 };
 use crate::error::MdsError;
 use crate::limits::{MAX_DOT_SEGMENTS, MAX_LOGICAL_OPERANDS, MAX_NESTING_DEPTH};
-use crate::value::MAX_EXACT_INTEGER;
 
 // ── Byte-level scan primitive ─────────────────────────────────────────────────
 
@@ -547,37 +546,13 @@ fn parse_calculation(s: &str) -> Result<Option<Expr>, MdsError> {
     let Some(&(end, _)) = operators.first() else {
         return Ok(None);
     };
-    let first = Box::new(numeric_literal(&s[..end], parse_expr_inner(&s[..end])?));
+    let first = Box::new(parse_expr_inner(&s[..end])?);
     let mut rest = Vec::with_capacity(operators.len());
     for (index, &(pos, op)) in operators.iter().enumerate() {
         let next = operators.get(index + 1).map_or(s.len(), |&(pos, _)| pos);
-        let text = &s[pos + 1..next];
-        rest.push((op, numeric_literal(text, parse_expr_inner(text)?)));
+        rest.push((op, parse_expr_inner(&s[pos + 1..next])?));
     }
     Ok(Some(Expr::Calc(first, rest)))
-}
-
-fn numeric_literal(text: &str, expr: Expr) -> Expr {
-    if matches!(expr, Expr::NumberLiteral(n) if n.abs() == MAX_EXACT_INTEGER as f64) {
-        // If binary64 rounds to the limit, the first 16 significant decimal
-        // digits have the same place values as those of the limit. Ignore the
-        // decimal point and exponent and compare the original digits.
-        let mut digits = text
-            .bytes()
-            .take_while(|&byte| byte != b'e' && byte != b'E')
-            .filter(u8::is_ascii_digit)
-            .skip_while(|&byte| byte == b'0');
-        let prefix = digits
-            .by_ref()
-            .take(16)
-            .fold(0_u64, |value, byte| value * 10 + u64::from(byte - b'0'));
-        if prefix > MAX_EXACT_INTEGER
-            || (prefix == MAX_EXACT_INTEGER && digits.any(|byte| byte != b'0'))
-        {
-            return Expr::NumericLiteralOverflow;
-        }
-    }
-    expr
 }
 
 /// A quoted value in an existing directive keeps the legacy literal grammar.
@@ -917,8 +892,8 @@ fn parse_simple_condition(s: &str) -> Result<Condition, MdsError> {
         }
         return Ok(Condition::Order(
             order,
-            numeric_literal(lhs, parse_calculation_or_expr(lhs)?),
-            numeric_literal(rhs, parse_calculation_or_expr(rhs)?),
+            parse_calculation_or_expr(lhs)?,
+            parse_calculation_or_expr(rhs)?,
         ));
     }
 

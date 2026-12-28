@@ -217,7 +217,6 @@ fn validate_for_node(
         // Literal variants should have been rejected at parse time; guard defensively.
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
-        | Expr::NumericLiteralOverflow
         | Expr::BooleanLiteral(_)
         | Expr::NullLiteral
         | Expr::Calc(..) => {
@@ -285,7 +284,6 @@ fn validate_condition_expr(
     match expr {
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
-        | Expr::NumericLiteralOverflow
         | Expr::BooleanLiteral(_)
         | Expr::NullLiteral => Ok(()),
         _ => {
@@ -466,7 +464,6 @@ fn validate_expr(
         // Literal variants are always valid — no scope lookup required.
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
-        | Expr::NumericLiteralOverflow
         | Expr::BooleanLiteral(_)
         | Expr::NullLiteral => Ok(()),
     }

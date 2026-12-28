@@ -286,7 +286,7 @@ fn numeric_operators_reject_large_set_values() {
         ("order.mds", "@if x < 0:\nyes\n@end"),
     ]);
     for file in ["calc.mds", "order.mds"] {
-        for value in ["x=-9007199254740994", "x=9007199254740994"] {
+        for value in ["x=9007199254740993", "x=-9007199254740993"] {
             let out = run(dir.path(), &["build", file, "-o", "-", "--set", value]);
             let stderr = stderr_of(&out);
             assert_eq!(
@@ -309,12 +309,12 @@ fn numeric_operators_reject_large_set_values() {
             "-o",
             "-",
             "--set",
-            "x=9007199254740992",
+            "x=9007199254740991",
         ],
     );
     assert_eq!(
         code_and_stdout(&out),
-        (Some(0), "4503599627370496\n".into())
+        (Some(0), "4503599627370495.5\n".into())
     );
 }
 
