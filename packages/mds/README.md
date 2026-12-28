@@ -159,6 +159,7 @@ Each other method refuses them as unknown keys.
 Optional input fields accept explicit `undefined`. If your TypeScript config
 sets `exactOptionalPropertyTypes`, omit `basePath` from file and virtual options.
 At runtime, these methods treat `basePath: undefined` as absent.
+See [answers, shared maps, and the UTC day](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md#javascript-and-typescript).
 
 ```ts
 // CheckOptions — accepted by check() (string source)
@@ -178,6 +179,9 @@ interface CheckOptions {
 // Extends CheckOptions: inherits vars and basePath.
 // basePath behaves the same as for CheckOptions (see above).
 interface CompileOptions extends CheckOptions {
+  ask?: Record<string, string> | null | undefined;
+  askShared?: boolean | undefined;
+  today?: string | null | undefined;
   // Generate Source Map v3 and add `sourceMap` to the result.
   sourceMap?: boolean | undefined;
   // Privacy: This option puts the full template source in the map.
@@ -190,6 +194,9 @@ interface CompileOptions extends CheckOptions {
 // basePath?: never blocks assigning a CompileOptions variable to this type.
 interface CompileFileOptions {
   vars?: Record<string, unknown> | undefined;
+  ask?: Record<string, string> | null | undefined;
+  askShared?: boolean | undefined;
+  today?: string | null | undefined;
   sourceMap?: boolean | undefined;
   sourcesContent?: boolean | undefined;
   // The network grant: with it, compileFile sends the requests of the URL data entries.

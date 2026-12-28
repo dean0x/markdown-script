@@ -95,7 +95,7 @@ try {
 
 `@mdscript/mds` uses a native addon on Node.js with an automatic WASM fallback, and runs in the browser via WASM.
 
-For `compile` and `compileFile`, set `ask` to a `Record<string, string>` and `today` to a `YYYY-MM-DD` string.
+For `compile`, `compileFile`, `compileAsync`, and `compileStep`, set `ask` to a `Record<string, string>` and `today` to a `YYYY-MM-DD` string.
 Omit either option or set it to `null` or `undefined` to give no input.
 By default, `ask` rejects answers to undeclared questions. Set `askShared: true` to ignore those answers.
 A non-boolean `askShared` value gives `mds::invalid_options`. With no `ask` map, a boolean `askShared` has no effect.
@@ -138,7 +138,7 @@ The error text shows at most 20 choices for each question. With the WASM fallbac
 pip install markdown-script
 ```
 
-Use the `ask` and `today` keyword arguments with `compile`, `compile_file`, or `compile_virtual`.
+Use the `ask` and `today` keyword arguments with `compile`, `compile_file`, `compile_virtual`, or `compile_step`.
 Give `ask` as a `dict[str, str]` and `today` as a `YYYY-MM-DD` string. Omit either option or set it to `None` to give no input.
 
 If an answer is missing or wrong, `err.questions` gives [the questions as data](#the-fields-of-a-question). For each other error it is `None`.
@@ -165,6 +165,30 @@ let output = mds::compile(Path::new("template.mds"), None)?;
 let output = mds::compile_str("---\nname: World\n---\nHello {{name}}!\n")?;
 let formatted = mds::format_str("Hello   {{name}}!\n")?;
 ```
+
+Use `CompileOptions::with_answers` to pass the answer map and `with_today` to set the UTC day.
+Match `MdsError::Ask` to read all available choices when an answer is missing or wrong.
+
+```rust
+use mds::{CompileOptions, MdsError};
+use std::collections::HashMap;
+
+let source = "---\nask: {team: [Support, Operations]}\n---\nTeam: {{ask.team}} on {{today}}\n";
+let answers = HashMap::from([("team".into(), "Support".into())]);
+let opts = CompileOptions::default().with_answers(answers).with_today("2026-12-28")?;
+match mds::compile_str_with_deps_opts(source, None, None, opts) {
+    Ok(output) => println!("{}", output.into_markdown()?),
+    Err(MdsError::Ask { questions, .. }) => {
+        for question in questions {
+            println!("{}: {:?}", question.name, question.choices);
+        }
+    }
+    Err(error) => return Err(error),
+}
+```
+
+Each `AskQuestion` has `name` and `choices`. There is no `kind` field.
+`AskChoices` is `FreeText`, `List(Vec<String>)`, or `Pending` when the choice source needs an answer first.
 
 ## URL data entries in the libraries
 

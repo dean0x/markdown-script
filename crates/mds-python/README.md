@@ -40,10 +40,10 @@ keyword-only; `scan_imports` takes its argument positionally.
 
 | Function | Signature |
 |----------|-----------|
-| `compile` | `compile(source, *, vars=None, base_path=None, network=None, source_map=False, sources_content=False) -> CompileResult` |
-| `compile_file` | `compile_file(path, *, vars=None, network=None, source_map=False, sources_content=False) -> CompileResult` |
-| `compile_virtual` | `compile_virtual(modules, entry, *, vars=None, network=None, source_map=False, sources_content=False) -> CompileResult` |
-| `compile_step` | `compile_step(source, *, vars=None, base_path=None, network, state=None, source_map=False, sources_content=False) -> Step` |
+| `compile` | `compile(source, *, vars=None, base_path=None, network=None, source_map=False, sources_content=False, ask=None, today=None) -> CompileResult` |
+| `compile_file` | `compile_file(path, *, vars=None, network=None, source_map=False, sources_content=False, ask=None, today=None) -> CompileResult` |
+| `compile_virtual` | `compile_virtual(modules, entry, *, vars=None, network=None, source_map=False, sources_content=False, ask=None, today=None) -> CompileResult` |
+| `compile_step` | `compile_step(source, *, vars=None, base_path=None, network, state=None, source_map=False, sources_content=False, ask=None, today=None) -> Step` |
 | `check` | `check(source, *, vars=None, base_path=None) -> CheckResult` |
 | `check_file` | `check_file(path, *, vars=None) -> CheckResult` |
 | `check_virtual` | `check_virtual(modules, entry, *, vars=None) -> CheckResult` |
@@ -52,6 +52,7 @@ keyword-only; `scan_imports` takes its argument positionally.
 | `lint_file` | `lint_file(path, *, vars=None, rules=None) -> LintResult` |
 | `lint_virtual` | `lint_virtual(modules, entry, *, vars=None, rules=None) -> LintResult` |
 
+- `ask` is a map of answer strings and `today` is a UTC day. See [runtime inputs](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md#python).
 - `path` / `base_path` accept `str` or `os.PathLike`.
 - `vars` is a mapping of string keys to JSON-compatible values; a non-mapping raises
   `MdsError(code="mds::invalid_options")`.

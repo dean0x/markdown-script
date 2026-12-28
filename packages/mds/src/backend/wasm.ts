@@ -48,10 +48,9 @@ export interface ImportRecord {
 }
 
 /**
- * Shape of the WASM module exports (built with wasm-pack) that @mdscript/mds calls:
- * compile, check, lint, lintVirtual, and scanImportRecords, preflightModule and
- * preflightData, the three the Node file pre-scanner calls. options shapes mirror the
- * Rust wasm-bindgen signatures.
+ * Shape of the WASM exports that @mdscript/mds calls. The Node.js file wrapper uses
+ * `preflightRuntimeOptions` before the scan. The scanner uses `scanImportRecords`,
+ * `preflightModule`, and `preflightData`. Option types mirror the Rust exports.
  *
  * Exported so callers can type-annotate pre-loaded modules passed to
  * createWasmBackend().
@@ -501,8 +500,7 @@ export function fileOpts(
   sourceMap?: boolean;
   sourcesContent?: boolean;
 } {
-  // Use forwardOpts for the user-visible keys (vars, sourceMap, sourcesContent)
-  // so METHOD_KEYS.compileFile is the single authoritative source for what is forwarded.
+  // `forwardOpts` uses `METHOD_KEYS.compileFile` for the public options.
   // Spread first, so a key added to METHOD_KEYS.compileFile can never clobber the
   // WASM-internal ones (avoids PF-004).
   const extra = forwardOpts(options, 'compileFile');

@@ -67,8 +67,9 @@ export function _resetForTesting(): void {
  * Wrap a MdsBaseBackend with file-based compile/check operations, producing
  * a MdsNodeBackend. The wasmModule is captured so compileFile/checkFile/lintFile can
  * hand it to buildModulesMap, whose file pre-scanner calls its scanImportRecords(),
- * preflightModule() and preflightData() exports. Only compileFile reads data files:
- * checkFile and lintFile read none, as on the native backend.
+ * preflightModule() and preflightData() exports. Before the scan, compileFile uses
+ * `preflightRuntimeOptions` to check and copy runtime inputs. Only compileFile reads
+ * data files. Check and lint read none, as on the native backend.
  *
  * buildModulesMap is imported here (Node-only), not in wasm.ts, so that
  * wasm.ts remains browser-safe.

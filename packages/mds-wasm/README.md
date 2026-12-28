@@ -36,8 +36,11 @@ it by `typed` (the path as typed) — and `preflightData(bytes, display)` — a 
 from its bytes, with the same size and UTF-8 checks and no file type check. The bytes are copied
 into WebAssembly memory before any check runs, so a caller bounds what it passes: `@mdscript/mds`
 reads at most 10 MiB and one byte of a file.
+`preflightRuntimeOptions(options)` checks and copies `ask`, `askShared`, and `today` before the Node.js wrapper reads files.
 
 ### Options
+
+See [runtime inputs](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md#javascript-and-typescript) for the answer and day options.
 
 ```js
 // compile(source, options)
@@ -59,6 +62,9 @@ reads at most 10 MiB and one byte of a file.
 //   aliases, whose keys and module keys total at most 10 MiB: mds::resource_limit
 //   otherwise. Also accepted by check and lint.
 // options.vars — { [key: string]: any }: runtime variable overrides.
+// options.ask — Record<string, string> or null: answers by question name.
+// options.askShared — boolean: use only answers to declared questions.
+// options.today — string or null: the UTC day in YYYY-MM-DD form.
 // options.sourceMap — boolean: generate a Source Map v3 document; result gains .sourceMap.
 //   sources[0] is options.filename (default "input.mds"), unless the source @extends
 //   a base: then the chain's root base comes first.

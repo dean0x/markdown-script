@@ -110,6 +110,10 @@ Key properties:
 interface MdsPluginOptions {
   /** Variables available for interpolation in .mds templates. */
   vars?: Record<string, unknown>;
+  /** Shared answers by question name. */
+  ask?: Record<string, string> | null | undefined;
+  /** The UTC day in YYYY-MM-DD form. */
+  today?: string | null | undefined;
   /**
    * The network grant (the `NetworkOptions` of @mdscript/mds). Without it, nothing is
    * sent, and a URL data entry with no runtime value fails with `mds::network_denied`.
