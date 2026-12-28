@@ -46,7 +46,7 @@ fn quote_lines(
         before: "> ",
         start_known: true,
         next: Some(Some('\n')),
-        protect_pipe: true,
+        protect_pipe: false,
     };
     for _ in 0..=text.len() {
         let split = text.find(line_break);

@@ -21,7 +21,7 @@ use crate::limits::{
     MAX_ARRAY_ELEMENTS, MAX_DOT_SEGMENTS, MAX_ELSEIF_BRANCHES, MAX_MESSAGES_TOTAL_SIZE,
     MAX_MESSAGE_COUNT, MAX_OUTPUT_SIZE, MAX_TOTAL_FUNCTION_CALLS,
 };
-use crate::scope::{FunctionDef, PathStep, PromptText, Scope, Slot};
+use crate::scope::{FunctionDef, PathStep, Scope, Slot};
 use crate::value::Value;
 
 /// Maximum call depth to prevent stack overflow from deeply nested calls.
@@ -65,12 +65,16 @@ pub(crate) struct EvalBudget {
     function_calls: usize,
     pub(crate) mem: MemBudget,
     pub(crate) today: Option<crate::Date>,
+    pub(crate) emitted_code: bool,
+    code_html: CodeHtml,
 }
 
 impl EvalBudget {
     pub(crate) fn start_module(&mut self) -> &mut Self {
         self.iterations = 0;
         self.message_bytes = 0;
+        self.emitted_code = false;
+        self.code_html = CodeHtml::default();
         self
     }
 
@@ -202,6 +206,7 @@ pub(crate) fn evaluate_seeded(
         span_edges: true,
     };
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
+    ctx.budget.emitted_code |= ctx.emitted_code;
     *budget = ctx.budget;
     result
 }
@@ -291,6 +296,7 @@ pub(crate) fn evaluate_with_map_seeded(
         span_edges: true,
     };
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
+    ctx.budget.emitted_code |= ctx.emitted_code;
     *budget = ctx.budget;
     result?;
     ctx.map.take().ok_or_else(|| {
@@ -322,9 +328,6 @@ fn evaluate_region(
         let mark = ctx.budget.mem.mark();
         let result = (|| -> Result<(), MdsError> {
             let abs_out = saved_cursor + (out.len() - start_len) as u32;
-            let slot;
-            let rendered;
-            let included;
             // Child bodies append to `out` directly. Leaf text uses one capped append.
             let piece = match node {
                 Node::Text(t) => {
@@ -391,7 +394,8 @@ fn evaluate_region(
                     }
                     let edges = ctx.span_edges;
                     let reaches_data = !ctx.held_value && scope.reaches_data();
-                    if reaches_data && is_define_call(&interp.expr, scope) {
+                    let define = reaches_data && is_define_call(&interp.expr, scope);
+                    if define {
                         // A function body has its own buffer. Its edges qualify
                         // only when the caller cannot merge either tick run.
                         ctx.span_edges = edges && (out.is_empty() || out.ends_with("\n\n"))
@@ -399,10 +403,12 @@ fn evaluate_region(
                                 matches!(node, Node::Text(t) if !t.text.is_empty() && !t.text.starts_with('`'))
                             });
                     }
-                    let define = is_define_call(&interp.expr, scope);
                     let output = match &interp.expr {
                         Expr::Call { name, .. } if !define => get_builtin(name)
                             .map(|meta| meta.handler.output())
+                            .filter(|&output| {
+                                output == Output::Plain || scope.get_function(name).is_none()
+                            })
                             .unwrap_or(Output::Plain),
                         _ => Output::Plain,
                     };
@@ -411,7 +417,7 @@ fn evaluate_region(
                     let code = !ctx.held_value && (output == Output::Code || ctx.emitted_code);
                     ctx.emitted_code = prev_code || code;
                     ctx.span_edges = edges;
-                    slot = evaluated.map_err(|error| {
+                    let slot = evaluated.map_err(|error| {
                         if matches!(interp.expr, Expr::Calc(..)) {
                             return locate_expression_error(
                                 error,
@@ -422,74 +428,18 @@ fn evaluate_region(
                         }
                         error
                     })?;
-                    rendered = render_expr(&interp.expr, &slot, &mut ctx.budget.mem)?;
-                    // A define has its own buffer. Protect escapes at its start.
-                    let prefix = if code {
-                        code_prefix(out, &nodes[index + 1..], &rendered).map_err(|error| {
-                            locate_expression_error(error, ctx, interp.offset, Some(interp.len))
-                        })?
-                    } else if reaches_data
-                        && define
-                        && crate::safe_text::odd_backslashes(out)
-                        && (rendered.starts_with('\\')
-                            && rendered
-                                .trim_start_matches('\\')
-                                .starts_with(|ch: char| ch.is_ascii_punctuation())
-                            || rendered.starts_with("&lt;"))
-                    {
-                        "\\"
-                    } else {
-                        ""
+                    let place = PrintPlace {
+                        nodes,
+                        index,
+                        known_end,
+                        abs_out,
+                        define,
+                        output,
+                        code,
+                        reaches_data,
                     };
-                    if !prefix.is_empty() {
-                        push_capped(out, prefix, &mut ctx.budget.mem)?;
-                        if let Some(map) = ctx
-                            .map
-                            .as_mut()
-                            .filter(|m| m.suppress == 0 && ctx.fn_body_owned)
-                        {
-                            let start = map.segments.partition_point(|s| s.out < abs_out);
-                            for segment in &mut map.segments[start..] {
-                                segment.out += prefix.len() as u32;
-                            }
-                        }
-                    }
-                    if let Some(ref mut map) = ctx.map {
-                        if map.suppress == 0 && !ctx.fn_body_owned {
-                            // S3 path: body was suppressed; record the call-site span.
-                            // On the S8 path, invoke_function already pushed fine-grained
-                            // body segments attributed to the definition file — skip here.
-                            map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
-                        }
-                    }
-                    if !code
-                        && output != Output::Quote
-                        && reaches_data
-                        && needs_safe_text(&interp.expr, &slot, scope)?
-                    {
-                        let code = edges && index.checked_sub(1).and_then(|i| nodes.get(i))
-                            .is_some_and(|node| matches!(node, Node::Text(t) if t.text.ends_with('`')))
-                            && nodes.get(index + 1).is_some_and(|node| {
-                                matches!(node, Node::Text(t) if (t.text.len() > 1 || index + 2 == nodes.len())
-                                    && crate::safe_text::code_span(out, &t.text))
-                            });
-                        let place = safe_text_place(
-                            out,
-                            &nodes[index + 1..],
-                            rendered.as_ref(),
-                            edges,
-                            known_end,
-                            !ctx.call_stack.is_empty(),
-                        );
-                        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code, place);
-                        let prefix = text.prefix_slash(out);
-                        let len = text.render(prefix, MAX_OUTPUT_SIZE - out.len(), None)?;
-                        reserve_capped(out, len, &mut ctx.budget.mem)?;
-                        text.render(prefix, len, Some(out))?;
-                        None
-                    } else {
-                        Some(rendered.as_ref())
-                    }
+                    print_interpolation(interp, &slot, place, scope, ctx, out)?;
+                    None
                 }
                 Node::If(block) => {
                     if let Some(ref mut map) = ctx.map {
@@ -513,8 +463,8 @@ fn evaluate_region(
                     if let Some(ref mut map) = ctx.map {
                         map.cursor = abs_out;
                     }
-                    included = evaluate_include(inc, scope, ctx)?;
-                    included.as_deref()
+                    evaluate_include(inc, scope, ctx, out)?;
+                    None
                 }
                 Node::Message(block) => {
                     // Text mode: render the body inline, ignoring the role marker.
@@ -555,7 +505,183 @@ fn evaluate_region(
     Ok(())
 }
 
-fn code_prefix(before: &str, after: &[Node], rendered: &str) -> Result<&'static str, MdsError> {
+struct PrintPlace<'a> {
+    nodes: &'a [Node],
+    index: usize,
+    known_end: bool,
+    abs_out: u32,
+    define: bool,
+    output: Output,
+    code: bool,
+    reaches_data: bool,
+}
+
+// Keep render-only work off the stack while the evaluator descends into a define.
+#[inline(never)]
+fn print_interpolation(
+    interp: &crate::ast::Interpolation,
+    slot: &Slot,
+    place: PrintPlace<'_>,
+    scope: &Scope,
+    ctx: &mut EvalContext,
+    out: &mut String,
+) -> Result<(), MdsError> {
+    let PrintPlace {
+        nodes,
+        index,
+        known_end,
+        abs_out,
+        define,
+        output,
+        code,
+        reaches_data,
+    } = place;
+    let edges = ctx.span_edges;
+    let rendered = render_expr(&interp.expr, slot, &mut ctx.budget.mem)?;
+    // A define has its own buffer. Protect escapes at its start.
+    let prefix = if code {
+        code_prefix(
+            out,
+            &nodes[index + 1..],
+            &rendered,
+            &mut ctx.budget.code_html,
+        )
+        .map_err(|error| locate_expression_error(error, ctx, interp.offset, Some(interp.len)))?
+    } else if reaches_data
+        && define
+        && crate::safe_text::odd_backslashes(out)
+        && (rendered.starts_with('\\')
+            && rendered
+                .trim_start_matches('\\')
+                .starts_with(|ch: char| ch.is_ascii_punctuation())
+            || rendered.starts_with("&lt;"))
+    {
+        "\\"
+    } else {
+        ""
+    };
+    if !prefix.is_empty() {
+        push_capped(out, prefix, &mut ctx.budget.mem)?;
+        if let Some(map) = ctx
+            .map
+            .as_mut()
+            .filter(|m| m.suppress == 0 && ctx.fn_body_owned)
+        {
+            let start = map.segments.partition_point(|s| s.out < abs_out);
+            for segment in &mut map.segments[start..] {
+                segment.out += prefix.len() as u32;
+            }
+        }
+    }
+    if let Some(ref mut map) = ctx.map {
+        if map.suppress == 0 && !ctx.fn_body_owned {
+            // S3 path: body was suppressed; record the call-site span.
+            // On the S8 path, invoke_function already pushed fine-grained
+            // body segments attributed to the definition file — skip here.
+            map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
+        }
+    }
+    if code && output == Output::Code {
+        push_capped(out, rendered.as_ref(), &mut ctx.budget.mem)?;
+        ctx.budget.code_html.cursor = out.len();
+    } else if !code
+        && output != Output::Quote
+        && reaches_data
+        && needs_safe_text(&interp.expr, slot, scope)?
+    {
+        let code = edges
+            && index
+                .checked_sub(1)
+                .and_then(|i| nodes.get(i))
+                .is_some_and(|node| matches!(node, Node::Text(t) if t.text.ends_with('`')))
+            && nodes.get(index + 1).is_some_and(|node| {
+                matches!(node, Node::Text(t) if (t.text.len() > 1 || index + 2 == nodes.len())
+                    && crate::safe_text::code_span(out, &t.text))
+            });
+        let place = safe_text_place(
+            out,
+            &nodes[index + 1..],
+            rendered.as_ref(),
+            edges,
+            known_end,
+            !ctx.call_stack.is_empty(),
+        );
+        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code, place);
+        let prefix = text.prefix_slash(out);
+        let len = text.render(prefix, MAX_OUTPUT_SIZE - out.len(), None)?;
+        reserve_capped(out, len, &mut ctx.budget.mem)?;
+        text.render(prefix, len, Some(out))?;
+    } else {
+        push_capped(out, rendered.as_ref(), &mut ctx.budget.mem)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CodeHtml {
+    cursor: usize,
+    close: Option<&'static [u8]>,
+}
+
+impl CodeHtml {
+    // Unlike ordinary HTML blocks, these forms persist across a blank line.
+    // Scan each newly appended byte once. Do not treat code payload as Markdown.
+    fn active_at(&mut self, before: &str) -> bool {
+        const RAW: &[(&[u8], &[u8])] = &[
+            (b"<!--", b"-->"),
+            (b"<![CDATA[", b"]]>"),
+            (b"<?", b"?>"),
+            (b"<!", b">"),
+            (b"<pre", b"</pre>"),
+            (b"<script", b"</script>"),
+            (b"<style", b"</style>"),
+            (b"<textarea", b"</textarea>"),
+        ];
+        let bytes = before.as_bytes();
+        let start = self.cursor.min(bytes.len());
+        let mut i = start;
+        for _ in start..bytes.len() {
+            let Some(rest) = bytes.get(i..).filter(|rest| !rest.is_empty()) else {
+                break;
+            };
+            if let Some(close) = self.close {
+                if rest
+                    .get(..close.len())
+                    .is_some_and(|lead| lead.eq_ignore_ascii_case(close))
+                {
+                    self.close = None;
+                    i += close.len();
+                    continue;
+                }
+            } else if rest[0] == b'<' {
+                for &(open, close) in RAW {
+                    if rest
+                        .get(..open.len())
+                        .is_some_and(|lead| lead.eq_ignore_ascii_case(open))
+                        && (!open[1].is_ascii_alphabetic()
+                            || rest
+                                .get(open.len())
+                                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>'))
+                    {
+                        self.close = Some(close);
+                        i += open.len() - 1;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.cursor = bytes.len();
+        self.close.is_some()
+    }
+}
+
+fn code_prefix(
+    before: &str,
+    after: &[Node],
+    rendered: &str,
+    html: &mut CodeHtml,
+) -> Result<&'static str, MdsError> {
     let at_start = before.is_empty() || before.ends_with(['\n', '\r']);
     let after_break = match after.first() {
         None => true,
@@ -564,6 +690,9 @@ fn code_prefix(before: &str, after: &[Node], rendered: &str) -> Result<&'static 
     };
     if !at_start || !after_break {
         return Err(MdsError::builtin_error("code() must be alone on its line."));
+    }
+    if html.active_at(before) {
+        return Err(MdsError::builtin_error("Print code() outside of raw HTML."));
     }
     let blank = before.is_empty()
         || before.ends_with("\n\n")
@@ -1013,7 +1142,9 @@ fn invoke_function(
     let mut body = String::new();
     scope.push_call(func);
     scope.set_param_data(data_params);
+    let html = std::mem::take(&mut ctx.budget.code_html);
     let result = evaluate_function_body(func, call_key, args, scope, ctx, &mut body);
+    ctx.budget.code_html = html;
     let result = prefer_first_error(result, scope.pop());
     ctx.budget.mem.release_to(mark);
     if result.is_ok() {
@@ -1852,7 +1983,8 @@ fn evaluate_include(
     inc: &IncludeDirective,
     scope: &Scope,
     ctx: &mut EvalContext,
-) -> Result<Option<PromptText>, MdsError> {
+    out: &mut String,
+) -> Result<(), MdsError> {
     let ns = scope
         .get_namespace(&inc.alias)
         .ok_or_else(|| MdsError::undefined_var(&inc.alias))?;
@@ -1886,9 +2018,19 @@ fn evaluate_include(
                     )?;
                 }
             }
-            return Ok(None);
+            return Ok(());
         }
     };
+
+    let has_code = prompt_body.has_code && !ctx.held_value;
+    if has_code {
+        let prefix = code_prefix(out, &[], prompt_body, &mut ctx.budget.code_html)?;
+        push_capped(out, prefix, &mut ctx.budget.mem)?;
+        if let Some(map) = ctx.map.as_mut() {
+            map.cursor += prefix.len() as u32;
+        }
+        ctx.emitted_code = true;
+    }
 
     // S6: splice the included module's source-map fragment when a builder is active.
     // `map.cursor` is the absolute byte offset where this include's body starts in
@@ -1904,7 +2046,11 @@ fn evaluate_include(
         }
     }
 
-    Ok(Some(prompt_body.clone()))
+    push_capped(out, prompt_body, &mut ctx.budget.mem)?;
+    if has_code && !prompt_body.ends_with(['\n', '\r']) {
+        push_capped(out, "\n", &mut ctx.budget.mem)?;
+    }
+    Ok(())
 }
 
 /// A single structured message produced by `evaluate_messages_intrinsic`.
@@ -1959,6 +2105,7 @@ pub(crate) fn evaluate_messages_seeded(
         span_edges: true,
     };
     let result = collect_messages_strict(nodes, scope, &mut ctx, out, file, source);
+    ctx.budget.emitted_code |= ctx.emitted_code;
     *budget = ctx.budget;
     result
 }
@@ -2096,6 +2243,7 @@ fn collect_single_message(
         // output. Adding a `clean_output` call here would break the formatter's
         // safety model without any corresponding formatter change.
         let mut content = String::new();
+        ctx.budget.code_html = CodeHtml::default();
         if let Err(error) = evaluate_nodes(&block.body, scope, ctx, &mut content) {
             ctx.budget.mem.release_buffers(content.capacity());
             return Err(error);

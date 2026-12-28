@@ -1345,7 +1345,9 @@ impl ModuleCache {
         } else {
             // Evaluation charged this capacity before its allocation.
             self.kept += capacity;
-            Some(PromptText::from(body_raw))
+            let mut prompt = PromptText::from(body_raw);
+            prompt.has_code = self.budget.emitted_code;
+            Some(prompt)
         };
         let prompt_map = builder.and_then(|mut builder| {
             if prompt_body.is_some()

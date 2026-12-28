@@ -436,17 +436,23 @@ impl Frame {
 
 /// A module's prompt text, shared with its namespace and imported variables.
 #[derive(Clone)]
-pub(crate) struct PromptText(Arc<Value>);
+pub(crate) struct PromptText {
+    value: Arc<Value>,
+    pub(crate) has_code: bool,
+}
 
 impl From<String> for PromptText {
     fn from(text: String) -> Self {
-        Self(Arc::new(Value::String(text)))
+        Self {
+            value: Arc::new(Value::String(text)),
+            has_code: false,
+        }
     }
 }
 
 impl PromptText {
     pub(crate) fn shared_value(&self) -> Arc<Value> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.value)
     }
 }
 
@@ -454,7 +460,7 @@ impl std::ops::Deref for PromptText {
     type Target = str;
 
     fn deref(&self) -> &str {
-        match self.0.as_ref() {
+        match self.value.as_ref() {
             Value::String(text) => text,
             _ => unreachable!("PromptText contains only a string"),
         }

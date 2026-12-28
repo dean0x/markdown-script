@@ -120,6 +120,12 @@ fn quote_preserves_lines_and_uses_the_data_rules_on_each_line() {
     );
     check("{{trim(quote(x))}}", json!("one\n# Two"), r"\> one > # Two");
     check("{{trim(quote(\"# Local\"))}}", json!(null), r"\> # Local");
+    check("{{quote(x)}}", json!("left | right"), "> left | right");
+    check(
+        "{{quote(x)}}",
+        json!("a | b\n---|---"),
+        "> a | b\n> \\---|---",
+    );
 }
 
 #[test]
@@ -210,6 +216,14 @@ fn code_checks_included_pages_and_counts_its_extra_line_in_source_maps() {
         result.into_markdown().unwrap(),
         "<div>\n\n```\n<div>\n```\nAfter\nLast\n"
     );
+    assert_eq!(
+        run("{{code(x)}}").unwrap().into_markdown().unwrap(),
+        "```\n<div>\n```\nLast\n"
+    );
+    let error = run("<pre>\n\n{{code(x)}}\n</pre>\n")
+        .unwrap_err()
+        .serialize();
+    assert!(error.message.contains("outside of raw HTML"));
 }
 
 #[test]
