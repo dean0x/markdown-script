@@ -100,7 +100,7 @@ const ACCUMULATORS: &[(&str, &str, usize)] = &[
     ("evaluator.rs", "fn evaluate_region(", 0),
     ("evaluator.rs", "fn evaluate_other_node(", 1),
     ("evaluator.rs", "fn evaluate_interpolation(", 0),
-    ("evaluator.rs", "fn print_interpolation(", 3),
+    ("evaluator.rs", "fn print_interpolation(", 2),
     ("evaluator.rs", "fn evaluate_include(", 3),
     ("evaluator.rs", "fn evaluate_for(", 0),
     ("resolver.rs", "fn evaluate_regions_with_map(", 0),
