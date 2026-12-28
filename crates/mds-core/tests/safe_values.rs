@@ -443,12 +443,16 @@ fn captures_and_parameters_keep_data_separate_from_other_arguments() {
 
 #[test]
 fn nested_url_data_keeps_its_shape_until_render() {
-    let source = "---\ndata: {x: https://a.example/data}\n---\n@for item in x.rows:\n@if item.keep:\n@if length(item.name) > 4:\n{{item.name}}\n@end\n@end\n@end\n";
+    let source = "---\ndata: {reply: https://a.example/data}\n---\n# Open requests\n\n@for item in reply.result.items:\n@if item.open:\n- {{item.title}}\n@end\n@end\n";
     let files = HashMap::from([("main.mds".into(), source.into())]);
-    let body = json!({"rows":[{"keep":false,"name":"omit"},{"keep":true,"name":RAW}]});
+    let body = json!({"result": {"items": [
+        {"open": true, "title": "Fix crash when a < 5"},
+        {"open": false, "title": "Already done"},
+        {"open": true, "title": "Review notes\n# Extra <img src=q>"}
+    ]}});
     assert_eq!(
         remote(&files, body).into_markdown().unwrap(),
-        format!("{SAFE}\n")
+        "# Open requests\n\n- Fix crash when a < 5\n- Review notes # Extra &lt;img src=q>\n"
     );
 }
 
@@ -543,6 +547,7 @@ fn every_builtin_uses_raw_inputs_and_only_escapes_output_at_render() {
     let rows = [
         ("quote", "quote(x.text)", "> \n> \\# New\n> line"),
         ("code", "code(x.text)", "```\n\n# New\nline\n```"),
+        ("parse_json", "parse_json(x.json_text)", SAFE),
         ("upper", "upper(x.text)", "\\# NEW LINE"),
         ("lower", "lower(x.text)", "\\# new line"),
         ("trim", "trim(x.text)", SAFE),
@@ -584,7 +589,7 @@ fn every_builtin_uses_raw_inputs_and_only_escapes_output_at_render() {
         .filter_map(|line| line.trim().strip_prefix("name: \"")?.strip_suffix("\","))
         .collect();
     assert_eq!(registered, rows.iter().map(|(name, _, _)| *name).collect());
-    let value = json!({"text":RAW,"start":"\n#","end":"\nline","part":"New\nline","separator":"\n","list":["other",RAW],"pair":[RAW,"other"],"duplicates":[RAW,RAW],"num_text":"-5","day":"2026-12-28"});
+    let value = json!({"text":RAW,"start":"\n#","end":"\nline","part":"New\nline","separator":"\n","list":["other",RAW],"pair":[RAW,"other"],"duplicates":[RAW,RAW],"num_text":"-5","day":"2026-12-28","json_text":json!(RAW).to_string()});
     for (_, expr, expected) in rows {
         check(&format!("{{{{{expr}}}}}"), value.clone(), expected);
     }
@@ -813,6 +818,28 @@ fn code_span_proof_requires_balanced_earlier_lines() {
     );
     check("a `b`\nc d `{{x}}`", data, "a `b`\nc d `<em>data</em>`");
 }
+
+#[test]
+fn template_tools_accept_the_new_builtins() {
+    let good = "{{quote(\"Text\")}}\n\n{{code(parse_json(\"42\"))}}\n";
+    mds::check_str(good).unwrap();
+    assert!(mds::lint_str(good)
+        .unwrap()
+        .diagnostics
+        .iter()
+        .all(|d| d.rule != "undefined-fn"));
+    assert_eq!(mds::format_str(&good.replace('\n', "\r\n")).unwrap(), good);
+
+    let bad = "- {{code(\"Text\")}}\n";
+    let errors = [
+        mds::check_str(bad).unwrap_err(),
+        mds::lint_str(bad).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.serialize().message.contains("alone on its line"));
+    }
+}
+
 #[test]
 fn parse_json_returns_data_with_its_shape_intact() {
     let raw = json!({"items": [{"show": false,"name": "omit"}, {"show": true,"name":"<img src=q>\n# Title"}]}).to_string();
