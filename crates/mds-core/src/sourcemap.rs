@@ -557,6 +557,8 @@ pub struct CompileOptions {
     /// CLI sets this to the output file's parent directory (Coder B).
     /// Binding surfaces (napi, Python, WASM) leave it `None`.
     pub source_map_base: Option<std::path::PathBuf>,
+    /// The UTC day available as `today` when the template has no such variable.
+    pub today: Option<crate::Date>,
 }
 
 /// Error returned by [`CompileOptions::validate`] when the field combination is invalid.
@@ -568,6 +570,17 @@ pub struct CompileOptions {
 pub struct InvalidOptionsError;
 
 impl CompileOptions {
+    /// Set `today` from a UTC day in `YYYY-MM-DD` form.
+    ///
+    /// # Errors
+    /// Returns `mds::invalid_options` if `text` is not a valid day.
+    pub fn with_today(mut self, text: &str) -> Result<Self, crate::MdsError> {
+        self.today = Some(crate::Date::parse(text).ok_or_else(|| {
+            crate::MdsError::invalid_options("The today option requires a valid YYYY-MM-DD date.")
+        })?);
+        Ok(self)
+    }
+
     /// Enforce the cross-field invariant: `include_sources_content` requires `source_map`.
     ///
     /// Returns `Err(InvalidOptionsError)` when the combination is invalid.  Each binding

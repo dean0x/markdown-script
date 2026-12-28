@@ -64,6 +64,7 @@ pub(crate) struct EvalBudget {
     message_bytes: usize,
     function_calls: usize,
     pub(crate) mem: MemBudget,
+    pub(crate) today: Option<crate::Date>,
 }
 
 impl EvalBudget {
@@ -500,19 +501,24 @@ fn evaluate_block(
     evaluate_nodes(&block.body, scope, ctx, out)
 }
 
-/// Return the bound slot only if its projection still refers to a value.
-fn resolve_var(name: &str, scope: &Scope) -> Result<Slot, MdsError> {
-    scope
-        .get_slot(name)
-        .filter(|slot| slot.get().is_some())
-        .cloned()
-        .ok_or_else(|| {
-            if scope.is_pending_data(name) {
-                MdsError::internal()
-            } else {
-                MdsError::undefined_var(name)
-            }
-        })
+/// Resolve an author binding before the host day.
+fn resolve_var(name: &str, scope: &Scope, budget: &mut EvalBudget) -> Result<Slot, MdsError> {
+    if let Some(slot) = scope.get_slot(name).filter(|slot| slot.get().is_some()) {
+        return Ok(slot.clone());
+    }
+    if scope.is_pending_data(name) {
+        return Err(MdsError::internal());
+    }
+    if !scope.can_use_today(name) {
+        return Err(MdsError::undefined_var(name));
+    }
+    let day = budget.today.ok_or_else(|| {
+        MdsError::invalid_options(
+            "Set the today option to a UTC date. For mds build, use --today YYYY-MM-DD.",
+        )
+    })?;
+    charge_literal(&mut budget.mem, 0)?;
+    Ok(Slot::from(Value::Date(day)))
 }
 
 fn invalid_projection() -> MdsError {
@@ -524,14 +530,14 @@ fn resolve_dot_path(
     root: &str,
     fields: &[String],
     scope: &Scope,
-    mem: &mut MemBudget,
+    budget: &mut EvalBudget,
 ) -> Result<Slot, MdsError> {
     if fields.len() > MAX_DOT_SEGMENTS {
         return Err(MdsError::syntax(format!(
             "dot path exceeds maximum segment count of {MAX_DOT_SEGMENTS}"
         )));
     }
-    let mut current = resolve_var(root, scope)?;
+    let mut current = resolve_var(root, scope, budget)?;
     for (i, field) in fields.iter().enumerate() {
         // Build the traversed path for error messages (e.g. "a.b" when failing at "c").
         let traversed_path = || {
@@ -542,7 +548,9 @@ fn resolve_dot_path(
         };
         match current.get().ok_or_else(invalid_projection)? {
             Value::Object(map) if map.contains_key(field) => {
-                mem.charge(Part::Temp, Slot::PROJECTION_BYTES.checked_add(field.len()))?;
+                budget
+                    .mem
+                    .charge(Part::Temp, Slot::PROJECTION_BYTES.checked_add(field.len()))?;
                 current = current.project(PathStep::Key(field.clone()));
             }
             Value::Object(_) => {
@@ -568,7 +576,7 @@ fn resolve_dot_path(
 /// This is the core expression evaluator used by interpolation and directive expressions.
 fn evaluate_expr(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Result<Slot, MdsError> {
     match expr {
-        Expr::Var(name) => resolve_var(name, scope),
+        Expr::Var(name) => resolve_var(name, scope, &mut ctx.budget),
         Expr::Call { name, args } => call_function(name, args, scope, ctx, 0),
         Expr::QualifiedCall {
             namespace,
@@ -583,7 +591,7 @@ fn evaluate_expr(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Resul
                     "'{object}' is an imported module, not a variable — to call a function use {{{object}.func()}}"
                 )));
             }
-            resolve_dot_path(object, fields, scope, &mut ctx.budget.mem)
+            resolve_dot_path(object, fields, scope, &mut ctx.budget)
         }
         Expr::Calc(first, rest) => evaluate_calculation(first, rest, scope, ctx),
         literal => {
@@ -628,6 +636,7 @@ fn numeric_operand(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Res
             Value::Number(number) => Ok(*number),
             value => Err(MdsError::numeric_type_mismatch(
                 "A calculation",
+                "numbers",
                 value.type_name(),
                 None,
             )),
@@ -702,13 +711,13 @@ fn resolve_args(
             let literal_len = match arg {
                 Arg::StringLiteral(s) => s.len(),
                 Arg::NumberLiteral(_) | Arg::BooleanLiteral(_) | Arg::NullLiteral => 0,
-                Arg::Var(name) => return resolve_var(name, scope),
+                Arg::Var(name) => return resolve_var(name, scope, &mut ctx.budget),
                 Arg::Call {
                     name,
                     args: inner_args,
                 } => return call_held(name, inner_args, scope, ctx, depth + 1),
                 Arg::MemberAccess { object, fields } => {
-                    return resolve_dot_path(object, fields, scope, &mut ctx.budget.mem)
+                    return resolve_dot_path(object, fields, scope, &mut ctx.budget)
                 }
             };
             // One charge for every literal, before its value is built.
@@ -1262,16 +1271,20 @@ fn compare_ordered(op: OrderOp, lhs: &Value, rhs: &Value) -> Result<bool, MdsErr
             .partial_cmp(right)
             .filter(|_| left.is_finite() && right.is_finite())
             .ok_or_else(|| MdsError::calculation("You cannot compare a non-finite number."))?,
+        (Value::Date(left), Value::Date(right)) => left.cmp(right),
+
         (Value::String(_), Value::String(_)) => {
             return Err(MdsError::numeric_type_mismatch(
                 "An order comparison",
+                "two numbers or two dates",
                 "two strings",
-                Some("Version texts such as \"1.10\" and \"1.9\" do not compare as numbers."),
+                Some("Version texts such as \"1.10\" and \"1.9\" do not compare as numbers. MDS has no version comparison function."),
             ));
         }
-        (Value::Number(_), other) | (other, _) => {
+        (Value::Number(_) | Value::Date(_), other) | (other, _) => {
             return Err(MdsError::numeric_type_mismatch(
                 "An order comparison",
+                "two numbers or two dates",
                 other.type_name(),
                 None,
             ));
@@ -2768,11 +2781,13 @@ mod tests {
     fn evaluator_refuses_pending_variable_reads() {
         let mut scope = Scope::new();
         scope.set_pending_data(["item".to_owned()].into_iter().collect());
-        let err = resolve_var("item", &scope).unwrap_err();
+        let err = resolve_var("item", &scope, &mut EvalBudget::default()).unwrap_err();
         assert_eq!(err.serialize().code, "mds::internal");
         scope.set_var("item", Value::from("known"));
         assert_eq!(
-            resolve_var("item", &scope).unwrap().get(),
+            resolve_var("item", &scope, &mut EvalBudget::default())
+                .unwrap()
+                .get(),
             Some(&Value::from("known"))
         );
     }

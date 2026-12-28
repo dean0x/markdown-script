@@ -1170,6 +1170,8 @@ fn scan_secrets<'p>(value: &Value, policy: &'p NetworkPolicy) -> Result<Option<&
         }
         match value {
             Value::String(text) => Ok(find_secret(text, policy)),
+            Value::Date(day) => Ok(find_secret(&day.to_string(), policy)),
+
             Value::Array(items) => {
                 for item in items {
                     if let Some(name) = walk(item, policy, depth + 1)? {

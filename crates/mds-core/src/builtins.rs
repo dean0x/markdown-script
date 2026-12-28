@@ -11,9 +11,12 @@
 //! **Array:** `split`, `join`, `length`, `first`, `last`, `reverse`, `sort`,
 //! `unique`, `slice` (array variant)
 //!
-//! **Conversion:** `string`, `number`
+//! **Conversion:** `string`, `number`, `date`
+//!
+//! **Date arithmetic:** `days_between`
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use crate::error::MdsError;
 use crate::evaluator::budget::{display_len, format_exact, render_prefixed_value, render_value};
@@ -57,7 +60,7 @@ pub(crate) enum Bound {
 /// dispatch handler live in one place. `get_builtin` and `call_builtin` both
 /// read this array, so a new built-in needs exactly one entry here.
 ///
-/// Linear scan over 18 elements is intentional — the array is small and
+/// Linear scan over this table is intentional — the array is small and
 /// cache-resident. A hash map would add allocation and indirection for no
 /// measurable gain at this cardinality.
 static BUILTINS: &[BuiltinMeta] = &[
@@ -188,6 +191,20 @@ static BUILTINS: &[BuiltinMeta] = &[
         min_args: 1,
         max_args: 1,
         handler: builtin_number,
+        bound: Bound::Scalar,
+    },
+    BuiltinMeta {
+        name: "date",
+        min_args: 1,
+        max_args: 1,
+        handler: builtin_date,
+        bound: Bound::Scalar,
+    },
+    BuiltinMeta {
+        name: "days_between",
+        min_args: 2,
+        max_args: 2,
+        handler: builtin_days_between,
         bound: Bound::Scalar,
     },
 ];
@@ -558,13 +575,14 @@ fn builtin_join(args: &[Value]) -> Result<Value, MdsError> {
         .map_or_else(|| join_len(arr, sep).map_err(JoinError::diagnostic), Ok)?;
     let mut out = String::with_capacity(len);
     for (i, v) in arr.iter().enumerate() {
-        let Value::String(s) = v else {
-            return Err(JoinError::Element(v.type_name()).diagnostic());
-        };
         if i > 0 {
             out.push_str(sep);
         }
-        out.push_str(s);
+        match v {
+            Value::String(s) => out.push_str(s),
+            Value::Date(day) => write!(out, "{day}").map_err(|_| MdsError::internal())?,
+            _ => return Err(JoinError::Element(v.type_name()).diagnostic()),
+        }
     }
     Ok(Value::String(out))
 }
@@ -588,7 +606,7 @@ impl JoinError {
     fn diagnostic(self) -> MdsError {
         match self {
             Self::Element(kind) => MdsError::builtin_error(format!(
-                "join() requires an array of strings, but found {kind} in array"
+                "join() requires an array of strings or dates, but found {kind} in array"
             )),
             Self::Size => builtin_output_too_large("join"),
         }
@@ -598,13 +616,16 @@ impl JoinError {
 fn join_len(arr: &[Value], sep: &str) -> Result<usize, JoinError> {
     let mut len = 0usize;
     for (i, v) in arr.iter().enumerate() {
-        let Value::String(s) = v else {
-            return Err(JoinError::Element(v.type_name()));
+        let count = match v {
+            Value::String(s) => s.len(),
+            Value::Date(_) => crate::Date::TEXT_LEN,
+            _ => return Err(JoinError::Element(v.type_name())),
         };
+
         let separator = if i == 0 { 0 } else { sep.len() };
         len = len
             .checked_add(separator)
-            .and_then(|n| n.checked_add(s.len()))
+            .and_then(|n| n.checked_add(count))
             .filter(|&n| n <= MAX_OUTPUT_SIZE)
             .ok_or(JoinError::Size)?;
     }
@@ -670,34 +691,38 @@ fn builtin_sort(args: &[Value]) -> Result<Value, MdsError> {
     }
     // Dispatch on the first element's type; helpers validate and sort.
     match &arr[0] {
-        Value::String(_) => sort_strings(arr),
+        Value::String(_) | Value::Date(_) => sort_text_or_dates(arr),
         Value::Number(_) => sort_numbers(arr),
+
         other => Err(MdsError::builtin_error(format!(
-            "sort() requires an array of strings or numbers, got array of {}",
+            "sort() requires an array of strings, numbers or dates, got array of {}",
             other.type_name()
         ))),
     }
 }
 
-/// Sort a non-empty homogeneous array of strings alphabetically.
+/// Sort a non-empty homogeneous array of strings or dates.
 ///
 /// Validates homogeneity BEFORE cloning so a type error on a large array pays
 /// no allocation cost.
-fn sort_strings(arr: &[Value]) -> Result<Value, MdsError> {
+fn sort_text_or_dates(arr: &[Value]) -> Result<Value, MdsError> {
+    let first = &arr[0];
     for item in arr {
-        if !matches!(item, Value::String(_)) {
+        if std::mem::discriminant(item) != std::mem::discriminant(first) {
             return Err(MdsError::builtin_error(format!(
-                "sort() requires a homogeneous array; found {} mixed with string",
-                item.type_name()
+                "sort() requires a homogeneous array; found {} mixed with {}",
+                item.type_name(),
+                first.type_name()
             )));
         }
     }
-    // SAFE to use unstable sort: `Value::String` comparisons are total on the full
-    // payload — two elements that compare equal ARE identical strings, so any
+    // SAFE to use unstable sort: comparisons here are total on the full
+    // payload — two elements that compare equal are identical values, so any
     // permutation of ties produces the same observable array (tie-free in effect).
     let mut sorted = arr.to_vec();
     sorted.sort_unstable_by(|a, b| match (a, b) {
         (Value::String(a), Value::String(b)) => a.cmp(b),
+        (Value::Date(a), Value::Date(b)) => a.cmp(b),
         _ => unreachable!(),
     });
     Ok(Value::Array(sorted))
@@ -752,6 +777,8 @@ fn unique_key(v: &Value) -> Result<String, MdsError> {
         // Match the ordinary f64 display used for numeric keys, which differs
         // from Value's display at the i64 boundary and for negative zero.
         Value::Number(n) => return render_number_key(*n),
+        Value::Date(_) => "d:",
+
         Value::Boolean(_) => "b:",
         Value::Null => "null:",
         Value::Array(_) => "a:",
@@ -798,6 +825,24 @@ fn builtin_string(args: &[Value]) -> Result<Value, MdsError> {
 #[inline(never)]
 fn string_result_len(args: &[Value]) -> Option<usize> {
     display_len(args.first()?)
+}
+
+fn builtin_date(args: &[Value]) -> Result<Value, MdsError> {
+    let text = require_string(args, "date")?;
+    crate::Date::from_text(text)
+        .map(Value::Date)
+        .map_err(MdsError::builtin_error)
+}
+
+fn builtin_days_between(args: &[Value]) -> Result<Value, MdsError> {
+    match args {
+        [Value::Date(first), Value::Date(last)] => {
+            Ok(Value::Number(f64::from(last.ordinal() - first.ordinal())))
+        }
+        _ => Err(MdsError::builtin_error(
+            "days_between() requires two dates. Use date(...) to convert a string to a date.",
+        )),
+    }
 }
 
 fn builtin_number(args: &[Value]) -> Result<Value, MdsError> {
@@ -1321,7 +1366,7 @@ mod tests {
         assert_eq!(error.code, "mds::builtin");
         assert_eq!(
             error.message,
-            "join() requires an array of strings, but found null in array"
+            "join() requires an array of strings or dates, but found null in array"
         );
         if let Value::Array(values) = &mut items {
             values.swap(1, 2);

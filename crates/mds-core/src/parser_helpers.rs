@@ -474,6 +474,8 @@ fn parse_calculation(s: &str) -> Result<Option<Expr>, MdsError> {
     let mut operators = Vec::new();
     let mut start = 0;
     let mut over_limit = false;
+    let mut missing_minus_space = false;
+    let mut checked_minus = false;
     scan_bytes(s.as_bytes(), true, |i, ch, depth| {
         if depth != 0 {
             return false;
@@ -496,6 +498,27 @@ fn parse_calculation(s: &str) -> Result<Option<Expr>, MdsError> {
             {
                 CalcOp::Subtract
             }
+            b'-' if !checked_minus
+                && s[i + 1..]
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                let left = s[start..i].trim();
+                if left.is_empty()
+                    || left.strip_suffix(['e', 'E']).is_some_and(|mantissa| {
+                        looks_like_number(mantissa) && mantissa.parse::<f64>().is_ok()
+                    })
+                {
+                    return false;
+                }
+                // Inspect each left operand at most once for the spacing hint.
+                checked_minus = true;
+                if is_valid_identifier(left) || left.parse::<f64>().is_ok() || left.ends_with(')') {
+                    missing_minus_space = true;
+                    return true;
+                }
+                return false;
+            }
             b'*' => CalcOp::Multiply,
             b'/' => CalcOp::Divide,
             _ => return false,
@@ -506,8 +529,15 @@ fn parse_calculation(s: &str) -> Result<Option<Expr>, MdsError> {
         }
         operators.push((i, op));
         start = i + 1;
+        checked_minus = false;
         false
     });
+    if missing_minus_space {
+        return Err(MdsError::syntax(
+            "For subtraction, write a space on each side of `-`.",
+        ));
+    }
+
     if over_limit {
         return Err(MdsError::syntax(format!(
             "A calculation can have at most {MAX_LOGICAL_OPERANDS} operands."

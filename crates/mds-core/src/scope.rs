@@ -400,6 +400,8 @@ pub struct Scope {
     head: Option<Arc<CaptureLink>>,
     /// A validation found a read of the prompt that an import gave.
     prompt_read: std::cell::Cell<bool>,
+    /// A validation found a read of the host day.
+    pub(crate) today_read: std::cell::Cell<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +510,7 @@ impl Scope {
             pending_namespaces: HashMap::new(),
             head: None,
             prompt_read: Default::default(),
+            today_read: Default::default(),
         }
     }
 
@@ -610,6 +613,11 @@ impl Scope {
         {
             self.prompt_read.set(true);
         }
+    }
+
+    /// A host day is a fallback, not an import or a variable in the scope.
+    pub(crate) fn can_use_today(&self, name: &str) -> bool {
+        name == "today" && !self.is_page_alias(name) && self.get_namespace(name).is_none()
     }
 
     pub(crate) fn reads_prompt(&self) -> bool {

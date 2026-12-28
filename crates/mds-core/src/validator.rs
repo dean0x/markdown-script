@@ -390,6 +390,9 @@ fn validate_var<'a>(
     let value = scope.get_var(name);
     if value.is_some() || scope.is_pending_data(name) {
         Ok(value)
+    } else if scope.can_use_today(name) {
+        scope.today_read.set(true);
+        Ok(None)
     } else {
         Err(MdsError::undefined_var_at(
             name,

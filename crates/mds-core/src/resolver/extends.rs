@@ -499,6 +499,8 @@ impl ModuleCache {
         // even though each part was checked at parse time.)
         let mut scope = components.scope.clone();
         Self::validate_extends_components(&components, &mut scope)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, None);
 
         let ExtendsComponents {

@@ -796,6 +796,7 @@ impl ModuleCache {
         // Zero-cost path: when opts.source_map=false this remains false and no
         // MapBuilder is allocated for sub-modules (AC-PERF-01).
         self.source_map_mode = opts.source_map;
+        self.budget.today = opts.today;
 
         // The entry holds its tree charge as a temporary until the module closes.
         let module = self.parse_charged(ctx, false)?;
@@ -831,6 +832,8 @@ impl ModuleCache {
 
         let mut scope = components.scope.clone();
         Self::validate_extends_components(&components, &mut scope)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
         self.keep_lint_page_aliases(&mut scope);
         if self.data.pending {
@@ -894,6 +897,17 @@ impl ModuleCache {
         )
     }
 
+    // Tooling still validates the full scope. Skip output if the host day is unknown.
+    pub(super) fn mark_today_pending(&mut self, scope: &Scope) {
+        if self.analyze_data
+            && !self.data.compile
+            && self.budget.today.is_none()
+            && scope.today_read.get()
+        {
+            self.data.pending = true;
+        }
+    }
+
     // Move the alias names after validation. Evaluation uses their bound values.
     fn keep_lint_page_aliases(&mut self, scope: &mut Scope) {
         if let Some(aliases) = &mut self.lint_page_aliases {
@@ -929,6 +943,8 @@ impl ModuleCache {
         validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
         self.keep_lint_page_aliases(&mut scope);
 
@@ -1253,6 +1269,8 @@ impl ModuleCache {
 
         // Validate semantic correctness before evaluation
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, None);
         Ok((scope, defs, data_chain))
     }

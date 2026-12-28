@@ -149,6 +149,8 @@ fn yaml_type_name(v: &serde_yaml_ng::Value) -> &'static str {
 pub enum Value {
     String(String),
     Number(f64),
+    Date(crate::Date),
+
     Boolean(bool),
     Array(Vec<Value>),
     Object(HashMap<String, Value>),
@@ -166,6 +168,8 @@ impl Value {
             Value::Null => false,
             Value::String(s) => !s.is_empty(),
             Value::Number(n) => *n != 0.0 && !n.is_nan(),
+            Value::Date(_) => true,
+
             Value::Array(a) => !a.is_empty(),
             Value::Object(m) => !m.is_empty(),
         }
@@ -326,6 +330,8 @@ impl Value {
         match self {
             Value::String(_) => "string",
             Value::Number(_) => "number",
+            Value::Date(_) => "date",
+
             Value::Boolean(_) => "boolean",
             Value::Array(_) => "array",
             Value::Object(_) => "object",
@@ -400,6 +406,8 @@ impl fmt::Display for Value {
                 }
             }
             Value::Boolean(b) => write!(f, "{b}"),
+            Value::Date(day) => day.fmt(f),
+
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {

@@ -467,11 +467,13 @@ pub enum MdsError {
     },
 
     /// An operand has the wrong type for a numeric expression.
-    #[error("{operation} requires numbers. Got {got}.")]
+    #[error("{operation} requires {expected}. Got {got}.")]
     #[diagnostic(code(mds::type_mismatch))]
     #[non_exhaustive]
     NumericTypeMismatch {
         operation: &'static str,
+        expected: &'static str,
+
         got: &'static str,
         #[help]
         help: Option<&'static str>,
@@ -1003,11 +1005,15 @@ impl MdsError {
 
     pub(crate) fn numeric_type_mismatch(
         operation: &'static str,
+        expected: &'static str,
+
         got: &'static str,
         help: Option<&'static str>,
     ) -> Self {
         Self::NumericTypeMismatch {
             operation,
+            expected,
+
             got,
             help,
             span: None,

@@ -43,6 +43,7 @@ pub(crate) mod arity;
 pub(crate) mod ast;
 pub(crate) mod builtins;
 pub(crate) mod data;
+mod date;
 mod directory_observations;
 pub(crate) mod error;
 pub(crate) mod escape_class;
@@ -62,6 +63,7 @@ pub(crate) mod scope;
 pub(crate) mod source_path;
 pub(crate) mod sourcemap;
 pub(crate) mod validator;
+
 pub(crate) mod value;
 pub(crate) mod vars_json;
 #[cfg(any(windows, test))]
@@ -135,7 +137,9 @@ use std::path::Path;
 use evaluator::budget::{MemBudget, Part};
 use resolver::{parse_frontmatter_yaml_with, Allowance};
 
+pub use date::Date;
 pub use error::{module_count_exceeded, MdsError, SerializedError, SerializedSpan};
+
 pub use value::Value;
 
 /// The output of a compiled MDS template — either Markdown or structured messages.

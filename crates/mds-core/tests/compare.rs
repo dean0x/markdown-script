@@ -126,7 +126,7 @@ fn tells_the_reader_why_version_strings_do_not_compare() {
     assert!(error.message.contains("two strings"));
     assert_eq!(
         error.help.as_deref(),
-        Some("Version texts such as \"1.10\" and \"1.9\" do not compare as numbers.")
+        Some("Version texts such as \"1.10\" and \"1.9\" do not compare as numbers. MDS has no version comparison function.")
     );
 }
 
@@ -248,4 +248,26 @@ fn message_role_rejects_calculation_over_data_before_evaluation() {
         .unwrap_err()
         .serialize();
     assert_eq!(error.code, "mds::data", "{error:?}");
+}
+
+#[test]
+fn suggests_spaces_for_subtraction_next_to_a_number() {
+    for source in ["{{ a-1 }}", "{{ a -1 }}", "{{ 2-1 }}", "{{ a- 1 }}"] {
+        let error = compile_error(source);
+        assert!(
+            error.message.contains("space on each side of `-`"),
+            "{source}: {error:?}"
+        );
+    }
+    let error = compile_error("{{ invalid-name }}");
+    assert!(!error.message.contains("space on each side"));
+    assert_eq!(
+        render("{{ string('a-1') }}; {{ 2e-1 + 0 }}; {{ -1 + 0 }}").trim(),
+        "a-1; 0.2; -1"
+    );
+}
+
+#[test]
+fn calculation_prints_negative_zero_as_zero() {
+    assert_eq!(render("{{ 0 * -1 }}; {{ -1 / 2 }}").trim(), "0; -0.5");
 }

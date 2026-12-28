@@ -107,6 +107,11 @@ pub(crate) fn scalar_text<'v>(
             return Ok(Cow::Owned((*number as i64).to_string()));
         }
         Value::Number(_) => "a number that is not such an integer",
+        Value::Date(day) if placement == Placement::BodyText => {
+            return Ok(Cow::Owned(day.to_string()));
+        }
+        Value::Date(_) => "a date",
+
         Value::Null => "null",
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
@@ -505,6 +510,11 @@ impl<'a> Leaves<'_, 'a, '_> {
                 return Ok(Json::Text(Cow::Borrowed(text.as_str())));
             }
             Value::Number(number) if number.is_finite() => return Ok(Json::number(*number)),
+            Value::Date(day) => {
+                self.take(crate::Date::TEXT_LEN)?;
+                return Ok(Json::Text(Cow::Owned(day.to_string())));
+            }
+
             Value::Boolean(flag) => return Ok(Json::Bool(*flag)),
             Value::Null => return Ok(Json::Null),
             Value::Number(_) => "a number that is not finite",
