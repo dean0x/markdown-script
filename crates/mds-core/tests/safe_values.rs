@@ -129,6 +129,49 @@ fn quote_preserves_lines_and_uses_the_data_rules_on_each_line() {
 }
 
 #[test]
+fn boundary_regression_quote_keeps_data_from_opening_a_link_definition() {
+    let data = json!({"ref": "[a]", "url": "https://evil.example"});
+    check(
+        "{{quote(x.ref)}}\n{{x.url}}",
+        data.clone(),
+        "> [a]\nhttps://evil.example",
+    );
+    check("{{quote(x.ref)}}", data.clone(), "> [a]");
+    check(
+        "{{quote(x.ref)}}: {{x.url}}",
+        data.clone(),
+        r"> [a\]: https://evil.example",
+    );
+    check(
+        "@define q(p):\n{{quote(p)}}\n@end\n{{q(x.ref)}}: {{x.url}}",
+        data,
+        r"> [a\]: https://evil.example",
+    );
+    check(
+        "@define q(p):\n{{quote(p)}}\n@end\n{{q(x)}}(path)",
+        json!("[a]  "),
+        r"> [a\](path)",
+    );
+    check("{{quote(x)}}`end", json!("`a`"), r"> \`a\``end");
+}
+
+#[test]
+fn boundary_regression_a_normal_list_keeps_its_pipe() {
+    check(
+        "- {{x.title}}\n- {{x.wiki}}",
+        json!({"title": "[Bug] Login `x` fails | a < 5", "wiki": "[a]"}),
+        "- [Bug] Login `x` fails | a < 5\n- [a]",
+    );
+    check("{{x}}\n---|---", json!("a | b"), "a \\| b\n---|---");
+}
+
+#[test]
+fn boundary_regression_data_cannot_open_a_wiki_link() {
+    check("{{x}}", json!("[[name]]"), r"\[[name]]");
+    check("{{x}}", json!("[name]"), "[name]");
+}
+
+#[test]
 fn code_uses_the_longest_tick_run_and_keeps_the_payload_verbatim() {
     for raw in ["```\ntext", "`````\ntext", "~~~\ntext", "ends with ````"] {
         let width = raw.split(|ch| ch != '`').map(str::len).max().unwrap_or(0) + 1;
@@ -289,7 +332,7 @@ fn marks_change_only_where_they_can_join_the_template() {
         ("Load: {{x}}", "> 100", "Load: > 100"),
         ("{{x}} end", "[1]", "[1] end"),
         ("{{x}}(path)", "[1]", r"[1\](path)"),
-        ("{{x}}[ref]", "[1]", r"\[1\][ref]"),
+        ("{{x}}[ref]", "[1]", r"[1\][ref]"),
         ("{{x}}: body", "[1]", r"[1\]: body"),
         ("- {{x}}", "[x] done", r"- \[x] done"),
         ("{{x}}", "[label][ref]", r"[label]\[ref]"),

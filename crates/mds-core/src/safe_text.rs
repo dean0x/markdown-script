@@ -91,7 +91,8 @@ pub(crate) fn bounded_prefix(text: &str, max: usize) -> &str {
 // A delimiter on another line can give a pipe table meaning without a second
 // pipe on this line. Accept a superset of the Markdown delimiter grammar.
 pub(crate) fn table_delimiter(line: &str) -> bool {
-    line.contains('-')
+    line.contains('|')
+        && line.contains('-')
         && line
             .bytes()
             .all(|b| matches!(b, b'-' | b':' | b'|' | b' ' | b'\t' | b'>' | b'\r'))
@@ -116,7 +117,7 @@ pub(crate) struct SafeText<'a> {
     pipe: bool,
     last_close: Option<usize>,
     open_brackets: bool,
-    close_end: bool,
+    close_end: Option<usize>,
     slash_end: bool,
 }
 
@@ -193,10 +194,18 @@ impl<'a> SafeText<'a> {
                             .any(table_delimiter)
                     })),
             last_close: text.rfind(']'),
-            open_brackets: brackets_at_start || place.next == Some(Some('[')),
-            close_end: matches!(place.next, None | Some(Some('(' | '[' | ':'))),
+            open_brackets: brackets_at_start,
+            close_end: match place.next {
+                None | Some(Some('(' | '[' | ':')) => text.strip_suffix(']').map(str::len),
+                _ => None,
+            },
             slash_end: !matches!(place.next, Some(Some(ch)) if ch == ' ' || ch.is_alphanumeric()),
         }
+    }
+
+    pub(crate) fn protect_quote_end(&mut self) {
+        // A define can trim the trailing whitespace before the quote is printed.
+        self.close_end = self.text.trim_end().strip_suffix(']').map(str::len);
     }
 
     pub(crate) fn prefix_slash(&self, before: &str) -> bool {
@@ -228,8 +237,11 @@ impl<'a> SafeText<'a> {
             || (ch == '`' && self.backticks)
             || (ch == '|' && self.pipe)
             || (ch == '['
-                && (self.open_brackets || prev == ']' || self.last_close.is_none_or(|end| end < i)))
-            || (ch == ']' && next.is_none() && self.close_end)
+                && (self.open_brackets
+                    || next == Some('[')
+                    || prev == ']'
+                    || self.last_close.is_none_or(|end| end < i)))
+            || self.close_end == Some(i)
             || (ch == '(' && prev == ']')
             || (ch == '<' && word.needs_entity(self.text, i, next))
     }

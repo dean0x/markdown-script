@@ -49,7 +49,13 @@ pub(crate) enum Output {
     Code,
 }
 
-type ManagedBuiltin = fn(&[Value], bool, &mut MemBudget) -> Result<Value, MdsError>;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct QuoteTail {
+    pub(crate) next: Option<Option<char>>,
+    pub(crate) protect_pipe: bool,
+}
+
+type ManagedBuiltin = fn(&[Value], Option<QuoteTail>, &mut MemBudget) -> Result<Value, MdsError>;
 
 pub(crate) enum Handler {
     Plain(fn(&[Value]) -> Result<Value, MdsError>),
@@ -261,7 +267,11 @@ static BUILTINS: &[BuiltinMeta] = &[
     },
 ];
 
-fn builtin_parse_json(args: &[Value], _: bool, mem: &mut MemBudget) -> Result<Value, MdsError> {
+fn builtin_parse_json(
+    args: &[Value],
+    _: Option<QuoteTail>,
+    mem: &mut MemBudget,
+) -> Result<Value, MdsError> {
     let text = require_string(args, "parse_json")?;
     crate::data::parse_json_expression(text, mem)
 }
@@ -286,7 +296,7 @@ pub(crate) fn get_builtin(name: &str) -> Option<&'static BuiltinMeta> {
 pub(crate) fn call_builtin(name: &str, args: &[Value]) -> Result<Value, MdsError> {
     match get_builtin(name).map(|def| &def.handler) {
         Some(Handler::Plain(handler)) => handler(args),
-        Some(Handler::Managed(_, handler)) => handler(args, false, &mut MemBudget::default()),
+        Some(Handler::Managed(_, handler)) => handler(args, None, &mut MemBudget::default()),
         None => Err(MdsError::undefined_fn(name)),
     }
 }

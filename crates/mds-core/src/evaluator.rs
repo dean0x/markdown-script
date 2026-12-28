@@ -15,7 +15,7 @@ use crate::ast::{
     render_signature, required_param_count, Arg, BlockNode, CalcOp, Condition, Expr, ForBlock,
     IfBlock, IncludeDirective, MessageBlock, Node, OrderOp,
 };
-use crate::builtins::{get_builtin, Bound, BuiltinMeta, Handler, Output};
+use crate::builtins::{get_builtin, Bound, BuiltinMeta, Handler, Output, QuoteTail};
 use crate::error::MdsError;
 use crate::limits::{
     MAX_ARRAY_ELEMENTS, MAX_DOT_SEGMENTS, MAX_ELSEIF_BRANCHES, MAX_MESSAGES_TOTAL_SIZE,
@@ -124,6 +124,7 @@ pub(crate) struct EvalContext<'a> {
     block_value: bool,
     emitted_code: bool,
     span_edges: bool,
+    quote_tail: QuoteTail,
     /// Display path of the current module, used for `type_mismatch_at` spans.
     ///
     /// Matches the `file_str` field in `ModuleCtx` (`resolver/context.rs`).  Set to `""`
@@ -206,6 +207,7 @@ pub(crate) fn evaluate_seeded(
         block_value: false,
         emitted_code: false,
         span_edges: true,
+        quote_tail: QuoteTail::default(),
     };
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
     ctx.budget.emitted_code |= ctx.emitted_code;
@@ -297,6 +299,7 @@ pub(crate) fn evaluate_with_map_seeded(
         block_value: false,
         emitted_code: false,
         span_edges: true,
+        quote_tail: QuoteTail::default(),
     };
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
     ctx.budget.emitted_code |= ctx.emitted_code;
@@ -518,7 +521,12 @@ fn evaluate_interpolation(
         prepare_interpolation(abs_out, &interp.expr, scope, ctx, out, &nodes[index + 1..]);
     let prev_code = std::mem::take(&mut ctx.emitted_code);
     let prior_block = std::mem::take(&mut ctx.block_value);
+    let prior_quote_tail = ctx.quote_tail;
+    if output == Output::Quote {
+        ctx.quote_tail = quote_tail(out, &nodes[index + 1..], known_end, ctx);
+    }
     let evaluated = evaluate_expr(&interp.expr, scope, ctx);
+    ctx.quote_tail = prior_quote_tail;
     let block_value = ctx.block_value;
     ctx.block_value |= prior_block;
     let code = !ctx.held_value && (output == Output::Code || ctx.emitted_code);
@@ -755,6 +763,22 @@ fn code_prefix(
     } else {
         "\n"
     })
+}
+
+#[inline(never)]
+fn quote_tail(before: &str, after: &[Node], known_end: bool, ctx: &EvalContext) -> QuoteTail {
+    let place = safe_text_place(
+        before,
+        after,
+        "|",
+        true,
+        known_end,
+        !ctx.call_stack.is_empty(),
+    );
+    QuoteTail {
+        next: place.next,
+        protect_pipe: place.protect_pipe,
+    }
 }
 
 fn safe_text_place<'a>(
@@ -1574,7 +1598,7 @@ fn run_builtin(
             let data = output == Output::Quote
                 && !ctx.held_value
                 && (block_arg || scope.reaches_data() && arg_reads_data(&args[0], scope, 0)?);
-            let value = handler(&values, data, &mut ctx.budget.mem)?;
+            let value = handler(&values, data.then_some(ctx.quote_tail), &mut ctx.budget.mem)?;
             ctx.block_value |= output != Output::Plain;
             Ok((value, None))
         }
@@ -2228,6 +2252,7 @@ pub(crate) fn evaluate_messages_seeded(
         block_value: false,
         emitted_code: false,
         span_edges: true,
+        quote_tail: QuoteTail::default(),
     };
     let result = collect_messages_strict(nodes, scope, &mut ctx, out, file, source);
     ctx.budget.emitted_code |= ctx.emitted_code;
@@ -2589,6 +2614,7 @@ mod tests {
             block_value: false,
             emitted_code: false,
             span_edges: true,
+            quote_tail: QuoteTail::default(),
         }
     }
 

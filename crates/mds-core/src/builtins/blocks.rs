@@ -3,14 +3,18 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
 
-use super::{builtin_output_too_large, require_string_at};
+use super::{builtin_output_too_large, require_string_at, QuoteTail};
 use crate::evaluator::budget::{display_len, render_value, MemBudget, Part};
 use crate::limits::MAX_OUTPUT_SIZE;
 use crate::safe_text::{line_break, Place, SafeText};
 use crate::value::{Value, MAX_VALUE_DEPTH};
 use crate::MdsError;
 
-pub(super) fn quote(args: &[Value], data: bool, mem: &mut MemBudget) -> Result<Value, MdsError> {
+pub(super) fn quote(
+    args: &[Value],
+    data: Option<QuoteTail>,
+    mem: &mut MemBudget,
+) -> Result<Value, MdsError> {
     let text = match &args[0] {
         Value::String(text) => Cow::Borrowed(text.as_str()),
         Value::Object(_) => {
@@ -36,7 +40,7 @@ pub(super) fn quote(args: &[Value], data: bool, mem: &mut MemBudget) -> Result<V
 
 fn quote_lines(
     mut text: &str,
-    data: bool,
+    data: Option<QuoteTail>,
     limit: usize,
     mut out: Option<&mut String>,
 ) -> Result<usize, MdsError> {
@@ -61,8 +65,17 @@ fn quote_lines(
             out.push_str("> ");
         }
         first = false;
-        let bytes = if data {
-            SafeText::new(line, false, place).render(false, left, out.as_deref_mut())?
+        let bytes = if let Some(tail) = data {
+            let mut place = place;
+            if split.is_none() {
+                place.next = tail.next;
+                place.protect_pipe = tail.protect_pipe;
+            }
+            let mut safe = SafeText::new(line, false, place);
+            if !matches!(place.next, Some(None | Some('\r' | '\n'))) {
+                safe.protect_quote_end();
+            }
+            safe.render(false, left, out.as_deref_mut())?
         } else {
             if line.len() > left {
                 return Err(MdsError::output_size_exceeded());
@@ -88,7 +101,11 @@ fn quote_lines(
     Err(MdsError::internal())
 }
 
-pub(super) fn code(args: &[Value], _: bool, mem: &mut MemBudget) -> Result<Value, MdsError> {
+pub(super) fn code(
+    args: &[Value],
+    _: Option<QuoteTail>,
+    mem: &mut MemBudget,
+) -> Result<Value, MdsError> {
     let lang = if args.len() == 2 {
         require_string_at(args, 1, "code", "lang")?
     } else {
