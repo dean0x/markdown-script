@@ -21,9 +21,14 @@
 // of the seven napi platform packages has the `mds` program of its system, with
 // the execute right. It reads the tarballs, because npm publishes those.
 //
+// With --wheel <target>, it checks the one .whl file of the current folder: it
+// has the `mds` program of the target as its only script, and the NOTICE of the
+// Python package.
+//
 // Usage:
 //   node scripts/verify-pack-contents.mjs
 //   node scripts/verify-pack-contents.mjs --programs   (in the folder of the .tgz files)
+//   node scripts/verify-pack-contents.mjs --wheel <target>   (in the folder of the .whl file)
 //
 // Exit codes:
 //   0 — all checks passed
@@ -35,7 +40,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, inflateRawSync } from 'node:zlib';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -332,6 +337,125 @@ function mainPrograms() {
   process.exit(0);
 }
 
+// The platform package that has the same program as the wheel of each target.
+const WHEEL_PROGRAMS = Object.freeze({
+  'aarch64-apple-darwin': 'darwin-arm64',
+  'x86_64-apple-darwin': 'darwin-x64',
+  'x86_64-unknown-linux-gnu': 'linux-x64-gnu',
+  'x86_64-unknown-linux-musl': 'linux-x64-musl',
+  'aarch64-unknown-linux-gnu': 'linux-arm64-gnu',
+  'aarch64-unknown-linux-musl': 'linux-arm64-musl',
+  'x86_64-pc-windows-msvc': 'win32-x64-msvc',
+});
+const MUSL_LICENSE = 'musl as a whole is licensed under the following standard MIT license';
+const ZIP_END = 0x06054b50;
+const ZIP_END_BYTES = 22;
+const ZIP_ENTRY = 0x02014b50;
+const ZIP_FILE = 0x04034b50;
+
+/**
+ * List the entries of a zip file from its central directory, as pip does.
+ * Throws for a file that it cannot read.
+ *
+ * @param {Buffer} zip
+ * @returns {{ path: string, mode: number, read: () => Buffer }[]}
+ */
+function readZip(zip) {
+  // The end record is the last one, before a comment of at most 65535 bytes.
+  let end = zip.length - ZIP_END_BYTES;
+  while (end >= 0 && zip.readUInt32LE(end) !== ZIP_END && zip.length - end <= ZIP_END_BYTES + 0xffff) end--;
+  if (end < 0 || zip.readUInt32LE(end) !== ZIP_END) throw new Error('no end of the zip file');
+  const entries = [];
+  let at = zip.readUInt32LE(end + 16);
+  for (let left = zip.readUInt16LE(end + 10); left > 0; left--) {
+    if (at + 46 > end || zip.readUInt32LE(at) !== ZIP_ENTRY) throw new Error('bad zip entry');
+    const [method, packed, size] = [zip.readUInt16LE(at + 10), zip.readUInt32LE(at + 20), zip.readUInt32LE(at + 24)];
+    const nameLength = zip.readUInt16LE(at + 28);
+    const local = zip.readUInt32LE(at + 42);
+    const path = zip.toString('utf8', at + 46, at + 46 + nameLength);
+    const read = () => {
+      if (local + 30 > zip.length || zip.readUInt32LE(local) !== ZIP_FILE) throw new Error(`bad zip file ${path}`);
+      const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+      const stored = zip.subarray(start, start + packed);
+      if (method !== 0 && method !== 8) throw new Error(`unknown zip method of ${path}`);
+      const data = method === 0 ? stored : inflateRawSync(stored, { maxOutputLength: MAX_UNPACKED_BYTES });
+      if (data.length !== size) throw new Error(`cut zip file ${path}`);
+      return data;
+    };
+    entries.push({ path, mode: zip.readUInt32LE(at + 38) >>> 16, read });
+    at += 46 + nameLength + zip.readUInt16LE(at + 30) + zip.readUInt16LE(at + 32);
+  }
+  return entries;
+}
+
+function wheelProgramProblem(entries, want) {
+  const scripts = entries.filter(entry => /^[^/]+\.data\/scripts\//.test(entry.path));
+  if (scripts.length === 0) return 'the wheel has no program';
+  if (scripts.length > 1) {
+    return `the wheel has ${scripts.length} files in its scripts folder; only "${want.file}" can be there`;
+  }
+  const [{ path, mode, read }] = scripts;
+  const file = path.slice(path.lastIndexOf('/') + 1);
+  if (file !== want.file) return `the program of the wheel is "${file}", not "${want.file}"`;
+  // Windows has no execute right.
+  if (want.format !== 'PE' && (mode & 0o111) !== 0o111) {
+    return `"${file}" has no execute right (mode ${mode.toString(8)})`;
+  }
+  const header = readProgramHeader(read());
+  if (header?.format !== want.format || header.machine !== want.machine) {
+    const is = header === null ? 'not a program' : `${header.format} ${header.machine}`;
+    return `"${file}" is ${is}, not ${want.format} ${want.machine}`;
+  }
+  return null;
+}
+
+function wheelNoticeProblem(entries, want, notice) {
+  const found = entries.find(entry => /^[^/]+\.dist-info\/licenses\/NOTICE$/.test(entry.path));
+  if (found === undefined) return 'the wheel has no NOTICE';
+  if (!found.read().equals(notice)) return 'the NOTICE of the wheel is not the NOTICE of the repository';
+  // Only the Linux program contains the C library.
+  if (want.format === 'ELF' && !notice.includes(MUSL_LICENSE)) {
+    return 'the Linux program contains musl, and the NOTICE of the wheel does not have its license';
+  }
+  return null;
+}
+
+/**
+ * Check the program in a wheel.
+ *
+ * @param {Buffer} wheel — the .whl bytes
+ * @param {string} target — the Rust target of the wheel
+ * @param {Buffer} notice — the NOTICE of the Python package
+ * @returns {string[]} one line for each fault; empty when the wheel is good
+ * @throws {Error} for an unknown target, or a wheel that cannot be read
+ */
+export function checkProgramWheel(wheel, target, notice) {
+  if (!Object.hasOwn(WHEEL_PROGRAMS, target)) throw new Error(`unknown wheel target "${target}"`);
+  const want = PROGRAM_PACKAGES[`@mdscript/mds-napi-${WHEEL_PROGRAMS[target]}`];
+  const entries = readZip(wheel);
+  return [wheelProgramProblem(entries, want), wheelNoticeProblem(entries, want, notice)].filter(Boolean);
+}
+
+function mainWheel(target) {
+  let problems;
+  try {
+    const wheels = readdirSync('.').filter(file => file.endsWith('.whl'));
+    if (wheels.length !== 1) throw new Error(`expected one .whl file, found ${wheels.length}`);
+    if (statSync(wheels[0]).size > MAX_TARBALL_BYTES) throw new Error(`${wheels[0]} is too large`);
+    const notice = readFileSync(join(ROOT, 'crates', 'mds-python', 'NOTICE'));
+    problems = checkProgramWheel(readFileSync(wheels[0]), target, notice);
+  } catch (err) {
+    console.error(`✖ wheel gate: could not complete the check: ${err.message}`);
+    process.exit(2);
+  }
+  if (problems.length > 0) {
+    console.error(`✖ wheel gate FAILED:\n${problems.join('\n')}`);
+    process.exit(1);
+  }
+  console.log(`✓ wheel gate: the wheel of ${target} has its mds program and the NOTICE`);
+  process.exit(0);
+}
+
 /**
  * Run `npm pack --dry-run --json -w <workspace>` and parse its output.
  * spawnSync is called with an argv array — no shell, no string interpolation.
@@ -443,8 +567,9 @@ if (isMainModule(import.meta.url)) {
   const [mode, ...rest] = process.argv.slice(2);
   if (mode === undefined) main();
   else if (mode === '--programs' && rest.length === 0) mainPrograms();
+  else if (mode === '--wheel' && rest.length === 1) mainWheel(rest[0]);
   else {
-    console.error('usage: verify-pack-contents.mjs [--programs]');
+    console.error('usage: verify-pack-contents.mjs [--programs | --wheel <target>]');
     process.exit(2);
   }
 }

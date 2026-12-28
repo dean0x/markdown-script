@@ -13,15 +13,16 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { deflateRawSync, gunzipSync, gzipSync } from 'node:zlib';
 
 import {
   PROGRAM_PACKAGES,
   checkProgramTarballs,
+  checkProgramWheel,
   readProgramHeader,
   WORKSPACES,
   findMapEntries,
@@ -458,5 +459,157 @@ describe('verify-pack-contents.mjs --programs', () => {
     assert.equal(status('--programs', '.'), 2);
     writeFileSync(join(cwd, 'bad.tgz'), 'not gzip');
     assert.equal(status('--programs'), 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The mds program in a Python wheel
+// ---------------------------------------------------------------------------
+
+// A zip writer, so that a case controls the mode and the method of each entry.
+function zip(entries) {
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  for (const { path, data, mode = 0o644, method = 8 } of entries) {
+    const name = Buffer.from(path);
+    const packed = method === 8 ? deflateRawSync(data) : data;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(packed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const record = Buffer.alloc(46);
+    record.writeUInt32LE(0x02014b50, 0);
+    record.writeUInt16LE((3 << 8) | 20, 4);
+    record.writeUInt16LE(method, 10);
+    record.writeUInt32LE(packed.length, 20);
+    record.writeUInt32LE(data.length, 24);
+    record.writeUInt16LE(name.length, 28);
+    record.writeUInt32LE(((0o100000 | mode) << 16) >>> 0, 38);
+    record.writeUInt32LE(offset, 42);
+    locals.push(local, name, packed);
+    central.push(record, name);
+    offset += 30 + name.length + packed.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+const WHEEL_TARGETS = {
+  'aarch64-apple-darwin': ['mds', MACHO_ARM64],
+  'x86_64-apple-darwin': ['mds', MACHO_X64],
+  'x86_64-unknown-linux-gnu': ['mds', ELF_X64],
+  'x86_64-unknown-linux-musl': ['mds', ELF_X64],
+  'aarch64-unknown-linux-gnu': ['mds', ELF_ARM64],
+  'aarch64-unknown-linux-musl': ['mds', ELF_ARM64],
+  'x86_64-pc-windows-msvc': ['mds.exe', PE_X64],
+};
+const NOTICE = Buffer.from('notices\nmusl as a whole is licensed under the following standard MIT license:\n');
+const SCRIPTS = 'markdown_script-1.2.3.data/scripts';
+const NOTICE_PATH = 'markdown_script-1.2.3.dist-info/licenses/NOTICE';
+
+// A good wheel for `target`. `program` and `notice` replace parts of the entry,
+// or take it away with null.
+function wheel(target, { program = {}, notice = {}, extra = [] } = {}) {
+  const [file, data] = WHEEL_TARGETS[target];
+  const mode = file.endsWith('.exe') ? 0o644 : 0o755;
+  return zip([
+    { path: 'markdown_script/__init__.py', data: Buffer.from('x = 1\n') },
+    ...(program === null ? [] : [{ path: `${SCRIPTS}/${file}`, data, mode, ...program }]),
+    ...(notice === null ? [] : [{ path: NOTICE_PATH, data: NOTICE, ...notice }]),
+    ...extra,
+  ]);
+}
+
+describe('checkProgramWheel', () => {
+  const check = (target, change) => checkProgramWheel(wheel(target, change), target, NOTICE);
+
+  test('accepts the wheel of each target, packed or stored', () => {
+    for (const target of Object.keys(WHEEL_TARGETS)) {
+      assert.deepEqual(check(target), [], target);
+      assert.deepEqual(check(target, { program: { method: 0 } }), [], `${target}, stored`);
+    }
+  });
+
+  const linux = 'x86_64-unknown-linux-gnu';
+  for (const [name, change, expected] of [
+    ['no program', { program: null }, 'the wheel has no program'],
+    ['a second file in the scripts folder', { extra: [{ path: `${SCRIPTS}/other`, data: ELF_X64, mode: 0o755 }] },
+      'the wheel has 2 files in its scripts folder; only "mds" can be there'],
+    ['another file name', { program: { path: `${SCRIPTS}/mds-cli` } },
+      'the program of the wheel is "mds-cli", not "mds"'],
+    ['no execute right', { program: { mode: 0o644 } }, '"mds" has no execute right (mode 100644)'],
+    ['another processor', { program: { data: ELF_ARM64 } }, '"mds" is ELF arm64, not ELF x64'],
+    ['another system', { program: { data: MACHO_X64 } }, '"mds" is Mach-O x64, not ELF x64'],
+    ['a script', { program: { data: Buffer.from('#!/bin/sh\n') } }, '"mds" is not a program, not ELF x64'],
+    ['no NOTICE', { notice: null }, 'the wheel has no NOTICE'],
+    ['another NOTICE', { notice: { data: Buffer.from('other\n') } }, 'the NOTICE of the wheel is not the NOTICE of the repository'],
+  ]) {
+    test(`rejects a wheel with ${name}`, () => {
+      assert.deepEqual(check(linux, change), [expected]);
+    });
+  }
+
+  test('a Linux wheel needs the license of musl in its NOTICE', () => {
+    const bare = Buffer.from('notices\n');
+    const notice = { data: bare };
+    assert.deepEqual(checkProgramWheel(wheel(linux, { notice }), linux, bare),
+      ['the Linux program contains musl, and the NOTICE of the wheel does not have its license']);
+    const mac = 'aarch64-apple-darwin';
+    assert.deepEqual(checkProgramWheel(wheel(mac, { notice }), mac, bare), []);
+  });
+
+  test('a file that is not a zip file, or a cut one, is an error and not a result', () => {
+    const good = wheel(linux);
+    for (const data of [Buffer.alloc(0), Buffer.from('not a wheel'.repeat(10)), good.subarray(0, good.length - 1),
+      Buffer.concat([good.subarray(0, 40), good.subarray(-22)])]) {
+      assert.throws(() => checkProgramWheel(data, linux, NOTICE), /zip/);
+    }
+  });
+
+  test('an unknown target is an error', () => {
+    assert.throws(() => checkProgramWheel(wheel(linux), 'riscv64-unknown-linux-gnu', NOTICE), /target/);
+  });
+});
+
+describe('--wheel', () => {
+  const script = fileURLToPath(new URL('../verify-pack-contents.mjs', import.meta.url));
+  const notice = readFileSync(new URL('../../crates/mds-python/NOTICE', import.meta.url));
+  const target = 'aarch64-apple-darwin';
+
+  // Run the gate in a scratch folder that holds `files`.
+  function gate(t, files, args = ['--wheel', target]) {
+    const dir = mkdtempSync(join(tmpdir(), 'wheel-gate-'));
+    t.after(() => rmSync(dir, { recursive: true }));
+    for (const [name, data] of Object.entries(files)) writeFileSync(join(dir, name), data);
+    const result = spawnSync(process.execPath, [script, ...args], {
+      cwd: dir, encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL',
+    });
+    assert.ifError(result.error);
+    return result;
+  }
+  const real = change => wheel(target, { notice: { data: notice }, ...change });
+
+  test('passes the one wheel of the folder', t => {
+    const result = gate(t, { 'a.whl': real() });
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  test('exits 1 for a fault and 2 when it cannot check', t => {
+    const fault = gate(t, { 'a.whl': real({ program: null }) });
+    assert.equal(fault.status, 1);
+    assert.match(fault.stderr, /the wheel has no program/);
+    assert.equal(gate(t, {}).status, 2);
+    assert.equal(gate(t, { 'a.whl': real(), 'b.whl': real() }).status, 2);
+    assert.equal(gate(t, { 'a.whl': Buffer.from('cut') }).status, 2);
+    assert.equal(gate(t, { 'a.whl': real() }, ['--wheel']).status, 2);
   });
 });
