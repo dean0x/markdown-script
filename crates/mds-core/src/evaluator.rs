@@ -199,7 +199,7 @@ pub(crate) fn evaluate_seeded(
         held_value: false,
         span_edges: true,
     };
-    let result = evaluate_nodes(nodes, scope, &mut ctx, out);
+    let result = evaluate_region(nodes, scope, &mut ctx, out, true);
     *budget = ctx.budget;
     result
 }
@@ -287,7 +287,7 @@ pub(crate) fn evaluate_with_map_seeded(
         held_value: false,
         span_edges: true,
     };
-    let result = evaluate_nodes(nodes, scope, &mut ctx, out);
+    let result = evaluate_region(nodes, scope, &mut ctx, out, true);
     *budget = ctx.budget;
     result?;
     ctx.map.take().ok_or_else(|| {
@@ -300,6 +300,16 @@ fn evaluate_nodes(
     scope: &mut Scope,
     ctx: &mut EvalContext,
     out: &mut String,
+) -> Result<(), MdsError> {
+    evaluate_region(nodes, scope, ctx, out, false)
+}
+
+fn evaluate_region(
+    nodes: &[Node],
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+    out: &mut String,
+    known_end: bool,
 ) -> Result<(), MdsError> {
     let start_len = out.len();
     // The cursor is absolute even when a function body uses a separate buffer.
@@ -438,8 +448,15 @@ fn evaluate_nodes(
                                 matches!(node, Node::Text(t) if (t.text.len() > 1 || index + 2 == nodes.len())
                                     && crate::safe_text::code_span(out, &t.text))
                             });
-                        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code)
-                            .protect_link(out, !edges);
+                        let place = safe_text_place(
+                            out,
+                            &nodes[index + 1..],
+                            rendered.as_ref(),
+                            edges,
+                            known_end,
+                            !ctx.call_stack.is_empty(),
+                        );
+                        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code, place);
                         let prefix = text.prefix_slash(out);
                         let len = text.render(prefix, MAX_OUTPUT_SIZE - out.len(), None)?;
                         reserve_capped(out, len, &mut ctx.budget.mem)?;
@@ -511,6 +528,68 @@ fn evaluate_nodes(
     }
 
     Ok(())
+}
+
+fn safe_text_place<'a>(
+    before: &'a str,
+    nodes: &[Node],
+    value: &str,
+    start_known: bool,
+    end_known: bool,
+    trims_end: bool,
+) -> crate::safe_text::Place<'a> {
+    use crate::safe_text::{bounded_prefix, table_delimiter, Place, PLACE_BYTES};
+
+    let stable_text =
+        |text: &str| !trims_end || !bounded_prefix(text, PLACE_BYTES).trim().is_empty();
+    let next = match nodes {
+        [Node::Text(text), ..] if stable_text(&text.text) => text.text.chars().next().map(Some),
+        [] if end_known => Some(None),
+        _ => None,
+    };
+    let protect_pipe = value.contains('|') && {
+        let mut left = PLACE_BYTES;
+        let mut protect = !end_known || nodes.len() > 32;
+        for node in nodes.iter().take(32) {
+            match node {
+                Node::Interpolation(_) => (),
+                Node::Text(text) => {
+                    let sample = bounded_prefix(&text.text, left);
+                    let len = sample.len();
+                    let (line, rest) = sample
+                        .split_once('\n')
+                        .map_or((sample, None), |(line, rest)| (line, Some(rest)));
+                    if line.contains('|') {
+                        protect = true;
+                        break;
+                    }
+                    if let Some(rest) = rest {
+                        let next_line = rest.split('\n').next().unwrap_or_default();
+                        protect = !stable_text(rest)
+                            || table_delimiter(next_line)
+                            || (len < text.text.len() && !rest.contains('\n'));
+                        break;
+                    }
+                    if len < text.text.len() {
+                        protect = true;
+                        break;
+                    }
+                    left -= len;
+                }
+                _ => {
+                    protect = true;
+                    break;
+                }
+            }
+        }
+        protect
+    };
+    Place {
+        before,
+        start_known,
+        next,
+        protect_pipe,
+    }
 }
 
 /// Append `add` to `out` after the size and memory checks pass.

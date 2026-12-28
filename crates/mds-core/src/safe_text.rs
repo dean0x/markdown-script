@@ -35,13 +35,13 @@ fn block_mark(text: &str) -> Option<usize> {
             return Some(0)
         }
         '-' | '+' | '*' | '.' | ')' if space_or_end(chars.next()) => return Some(0),
-        '-' | '*' | '_' | '=' | ':' => text,
+        '-' | '*' | '_' | '=' | ':' | '|' => text,
         _ => return None,
     };
     (run.bytes().any(|b| matches!(b, b'-' | b'*' | b'_' | b'='))
-        && run
-            .chars()
-            .all(|ch| matches!(ch, '-' | '*' | '_' | '=' | ':' | ' ' | '\t') || line_break(ch)))
+        && run.chars().all(|ch| {
+            matches!(ch, '-' | '*' | '_' | '=' | ':' | '|' | ' ' | '\t') || line_break(ch)
+        }))
     .then_some(0)
 }
 
@@ -78,38 +78,125 @@ pub(crate) fn code_span(before: &str, after: &str) -> bool {
     cut == 0
 }
 
+pub(crate) const PLACE_BYTES: usize = 1024;
+
+pub(crate) fn bounded_prefix(text: &str, max: usize) -> &str {
+    let end = max.min(text.len());
+    (end.saturating_sub(3)..=end)
+        .rev()
+        .find_map(|i| text.get(..i))
+        .unwrap_or_default()
+}
+
+// A delimiter on another line can give a pipe table meaning without a second
+// pipe on this line. Accept a superset of the Markdown delimiter grammar.
+pub(crate) fn table_delimiter(line: &str) -> bool {
+    line.contains('-')
+        && line
+            .bytes()
+            .all(|b| matches!(b, b'-' | b':' | b'|' | b' ' | b'\t' | b'>' | b'\r'))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Place<'a> {
+    pub(crate) before: &'a str,
+    pub(crate) start_known: bool,
+    // None is unknown. Some(None) is a known end.
+    pub(crate) next: Option<Option<char>>,
+    pub(crate) protect_pipe: bool,
+}
+
 /// One safe line. Count and check its length before reserving output, then write
-/// with the same scan. Pass empty context and `false` for a line in a notice.
+/// with the same scan.
 pub(crate) struct SafeText<'a> {
     text: &'a str,
     block: Option<usize>,
     code: bool,
+    backticks: bool,
+    pipe: bool,
+    last_close: Option<usize>,
+    open_brackets: bool,
+    close_end: bool,
+    slash_end: bool,
 }
 
 impl<'a> SafeText<'a> {
-    pub(crate) fn new(text: &'a str, code: bool) -> Self {
+    pub(crate) fn new(text: &'a str, code: bool, place: Place<'_>) -> Self {
         let text = text.trim_start_matches(|ch| matches!(ch, ' ' | '\t') || line_break(ch));
+        let pipe = text.contains('|');
+        let block = block_mark(text);
+        let needs_before =
+            pipe || block.is_some() || text.starts_with(['(', ':', '`']) || text.ends_with('`');
+        let (cut, before) = if needs_before {
+            let start = place.before.len().saturating_sub(PLACE_BYTES);
+            (start..=start.saturating_add(3).min(place.before.len()))
+                .find_map(|i| place.before.get(i..).map(|text| (i, text)))
+                .unwrap_or((place.before.len(), ""))
+        } else {
+            (0, "")
+        };
+        let (prior, line) = before
+            .rsplit_once('\n')
+            .map_or((None, before), |(prior, line)| (Some(prior), line));
+        let start_known = (place.start_known && (prior.is_some() || cut == 0))
+            || prior.is_some_and(|prior| !prior.trim().is_empty());
         // Tables split cells before the inline parser can read their code spans.
-        let code = code && !text.contains('|');
+        let code = code && !pipe;
+        let line_has_text = (cut == 0 || prior.is_some())
+            && line.bytes().any(|b| {
+                !matches!(
+                    b,
+                    b' ' | b'\t' | b'0'
+                        ..=b'9'
+                            | b'>'
+                            | b'-'
+                            | b'+'
+                            | b'*'
+                            | b'.'
+                            | b')'
+                            | b'#'
+                            | b'='
+                            | b'_'
+                            | b'~'
+                            | b':'
+                )
+            });
+        // A define trims leading whitespace before it returns.
+        let link = text.starts_with(['(', ':'])
+            && (line.strip_suffix(']').is_some_and(|s| !odd_backslashes(s))
+                || !start_known && line.trim_end().is_empty());
+        let brackets_at_start = text.starts_with('[')
+            && (text.contains("]:")
+                || (matches!(text.as_bytes().get(..3), Some(b"[ ]" | b"[x]" | b"[X]"))
+                    && text[3..].chars().next().is_some_and(char::is_whitespace)));
         Self {
             text,
-            block: if code { None } else { block_mark(text) },
+            block: if code || (!link && line_has_text) {
+                None
+            } else if link {
+                Some(0)
+            } else {
+                block
+            },
             code,
+            backticks: !code
+                && text.contains('`')
+                && !plain_ticks(text, line, start_known, place.next),
+            pipe: pipe
+                && (!start_known
+                    || place.protect_pipe
+                    || line.contains('|')
+                    || prior.is_some_and(|prior| {
+                        prior
+                            .rsplit('\n')
+                            .take_while(|s| !s.trim().is_empty())
+                            .any(table_delimiter)
+                    })),
+            last_close: text.rfind(']'),
+            open_brackets: brackets_at_start || place.next == Some(Some('[')),
+            close_end: matches!(place.next, None | Some(Some('(' | '[' | ':'))),
+            slash_end: !matches!(place.next, Some(Some(ch)) if ch == ' ' || ch.is_alphanumeric()),
         }
-    }
-
-    /// Protect a mark that could complete a link from the preceding output.
-    pub(crate) fn protect_link(mut self, before: &str, uncertain_start: bool) -> Self {
-        if !self.code
-            && self.text.starts_with(['(', ':'])
-            && (before
-                .strip_suffix(']')
-                .is_some_and(|text| !odd_backslashes(text))
-                || uncertain_start && before.trim_end().is_empty())
-        {
-            self.block = Some(0);
-        }
-        self
     }
 
     pub(crate) fn prefix_slash(&self, before: &str) -> bool {
@@ -137,11 +224,12 @@ impl<'a> SafeText<'a> {
         prev: char,
         word: &mut AngleWord,
     ) -> bool {
-        // A bracket can also form a shortcut reference with a definition
-        // elsewhere in the page. Do not leave an opening bracket active.
         self.block == Some(i)
-            || matches!(ch, '`' | '|' | '[')
-            || (ch == ']' && next.is_none())
+            || (ch == '`' && self.backticks)
+            || (ch == '|' && self.pipe)
+            || (ch == '['
+                && (self.open_brackets || prev == ']' || self.last_close.is_none_or(|end| end < i)))
+            || (ch == ']' && next.is_none() && self.close_end)
             || (ch == '(' && prev == ']')
             || (ch == '<' && word.needs_entity(self.text, i, next))
     }
@@ -185,9 +273,28 @@ impl<'a> SafeText<'a> {
             slashes = 0;
             first = false;
         }
-        emit(&mut out, &mut count, limit, slashes * 2, None, false)?;
+        if self.slash_end {
+            slashes *= 2;
+        }
+        emit(&mut out, &mut count, limit, slashes, None, false)?;
         Ok(count)
     }
+}
+
+fn plain_ticks(text: &str, before: &str, start_known: bool, next: Option<Option<char>>) -> bool {
+    if (text.starts_with('`') || text.ends_with('`'))
+        && (!start_known || before.ends_with(['`', '\\']) || matches!(next, None | Some(Some('`'))))
+    {
+        return false;
+    }
+    let mut n = 0;
+    for (i, _) in text.match_indices('`') {
+        if i != 0 && matches!(text.as_bytes()[i - 1], b'`' | b'\\') {
+            return false;
+        }
+        n += 1;
+    }
+    n % 2 == 0
 }
 
 #[derive(Default)]
@@ -258,6 +365,7 @@ mod tests {
         let text = SafeText::new(
             "\u{2028}a\rb\nc\r\nd\u{b}e\u{c}f\u{85}g\u{2028}h\u{2029}i",
             false,
+            Default::default(),
         );
         let expected = "a b c d e f g h i";
         let len = text.render(false, expected.len(), None).unwrap();
@@ -268,7 +376,7 @@ mod tests {
 
     #[test]
     fn the_count_refuses_a_value_that_only_exceeds_the_limit_after_escape() {
-        let text = SafeText::new("|||", false);
+        let text = SafeText::new("|||", false, Default::default());
         assert_eq!(text.render(false, 6, None).unwrap(), 6);
         assert_eq!(
             text.render(false, 5, None).unwrap_err().serialize().code,

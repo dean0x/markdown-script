@@ -30,7 +30,6 @@ fn check(body: &str, value: serde_json::Value, expected: &str) {
 fn markdown_marks_at_the_start_and_in_the_middle() {
     for (raw, safe) in [
         (" \t\n# New\r\nline", SAFE),
-        ("a\r\nb\nc", "a b c"),
         ("###### Head", r"\###### Head"),
         ("- Item", r"\- Item"),
         ("+ Item", r"\+ Item"),
@@ -47,23 +46,129 @@ fn markdown_marks_at_the_start_and_in_the_middle() {
         (">Quote", r"\>Quote"),
         ("~~~lang", r"\~~~lang"),
         ("~~", r"\~~"),
-        ("[ref]: place", r"\[ref]: place"),
-        ("[open", r"\[open"),
-        ("[link](place) [x][ref", r"\[link]\(place) \[x]\[ref"),
-        ("close]", r"close\]"),
-        (
-            "a|b `x` <tag> <1@example.org> x < y <",
-            r"a\|b \`x\` &lt;tag> &lt;1@example.org> x < y &lt;",
-        ),
-        (r"a\<tag> z\", r"a\\&lt;tag> z\\"),
-        (
-            "22.11.0 -5 text *in* a_line https://example.org",
-            "22.11.0 -5 text *in* a_line https://example.org",
-        ),
     ] {
         check("{{x}}", json!(raw), safe);
-        check("Start {{x}} end", json!(raw), &format!("Start {safe} end"));
+        let middle = if safe == SAFE { "# New line" } else { raw };
+        check(
+            "Start {{x}} end",
+            json!(raw),
+            &format!("Start {middle} end"),
+        );
     }
+    for (raw, safe, middle) in [
+        ("a\r\nb\nc", "a b c", "a b c"),
+        ("[ref]: place", r"\[ref]: place", r"\[ref]: place"),
+        ("[open", r"\[open", r"\[open"),
+        (
+            "[link](place) [x][ref",
+            r"[link]\(place) [x]\[ref",
+            r"[link]\(place) [x]\[ref",
+        ),
+        ("close]", "close]", "close]"),
+        (
+            "a|b `x` <tag> <1@example.org> x < y <",
+            "a|b `x` &lt;tag> &lt;1@example.org> x < y &lt;",
+            "a|b `x` &lt;tag> &lt;1@example.org> x < y &lt;",
+        ),
+        (r"a\<tag> z\", r"a\\&lt;tag> z\\", r"a\\&lt;tag> z\"),
+    ] {
+        check("{{x}}", json!(raw), safe);
+        check(
+            "Start {{x}} end",
+            json!(raw),
+            &format!("Start {middle} end"),
+        );
+    }
+}
+
+#[test]
+fn normal_values_keep_their_exact_text() {
+    for raw in [
+        "Fix crash when a < 5 and b > 3",
+        "[Bug] Login fails on Safari 17.2",
+        "Support `--json` in `mds build`",
+        "feat(core): add dates | part 2",
+        "v0.13.1",
+        "22.11.0",
+        "-5 °C",
+        "$1,299.00 (was $1,499.00)",
+        "2026-12-28T02:36:00Z",
+        "#611: release notes",
+        r"C:\Users\me\notes.md",
+        "/usr/local/bin/mds",
+        "*.md and _templates/",
+        "https://example.org/a?b=1&c=[2]#top",
+        "me@example.org",
+        "if (x <= 10 && y >= 2) return arr[0];",
+        "x <- y -> z",
+        "50% done, ~3 days left",
+        "It's \"fine\": see [1] and [2]",
+        "Fix the build [urgent]",
+    ] {
+        check("- {{x}}\n", json!(raw), &format!("- {raw}"));
+    }
+    for (raw, safe, reason) in [
+        ("List<String>", "List&lt;String>", "tag"),
+        ("Ann <ann@example.org>", "Ann &lt;ann@example.org>", "link"),
+        ("1. First step", r"1\. First step", "list"),
+        ("# of users", r"\# of users", "heading"),
+        ("-", r"\-", "list"),
+    ] {
+        check("- {{x}}\n", json!(raw), &format!("- {safe}"));
+        if matches!(reason, "list" | "heading") {
+            check("Note: {{x}}\n", json!(raw), &format!("Note: {raw}"));
+        }
+    }
+}
+
+#[test]
+fn marks_change_only_where_they_can_join_the_template() {
+    for (template, raw, expected) in [
+        ("Load: {{x}}", "> 100", "Load: > 100"),
+        ("{{x}} end", "[1]", "[1] end"),
+        ("{{x}}(path)", "[1]", r"[1\](path)"),
+        ("{{x}}[ref]", "[1]", r"\[1\][ref]"),
+        ("{{x}}: body", "[1]", r"[1\]: body"),
+        ("- {{x}}", "[x] done", r"- \[x] done"),
+        ("{{x}}", "[label][ref]", r"[label]\[ref]"),
+        ("{{x}}", "[label](path)", r"[label]\(path)"),
+        ("{{x}} end", "[open", r"\[open end"),
+        ("{{x}} end", "`a`", "`a` end"),
+        ("{{x}}`end", "`a`", r"\`a\``end"),
+        ("{{x}} end", r"dir\", r"dir\ end"),
+        ("{{x}}.", r"dir\", r"dir\\."),
+        ("{{x}}", r"dir\", r"dir\\"),
+        (
+            "a | b\n{{x}}",
+            "---|---",
+            r"a | b
+\---|---",
+        ),
+        (
+            "{{x}}\n---|---",
+            "a | b",
+            r"a \| b
+---|---",
+        ),
+    ] {
+        check(template, json!(raw), expected);
+    }
+    check("| {{x}} |", json!("a | b"), r"| a \| b |");
+    check(
+        "{{x}}{{f()}} | tail\n@define f():\n word\n@end",
+        json!("a | b"),
+        r"a \| bword | tail",
+    );
+    check(
+        "@define f(p):\n{{p}}\n@end\n{{f(x)}}(path)",
+        json!("[1]"),
+        r"[1\](path)",
+    );
+    check(
+        "@define f(p):\nLoad: {{p}}\n@end\n{{f(x)}}",
+        json!("> 100"),
+        "Load: > 100",
+    );
 }
 
 #[test]
@@ -103,19 +208,19 @@ fn adjacent_values_and_template_backslashes_do_not_join_marks() {
     check(
         "{{x.a}}{{x.b}}{{x.c}}",
         json!({"a":"[link]","b":"(place)","c":"\\"}),
-        r"\[link\](place)\\",
+        r"[link\](place)\\",
     );
     check(
         "@define prefix():\n\\\n@end\n{{prefix()}}{{x}}",
         json!("# New"),
-        r"\\\# New",
+        r"\# New",
     );
     check(
         "@define prefix():\n\\\n@end\n@define f(p):\n{{p}}\n@end\n{{prefix()}}{{f(x)}}",
         json!("# New"),
         r"\\\# New",
     );
-    check("{{x}}(place)", json!("[label]"), r"\[label\](place)");
+    check("{{x}}(place)", json!("[label]"), r"[label\](place)");
 }
 
 #[test]
@@ -170,7 +275,7 @@ fn captures_and_parameters_keep_data_separate_from_other_arguments() {
     check(
         "@define f(p):\n{{p}}\n@end\n{{f(x)}} / {{upper(f(x))}}",
         json!(RAW),
-        r"\# New line / \# NEW LINE",
+        r"\# New line / # NEW LINE",
     );
 }
 
@@ -265,7 +370,7 @@ fn only_project_page_bodies_have_the_markdown_exception() {
         };
         assert_eq!(
             result.into_markdown().unwrap(),
-            format!("{expected} / {expected}\n"),
+            format!("{expected} / {}\n", expected.trim_start_matches('\\')),
             "{case}"
         );
     }
@@ -326,7 +431,7 @@ fn key_loops_expressions_and_scalar_values_preserve_their_types() {
     check(
         "@for k, v in x:\n{{k}} = {{v}}\n@end",
         json!({RAW: RAW}),
-        &format!("{SAFE} = {SAFE}"),
+        &format!("{SAFE} = # New line"),
     );
     check("{{x.n - 6}} / {{x.b}} / {{x.z}} / {{f(\"# literal\", -2, true, null)}}\n@define f(a, b, c, d):\n{{a}} {{b}} {{c}} {{d}}\n@end", json!({"n":1,"b":true,"z":null}), "-5 / true /  / # literal -2 true");
 }
@@ -395,7 +500,7 @@ fn messages_and_qualified_calls_use_the_same_render_point() {
 
 #[test]
 fn source_map_counts_escaped_bytes_before_the_next_text() {
-    let source = format!("{HEAD}{{{{x}}}} tail\n");
+    let source = format!("{HEAD}{{{{x}}}} | tail\n");
     let fs = VirtualFs::new(HashMap::from([
         ("main.mds".into(), source),
         ("value.json".into(), json!("|").to_string()),
@@ -416,7 +521,7 @@ fn source_map_counts_escaped_bytes_before_the_next_text() {
         "{}",
         map.mappings
     );
-    assert_eq!(result.into_markdown().unwrap(), "\\| tail\n");
+    assert_eq!(result.into_markdown().unwrap(), "\\| | tail\n");
 }
 
 #[test]
@@ -439,7 +544,7 @@ fn every_expression_form_has_an_output_row() {
             "@import \"./part.mds\" as part\n{{part.echo(x.text)}}",
             SAFE,
         ),
-        ("Calc", "{{x.n - 6}} / {{x.text}}", "-5 / \\# New line"),
+        ("Calc", "{{x.n - 6}} / {{x.text}}", "-5 / # New line"),
         (
             "StringLiteral",
             "@if x.word == \"yes\":\n{{x.text}}\n@end",
