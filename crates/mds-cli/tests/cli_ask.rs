@@ -261,3 +261,37 @@ fn answer_errors_do_not_echo_controls_or_long_answers() {
         assert!(diagnostic_contains(&stderr, ANSWER_HELP), "{stderr}");
     }
 }
+
+#[test]
+fn fault_policy_has_no_build_effect_and_tools_keep_the_valid_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "---\non_fault: old\n---\nBody\n";
+    fs::write(dir.path().join("main.mds"), source).unwrap();
+    fs::write(dir.path().join("mds.json"), CONFIG).unwrap();
+    for mode in ["build", "diff", "check", "lint", "fmt"] {
+        check(&command(dir.path(), mode, "main.mds").output().unwrap(), 0);
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path().join("main.md")).unwrap(),
+        "Body\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("main.mds")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn malformed_answer_flags_exit_two_without_echoing_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = format!("{}{}", char::from(0x1b), "unshown answer".repeat(1024));
+    for mode in ["build", "diff", "watch"] {
+        let out = command(dir.path(), mode, "missing.mds")
+            .args(["--ask", &value])
+            .output()
+            .unwrap();
+        let text = check(&out, 2);
+        assert!(diagnostic_contains(&text, ANSWER_HELP));
+        assert!(!text.contains("unshown answer") && !out.stderr.contains(&0x1b));
+    }
+}
