@@ -225,9 +225,11 @@ fn decode_page(
             return Ok(Err("MDS module"));
         }
     }
-    crate::ask::check_entry(Some(map), false)?;
     if !matches!(map.get("type"), Some(Yaml::String(s)) if !s.is_empty()) {
         return Ok(Err("type must be a non-empty string"));
+    }
+    if let Some(key) = crate::ask::reserved_header_key(map) {
+        return Err(label.error(Some(key), "this header key is reserved; rename it"));
     }
     let status = map.get("status");
     if status.is_some_and(|v| v.is_mapping() || v.is_sequence()) {

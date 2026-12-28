@@ -24,14 +24,18 @@ pub(crate) fn check_binding(name: &str) -> Result<(), MdsError> {
     Ok(())
 }
 
+pub(crate) fn reserved_header_key(mapping: &Mapping) -> Option<&'static str> {
+    [NAME, FAULT]
+        .into_iter()
+        .find(|key| mapping.contains_key(*key))
+}
+
 pub(crate) fn check_entry(mapping: Option<&Mapping>, entry: bool) -> Result<(), MdsError> {
     if !entry {
-        for key in [NAME, FAULT] {
-            if mapping.is_some_and(|map| map.contains_key(key)) {
-                return Err(MdsError::yaml_error(format!(
-                    "`{key}:` is reserved for the entry module; rename the variable"
-                )));
-            }
+        if let Some(key) = mapping.and_then(reserved_header_key) {
+            return Err(MdsError::yaml_error(format!(
+                "`{key}:` is reserved for the entry module; rename the variable"
+            )));
         }
     }
     Ok(())
