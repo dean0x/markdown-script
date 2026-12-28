@@ -109,7 +109,8 @@ pub(crate) struct Place<'a> {
     // None is unknown. Some(None) is a known end.
     pub(crate) next: Option<Option<char>>,
     pub(crate) protect_pipe: bool,
-    pub(crate) references: bool,
+    pub(crate) heading_end: bool,
+    pub(crate) underline: bool,
     pub(crate) list_suffix: bool,
 }
 
@@ -129,7 +130,8 @@ pub(crate) struct SafeText<'a> {
     image: Option<usize>,
     angle_tail: bool,
     bracket_context: bool,
-    last_brace: Option<usize>,
+    attribute: Option<usize>,
+    protect_definition: bool,
     list_digits: bool,
 }
 
@@ -149,6 +151,7 @@ impl<'a> SafeText<'a> {
         let block = block_mark(visible);
         let needs_before = pipe
             || place.list_suffix
+            || place.heading_end
             || text.contains(['[', ']'])
             || block.is_some()
             || text.starts_with(['(', ':', '`'])
@@ -190,13 +193,20 @@ impl<'a> SafeText<'a> {
             });
         // A define trims leading whitespace before it returns.
         let definition = text.starts_with(':')
-            && !line_has_text
+            && line.trim_start_matches([' ', '\t', '>']).is_empty()
             && (cut != 0
                 || prior.is_some_and(|text| !text.trim_end_matches(whitespace).is_empty()));
         let link = text.starts_with(['(', ':'])
             && (line.strip_suffix(']').is_some_and(|s| !odd_backslashes(s))
                 || !start_known && line.trim_end().is_empty());
-        let bracket_context = line.rfind('[') > line.rfind(']') || line.ends_with(']');
+        let bracket_context = line.ends_with(']')
+            || line
+                .rmatch_indices(['[', ']'])
+                .find(|&(i, _)| !odd_backslashes(&line[..i]))
+                .is_some_and(|(_, mark)| mark == "[");
+        let heading = place.heading_end
+            && ((place.underline && !line.starts_with(['\t']) && !line.starts_with("    "))
+                || (start_known && atx_heading(line)));
         let brackets_at_start = text.starts_with('[')
             && (text.contains("]:")
                 || text.starts_with("[!")
@@ -235,23 +245,26 @@ impl<'a> SafeText<'a> {
                             .any(table_delimiter)
                     })),
             last_close: text.rfind(']'),
-            open_brackets: brackets_at_start || place.references,
+            open_brackets: brackets_at_start,
             close_end: match place.next {
                 None | Some(Some('(' | '[' | ':')) => visible.strip_suffix(']').map(str::len),
                 _ => None,
             },
-            image: if matches!(place.next, None | Some(Some('['))) {
+            image: if matches!(place.next, Some(Some('['))) {
                 visible.strip_suffix('!').map(str::len)
             } else {
                 None
             },
             angle_tail: place.next.is_none(),
             bracket_context,
-            last_brace: text.rfind('}'),
-            list_digits: place.list_suffix
+            attribute: if heading { visible.rfind('{') } else { None },
+            protect_definition: bracket_context || !brackets_at_start || place.next.is_none(),
+            list_digits: !code
+                && place.list_suffix
                 && !line_has_text
-                && !visible.is_empty()
-                && visible.bytes().all(|b| b.is_ascii_digit()),
+                && text == visible
+                && (1..=9).contains(&text.len())
+                && text.bytes().all(|b| b.is_ascii_digit()),
             slash_end: !matches!(place.next, Some(Some(ch)) if ch == ' ' || ch.is_alphanumeric()),
         }
     }
@@ -294,12 +307,12 @@ impl<'a> SafeText<'a> {
                     || next == Some('[')
                     || prev == ']'
                     || self.last_close.is_none_or(|end| end < i)))
+            || (ch == ']' && next == Some('[') && self.last_close.is_some_and(|end| end > i))
             || self.close_end == Some(i)
             || self.image == Some(i)
             || (self.bracket_context && matches!(ch, '[' | ']'))
-            || (i == 0 && self.list_digits)
-            || (ch == '(' && prev == ']')
-            || (ch == '{' && self.last_brace.is_some_and(|last| i < last))
+            || (prev == ']' && (ch == '(' || (ch == ':' && self.protect_definition)))
+            || self.attribute == Some(i)
             || (ch == '<'
                 && (i + 1 == self.end || word.needs_entity(self.text, i, next, self.angle_tail)))
     }
@@ -341,16 +354,6 @@ impl<'a> SafeText<'a> {
                     '{' => "&#123;",
                     '[' if self.bracket_context => "&#91;",
                     ']' if self.bracket_context => "&#93;",
-                    '0' => "&#48;",
-                    '1' => "&#49;",
-                    '2' => "&#50;",
-                    '3' => "&#51;",
-                    '4' => "&#52;",
-                    '5' => "&#53;",
-                    '6' => "&#54;",
-                    '7' => "&#55;",
-                    '8' => "&#56;",
-                    '9' => "&#57;",
                     _ => "",
                 }
             } else {
@@ -370,9 +373,39 @@ impl<'a> SafeText<'a> {
         if self.slash_end {
             slashes *= 2;
         }
+        slashes += usize::from(self.list_digits);
         emit(&mut out, &mut count, limit, slashes, None, "")?;
         Ok(count)
     }
+}
+
+fn atx_heading(mut line: &str) -> bool {
+    for _ in 0..line.len() {
+        let rest = line.trim_start_matches(' ');
+        if line.len() - rest.len() > 3 || rest.starts_with('\t') {
+            return false;
+        }
+        if let Some(quote) = rest.strip_prefix('>') {
+            line = quote.strip_prefix(' ').unwrap_or(quote);
+            continue;
+        }
+        let Some((mark, tail)) = rest.split_once([' ', '\t']) else {
+            return false;
+        };
+        if (1..=6).contains(&mark.len()) && mark.bytes().all(|b| b == b'#') {
+            return true;
+        }
+        if matches!(mark, "-" | "+" | "*")
+            || mark.strip_suffix(['.', ')']).is_some_and(|digits| {
+                (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            line = tail;
+        } else {
+            return false;
+        }
+    }
+    false
 }
 
 fn plain_ticks(text: &str, before: &str, start_known: bool, next: Option<Option<char>>) -> bool {

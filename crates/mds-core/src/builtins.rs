@@ -53,7 +53,6 @@ pub(crate) enum Output {
 pub(crate) struct QuoteTail {
     pub(crate) next: Option<Option<char>>,
     pub(crate) protect_pipe: bool,
-    pub(crate) references: bool,
 }
 
 type ManagedBuiltin = fn(&[Value], Option<QuoteTail>, &mut MemBudget) -> Result<Value, MdsError>;

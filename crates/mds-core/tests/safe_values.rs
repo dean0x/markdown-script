@@ -456,7 +456,7 @@ fn marks_change_only_where_they_can_join_the_template() {
         ("{{x}}[ref]", "[1]", r"[1\][ref]"),
         ("{{x}}: body", "[1]", r"[1\]: body"),
         ("- {{x}}", "[x] done", r"- \[x] done"),
-        ("{{x}}", "[label][ref]", r"[label]\[ref]"),
+        ("{{x}}", "[label][ref]", r"[label\]\[ref]"),
         ("{{x}}", "[label](path)", r"[label]\(path)"),
         ("{{x}} end", "[open", r"\[open end"),
         ("{{x}} end", "`a`", "`a` end"),
@@ -1209,5 +1209,17 @@ fn normal_values_keep_their_text_across_fragment_boundaries() {
             .unwrap();
             assert_eq!(result.into_markdown().unwrap(), expected, "{main}: {raw:?}");
         }
+    }
+}
+
+#[test]
+fn braces_stay_literal_unless_the_template_proves_a_heading_tail() {
+    for (body, expected) in [
+        ("    # Text {{x}}", "    # Text {#id}"),
+        ("# Text {{x}} tail", "# Text {#id} tail"),
+        ("- # Text {{x}}", "- # Text &#123;#id}"),
+        ("Text {{x}}\n===", "Text &#123;#id}\n==="),
+    ] {
+        check(body, json!("{#id}"), expected);
     }
 }

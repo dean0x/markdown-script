@@ -517,9 +517,13 @@ fn data_keeps_the_shape_of_the_page() {
                 continue;
             }
             for &y in ys.iter().filter(|y| !refused(at, y)) {
-                if structure(&at.with(x, y)) != expected {
+                // A shortcut may use the definition that the template wrote.
+                let shortcut = (at.name == "near reference definition" && x == "[ref]")
+                    .then(|| structure("[ref]\n\n[ref]: path"));
+                let expected = shortcut.as_ref().unwrap_or(&expected);
+                if structure(&at.with(x, y)) != *expected {
                     if printed < 12 {
-                        check(at, &expected, x, y, "corpus");
+                        check(at, expected, x, y, "corpus");
                         printed += 1;
                     }
                     bad += 1;

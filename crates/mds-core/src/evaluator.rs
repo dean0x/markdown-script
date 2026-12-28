@@ -121,8 +121,6 @@ pub(crate) struct EvalContext<'a> {
     /// Irrelevant (always `false`) when `map` is `None` — zero-cost path.
     fn_body_owned: bool,
     print: PrintState,
-    // The module can supply a Markdown reference definition.
-    references: bool,
     /// Display path of the current module, used for `type_mismatch_at` spans.
     ///
     /// Matches the `file_str` field in `ModuleCtx` (`resolver/context.rs`).  Set to `""`
@@ -206,7 +204,6 @@ impl<'a> EvalContext<'a> {
             map: None,
             fn_body_owned: false,
             print: PrintState::new(),
-            references: source.contains("]:") || source.contains("@include"),
             file,
             source,
             body_origin: None,
@@ -896,7 +893,6 @@ fn quote_tail(before: &str, after: &[Node], known_end: bool, ctx: &EvalContext) 
     QuoteTail {
         next: place.next,
         protect_pipe: place.protect_pipe,
-        references: place.references,
     }
 }
 
@@ -958,12 +954,39 @@ fn safe_text_place<'a>(
         }
         protect
     };
+    let mut heading_end = value.trim_end().ends_with('}') && nodes.is_empty() && end_known;
+    let mut underline = false;
+    if value.trim_end().ends_with('}') {
+        if let [Node::Text(text), ..] = nodes {
+            let sample = bounded_prefix(&text.text, PLACE_BYTES);
+            if let Some((line, rest)) = sample.split_once('\n') {
+                heading_end = line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
+                if heading_end {
+                    let (mark, complete) = rest.split_once('\n').map_or(
+                        (
+                            rest,
+                            end_known && nodes.len() == 1 && sample.len() == text.text.len(),
+                        ),
+                        |(mark, _)| (mark, true),
+                    );
+                    let mark = mark.trim_matches([' ', '\t', '\r']);
+                    underline = complete
+                        && mark.as_bytes().first().is_some_and(|b| {
+                            matches!(b, b'=' | b'-') && mark.bytes().all(|m| m == *b)
+                        });
+                }
+            } else if end_known && nodes.len() == 1 && sample.len() == text.text.len() {
+                heading_end = sample.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
+            }
+        }
+    }
     Place {
         before,
         start_known,
         next,
         protect_pipe,
-        references: ctx.references,
+        heading_end,
+        underline,
         list_suffix: matches!(nodes.first(), Some(Node::Text(t)) if t.text
             .strip_prefix(['.', ')']).is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n']))),
     }

@@ -67,10 +67,7 @@ fn quote_lines(
         }
         first = false;
         let bytes = if let Some(tail) = data {
-            let mut place = Place {
-                references: tail.references,
-                ..place
-            };
+            let mut place = place;
             if split.is_none() {
                 place.next = tail.next;
                 place.protect_pipe = tail.protect_pipe;
