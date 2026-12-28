@@ -735,24 +735,23 @@ impl CodeHtml {
             let mut body = bytes.skip_while(|&b| matches!(b, b' ' | b'\t')).peekable();
             match body.peek() {
                 None => self.html_since_blank = false,
-                Some(b'<') => {
-                    self.html_since_blank = true;
-                    if self.block == CodeBlock::None {
-                        for &(open, close) in RAW {
-                            let mut rest = body.clone();
-                            if open
-                                .iter()
-                                .all(|b| rest.next().is_some_and(|c| c.eq_ignore_ascii_case(b)))
-                                && (!open[1].is_ascii_alphabetic()
-                                    || rest
-                                        .next()
-                                        .is_none_or(|b| b.is_ascii_whitespace() || b == b'>'))
-                            {
-                                self.block = CodeBlock::Raw(close);
-                                break;
-                            }
+                Some(b'<') if self.block == CodeBlock::None => {
+                    for &(open, close) in RAW {
+                        let mut rest = body.clone();
+                        if open
+                            .iter()
+                            .all(|b| rest.next().is_some_and(|c| c.eq_ignore_ascii_case(b)))
+                            && (!open[1].is_ascii_alphabetic()
+                                || rest
+                                    .next()
+                                    .is_none_or(|b| b.is_ascii_whitespace() || b == b'>'))
+                        {
+                            self.block = CodeBlock::Raw(close);
+                            break;
                         }
                     }
+                    // A raw block ends at its close mark, not at an empty line.
+                    self.html_since_blank |= self.block == CodeBlock::None;
                 }
                 _ => {}
             }

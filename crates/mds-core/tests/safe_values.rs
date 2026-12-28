@@ -368,6 +368,16 @@ fn code_allows_an_html_block_that_closes_before_it() {
 }
 
 #[test]
+fn a_closed_comment_before_a_template_fence_does_not_hide_the_fence() {
+    let block = "<!-- prettier-ignore -->\n```html\n<pre>\n\ntext\n```";
+    check(
+        &format!("{block}\n{{{{code(x)}}}}"),
+        json!("text"),
+        &format!("{block}\n\n```\ntext\n```"),
+    );
+}
+
+#[test]
 fn code_keeps_an_empty_line_after_markdown_drops_cr_bytes() {
     for suffix in ["\r", "\r\r", "\r\n\r"] {
         let vars = HashMap::from([("prefix".into(), Value::String(format!("Text{suffix}")))]);
