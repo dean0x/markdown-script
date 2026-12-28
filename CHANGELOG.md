@@ -11,11 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
 
-- Rename old `ask` bindings and old `ask:` or `on_fault:` metadata. MDS reserves these names for [runtime inputs](spec.md#questions-and-the-utc-day).
+- Rename old `ask` bindings and old `ask:` or `on_fault:` metadata in templates and OKF pages. MDS reserves these names for [runtime inputs](spec.md#questions-and-the-utc-day).
 - Data prints on [one safe line](spec.md#the-safe-line). This includes answers, page fields, and data entry overrides from `vars`, `--vars`, `--set`, or `--set-string`.
-  MDS writes a backslash before a mark, or `&lt;` for `<`, only where the mark can act. For example, `List<String>` becomes `List&lt;String>`.
-- A typed override of a `data:` entry must pass the data character and number checks.
-- Do not use imported OKF page fields for a dynamic `@message` role. Use them in the message body instead.
+- A runtime replacement of a `data:` entry, including plain text, must pass the [data checks](spec.md#replay-and-network-access).
+- An arithmetic or order operator between two function calls now acts as an operator. MDS no longer treats it as part of a single call argument.
 - A page collection body prints on one safe line in a define or a loop over `slice()` or `reverse()`. To keep the Markdown, loop directly over the collection and print `{{ rule.body }}`.
 - To print a data list on separate lines, use a loop instead of `join` with a line break.
 - Use `quote()` for a quote block or `code()` for a code block.
@@ -27,6 +26,7 @@ A template is a Markdown file with places for values; MDS fills them in and writ
   These operators reject non-finite numbers and numbers with an absolute value greater than 2^53 - 1.
 - Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.
 - Use `ask:` to declare questions. Pass answers and a day from the CLI, libraries, or bundler plugins.
+- The compiler accepts and [validates `on_fault:`](spec.md#questions-and-the-utc-day) in the entry template. It does not apply the policy.
 - Share one `ask` map across pages in a folder build or bundler build. Each page uses only the answers it needs.
   The folder build rejects unused answer names. Bundlers report unused names after a successful build.
 - Read the questions of an `mds::ask` error as data from `err.questions` in Python and in Node.js with the native addon. See [the fields of a question](docs/libraries.md#the-fields-of-a-question).

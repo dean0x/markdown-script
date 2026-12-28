@@ -437,13 +437,13 @@ pub(crate) fn answer_error(reason: &str, name: &str, questions: Vec<AskQuestion>
     MdsError::Ask { message, questions }
 }
 
-/// The action of the live engine when a value is not available.
+/// The value of the `on_fault:` header key. The compiler validates it but does not apply it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnFault {
-    /// Publish no answer.
+    /// The header value `no_answer`.
     NoAnswer,
-    /// Keep the last answer.
+    /// The header value `old`, which is not permitted with `ask:`.
     Old,
 }
 

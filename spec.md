@@ -67,15 +67,16 @@ A question rule has one of these forms:
 - A YAML list gives fixed choices. Quote a choice that YAML would read as a number or a Boolean.
 - `{from: catalog.teams}` takes choices from a list in a `data:` entry. Add `each: name` to take one field from each object in the list.
 
-A choice list has 1 to 200 distinct strings. Each choice and answer has 1 to 200 Unicode characters on one line, without tabs or control characters.
+A choice list has 1 to 200 distinct strings. Each choice and answer has 1 to 200 Unicode characters on one line.
+Tabs and the [forbidden characters in data strings](#conversion), which include text direction marks, are not permitted.
 An answer for a list must match a choice exactly. Missing or incorrect answers give `mds::ask` with the question list.
 By default, an answer to an undeclared question also gives `mds::ask`.
 With shared answers, the compiler uses only the answers to questions that the entry declares.
 Folder builds and bundler plugins use this mode. JavaScript callers can set `askShared: true` with `ask`.
-The error text shows at most 20 choices for each question. Rust, Python, and Node.js with the native addon also [give all of them as data](docs/libraries.md#the-fields-of-a-question).
-Read a checked answer as `ask.name`. The name `ask` is reserved; do not assign it to a variable, alias, loop name, or function.
+The error text shows at most 20 choices for each question. [Rust](docs/libraries.md#rust), [Python and Node.js with the native addon](docs/libraries.md#the-fields-of-a-question) also give all choices as data.
+Read a checked answer as `ask.name`. The name `ask` is reserved. Do not assign it to a variable, alias, loop name, or function.
 A list of choices cannot depend on an effect request or form a data dependency cycle.
-Pass answers to a component as arguments. Do not declare `ask:` in an import, include, or base.
+Pass answers to a component as arguments. Declare `ask:` and `on_fault:` only in the entry template, not in an import, include, base, or OKF page.
 See [the decision example](examples/decisions/) and [a nested JSON answer](docs/data.md#read-a-json-answer).
 
 `ask` and `today` belong to one compile. A program gives them; the compiler asks nobody and reads no clock.
@@ -83,7 +84,7 @@ Give `today` as a valid UTC day in `YYYY-MM-DD` form. A variable or other bindin
 If the compile reads `today` and finds neither a binding nor a supplied day, it gives an error.
 
 The entry can give `on_fault: no_answer` or `on_fault: old`. Do not use `old` with `ask:`. Rename old metadata or runtime variables with these reserved names.
-`on_fault` has an effect only in the engine. The compiler checks its value but does not apply the policy.
+The compiler validates `on_fault` but does not apply it.
 Neither `ask:` nor `on_fault:` appears in the compiled Markdown header.
 
 #### Reserved output keys
@@ -700,7 +701,8 @@ If another expression uses a prompt with a code block, it prints as data, not as
 For an object or array, `code(value, "json")` prints indented JSON with sorted keys, subject to the size limits.
 If another expression uses the result of `quote()` or `code()`, that result counts as data.
 
-`parse_json()` keeps the structure of a JSON value. It refuses invalid JSON, duplicate keys, and values outside the data limits.
+`parse_json()` keeps the structure of a JSON value. Invalid JSON, duplicate keys, and invalid data values give `mds::data`.
+Text over the size limit or JSON over the node limit gives `mds::resource_limit`. The error message names no input key, list index, or value.
 Its result counts as data when the text counts as data. See [Read a JSON answer](docs/data.md#read-a-json-answer).
 
 ---
@@ -780,6 +782,7 @@ Use a body alias import for a page. The `.md` extension and the names `index.md`
 A page starts on its first line with exactly `---`, with no byte order mark.
 The next exact `---` line closes the header. Both fence lines accept CRLF.
 The header must be a YAML mapping with a non-empty string `type`.
+The [entry-only header keys](#questions-and-the-utc-day) give `mds::data` in a page header. This also applies to pages in collections.
 `index.md` and `log.md` are not pages. The OKF §6.3 `references/` directory is a convention, not a requirement or a special import location.
 
 | Member | Value |
@@ -1254,7 +1257,7 @@ The blank lines between sections come from the base skeleton (the blank line bet
 
 - Frontmatter from all ancestors is deep-merged in order: base < intermediate < child < runtime vars
 - Nested mappings are merged key-by-key; arrays replace wholesale; scalars: child wins
-- The merge excludes top-level `imports`, `type`, `extends`, `indented-directives`, and `data`. See
+- The merge excludes top-level `imports`, `type`, `extends`, `indented-directives`, `data`, `ask`, and `on_fault`. See
   `deep_merge_yaml_reserves_every_reserved_output_key`, `deep_merge_yaml_reserved_keys_excluded`,
   and `indented_directives_never_merges_as_a_top_level_key`.
 - Per-file `imports:` entries in frontmatter are each resolved against their own file's location
@@ -1601,8 +1604,8 @@ See `native_root_replacement_after_normalization_is_refused`, `native_ordinary_r
 #### Entry names
 
 An entry name is an identifier (`data entry name must be an identifier`). The names `prompt`,
-`imports`, `type`, `extends`, `data` and `indented-directives` are reserved
-(`data entry name is reserved`). An entry name that is also a frontmatter variable or an import
+`imports`, `type`, `extends`, `data`, `indented-directives`, `ask` and `on_fault` are reserved
+(`data entry name is reserved; rename the entry`). An entry name that is also a frontmatter variable or an import
 alias in scope fails with `mds::name_collision`. This applies also when a runtime variable replays
 the entry (`names_must_be_non_reserved_identifiers` and `names_cannot_hide_frontmatter_or_aliases`
 in `decl_tests.rs`, `declarations_cannot_claim_frontmatter_or_import_alias_names_even_with_replay`
@@ -1613,8 +1616,8 @@ declaration (`runtime_data_mapping_is_not_a_declaration` in `data_resolve.rs`,
 #### References and the data graph
 
 A URL, a header value or a body string can contain references: `{{name}}` or `{{name.field}}`.
-A reference names an entry, a frontmatter variable or a runtime variable. It is an identifier or
-a dotted path of at most 32 segments. `\{{` writes a literal `{{`. A file path cannot contain `{{`
+A reference names an entry, a frontmatter variable or a runtime variable. In the entry module, it can also name a declared answer as `ask.name`.
+The UTC day supplied as the `today` option is not a reference target. A reference is an identifier or a dotted path of at most 32 segments. `\{{` writes a literal `{{`. A file path cannot contain `{{`
 (`` file paths cannot contain `{{` ``). An unquoted `{{…}}` in YAML is a flow map with one map key
 and a null value. MDS refuses that shape with the help `` quote the value that contains `{{…}}` ``.
 One entry holds at most 256 references in its URL, headers and body together. One more fails
@@ -1648,7 +1651,7 @@ the compile, and MDS reads nothing for it (`replay_replaces_the_entry_in_the_roo
 in `data_resolve.rs`, `replay_through_vars_file_set_and_set_string_reads_no_file` in `cli_data.rs`).
 The declaration checks above still apply to a replayed entry (`replay_cannot_skip_static_validation`
 in `graph_tests.rs`), and so do the type checks of the body (`replay_keeps_static_type_checks` in
-`crates/mds-core/tests/data_tooling.rs`). The data rules below apply only to a file that MDS reads.
+`crates/mds-core/tests/data_tooling.rs`). A replay value, including plain text, must pass the [data character, number and depth checks](#conversion). File parsing rules apply only to files that MDS reads.
 
 Without a network grant, a URL entry with no replay value fails with
 `mds::network_denied` (exit 2), for example:
@@ -1756,8 +1759,8 @@ host secrets. The core checks each request against it before the request leaves 
 - **Strict origins.** The strict origin option of a host (`--strict-origins`, `strictOrigins`,
   Python `strict_origins`) is off by default. With it, a request with a secret header or an
   effect method can reference frontmatter values, local data entries and the URL entries of
-  its own literal origin only. A reference to a runtime value (a replayed entry too) or to a URL
-  entry of another origin fails with `mds::network_denied` (`reference-origin`, `a secret or
+  its own literal origin only. A reference to an answer, a runtime value (including a replayed entry),
+  or a URL entry of another origin fails with `mds::network_denied` (`reference-origin`, `a secret or
   effect request references a value of another origin or a runtime value`). The check reads
   the declarations, so the compile sends no request first. It reads direct references only: a
   value that passes through an entry of the same origin is not traced. The lint rule
@@ -2575,8 +2578,8 @@ Then one conversion applies the data rules to both formats:
 - A value nested deeper than 64 levels fails
   (`data_value_depth_accepts_the_cap_and_refuses_one_more_level`).
 
-The JSON parser rules and conversion limits also apply to `parse_json()`. Typed replacements of data entries keep the data number and character checks. The rules do not remove zero-width or tag characters. They make no claim about the
-meaning of the text in a prompt.
+The JSON parser rules and conversion limits also apply to `parse_json()`. See [replay](#replay-and-network-access) for runtime replacements of data entries.
+The rules do not remove zero-width or tag characters. They make no claim about the meaning of the text in a prompt.
 
 #### Errors
 
@@ -3115,7 +3118,7 @@ and I/O failures are described below the table.
 | `mds::builtin` | A built-in function rejected its arguments at runtime | evaluator | 1 / 2 | all |
 | `mds::type_error` | `@for` over a value that is not an array; or a data value in a request URL or header, or in a body leaf with other text, that is not a string, a boolean or an exact integer up to 2^53 (null, an array, an object or another number); or a value that is exactly one body leaf and is an array, an object or a number that is not finite (§4.12 "Requests", "Request bodies"). The data message names the project-relative module, the entry and the field, escaped, with no source span | evaluator, resolver | 1 / 2 | all |
 | `mds::type_mismatch` | Different operand types for `==` or `!=`, nonnumeric arithmetic, or an order comparison other than two numbers or two dates | evaluator | 1 / 2 | all |
-| `mds::ask` | A question has no answer or an incorrect answer, or an answer names no question | resolver | 1 / 2 | all |
+| `mds::ask` | A question has no answer or an incorrect answer, or an answer names no question | resolver | 1 / n/a | all |
 | `mds::calculation` | Division by zero or a number that is not finite | evaluator | 1 / 2 | all |
 | `mds::circular_import` | Import graph contains a cycle | resolver | 1 / 2 | all |
 | `mds::file_not_found` | Entry file, import target or local data file (§4.12) does not exist, or a path component above it does not exist or is not a directory. `NativeFs` reports other lookup failures as `mds::io`. | `NativeFs`, CLI input check; `@mdscript/mds`'s WASM-backend file pre-scanner | 2 / 2 | CLI, Rust, napi, Python, `@mdscript/mds` |
@@ -3126,7 +3129,7 @@ and I/O failures are described below the table.
 | `mds::resource_limit` | A documented limit exceeded (§4.1 resource-limits table, `SECURITY.md`), CLI stdin over 10 MiB included; bindings also raise it before compilation for oversized sources, module and alias maps, and their counts (as `VirtualFs::with_aliases` does for an alias map), with separate counts and totals for the data files of a module map (§4.12 "Virtual module maps"); `@mdscript/mds`'s WASM-backend pre-scanner raises the native error for a path over the segment cap, a file over the size cap and a module over the module count, and one of its own for modules that together pass 10 MiB. The WASM file APIs also report this code if the resolved path of an alias target has more than 256 segments below the project root. This applies even to a short import path. | evaluator, resolver, `VirtualFs`, bindings, `@mdscript/mds` WASM-backend pre-scanner | 3 / 3 | all |
 | `mds::yaml` | Frontmatter YAML the parser refuses (syntax, duplicate keys, nesting beyond the parser's limits — §4.1), or a [reserved output key form error](#reserved-output-keys). Also, a syntax error in a YAML or JSON data file. For a data file, the message names the project-relative file and the entry, escaped, without source text. | resolver | 1 / 2 | all |
 | `mds::json` | Malformed JSON, or a non-object root, in `load_vars_str` and other JSON sites except data files | `mds-core` vars API | 1 / 2 | Rust, CLI |
-| `mds::data` | Invalid data declaration or a data value that violates the data rules, such as a duplicate key or a number outside the supported range. The message names the project-relative module and, where applicable, the entry and field. These labels are escaped. The error has no source span. | resolver | 1 / 2 | CLI, Rust, napi, WASM, Python |
+| `mds::data` | Invalid data declaration or a data value that violates the data rules, such as a duplicate key or a number outside the supported range. The message names the project-relative module and, where applicable, the entry and field. These labels are escaped. Resolver errors normally have no source span. A `parse_json()` error names the function instead of the module. In arithmetic or an order comparison, it can have a source span. | resolver, evaluator | 1 / 2 | CLI, Rust, napi, WASM, Python |
 | `mds::network_denied` | A compile needs a network data entry with no replay value. The message names the entries and their project-relative modules, escaped, with no source span; the help is the replay help. Also a step compile that refuses a request (§4.12 "Step compiles"): the message names the module, the entry, the URL as declared and the origin, escaped, then the check (`allow-list`, `import-opt-in`, `url-parser`, `redirect-check`, `secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build` or `reference-origin`) and its fixed reason, and a secret by name only. The help is fixed text for each check. The Rust constructor is `MdsError::network_refused`. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python |
 | `mds::network` | A request of a network data entry failed in transport, or its answer has a status that is not 2xx and the entry has no status envelope (`the server answered with HTTP status <n>`). The message names the project-relative module, the entry, the URL as declared and the origin, escaped, with no source span. It never holds the expanded URL, a header value or a body. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python, `@mdscript/mds` |
 | `mds::invalid_vars` | `--vars` file is malformed JSON or not an object (`load_vars_file`) | `mds-core` vars API | 1 / 2 | CLI, Rust |
@@ -3429,7 +3432,7 @@ See `locked_directory_does_not_remove_a_stale_output` and `a_removed_output_key_
 | `--tls-root <FILE>` | Add the certificates of a PEM file to the trust roots. Repeatable. Requires `--allow-net`. A forbidden path character and a final symlink are refused, and the file must be a regular file of at most 1 MiB (`mds::io`, exit 2; a larger file is `mds::resource_limit`, exit 3). A file that is not PEM, holds no certificate or holds a root that is not a valid trust anchor fails with `mds::invalid_options` (exit 2) and names the file. |
 | `--allow-methods <METHODS>` | The method grant (§4.12 "Network access", "Methods"): let the URL entries of the entry module send these effect methods. A comma-separated or repeated list of 1 to 5 of `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, each named once, in upper case. `GET` and `HEAD` need no grant. Requires `--allow-net`. A refused list fails with `mds::invalid_options` (exit 2) before the compile starts, and the message names the flag and at most one item: for example `--allow-methods item "TRACE": expected POST, PUT, PATCH, DELETE or OPTIONS` or `--allow-methods: GET and HEAD need no method grant`. |
 | `--allow-repeated-methods` | Let a directory or variant build send the methods of `--allow-methods`. The flag has no effect on a plain single-file or stdin build. Requires `--allow-methods`. See **Network access** below. |
-| `--strict-origins` | The strict origin option (§4.12 "Network access", "Strict origins"): refuse a request with a secret header or an effect method that references a runtime value or a URL entry of another origin. Requires `--allow-net`. |
+| `--strict-origins` | Apply the [strict origin rules](#network-access). Requires `--allow-net`. |
 | `--cache` | Use the disk response cache for eligible URL entries with a cache rule (§4.12). Off by default. Requires `--allow-net`. |
 | `--refresh` | Skip cache entries from before this run. Requires `--cache`. Conflicts with `--offline`. |
 | `--offline` | Use fresh cache entries and send no requests. Requires `--cache`. Conflicts with `--refresh`. |
@@ -3631,6 +3634,8 @@ The session stays live. It retries those sources and pending removals on the nex
 ### 7.3 `mds check`
 
 Check, format, and lint validate the runtime header without answers or a UTC day. These commands accept neither flag.
+If a template declares `ask:` or reads `today` without a variable of that name, check and lint skip output evaluation.
+They give no notice for these inputs. Use `mds build` with the required inputs to check for faults that occur only during evaluation.
 
 ```bash
 mds check                                  # Auto-detect single .mds in current dir
@@ -4722,7 +4727,7 @@ Rules default to the severities shown below — **not all rules default to `warn
 | `literal-directive` | warn | no | C | A conditional line stays literal without the indent opt-in, or in an unmarked fence with `@if …:` before `@end`. The rule also reports literal [comment look-alikes](#comments). It skips fences with `mds` as the first info word. |
 | `insecure-data-origin` | warn | no | C | A request map of a URL data entry (§4.12) names an `http://` URL. The http scheme does not encrypt the request or the response. The rule reads the declarations only and sends no request. |
 | `literal-credential-header` | warn | no | C | A URL data entry (§4.12) sets a header to literal text, and the lower-case header name contains `token`, `secret`, `api-key`, `apikey` or `password`. A value with a `{{…}}` reference is not reported. The message names the entry and the header, never the value. Use the secret form `{secret: NAME, prefix: ''}`. |
-| `cross-origin-reference` | warn | no | C | A URL data entry (§4.12) with a secret header or an effect method (any method but GET and HEAD) references a URL entry of the module with another literal origin, or a name that is not a frontmatter key or an entry of the module (a runtime value). The rule reads direct references only, and it reports a name that the host never sets as a runtime value. The message names the entries and the variable, never a value. The strict origin option of a host refuses the same references in a step compile with `mds::network_denied` at the `reference-origin` check. |
+| `cross-origin-reference` | warn | no | C | A URL data entry (§4.12) with a secret header or an effect method (any method but GET and HEAD) references a URL entry of the module with another literal origin, or a name that is not a frontmatter key or an entry of the module (a runtime value). The rule reports `ask.name` as a runtime value, under its root `ask`. It reads direct references only. It reports a name that the host never sets as a runtime value too. The message names the entries and the variable, never a value. The strict origin option of a host refuses the same references in a step compile with `mds::network_denied` at the `reference-origin` check. |
 
 ¹ **`unused-import` is report-only in practice**: `fixable` is always `false` for this rule. A file that triggers `unused-import` contains at least one `@import` directive, making it non-*structural-standalone* (see below); Tier B fixes require a structural-standalone file. The rule is still useful — the warning clears as a side effect of applying other fixes (e.g. removing a duplicate import that was also the unused one). To silence it, set `"unused-import": "off"` in `mds.json`.
 
