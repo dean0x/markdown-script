@@ -3311,7 +3311,7 @@ fn compile_step_binds_a_get_entry_and_a_head_envelope_entry() {
 }
 
 #[wasm_bindgen_test]
-fn compile_step_refuses_module_output_from_a_url_entry() {
+fn compile_step_prints_module_shaped_url_data_on_one_line() {
     let source = "---\ndata: {remote: 'https://a.example/value'}\n---\n{{remote}}";
     let options = serde_json::json!({ "network": step_network(&["a.example"]) });
     let need = compile_step(source, &options, &start_state()).unwrap();
@@ -3320,8 +3320,9 @@ fn compile_step_refuses_module_output_from_a_url_entry() {
     // JSON string responses: "ok" and a Markdown module with body "Body".
     let done = resume("Im9rIg==").unwrap();
     assert_eq!(done["result"]["output"], "ok\n");
-    let err = resume("Ii0tLVxudHlwZTogbWRzXG4tLS1cbkJvZHlcbiI=").unwrap_err();
-    assert_eq!(get_str(&err, "code"), "mds::data");
+    let done = resume("Ii0tLVxudHlwZTogbWRzXG4tLS1cbkJvZHlcbiI=").unwrap();
+    assert_eq!(done["result"]["kind"], "markdown");
+    assert_eq!(done["result"]["output"], "--- type: mds --- Body\n");
 }
 
 /// The shared encoder vector file of the Rust, napi, Python and WASM step tests.
