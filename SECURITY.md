@@ -27,8 +27,11 @@ only; please upgrade to the newest release before reporting.
 
 ## Security model & built-in controls
 
-MDS treats template sources, imported modules, local data files, OKF pages, and runtime variables as untrusted input.
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+MDS treats templates, their imports, and outside values as input that needs checks.
 See [data files](spec.md#412-data-sources-data) and [OKF page imports](spec.md#okf-page-imports).
+The [safe line](spec.md#the-safe-line) covers data output in Markdown. It does not make the output safe for other uses.
+Do not pass interpolated values to a shell as command text.
 
 An [MDS comment](spec.md#comments) stays in the source file and can appear in diagnostic frames.
 `--embed-sources` includes comments in the source map.
@@ -453,6 +456,7 @@ from variant `vars` in `mds.json` or if `build.manifest.record_values` names the
 If `--set` or `--set-string` overrides a variant value, the flag value needs `record_values`.
 The `unrecorded` marker contains no hash and cannot show a change to that value.
 A change to the output bytes still changes the output hash.
+See [how manifests record answers and the UTC day](spec.md#712-build-manifest).
 See `a_flag_override_is_hidden_but_an_unoverridden_variant_value_is_clear` in
 [`cli_variants.rs`](crates/mds-cli/tests/cli_variants.rs), and
 `hidden_vars_have_no_value_or_hash_unless_named_in_config` and

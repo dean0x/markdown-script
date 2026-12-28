@@ -1,5 +1,6 @@
 # Libraries and bundlers
 
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
 MDS runs in your app: as a plugin of a bundler, or as a library for JavaScript, TypeScript, Python and Rust.
 
 - [Bundlers](#bundlers)
@@ -32,7 +33,10 @@ import systemPrompt from './prompts/system.mds';
 | [`@mdscript/webpack-loader`](../packages/webpack-loader/README.md) | Webpack | ^5 |
 | [`@mdscript/rspack-loader`](../packages/rspack-loader/README.md) | Rspack | ^1 \|\| ^2 |
 
-All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). Only a proven one-time build (for example `vite build` with no watch) is a one-time build. A dev server, a serve, a watch and a build with no mode signal are repeated builds: there an effect method also needs `allowRepeatedMethods`, and each plugin instance keeps one network session, so it sends an unchanged effect request once (the tests that spec §4.12 "Binding hosts", "Bundler build modes", lists). See each package README for configuration details.
+All plugins require `@mdscript/mds` as a peer dependency.
+The plugin or loader options accept `vars`, `network`, `ask`, and `today`, and pass them to `compileFile`.
+Use the [JavaScript option types](#javascript-and-typescript).
+Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). Only a proven one-time build (for example `vite build` with no watch) is a one-time build. A dev server, a serve, a watch and a build with no mode signal are repeated builds: there an effect method also needs `allowRepeatedMethods`, and each plugin instance keeps one network session, so it sends an unchanged effect request once (the tests that spec §4.12 "Binding hosts", "Bundler build modes", lists). See each package README for configuration details.
 
 Bundler plugins do not watch collection directories. Use `mds watch` to track new collection pages.
 
@@ -84,6 +88,10 @@ try {
 
 `@mdscript/mds` uses a native addon on Node.js with an automatic WASM fallback, and runs in the browser via WASM.
 
+For `compile` and `compileFile`, set `ask` to a `Record<string, string>` and `today` to a `YYYY-MM-DD` string.
+Omit either option or set it to `null` or `undefined` to give no input.
+See [questions and the UTC day](../spec.md#questions-and-the-utc-day) for when the compiler needs them.
+
 **Privacy.** `sourcesContent: true` puts the full template source in the source map. Do not use it if a template holds secrets or personal data.
 
 ## Python
@@ -91,6 +99,9 @@ try {
 ```bash
 pip install markdown-script
 ```
+
+Use the `ask` and `today` keyword arguments with `compile`, `compile_file`, or `compile_virtual`.
+Give `ask` as a `dict[str, str]` and `today` as a `YYYY-MM-DD` string. Omit either option or set it to `None` to give no input.
 
 The API is in the [package README](../crates/mds-python/README.md).
 To build the package from a checkout, run `pip install ./crates/mds-python`. You need a Rust toolchain, a C compiler (for the TLS code of the network sender) and `python3` on `PATH`.
