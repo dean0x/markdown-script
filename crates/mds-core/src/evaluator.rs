@@ -22,7 +22,7 @@ use crate::limits::{
     MAX_MESSAGE_COUNT, MAX_OUTPUT_SIZE, MAX_TOTAL_FUNCTION_CALLS,
 };
 use crate::safe_text::{heading_before, HeadingTail};
-use crate::scope::{BindingOrigin, FunctionDef, PathStep, Scope, Slot};
+use crate::scope::{BindingOrigin, FunctionDef, PathStep, PromptBinding, Scope, Slot};
 use crate::value::Value;
 
 /// Maximum call depth to prevent stack overflow from deeply nested calls.
@@ -623,6 +623,8 @@ fn evaluate_interpolation(
         ctx.print.quote_tail = quote_tail(out, &nodes[index + 1..], known_end, scope, ctx);
     }
     let evaluated = evaluate_expr(&interp.expr, scope, ctx);
+    ctx.print.emitted_code |= matches!(&interp.expr, Expr::Var(name)
+        if scope.imported_prompt(name) == Some(PromptBinding::Code));
     let (data_value, code) = ctx.print.end_expression(outer, output);
     let slot = evaluated.map_err(|error| {
         if matches!(interp.expr, Expr::Calc(..)) {
@@ -698,7 +700,7 @@ fn print_mode(expr: &Expr, slot: &Slot, scope: &Scope, effects: PrintEffects) ->
         Some(Value::String(_) | Value::Array(_) | Value::Number(_))
     ) {
         Scalar
-    } else if matches!(expr, Expr::Var(name) if scope.is_imported_prompt(name)) {
+    } else if matches!(expr, Expr::Var(name) if scope.imported_prompt(name).is_some()) {
         ImportedPrompt {
             data: effects.data_value,
         }
@@ -1063,7 +1065,7 @@ fn heading_tail(
             if let Node::Interpolation(interp) = node {
                 let data = match &interp.expr {
                     Expr::Var(name) => {
-                        scope.is_data_binding(name) && !scope.is_imported_prompt(name)
+                        scope.is_data_binding(name) && scope.imported_prompt(name).is_none()
                     }
                     Expr::MemberAccess { object, .. } => {
                         scope.is_data_binding(object) && !is_local_page_body(&interp.expr, scope)

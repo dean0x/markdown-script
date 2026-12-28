@@ -688,7 +688,8 @@ User-defined functions shadow built-ins with the same name.
 Give an optional language tag with ASCII letters, digits, `_`, `-`, or `+`, or an empty tag.
 Put the call alone on its line, with no indentation. MDS adds a blank line before the block if necessary.
 MDS refuses a code block in a raw HTML region such as `<pre>` that can continue across a blank line.
-The same placement rules apply to a call or include that prints a code block.
+The same placement rules apply to a define call, an include, or `{{ prompt }}` if it prints a code block.
+If another expression uses a prompt with a code block, it prints as data, not as a block.
 For an object or array, `code(value, "json")` prints indented JSON with sorted keys, subject to the size limits.
 If another expression uses the result of `quote()` or `code()`, that result counts as data.
 

@@ -67,14 +67,20 @@ impl ModuleCache {
         scope: &mut Scope,
         ctx: &ModuleCtx<'_>,
     ) -> bool {
-        if let Some(prompt) = resolved.shared_prompt_value() {
+        if let Some(text) = resolved.exported_prompt() {
+            let prompt = text.shared_value();
             let same = scope
                 .get_var("prompt")
                 .is_some_and(|old| std::ptr::eq(old, &*prompt));
             ctx.give("prompt", NameKind::Prompt, !same);
-            use crate::scope::BindingOrigin;
+            use crate::scope::{BindingOrigin, PromptBinding};
             let origin = BindingOrigin::ImportedPrompt {
                 data: resolved.data,
+                kind: if text.has_code {
+                    PromptBinding::Code
+                } else {
+                    PromptBinding::Markdown
+                },
             };
             scope.set_var_shared("prompt", prompt, origin);
             true

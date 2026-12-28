@@ -203,11 +203,13 @@ impl ResolvedModule {
     }
 
     pub(crate) fn shared_prompt_value(&self) -> Option<Arc<Value>> {
-        if self.is_exported("prompt") {
-            self.prompt_body.as_ref().map(PromptText::shared_value)
-        } else {
-            None
-        }
+        self.exported_prompt().map(PromptText::shared_value)
+    }
+
+    pub(crate) fn exported_prompt(&self) -> Option<&PromptText> {
+        self.prompt_body
+            .as_ref()
+            .filter(|_| self.is_exported("prompt"))
     }
 
     pub(crate) fn shared_namespace(&self) -> Arc<NamespaceScope> {

@@ -21,7 +21,7 @@ pub struct CapturedScope {
     data_names: Option<Arc<HashSet<String>>>,
     page_aliases: Option<Arc<HashSet<String>>>,
     own_data: bool,
-    own_prompt: bool,
+    own_prompt: Option<PromptBinding>,
     /// The definition scope reached data, so a call can return data.
     pub(crate) data: bool,
     head: Option<Arc<CaptureLink>>,
@@ -428,7 +428,13 @@ struct Frame {
     data: bool,
     data_params: Option<HashSet<String>>,
     page_item: bool,
-    imported_prompt: bool,
+    imported_prompt: Option<PromptBinding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptBinding {
+    Markdown,
+    Code,
 }
 
 /// A dynamic binding must name its source at the point of insertion.
@@ -436,7 +442,7 @@ struct Frame {
 pub(crate) enum BindingOrigin {
     Author,
     Data,
-    ImportedPrompt { data: bool },
+    ImportedPrompt { data: bool, kind: PromptBinding },
     LocalPageAlias,
     LocalPageItem,
     // The frame classifies each argument before it binds the parameters.
@@ -601,10 +607,11 @@ impl Scope {
 
     pub(crate) fn set_slot(&mut self, name: &str, slot: Slot, origin: BindingOrigin) {
         match origin {
-            BindingOrigin::Author
-            | BindingOrigin::Parameter
-            | BindingOrigin::ImportedPrompt { data: false } => (),
-            BindingOrigin::Data | BindingOrigin::ImportedPrompt { data: true } => {
+            BindingOrigin::Author | BindingOrigin::Parameter => (),
+            BindingOrigin::ImportedPrompt { data: false, kind } => {
+                self.bound_data |= kind == PromptBinding::Code;
+            }
+            BindingOrigin::Data | BindingOrigin::ImportedPrompt { data: true, .. } => {
                 self.mark_frame_data();
             }
             BindingOrigin::LocalPageAlias => {
@@ -626,7 +633,10 @@ impl Scope {
         }
         let frame = self.frames.last_mut().expect("BUG: scope has no frames");
         if name == "prompt" {
-            frame.imported_prompt = matches!(origin, BindingOrigin::ImportedPrompt { .. });
+            frame.imported_prompt = match origin {
+                BindingOrigin::ImportedPrompt { kind, .. } => Some(kind),
+                _ => None,
+            };
         }
         frame.vars.insert(name.to_string(), slot);
     }
@@ -716,9 +726,9 @@ impl Scope {
     }
 
     /// A direct read of a rendered prompt uses the mark of the binding it resolves to.
-    pub(crate) fn is_imported_prompt(&self, name: &str) -> bool {
+    pub(crate) fn imported_prompt(&self, name: &str) -> Option<PromptBinding> {
         if name != "prompt" {
-            return false;
+            return None;
         }
         for frame in self.frames.iter().rev() {
             if frame.vars.contains_key(name) {
@@ -731,7 +741,7 @@ impl Scope {
                 return captured.own_prompt;
             }
         }
-        false
+        None
     }
 
     pub(crate) fn is_local_page_body(&self, name: &str) -> bool {
@@ -761,6 +771,9 @@ impl Scope {
     /// Return `true` when the binding that `name` resolves to can hold data.
     /// The lookup order is the order of [`Self::get_slot`].
     pub(crate) fn is_data_binding(&self, name: &str) -> bool {
+        if self.imported_prompt(name) == Some(PromptBinding::Code) {
+            return true;
+        }
         for frame in self.frames.iter().rev() {
             if frame.vars.contains_key(name) {
                 return frame.data

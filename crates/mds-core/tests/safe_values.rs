@@ -814,6 +814,59 @@ fn an_imported_prompt_matches_the_included_markdown() {
 }
 
 #[test]
+fn an_imported_code_prompt_has_the_same_placement_rule_as_an_include() {
+    let run = |main: &str| {
+        mds::compile_virtual_fs(
+            VirtualFs::new(HashMap::from([
+                ("main.mds".into(), main.into()),
+                ("part.mds".into(), "{{code('text')}}".into()),
+                (
+                    "relay.mds".into(),
+                    "@import { prompt } from \"./part.mds\"\n@export prompt\n{{prompt}}".into(),
+                ),
+            ])),
+            "main.mds",
+            None,
+            CompileOptions::default(),
+        )
+        .map(|result| result.into_markdown().unwrap())
+    };
+    for path in ["part.mds", "relay.mds"] {
+        let named = format!("@import {{ prompt }} from \"./{path}\"\n");
+        let alias = format!("@import \"./{path}\" as part\n");
+        let included = run(&format!("{alias}Before\n@include part\nAfter\n")).unwrap();
+        assert_eq!(included, "Before\n\n```\ntext\n```\nAfter\n");
+        assert_eq!(
+            run(&format!("{named}Before\n{{{{prompt}}}}\nAfter\n")).unwrap(),
+            included
+        );
+        for body in [
+            "Text: {{prompt}} end",
+            "{{prompt}} tail",
+            "<pre>\n\n{{prompt}}",
+        ] {
+            let error = run(&format!("{named}{body}")).unwrap_err().to_string();
+            assert!(
+                error.contains(if body.starts_with('<') {
+                    "outside of raw HTML"
+                } else {
+                    "alone on its line"
+                }),
+                "{body}: {error}"
+            );
+        }
+        assert!(run(&format!("{alias}<pre>\n\n@include part\n"))
+            .unwrap_err()
+            .to_string()
+            .contains("outside of raw HTML"));
+        assert_eq!(
+            run(&format!("{named}Text: {{{{upper(prompt)}}}} end")).unwrap(),
+            "Text: \\`\\`\\` TEXT \\`\\`\\` end\n",
+        );
+    }
+}
+
+#[test]
 fn a_module_alias_does_not_expose_prompt_as_a_field() {
     let result = mds::compile_virtual_fs(
         VirtualFs::new(HashMap::from([
