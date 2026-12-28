@@ -44,12 +44,12 @@ def collect_roles() -> list[str]:
 
 
 def compile_from_file(path: pathlib.Path) -> CompileResult:
-    return markdown_script.compile_file(path, vars={"count": 3})
+    return markdown_script.compile_file(path, vars={"count": 3}, ask={"service": "billing"}, today="2026-12-28")
 
 
 def compile_virtual_graph() -> CompileResult:
     modules: dict[str, str] = {"main.mds": "hi\n"}
-    return markdown_script.compile_virtual(modules, "main.mds")
+    return markdown_script.compile_virtual(modules, "main.mds", ask=None, today=None)
 
 
 def validate(source: str) -> list[str]:

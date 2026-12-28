@@ -775,3 +775,55 @@ def test_crlf_input_parity(mds_cli: pathlib.Path, tmp_path: pathlib.Path) -> Non
         f"  CLI: {json.dumps(cli_norm)}\n"
         f"  py:  {json.dumps(py_norm)}"
     )
+
+
+SAFE_VALUE_VECTORS = json.loads(
+    (REPO_ROOT / "crates/mds-core/tests/fixtures/safe-value-vectors.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("row", SAFE_VALUE_VECTORS, ids=lambda row: row["name"])
+def test_shared_safe_value_vector(row: dict[str, Any]) -> None:
+    opts = {key: row[key] for key in ("ask", "today") if key in row}
+    if "code" in row:
+        with pytest.raises(m.MdsError) as error:
+            m.compile(row["source"], **opts)
+        assert error.value.code == row["code"]
+        if "message" in row:
+            assert error.value.message == row["message"]
+    else:
+        assert m.compile(row["source"], **opts).output == row["output"]
+
+
+@pytest.mark.parametrize("bad", [3, [], {}, None])
+def test_bad_answer_fails_before_file_read(tmp_path: pathlib.Path, bad: Any) -> None:
+    with pytest.raises(m.MdsError, match="service") as error:
+        m.compile_file(tmp_path / "missing.mds", ask={"service": bad})
+    assert error.value.code == "mds::invalid_options"
+
+
+def test_compile_entry_points_take_runtime_options(tmp_path: pathlib.Path) -> None:
+    from datetime import date
+
+    source = "---\nask: {service: text}\n---\n{{ask.service}} {{today}}"
+    path = tmp_path / "main.mds"
+    path.write_text(source, encoding="utf-8")
+    ask = {"service": "billing"}
+    day = "2026-12-28"
+    assert m.compile_file(path, ask=ask, today=day).output == "billing 2026-12-28\n"
+    result = m.compile_virtual({"main.mds": source}, "main.mds", ask=ask, today=day)
+    assert result.output == "billing 2026-12-28\n"
+    step = m.compile_step(source, ask=ask, today=day, network={"allow": ["api.example"], "run_key": "0" * 64})
+    assert step.result is not None and step.result.output == result.output
+    with pytest.raises(m.MdsError, match="YYYY-MM-DD") as error:
+        m.compile("ok", today=date(2026, 12, 28))  # type: ignore[arg-type]
+    assert error.value.code == "mds::invalid_options"
+    assert m.compile("ok", ask=None, today=None).output == "ok\n"
+    assert m.compile("ok", ask={}).output == "ok\n"
+
+
+@pytest.mark.parametrize("option", ["ask", "today"])
+@pytest.mark.parametrize("tool", [m.check, m.lint])
+def test_tools_refuse_compile_runtime_options(tool: Any, option: str) -> None:
+    with pytest.raises(TypeError, match=option):
+        tool("ok", **{option: None})

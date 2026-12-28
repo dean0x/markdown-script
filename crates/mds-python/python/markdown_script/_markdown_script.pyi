@@ -301,6 +301,8 @@ def compile(
     network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> CompileResult:
     """Compile ``source``.
 
@@ -320,6 +322,8 @@ def compile_file(
     network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> CompileResult: ...
 def compile_virtual(
     modules: Mapping[str, str],
@@ -329,6 +333,8 @@ def compile_virtual(
     network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> CompileResult:
     """Compile ``entry`` from the in-memory files of ``modules``.
 
@@ -349,6 +355,8 @@ def compile_step(
     state: _State | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> Step:
     """Run one step compile of ``source``: the start or the resume of a compile.
 

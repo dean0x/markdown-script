@@ -1326,8 +1326,29 @@ fn extract_rules(
     Ok((lint_config, lint_warnings))
 }
 
-/// Build a [`mds::CompileOptions`] from the `source_map` and `sources_content`
-/// keyword arguments, enforcing the cross-field invariant via
+fn extract_answers(py: Python<'_>, ask: &Bound<'_, PyAny>) -> PyResult<HashMap<String, String>> {
+    let map = ask
+        .cast::<PyDict>()
+        .map_err(|_| options_error(py, "ask must be a dict of question names and text answers"))?;
+    let mut answers = HashMap::new();
+    for (key, value) in map.iter().take(1_000_001) {
+        if answers.len() == 1_000_000 {
+            return Err(options_error(py, "ask has too many answers"));
+        }
+        let key = key
+            .extract::<String>()
+            .map_err(|_| options_error(py, "ask question names must be text"))?;
+        let value = value.extract::<String>().map_err(|_| {
+            let key = mds::sanitize_control_chars_wire(&key);
+            options_error(py, &format!("ask[{key:?}] must be text"))
+        })?;
+        answers.insert(key, value);
+    }
+    Ok(answers)
+}
+
+/// Build a [`mds::CompileOptions`] from the keyword arguments.
+/// Enforce the cross-field invariant via
 /// [`mds::CompileOptions::validate`] — the single enforcement point
 /// (avoids PF-004/PF-005).
 ///
@@ -1336,8 +1357,10 @@ fn extract_compile_options(
     py: Python<'_>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<&Bound<'_, PyAny>>,
+    today: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<mds::CompileOptions> {
-    let opts = mds::CompileOptions::default()
+    let mut opts = mds::CompileOptions::default()
         .with_source_map(source_map)
         .with_include_sources_content(sources_content);
     opts.validate().map_err(|_| {
@@ -1346,6 +1369,15 @@ fn extract_compile_options(
             "option \"sources_content\" requires \"source_map\" to be True",
         )
     })?;
+    if let Some(ask) = ask {
+        opts = opts.with_answers(extract_answers(py, ask)?);
+    }
+    if let Some(today) = today {
+        let day = today
+            .extract::<String>()
+            .map_err(|_| options_error(py, "Give the today option as text in YYYY-MM-DD form."))?;
+        opts = opts.with_today(&day).map_err(|e| mds_err_to_py(py, &e))?;
+    }
     Ok(opts)
 }
 
@@ -1385,7 +1417,7 @@ fn reject_unknown_kwargs(fn_name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> P
 /// loop. Without it (`None` or absent), nothing is sent, and an entry that needs a request
 /// fails with `mds::network_denied`. A bad option is raised before the compile starts.
 #[pyfunction]
-#[pyo3(signature = (source, *, vars=None, base_path=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (source, *, vars=None, base_path=None, network=None, source_map=false, sources_content=false, ask=None, today=None, **kwargs))]
 #[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile(
     py: Python<'_>,
@@ -1395,13 +1427,21 @@ fn compile(
     network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<Bound<'_, PyAny>>,
+    today: Option<Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<CompileResult> {
     reject_unknown_kwargs("compile", kwargs)?;
     check_source_size(py, &source)?;
     check_base_path(py, &base_path)?;
     let vars = extract_vars(py, vars.as_ref())?;
-    let compile_opts = extract_compile_options(py, source_map, sources_content)?;
+    let compile_opts = extract_compile_options(
+        py,
+        source_map,
+        sources_content,
+        ask.as_ref(),
+        today.as_ref(),
+    )?;
     let policy = net::driver_policy(py, network.as_ref())?;
     let result = run_catching(py, move || match policy {
         None => mds::compile_str_with_deps_opts(&source, base_path.as_deref(), vars, compile_opts),
@@ -1428,7 +1468,8 @@ fn compile(
 /// keyword-only; `network` is as for [`compile`], and a bad option is raised before the
 /// file is read. Dependencies are absolute paths.
 #[pyfunction]
-#[pyo3(signature = (path, *, vars=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (path, *, vars=None, network=None, source_map=false, sources_content=false, ask=None, today=None, **kwargs))]
+#[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile_file(
     py: Python<'_>,
     path: PathBuf,
@@ -1436,11 +1477,19 @@ fn compile_file(
     network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<Bound<'_, PyAny>>,
+    today: Option<Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<CompileResult> {
     reject_unknown_kwargs("compile_file", kwargs)?;
     let vars = extract_vars(py, vars.as_ref())?;
-    let compile_opts = extract_compile_options(py, source_map, sources_content)?;
+    let compile_opts = extract_compile_options(
+        py,
+        source_map,
+        sources_content,
+        ask.as_ref(),
+        today.as_ref(),
+    )?;
     let policy = net::driver_policy(py, network.as_ref())?;
     let result = run_catching(py, move || match policy {
         None => mds::compile_with_deps_opts(&path, vars, compile_opts),
@@ -1470,7 +1519,7 @@ fn compile_file(
 /// module text, and apart from them 256 data files (keys ending in `.json`, `.yaml` or
 /// `.yml`) and 32 MiB of data text; past a bound is `mds::resource_limit`.
 #[pyfunction]
-#[pyo3(signature = (modules, entry, *, vars=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (modules, entry, *, vars=None, network=None, source_map=false, sources_content=false, ask=None, today=None, **kwargs))]
 #[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile_virtual(
     py: Python<'_>,
@@ -1480,12 +1529,20 @@ fn compile_virtual(
     network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<Bound<'_, PyAny>>,
+    today: Option<Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<CompileResult> {
     reject_unknown_kwargs("compile_virtual", kwargs)?;
     let modules = parse_modules(py, &modules)?;
     let vars = extract_vars(py, vars.as_ref())?;
-    let compile_opts = extract_compile_options(py, source_map, sources_content)?;
+    let compile_opts = extract_compile_options(
+        py,
+        source_map,
+        sources_content,
+        ask.as_ref(),
+        today.as_ref(),
+    )?;
     let policy = net::driver_policy(py, network.as_ref())?;
     let result = run_catching(py, move || match policy {
         None => mds::compile_virtual_with_deps_opts(modules, &entry, vars, compile_opts),
