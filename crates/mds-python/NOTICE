@@ -2387,7 +2387,7 @@ DEALINGS IN THE SOFTWARE.
 
 === LICENSE ===
 MIT License
-Crates: mds-cli, mds-core, mds-fetch, mds-napi, mds-python, mds-wasm
+Crates: mds-cli, mds-core, mds-fetch, mds-napi, mds-python, mds-runtime, mds-wasm
 
 MIT License
 

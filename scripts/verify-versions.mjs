@@ -6,7 +6,7 @@
 //   3. Each internal `@mdscript/*` dependency uses a caret range on that
 //      version (for example, ^0.1.0).
 //   4. Each crate's path+version dependency on mds-core, and each one on
-//      mds-fetch, uses the workspace version.
+//      mds-fetch and on mds-runtime, uses the workspace version.
 //   5. The Python distribution name is `markdown-script`, not `mdscript`.
 //      pyproject.toml declares the version as dynamic so maturin reads it from
 //      the Cargo workspace.
@@ -21,7 +21,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  CRATE_CARGO_PATHS, DEP_SETS, FETCH_DEP_PATHS, LOCK_MEMBERS, PKG_DIRS, PKG_PATHS,
+  CRATE_CARGO_PATHS, DEP_SETS, FETCH_DEP_PATHS, LOCK_MEMBERS, PKG_DIRS, PKG_PATHS, RUNTIME_DEP_PATHS,
 } from './release-manifest.mjs';
 
 const PYPROJECT_PATH = 'crates/mds-python/pyproject.toml';
@@ -29,12 +29,17 @@ export const WORKSPACE_VERSION = /(^\[workspace\.package\][ \t]*\r?\n(?:(?!\[)[^
 export const CORE_DEP_VERSION = /(package\s*=\s*"mds-core".*?version\s*=\s*")([^"\r\n]+)(")/g;
 // The inline table form `mds-fetch = { path = "...", version = "..." }`. Another form
 // matches nothing, so the gate fails closed on it.
-export const FETCH_DEP_VERSION = /(^[ \t]*mds-fetch[ \t]*=[ \t]*\{[^}\r\n]*?version\s*=\s*")([^"\r\n]+)(")/gm;
+const inlineDepVersion = (crate) => new RegExp(
+  String.raw`(^[ \t]*${crate}[ \t]*=[ \t]*\{[^}\r\n]*?version\s*=\s*")([^"\r\n]+)(")`, 'gm',
+);
+export const FETCH_DEP_VERSION = inlineDepVersion('mds-fetch');
+export const RUNTIME_DEP_VERSION = inlineDepVersion('mds-runtime');
 // Each crate dependency that must use the workspace version: its crate name, the
 // manifests that hold it and the pattern of its version.
 export const VERSIONED_DEPS = Object.freeze([
   Object.freeze({ crate: 'mds-core', paths: CRATE_CARGO_PATHS, pattern: CORE_DEP_VERSION }),
   Object.freeze({ crate: 'mds-fetch', paths: FETCH_DEP_PATHS, pattern: FETCH_DEP_VERSION }),
+  Object.freeze({ crate: 'mds-runtime', paths: RUNTIME_DEP_PATHS, pattern: RUNTIME_DEP_VERSION }),
 ]);
 export const CARGO_LOCK_VERSION = /^([ \t]*version[ \t]*=[ \t]*")([^"\r\n]+)(")/;
 
@@ -176,8 +181,8 @@ export function readVersionFiles(root, extraPaths = []) {
   const files = new Map();
   const problems = [];
   const paths = [...new Set([
-    'Cargo.toml', 'Cargo.lock', 'package-lock.json', ...CRATE_CARGO_PATHS, ...FETCH_DEP_PATHS, ...PKG_PATHS,
-    PYPROJECT_PATH, ...extraPaths,
+    'Cargo.toml', 'Cargo.lock', 'package-lock.json', ...CRATE_CARGO_PATHS, ...FETCH_DEP_PATHS,
+    ...RUNTIME_DEP_PATHS, ...PKG_PATHS, PYPROJECT_PATH, ...extraPaths,
   ])];
   for (const path of paths) {
     try {

@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { CRATE_CARGO_PATHS, FETCH_DEP_PATHS, LOCK_MEMBERS } from '../release-manifest.mjs';
+import {
+  CRATE_CARGO_PATHS, FETCH_DEP_PATHS, LOCK_MEMBERS, RUNTIME_DEP_PATHS,
+} from '../release-manifest.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const read = (path) => readFileSync(join(ROOT, path), 'utf8');
@@ -100,6 +102,12 @@ for (const [name, path, edit, problem] of [
   ['an mds-fetch dependency without a version', 'crates/mds-cli/Cargo.toml', (text) =>
     text.replace(/^(mds-fetch = \{ path = "[^"]+"), version = "[^"]+"/m, '$1'),
   /crates\/mds-cli\/Cargo\.toml: no path\+version dep on mds-fetch found/],
+  ['mds-runtime dependency version drift', 'crates/mds-cli/Cargo.toml', (text) =>
+    text.replace(/^(mds-runtime = \{.*version = ")[^"]+/m, (_, prefix) => `${prefix}${NEXT}`),
+  /crates\/mds-cli\/Cargo\.toml: mds-runtime dep version "101\.102\.103" != workspace version/],
+  ['an mds-runtime dependency without a version', 'crates/mds-cli/Cargo.toml', (text) =>
+    text.replace(/^(mds-runtime = \{ path = "[^"]+"), version = "[^"]+"/m, '$1'),
+  /crates\/mds-cli\/Cargo\.toml: no path\+version dep on mds-runtime found/],
   ['a different Python project name', PYPROJECT, (text) => text.replace('name = "markdown-script"', 'name = "mdscript"'),
     /crates\/mds-python\/pyproject\.toml: project name is not "markdown-script"/],
   ['a Python dynamic list without version', PYPROJECT, (text) => text.replace('dynamic = ["version"]', 'dynamic = []'),
@@ -142,7 +150,7 @@ test('verification accepts locks with CRLF line ends', (t) => {
   const result = repo.run('scripts/verify-versions.mjs');
   assert.equal(result.status, 0, result.stderr);
   const version = canonical();
-  assert.equal(result.stdout, `✓ version gate: 8 packages + 5 crates all at ${version}; no file: refs; internal deps pinned to ^${version}; Python pyproject.toml name=markdown-script version=dynamic\n`);
+  assert.equal(result.stdout, `✓ version gate: 8 packages + 6 crates all at ${version}; no file: refs; internal deps pinned to ^${version}; Python pyproject.toml name=markdown-script version=dynamic\n`);
 });
 
 test('bump updates only workspace lock fields and keeps CRLF', (t) => {
@@ -165,7 +173,7 @@ test('bump updates only workspace lock fields and keeps CRLF', (t) => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(repo.read('Cargo.lock'), crlf(cargo.replace(pattern, `$1"${NEXT}"`)));
   const cli = repo.read('crates/mds-cli/Cargo.toml');
-  for (const crate of ['package = "mds-core"', 'mds-fetch = {']) {
+  for (const crate of ['package = "mds-core"', 'mds-fetch = {', 'mds-runtime = {']) {
     const line = cli.split('\n').find((text) => text.includes(crate));
     assert.match(line ?? '', new RegExp(`version = "${NEXT.replaceAll('.', '\\.')}"`), crate);
   }
@@ -246,6 +254,7 @@ test('the manifest lists every workspace crate with an internal path dependency'
     .map(({ name }) => `crates/${name}/Cargo.toml`);
   const users = (pattern) => dirs.filter((path) => pattern.test(read(path))).toSorted();
   assert.deepEqual(users(/^[ \t]*mds-fetch[ \t]*=/m), FETCH_DEP_PATHS.toSorted());
+  assert.deepEqual(users(/^[ \t]*mds-runtime[ \t]*=/m), RUNTIME_DEP_PATHS.toSorted());
   assert.deepEqual(users(/package[ \t]*=[ \t]*"mds-core"/), CRATE_CARGO_PATHS.toSorted());
 });
 
@@ -257,10 +266,11 @@ import { readFileSync } from 'node:fs';
 import * as verify from './scripts/verify-versions.mjs';
 import * as bump from './scripts/bump-version.mjs';
 import * as manifest from './scripts/release-manifest.mjs';
-const { LOCK_MEMBERS, PKG_DIRS, PKG_PATHS, CRATE_CARGO_PATHS, FETCH_DEP_PATHS } = manifest;
+const { LOCK_MEMBERS, PKG_DIRS, PKG_PATHS, CRATE_CARGO_PATHS, FETCH_DEP_PATHS, RUNTIME_DEP_PATHS } = manifest;
 assert.equal(PKG_PATHS.length, 8);
-assert.equal(CRATE_CARGO_PATHS.length, 5);
+assert.equal(CRATE_CARGO_PATHS.length, 6);
 assert.deepEqual(FETCH_DEP_PATHS, ['crates/mds-cli/Cargo.toml', 'crates/mds-napi/Cargo.toml', 'crates/mds-python/Cargo.toml']);
+assert.deepEqual(RUNTIME_DEP_PATHS, ['crates/mds-cli/Cargo.toml']);
 assert.equal(PKG_DIRS.length, 8);
 const cargo = readFileSync('Cargo.lock', 'utf8');
 const npm = readFileSync('package-lock.json', 'utf8');
