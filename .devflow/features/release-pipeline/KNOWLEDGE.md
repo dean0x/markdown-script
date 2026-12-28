@@ -481,9 +481,9 @@ Two steps set `WASM_SIZE_LIMIT` and fail when a raw `mds_wasm_bg.wasm` is larger
 `publish-npm` (it checks `packages/mds-wasm/dist/node` and `dist/web` before any npm
 upload). `scripts/__test__/wasm-build-parity.spec.mjs` requires one `WASM_SIZE_LIMIT=`
 line in each file, the same value in both, and a `-gt "$WASM_SIZE_LIMIT"` comparison.
-The value is 1,166,000 B on 2026-12-25 (raised for PR #597, agent file fields in lint:
-its CI size of 1,155,587 B plus 10,000 B); read the current value in `ci.yml`.
-The headroom with PR #597 is 10,413 B, below the design margin of 18,851 B.
+The value is 1,263,000 B on 2026-12-28 (set by the founder for PR #612, runtime template
+language: its CI size is 1,243,756 B); read the current value in `ci.yml`.
+The headroom with PR #612 is 19,244 B, above the design margin of 18,851 B.
 
 Every WASM release build compiles `mds-core` with `opt-level=2`
 (`--config profile.release.package.mds-core.opt-level=2`, next to `codegen-units=1`).

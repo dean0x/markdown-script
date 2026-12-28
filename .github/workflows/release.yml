@@ -855,7 +855,7 @@ jobs:
       # CI baseline.
       - name: "Assert WASM binary size limit (PF-021)"
         run: |
-          WASM_SIZE_LIMIT=1166000
+          WASM_SIZE_LIMIT=1263000
           for f in packages/mds-wasm/dist/node/mds_wasm_bg.wasm \
                    packages/mds-wasm/dist/web/mds_wasm_bg.wasm; do
             if [ ! -f "$f" ]; then
