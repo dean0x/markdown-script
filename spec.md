@@ -1379,11 +1379,11 @@ compiles `.json`, `.yaml` and `.yml` entries.
 #### The safe line
 
 MDS keeps the shape of data during evaluation. A field, loop item, or result that depends on data still counts as data.
-When an interpolation prints data, MDS puts it on one line. It removes initial spaces, tabs, and line breaks.
+When an interpolation prints data, MDS puts it on one line. It removes initial whitespace, which includes Unicode spaces.
 It turns each remaining LF, CR, CRLF pair, VT, FF, U+0085, U+2028, or U+2029 into one space.
-MDS writes a backslash before a mark, or `&lt;` for `<`, only where the mark can act.
-This includes positions where a mark can start a Markdown block, affect a table or link, or introduce HTML.
-MDS uses the escape when it cannot rule out that effect.
+MDS uses a backslash or an HTML character reference only where a mark can act.
+This includes positions where a mark can change a Markdown block, link, image, heading attribute, or raw HTML.
+MDS uses the escape when it cannot rule out that effect. It does not assume that an include, block, or branch ends the page.
 For example, on a list line, `1. First step` becomes `1\. First step`, and `List<String>` becomes `List&lt;String>`.
 In a proved template code span, a data backtick becomes an apostrophe.
 
@@ -1419,11 +1419,8 @@ A normal value looks untouched. These values print unchanged on an ordinary list
 - The rule does not protect a value inside a template tag or attribute, directly after a template `<`, or in a template link address.
 - A template code span after an HTML block that continues across a blank line, such as `<pre>`, can lack protection.
 - The rule does not see an open template backtick directly before an `@include` with no blank line between.
-- Two adjacent values can form a mail link.
-- A data number before template text `. Item` can form a list.
-- Spaces at the end of a value can form a line break.
-- A final `!` in a value before a template link can form an image.
-- The rule keeps `*` and `_` inside a line and keeps a bare web address. A viewer can make the address a link.
+- The rule permits italic, bold, struck text, and code spans inside a line.
+- The rule keeps bare web addresses, `@name`, and `#12`. A viewer can give these forms a special effect.
 
 A value in a command is not safe for a shell.
 
