@@ -78,13 +78,12 @@ impl<'a> DataLabel<'a> {
     }
 
     /// A data error of this input. For a file or a declaration, `field` is the key path
-    /// of the value. A key path of a response is body text, so a response error names
-    /// the entry only.
+    /// of the value. A response or expression error omits keys from the input.
     pub(crate) fn error(self, field: Option<&str>, reason: &str) -> MdsError {
         let field = match self.input {
             DataInput::Response => None,
             DataInput::Declaration | DataInput::File(_) | DataInput::Page => field,
-            DataInput::Expression => field.or(Some("$")),
+            DataInput::Expression => Some("$"),
         };
         let entry =
             (!matches!(self.input, DataInput::Page | DataInput::Expression)).then_some(self.entry);

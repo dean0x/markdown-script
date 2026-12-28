@@ -1192,12 +1192,26 @@ fn parse_json_returns_data_with_its_shape_intact() {
 }
 
 #[test]
+fn parse_json_range_error_does_not_name_the_input_key() {
+    let error = compile_error(
+        "{{length(parse_json(x))}}",
+        json!(r#"{"input-key-marker": [9007199254740993]}"#),
+    );
+    assert_eq!(error.code, "mds::data");
+    assert!(error.message.contains("parse_json()") && error.message.contains("allowed range"));
+    assert!(!error.message.contains("input-key-marker"), "{error:?}");
+}
+
+#[test]
 fn parse_json_refuses_bad_data_without_printing_its_value() {
     for (raw, hint) in [
         ("not-json marker".to_owned(), "invalid JSON"),
         (r#"{"item":"marker","item":1}"#.to_owned(), "duplicate"),
         (format!("{}0{}", "[".repeat(65), "]".repeat(65)), "depth"),
-        (r#"{"items":["marker\u0000"]}"#.to_owned(), "items[0]"),
+        (
+            r#"{"items":["marker\u0000"]}"#.to_owned(),
+            "forbidden character",
+        ),
         ("9007199254740993".to_owned(), "allowed range"),
         (format!("[{}0]", "0,".repeat(200_000)), "node count"),
     ] {
