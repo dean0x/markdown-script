@@ -11,8 +11,8 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
-  symlinkSync, writeFileSync,
+  copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -41,6 +41,8 @@ const HOST_PACKAGE = NAMES.find(name => systemOf(name) === HOST);
 const SCRIPTS = {
   echo: 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n',
   exit: 'process.exitCode = Number(process.argv[2]);\n',
+  // Each program is a link to one Node, so only the start name tells them apart.
+  self: 'process.stdout.write(process.argv0);\n',
   die: `const signal = process.argv[2];
 if (signal !== 'SIGKILL') { const none = () => {}; process.on(signal, none).off(signal, none); }
 process.kill(process.pid, signal);
@@ -64,7 +66,7 @@ let nodeCopy;
 const script = {};
 
 before(() => {
-  root = mkdtempSync(join(tmpdir(), 'mds-program-'));
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'mds-program-')));
   for (const [name, text] of Object.entries(SCRIPTS)) {
     script[name] = join(root, `${name}.mjs`);
     writeFileSync(script[name], text);
@@ -94,10 +96,13 @@ function writePackage(folder, name) {
 
 /**
  * Build an install. `flat` is the layout of npm. `strict` is the layout of
- * pnpm: each package sees only its own dependencies.
+ * pnpm: each package sees only its own dependencies. `parent` is the folder
+ * that gets the install.
  */
-function makeInstall({ packages = [], layout = 'flat', program = path => place(process.execPath, path), napi = true }) {
-  const at = mkdtempSync(join(root, 'install-'));
+function makeInstall({
+  packages = [], layout = 'flat', program = path => place(process.execPath, path), napi = true, parent = root,
+}) {
+  const at = mkdtempSync(join(parent, 'install-'));
   const modules = join(at, 'node_modules');
   const home = name => layout === 'flat'
     ? join(modules, name)
@@ -136,12 +141,14 @@ function makeInstall({ packages = [], layout = 'flat', program = path => place(p
   };
 }
 
-/** A module that makes the command see another system. */
+/** A module that makes the command see another system, for example `linux-x64` or `linux-x64-musl`. */
 function asSystem(system) {
-  const [platform, arch] = system.split('-');
+  const [platform, arch, libc] = system.split('-');
   const path = join(root, `as-${system}.mjs`);
+  const header = libc === 'gnu' ? "{ glibcVersionRuntime: '2.39' }" : '{}';
   writeFileSync(path, `Object.defineProperty(process, 'platform', { value: '${platform}' });
 Object.defineProperty(process, 'arch', { value: '${arch}' });
+${libc === undefined ? '' : `process.report.getReport = () => ({ header: ${header} });`}
 `);
   return path;
 }
@@ -176,7 +183,7 @@ describe('the package', () => {
     const source = readFileSync(join(PACKAGE, 'bin', 'mds.js'), 'utf8');
     const imports = [...source.matchAll(/^import .* from '([^']+)';$/gm)].map(match => match[1]);
     assert.ok(imports.length > 0);
-    assert.deepEqual(imports.filter(name => !/^node:(child_process|module|os|path|tty)$/.test(name)), []);
+    assert.deepEqual(imports.filter(name => !/^node:(child_process|fs|module|os|path|tty)$/.test(name)), []);
     assert.doesNotMatch(source, /\bfetch\(|\bimport\(|\brequire\(/);
   });
 });
@@ -214,6 +221,27 @@ describe('each system of the release', () => {
       const install = makeInstall({ packages: [name] });
       const result = run(install, [script.echo, 'x'], { system: systemOf(name) });
       assert.deepEqual(outcome(result), clean('["x"]'));
+    });
+  }
+});
+
+// Node looks for a package in each parent folder too. The package that the
+// install has for this C library must win over any package from there.
+describe('with a package of the other C library in a parent folder', {
+  skip: WINDOWS && 'Windows can not start a file with no .exe name',
+}, () => {
+  for (const own of NAMES.filter(name => name.includes('-linux-'))) {
+    test(`${own} gives the program`, () => {
+      const other = NAMES.find(name => name !== own && systemOf(name) === systemOf(own));
+      const outside = makeInstall({ packages: [other], napi: false });
+      const install = makeInstall({ packages: [own], parent: outside.at });
+      const system = own.replace('@mdscript/mds-napi-', '');
+
+      assert.ok(
+        createRequire(join(install.mds, 'package.json')).resolve(`${other}/package.json`),
+        'control: the install sees the package in the parent folder',
+      );
+      assert.deepEqual(outcome(run(install, [script.self], { system })), clean(install.program(own)));
     });
   }
 });
@@ -267,17 +295,21 @@ describe('with no program', () => {
 });
 
 describe('with a program that does not start', { skip: OTHER_HOST }, () => {
+  const ELF = '\x7fELF';
   const cases = [
-    ['is not there', () => {}, false],
-    ['has no execute right', path => writeFileSync(path, 'x', { mode: 0o644 }), WINDOWS && 'Windows has no execute right'],
-    ['is not a program', path => writeFileSync(path, '\0\0\0\0', { mode: 0o755 }), false],
+    ['is not there', () => {}, 'ENOENT', false],
+    ['has no execute right', path => writeFileSync(path, ELF, { mode: 0o644 }), 'EACCES', WINDOWS && 'Windows has no execute right'],
+    // A system can give such a file to a shell, which can end with 0.
+    ['is not a program', path => writeFileSync(path, '\0\0\0\0', { mode: 0o755 }), 'ENOEXEC', false],
+    ['is a text', path => writeFileSync(path, 'exit 0\n', { mode: 0o755 }), 'ENOEXEC', false],
+    ['is empty', path => writeFileSync(path, '', { mode: 0o755 }), 'ENOEXEC', false],
   ];
-  for (const [what, program, skip] of cases) {
+  for (const [what, program, code, skip] of cases) {
     test(`says so, with no stack, when the file ${what}`, { skip }, () => {
       const install = installed({ program });
       const result = run(install, ['--version']);
       assert.deepEqual({ status: result.status, stdout: result.stdout }, { status: 2, stdout: '' });
-      assert.match(result.stderr, /^mds: cannot start the program .+ \([A-Z0-9_]+\)\./);
+      assert.match(result.stderr, new RegExp(`^mds: cannot start the program .+ \\(${code}\\)\\.`));
       assert.ok(result.stderr.includes(PROGRAM_PACKAGES[HOST_PACKAGE].file));
       assert.match(result.stderr, /cargo install mds-cli/);
       assert.doesNotMatch(result.stderr, /\n\s+at /);
@@ -336,7 +368,7 @@ describe('signals', { skip: NO_SIGNALS || OTHER_HOST }, () => {
   });
 });
 
-// The build of this repository, if there is one. CI does not build it here.
+// The build of this repository, if there is one. The js job of ci.yml makes it.
 const BUILT = ['release', 'debug']
   .map(profile => join(PACKAGE, '..', '..', 'target', profile, WINDOWS ? 'mds.exe' : 'mds'))
   .find(path => existsSync(path));

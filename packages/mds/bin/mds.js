@@ -3,13 +3,14 @@
 // Only the standard library, and no other file of this package.
 
 import { spawn } from 'node:child_process';
+import { closeSync, openSync, readSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { constants } from 'node:os';
 import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
 
 // The platform packages of each system. On Linux, the gnu and the musl package
-// carry the same static program, so the one that is installed is correct.
+// carry the same static program, so each of the two is correct.
 const PACKAGES = {
   'darwin-arm64': ['darwin-arm64'],
   'darwin-x64': ['darwin-x64'],
@@ -31,18 +32,39 @@ function resolveManifest(from, name) {
   }
 }
 
+const isMusl = () => process.report.getReport().header.glibcVersionRuntime === undefined;
+
 // Look from the folder of @mdscript/mds-napi: a strict package manager shows a
 // platform package only there. Never look in PATH.
 function findProgram(names) {
   const napi = resolveManifest(import.meta.url, '@mdscript/mds-napi');
   if (napi === undefined) return undefined;
-  for (const name of names) {
-    const manifest = resolveManifest(napi, name);
-    if (manifest !== undefined) {
-      return join(dirname(manifest), process.platform === 'win32' ? 'mds.exe' : 'mds');
-    }
+  const [first, second] = names
+    .map(name => resolveManifest(napi, name))
+    .filter(manifest => manifest !== undefined);
+  // Node looks in each parent folder too. With two packages, one can come from
+  // there, so take the one that an install gets for this C library.
+  const manifest = second !== undefined && isMusl() ? second : first;
+  return manifest && join(dirname(manifest), process.platform === 'win32' ? 'mds.exe' : 'mds');
+}
+
+// ELF, Mach-O (one processor, more than one) and Windows.
+const PROGRAM_STARTS = ['7f454c46', 'cffaedfe', 'cafebabe', '4d5a'];
+
+// With glibc, the system gives a file that is not a program to /bin/sh, which
+// can end with 0. So refuse such a file before the start.
+function assertProgram(path) {
+  const start = Buffer.alloc(4);
+  const file = openSync(path);
+  try {
+    readSync(file, start);
+  } finally {
+    closeSync(file);
   }
-  return undefined;
+  const hex = start.toString('hex');
+  if (!PROGRAM_STARTS.some(known => hex.startsWith(known))) {
+    throw Object.assign(new Error('not a program'), { code: 'ENOEXEC' });
+  }
 }
 
 function fail(...lines) {
@@ -97,6 +119,7 @@ function run(program) {
   };
 
   try {
+    assertProgram(program);
     // No shell: the arguments arrive as they are.
     child = spawn(program, process.argv.slice(2), { stdio: 'inherit' });
   } catch (err) {
