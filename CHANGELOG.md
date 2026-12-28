@@ -13,6 +13,7 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 
 - Rename old `ask` bindings and old `ask:` or `on_fault:` metadata in templates and OKF pages. MDS reserves these names for [runtime inputs](spec.md#questions-and-the-utc-day).
 - Data prints on [one safe line](spec.md#the-safe-line). This includes answers, page fields, and data entry overrides from `vars`, `--vars`, `--set`, or `--set-string`.
+  For example, `List<String>` becomes `List&lt;String>`.
 - A runtime replacement of a `data:` entry, including plain text, must pass the [data checks](spec.md#replay-and-network-access).
 - An arithmetic or order operator between two function calls now acts as an operator. MDS no longer treats it as part of a single call argument.
 - A page collection body prints on one safe line in a define or a loop over `slice()` or `reverse()`. To keep the Markdown, loop directly over the collection and print `{{ rule.body }}`.
