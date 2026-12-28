@@ -16,6 +16,7 @@ A template is a Markdown file with places for values; MDS fills them in and writ
   MDS writes a backslash before a mark, or `&lt;` for `<`, only where the mark can act. For example, `List<String>` becomes `List&lt;String>`.
 - A typed override of a `data:` entry must pass the data character and number checks.
 - Do not use imported OKF page fields for a dynamic `@message` role. Use them in the message body instead.
+- A page collection body prints on one safe line in a define or a loop over `slice()` or `reverse()`. To keep the Markdown, loop directly over the collection and print `{{ rule.body }}`.
 - To print a data list on separate lines, use a loop instead of `join` with a line break.
 - Use `quote()` for a quote block or `code()` for a code block.
 - If a manifest build rejects a variable named `ask.<name>` or `--today`, rename the variable or omit the runtime flag that uses that name.

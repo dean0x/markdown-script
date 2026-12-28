@@ -1401,7 +1401,25 @@ data: {title: ./title.json}
 With the value `Check results`, a line break and `# Review`, this template prints `- Check results # Review`.
 If `title` is an ordinary variable, `# Review` becomes a heading on its own line.
 
-A direct local page `body` or `trim(page.body)` keeps its Markdown. This also applies to local page collections, but not to a replay or URL response.
+A direct local page `body` or `trim(page.body)` keeps its Markdown. This does not apply to a replay or a URL response.
+For a local page collection, loop directly over the entry to keep the Markdown:
+
+```mds
+---
+data: {rules: {pages: ./knowledge}}
+---
+@for rule in rules:
+{{ rule.body }}
+@end
+```
+
+A loop over `slice(rules, ...)` or `reverse(rules)` prints each body on one safe line.
+The same rule applies in a define or when you pass a page body as a define argument.
+
+A direct `{{ prompt }}` or `{{ alias.prompt }}` prints the imported Markdown as `@include` does.
+If an imported prompt depends on data, a call such as `upper(prompt)` prints its result on one safe line.
+A `@message` role cannot use a prompt that depends on data.
+
 An object cannot print directly. Use `code(value, "json")` to show it.
 `join(list, "\n")` over data is one line. For lines, use a loop.
 In an expression string, `\n` is literal text. A YAML string such as `separator: "\n"` gives a real line break. The safe line replaces that break with a space.
