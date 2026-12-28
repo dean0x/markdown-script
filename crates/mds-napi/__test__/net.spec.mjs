@@ -146,6 +146,22 @@ function project(files) {
 // compileStep, compileFileStep and NetRequest
 // ---------------------------------------------------------------------------
 
+test('step compile errors give pending lists as questions', () => {
+  const source = `---
+ask: {service: text, team: {from: catalog.teams}}
+data:
+  catalog: 'https://a.example/catalog/{{ask.service}}'
+---
+Body
+`;
+  const err = thrown(() => compileStep(source, { network: stepNetwork(['a.example']) }, START));
+  assert.equal(err.code, 'mds::ask');
+  assert.deepEqual(err.questions, [
+    { name: 'service', kind: 'text', choices: [] },
+    { name: 'team', kind: 'pending', choices: [] },
+  ]);
+});
+
 test('TP-114: the request getters give the need form of the core, and the request shows its template form only', () => {
   const { source, allow } = CORE.inputs.need;
   const network = {

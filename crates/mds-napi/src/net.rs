@@ -510,7 +510,7 @@ fn settle(
         }
         Err(error) => {
             let serialized = error.serialize();
-            let raw = create_mds_error(env, &serialized);
+            let raw = create_mds_error(env, &error, &serialized);
             if raw.is_null() {
                 return Err(napi::Error::new(Status::GenericFailure, serialized.message));
             }

@@ -675,6 +675,16 @@ export interface MdsErrorSpan {
   column?: number;
 }
 
+/** A question from an `mds::ask` error. */
+export interface AskQuestion {
+  /** Name to use in the answer map. */
+  name: string;
+  /** `pending` means the data entry needs an answer to another question first. */
+  kind: 'text' | 'list' | 'pending';
+  /** Exact answer choices in order. Empty unless `kind` is `list`. */
+  choices: string[];
+}
+
 /** Error thrown by the MDS compiler. Use `isMdsError` to identify these. */
 export interface MdsError extends Error {
   /** Namespaced error code, e.g. `"mds::undefined_var"`. */
@@ -690,6 +700,11 @@ export interface MdsError extends Error {
    * and no span, if no line is certain.
    */
   file?: string;
+  /**
+   * Questions in source order on an `mds::ask` error. Only the native addon gives this field.
+   * With the WASM fallback and in the browser, the questions are only in the error text.
+   */
+  questions?: AskQuestion[];
 }
 
 /** Discriminant for the active compiler backend. */
