@@ -79,6 +79,8 @@ pub use data::policy::{
     AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
     METHOD_GRANT_GRAMMAR,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use data::request::DeclaredCache;
 pub use data::request::{
     CacheRule, HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey,
     USER_AGENT,

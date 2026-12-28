@@ -78,6 +78,8 @@ use super::policy::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::policy::{NOT_LISTED, REDIRECT_NOT_LISTED, UNKNOWN_SOURCE};
+#[cfg(not(target_arch = "wasm32"))]
+use super::request::DeclaredCache;
 use super::request::RunKey;
 use super::request::{
     identity_bytes, CacheRule, HeaderValue, Method, Request, RequestHeader, RequestId, RequestParts,
@@ -866,8 +868,10 @@ fn derive(
     let cache = if method.is_effect() || template.sends_secret() {
         CacheRule::Off
     } else {
-        template.cache
+        template.cache.unwrap_or(CacheRule::Off)
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let first = first.with_declared(DeclaredCache::of(template.cache));
     let shape = Shape {
         accept: template.accept,
         envelope: template.envelope,
@@ -1028,6 +1032,8 @@ fn follow(
         }
         if let Some(needed) = ctx.needed.get_mut(&id) {
             needed.merge_cache(request.cache());
+            #[cfg(not(target_arch = "wasm32"))]
+            needed.merge_declared(request.declared_cache());
             return Ok(Bound::Pending);
         }
         let Some(response) = responses.get(&id) else {
@@ -1203,7 +1209,10 @@ fn redirect(
         headers: kept,
         body: None,
     };
-    new_request(parts, ctx, mem, label)
+    let next = new_request(parts, ctx, mem, label)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let next = next.with_declared(request.declared_cache());
+    Ok(next)
 }
 
 /// Build a request after a charge of the bound of its identity text.
