@@ -60,6 +60,9 @@ pub(crate) fn code_span(before: &str, after: &str) -> bool {
         }
         let mut odd = false;
         for (i, &b) in line.iter().enumerate() {
+            if b == b'<' {
+                return false;
+            }
             if b == b'`' {
                 if i > 0 && matches!(line[i - 1], b'`' | b'\\') {
                     return false;
@@ -116,19 +119,31 @@ impl<'a> SafeText<'a> {
         let first = self.text.trim_start_matches('\\');
         let mut chars = first.chars();
         chars.next().is_some_and(|ch| {
-            self.escapes(self.text.len() - first.len(), ch, chars.next(), '\0')
-                && odd_backslashes(before)
+            self.escapes(
+                self.text.len() - first.len(),
+                ch,
+                chars.next(),
+                '\0',
+                &mut AngleWord::default(),
+            ) && odd_backslashes(before)
         })
     }
 
-    fn escapes(&self, i: usize, ch: char, next: Option<char>, prev: char) -> bool {
+    fn escapes(
+        &self,
+        i: usize,
+        ch: char,
+        next: Option<char>,
+        prev: char,
+        word: &mut AngleWord,
+    ) -> bool {
         // A bracket can also form a shortcut reference with a definition
         // elsewhere in the page. Do not leave an opening bracket active.
         self.block == Some(i)
             || matches!(ch, '`' | '|' | '[')
             || (ch == ']' && next.is_none())
             || (ch == '(' && prev == ']')
-            || (ch == '<' && !next.is_some_and(|n| space_or_end(Some(n))))
+            || (ch == '<' && word.needs_entity(self.text, i, next))
     }
 
     /// With no output buffer, count the exact bytes. With a buffer, the caller
@@ -144,6 +159,7 @@ impl<'a> SafeText<'a> {
         let mut slashes = 0usize;
         let mut prev = '\0';
         let mut first = true;
+        let mut word = AngleWord::default();
         while let Some((i, mut ch)) = indices.next() {
             let next = indices.peek().map(|&(_, ch)| ch);
             if line_break(ch) {
@@ -152,7 +168,7 @@ impl<'a> SafeText<'a> {
                 }
                 ch = ' ';
             }
-            let escape = !self.code && self.escapes(i, ch, next, prev);
+            let escape = !self.code && self.escapes(i, ch, next, prev, &mut word);
             if self.code && ch == '`' {
                 ch = '\'';
             }
@@ -161,18 +177,41 @@ impl<'a> SafeText<'a> {
                 slashes += 1;
                 continue;
             }
+            let entity = escape && ch == '<';
             if escape {
-                slashes = slashes * 2 + 1;
-                if first && prefix_slash {
-                    slashes += 1;
-                }
+                slashes = slashes * 2 + usize::from(!entity) + usize::from(first && prefix_slash);
             }
-            emit(&mut out, &mut count, limit, slashes, Some(ch))?;
+            emit(&mut out, &mut count, limit, slashes, Some(ch), entity)?;
             slashes = 0;
             first = false;
         }
-        emit(&mut out, &mut count, limit, slashes * 2, None)?;
+        emit(&mut out, &mut count, limit, slashes * 2, None, false)?;
         Ok(count)
+    }
+}
+
+#[derive(Default)]
+struct AngleWord {
+    end: usize,
+    last_at: Option<usize>,
+}
+
+impl AngleWord {
+    fn needs_entity(&mut self, text: &str, i: usize, next: Option<char>) -> bool {
+        match next {
+            None | Some('/' | '!' | '?') => return true,
+            Some(ch) if ch.is_ascii_alphabetic() => return true,
+            Some(ch) if ch.is_whitespace() => return false,
+            _ => (),
+        }
+        // Remember the last @ in this word. Repeated < signs share the scan.
+        if i >= self.end {
+            let rest = &text[i + 1..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            self.end = i + 1 + end;
+            self.last_at = rest[..end].rfind('@').map(|at| i + 1 + at);
+        }
+        self.last_at.is_some_and(|at| i < at)
     }
 }
 
@@ -186,15 +225,24 @@ fn emit(
     limit: usize,
     slashes: usize,
     ch: Option<char>,
+    entity: bool,
 ) -> Result<(), MdsError> {
+    const LESS_THAN: &str = "&lt;";
+    let bytes = if entity {
+        LESS_THAN.len()
+    } else {
+        ch.map_or(0, char::len_utf8)
+    };
     *count = count
         .checked_add(slashes)
-        .and_then(|n| n.checked_add(ch.map_or(0, char::len_utf8)))
+        .and_then(|n| n.checked_add(bytes))
         .filter(|&n| n <= limit)
         .ok_or_else(MdsError::output_size_exceeded)?;
     if let Some(out) = out {
         out.extend(std::iter::repeat_n('\\', slashes));
-        if let Some(ch) = ch {
+        if entity {
+            out.push_str(LESS_THAN);
+        } else if let Some(ch) = ch {
             out.push(ch);
         }
     }

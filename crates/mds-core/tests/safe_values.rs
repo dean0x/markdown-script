@@ -53,9 +53,9 @@ fn markdown_marks_at_the_start_and_in_the_middle() {
         ("close]", r"close\]"),
         (
             "a|b `x` <tag> <1@example.org> x < y <",
-            r"a\|b \`x\` \<tag> \<1@example.org> x < y \<",
+            r"a\|b \`x\` &lt;tag> &lt;1@example.org> x < y &lt;",
         ),
-        (r"a\<tag> z\", r"a\\\<tag> z\\"),
+        (r"a\<tag> z\", r"a\\&lt;tag> z\\"),
         (
             "22.11.0 -5 text *in* a_line https://example.org",
             "22.11.0 -5 text *in* a_line https://example.org",
@@ -64,6 +64,33 @@ fn markdown_marks_at_the_start_and_in_the_middle() {
         check("{{x}}", json!(raw), safe);
         check("Start {{x}} end", json!(raw), &format!("Start {safe} end"));
     }
+}
+
+#[test]
+fn data_stays_text_inside_template_html_blocks() {
+    for (template, expected) in [
+        ("<div>\n{{x}}\n</div>", "<div>\n&lt;img src=q>\n</div>"),
+        (
+            "<summary>{{x}}</summary>",
+            "<summary>&lt;img src=q></summary>",
+        ),
+        (
+            "<details>\n`{{x}}`\n</details>",
+            "<details>\n`&lt;img src=q>`\n</details>",
+        ),
+        (
+            "@define prefix():\n\\\n@end\n{{prefix()}}{{x}}",
+            r"\\&lt;img src=q>",
+        ),
+    ] {
+        check(template, json!("<img src=q>"), expected);
+    }
+    check(
+        "@define prefix():\n\\\n@end\n{{prefix()}}{{x}}",
+        json!(r"\<img src=q>"),
+        r"\\\\&lt;img src=q>",
+    );
+    check("{{x}}", json!("x < y"), "x < y");
 }
 
 #[test]
@@ -95,7 +122,7 @@ fn adjacent_values_and_template_backslashes_do_not_join_marks() {
 fn only_proven_template_code_spans_use_code_text() {
     let raw = json!("\n a`bc <tag>");
     check("`{{x}}`", raw.clone(), "`a'bc <tag>`");
-    let escaped = r"a\`bc \<tag>";
+    let escaped = r"a\`bc &lt;tag>";
     check(
         "`closed` {{x}}",
         raw.clone(),
@@ -464,7 +491,7 @@ fn a_pipe_cannot_leave_a_template_code_span_in_a_table() {
     check(
         template,
         json!("a | <em>outside</em> | b"),
-        r"| a | `a \| \<em>outside\</em> \| b` |",
+        r"| a | `a \| &lt;em>outside&lt;/em> \| b` |",
     );
     check(
         template,
@@ -508,12 +535,12 @@ fn code_span_proof_requires_balanced_earlier_lines() {
     check(
         "a `b\nc ` d `{{x}}`",
         data.clone(),
-        "a `b\nc ` d `\\<em>data\\</em>`",
+        "a `b\nc ` d `&lt;em>data&lt;/em>`",
     );
     check(
         "a `b\n# c ` d `{{x}}`",
         data.clone(),
-        "a `b\n# c ` d `\\<em>data\\</em>`",
+        "a `b\n# c ` d `&lt;em>data&lt;/em>`",
     );
     check("a `b`\nc d `{{x}}`", data, "a `b`\nc d `<em>data</em>`");
 }
