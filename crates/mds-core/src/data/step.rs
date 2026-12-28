@@ -72,6 +72,8 @@ use indexmap::IndexMap;
 use super::decl::{is_sender_header, BodyTemplate, HeaderSource, RequestTemplate, Source};
 use super::encode::{self, FieldLabel, Target};
 use super::graph::{Graph, Node};
+#[cfg(not(target_arch = "wasm32"))]
+use super::policy::UNKNOWN_SOURCE;
 use super::policy::{
     HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, EFFECT_OUTSIDE_ENTRY_MODULE,
     REFERENCE_ORIGIN_REFUSED, SENDER_METHOD_REFUSED, SENDER_REFUSED,
@@ -646,6 +648,18 @@ pub(crate) fn check_entry_module_rules(
         );
     }
     Ok(())
+}
+
+/// The error of a URL entry that sends a value of a source that is not known.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unknown_source(
+    node: Node<'_>,
+    template: &RequestTemplate,
+    mem: &mut MemBudget,
+) -> Result<MdsError, MdsError> {
+    let literal = literal_origin(&template.url, mem)?;
+    mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
+    Ok(request_label(node, template, &literal).refused(UNKNOWN_SOURCE, None))
 }
 
 /// The strict origin rule of the URL entry of `node` in `graph`. With the strict origin

@@ -44,12 +44,16 @@ pub enum Layer {
     /// With the strict origin option of the host, a request with a secret header or an
     /// effect method references a runtime value or a URL entry of another origin.
     ReferenceOrigin,
+    /// A request sends an item that is not in the closed list of the host, or the source
+    /// of one of its values is not known.
+    #[cfg(not(target_arch = "wasm32"))]
+    ClosedList,
 }
 
 impl Layer {
     /// The check's name: `allow-list`, `import-opt-in`, `url-parser`, `redirect-check`,
     /// `secret-binding`, `transport-address`, `response-check`, `method`,
-    /// `repeated-build` or `reference-origin`.
+    /// `repeated-build`, `reference-origin` or `closed-list`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -63,6 +67,8 @@ impl Layer {
             Layer::Method => "method",
             Layer::RepeatedBuild => "repeated-build",
             Layer::ReferenceOrigin => "reference-origin",
+            #[cfg(not(target_arch = "wasm32"))]
+            Layer::ClosedList => "closed-list",
         }
     }
 }
@@ -99,6 +105,13 @@ pub(crate) const SENDER_METHOD_REFUSED: Refusal = Refusal::new(
 pub(crate) const EFFECT_OUTSIDE_ENTRY_MODULE: Refusal = Refusal::new(
     Layer::Method,
     "an effect method is allowed in the entry module only",
+);
+
+/// The refusal of a value with no known source.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const UNKNOWN_SOURCE: Refusal = Refusal::new(
+    Layer::ClosedList,
+    "the source of a value in the request is not known",
 );
 
 /// The refusal of the strict origin option: a request with a secret header or an effect

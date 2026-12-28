@@ -11,6 +11,8 @@ pub(crate) mod policy;
 mod refs;
 pub(crate) mod request;
 pub(crate) mod resolve;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod sends;
 pub(crate) mod step;
 pub(crate) mod url;
 pub(crate) mod wire;

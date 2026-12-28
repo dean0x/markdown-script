@@ -83,6 +83,8 @@ pub use data::request::{
     CacheRule, HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey,
     USER_AGENT,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use data::sends::{EntrySends, SentSource};
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
 pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
@@ -2233,6 +2235,42 @@ pub fn compile_step_virtual_fs(
     let mut cache = ModuleCache::stepping(Box::new(fs), ctx.start(state));
     let result = compile_virtual_in(&mut cache, entry, runtime_vars, opts)?;
     finish_step(&mut cache, result)
+}
+
+/// What the request of each URL entry of a native entry sends, without a request. The
+/// compile is a check: it reads the templates, reads no data file and takes no
+/// response. An entry that a runtime value replaces sends nothing and is not listed.
+///
+/// # Errors
+/// Returns the errors of a check, and `mds::network_denied` for a value whose source is
+/// not known.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "the list is the result"]
+pub fn list_sends_native_fs(
+    fs: NativeFs,
+    entry: impl AsRef<Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+) -> Result<Vec<EntrySends>, MdsError> {
+    let path_str = path_to_str(entry.as_ref())?;
+    let mut cache = ModuleCache::listing(Box::new(fs));
+    cache.resolve_path_intrinsic(path_str, &runtime_vars.unwrap_or_default(), &mut vec![])?;
+    Ok(cache.take_sends())
+}
+
+/// [`list_sends_native_fs`] for an entry of a virtual or a custom filesystem.
+///
+/// # Errors
+/// Returns the errors of [`list_sends_native_fs`].
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "the list is the result"]
+pub fn list_sends_virtual_fs(
+    fs: impl FileSystem + 'static,
+    entry: &str,
+    runtime_vars: Option<HashMap<String, Value>>,
+) -> Result<Vec<EntrySends>, MdsError> {
+    let mut cache = ModuleCache::listing(Box::new(fs));
+    cache.resolve_virtual_intrinsic(entry, &runtime_vars.unwrap_or_default(), &mut vec![])?;
+    Ok(cache.take_sends())
 }
 
 fn compile_virtual_in(

@@ -305,6 +305,7 @@ impl ModuleCache {
         imports: &[FrontmatterImport],
         body: &[Node],
     ) -> Result<resolve::Chain, MdsError> {
+        let keep_keys = self.data.traces_sources();
         let mem = &mut self.budget.mem;
         let mark = mem.mark();
         let data = resolve::Declarations::extend(
@@ -314,7 +315,7 @@ impl ModuleCache {
                 module: ctx.file_str,
                 dir: ctx.base_dir,
                 is_md,
-                preflight: false,
+                keep_keys,
             },
             mapping,
             imports,
@@ -391,6 +392,8 @@ impl ModuleCache {
         // The module that the compile starts from: only its entries can send a secret or
         // an effect method.
         let entry_key = self.resolving.first().map(String::as_str);
+        #[cfg(not(target_arch = "wasm32"))]
+        let questions_of_sends = frontmatter.questions();
         let result = resolve::Declarations::with_graph(
             chain,
             frontmatter,
@@ -438,6 +441,19 @@ impl ModuleCache {
                     )?;
                     bindings.names.insert(name.clone());
                 }
+                // Before any read or send of the graph.
+                #[cfg(not(target_arch = "wasm32"))]
+                list_sends(
+                    data,
+                    &crate::data::sends::Scope {
+                        graph,
+                        runtime,
+                        chain,
+                        questions: questions_of_sends,
+                        fs,
+                    },
+                    mem,
+                )?;
                 if !data.compile {
                     for node in graph.unreplayed() {
                         if !analyze_data {
@@ -591,6 +607,33 @@ impl ModuleCache {
         self.commit_retained(kept);
         result.map(Option::unwrap_or_default)
     }
+}
+
+/// Name what each URL entry of the graph of `scope` sends, when the compile lists it. An
+/// entry with a source that is not known fails the compile.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sends(
+    data: &mut resolve::State,
+    scope: &crate::data::sends::Scope<'_, '_>,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    let Some(listed) = &mut data.listed else {
+        return Ok(());
+    };
+    for node in scope.graph.unreplayed() {
+        let Source::Url(template) = &node.entry.source else {
+            continue;
+        };
+        let mark = mem.mark();
+        let Some(sends) = crate::data::sends::entry_sends(node, template, scope, mem)? else {
+            return Err(step::unknown_source(node, template, mem)?);
+        };
+        // The list keeps the record.
+        let bytes = mem.mark() - mark;
+        mem.transfer(Part::Temp, Part::Buffers, bytes);
+        crate::data::sends::add(listed, sends);
+    }
+    Ok(())
 }
 
 fn finish_answers(

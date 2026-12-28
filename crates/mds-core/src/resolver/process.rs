@@ -493,7 +493,7 @@ impl DataGraphWalk<'_> {
                 module: &display,
                 dir,
                 is_md: self.fs.is_markdown(key),
-                preflight: true,
+                keep_keys: true,
             },
             mapping.as_ref(),
             &imports,
