@@ -4327,6 +4327,8 @@ variant `vars` or `record_values` names the variable, its record is `{"value": .
 Otherwise its record is `"unrecorded"`, with no hash. A flag override of a variant value
 uses `"unrecorded"` unless `record_values` names it. See
 `a_flag_override_is_hidden_but_an_unoverridden_variant_value_is_clear`.
+An `ask.<name>` record is `"unrecorded"` unless `record_values` names it.
+The `--today` record always gives `{"value": "YYYY-MM-DD"}`.
 
 `vars_file` gives a hash only if `record_values` names every key in that file.
 This rule includes keys with overrides from a variant. Otherwise `vars_file` is `"unrecorded"`.

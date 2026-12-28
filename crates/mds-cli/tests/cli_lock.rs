@@ -640,6 +640,78 @@ fn variable_drift_names_the_variable_without_either_value() {
 }
 
 #[test]
+fn unrecorded_answer_and_variable_changes_do_not_differ_without_output_drift() {
+    let dir = project(&[("main.mds", "---\nask: {note: [one, two]}\n---\nBody\n")]);
+    let path = dir.path();
+    build(
+        path,
+        "main.mds",
+        &["--ask", "note=one", "--set", "choice=old"],
+    );
+    for (answer, value) in [("note=one", "choice=new"), ("note=two", "choice=old")] {
+        let out = run(
+            path,
+            "main.mds",
+            &["--locked", "--ask", answer, "--set", value],
+        );
+        assert_code(&out, 0);
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn an_unrecorded_answer_change_reports_only_its_output_drift() {
+    let dir = project(&[(
+        "main.mds",
+        "---\nask: {note: [one, two]}\n---\n{{ ask.note }}\n",
+    )]);
+    let path = dir.path();
+    build(path, "main.mds", &["--ask", "note=one"]);
+    let out = run(path, "main.mds", &["--locked", "--ask", "note=two"]);
+    assert_code(&out, 4);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.starts_with("output main.md:"), "{text}");
+    assert!(!text.contains("ask.note"), "{text}");
+}
+
+#[test]
+fn an_invalid_unrecorded_answer_reports_a_compile_error_not_lock_drift() {
+    let dir = project(&[("main.mds", "---\nask: {note: [one, two]}\n---\nBody\n")]);
+    let path = dir.path();
+    for input in ["main.mds", "."] {
+        build(path, input, &["--ask", "note=one"]);
+        let before = fs::read(path.join(REPORT)).unwrap();
+        let out = run(path, input, &["--locked", "--ask", "note=unlisted"]);
+        assert_code(&out, 1);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            text.contains("mds::ask") && !text.contains("variable"),
+            "{text}"
+        );
+        assert_not_echoed(&out, "unlisted");
+        assert!(before == fs::read(path.join(REPORT)).unwrap());
+    }
+}
+
+#[test]
+fn a_manifest_hides_unlisted_answers_and_records_the_day() {
+    let dir = project(&[("main.mds", "---\nask: {note: [one, two]}\n---\nBody\n")]);
+    build(
+        dir.path(),
+        "main.mds",
+        &["--ask", "note=one", "--today", "2024-02-29"],
+    );
+    let manifest = read_manifest(dir.path());
+    assert_eq!(
+        manifest["variants"]["default"]["variables"],
+        json!({
+            "ask.note": "unrecorded",
+            "--today": { "value": "2024-02-29" },
+        })
+    );
+}
+
+#[test]
 fn recorded_decimal_values_round_trip_without_drift() {
     let dir = project(&[
         ("main.mds", "Hello\n"),
@@ -1018,10 +1090,21 @@ fn live_remote_drift_is_reported_even_when_rendered_text_does_not_change() {
 }
 
 #[test]
-fn lock_checks_runtime_inputs_even_when_the_output_does_not_use_them() {
-    let dir = project(&[("main.mds", "---\nask: {note: text}\n---\nBody\n")]);
+fn lock_checks_recorded_answer_and_day_without_output_drift() {
+    let dir = project(&[
+        ("main.mds", "---\nask: {note: text}\n---\nBody\n"),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"lock.json","record_values":["ask.note"]}}}"#,
+        ),
+    ]);
     let original = ["--ask", "note=one", "--today", "2024-02-29"];
     build(dir.path(), "main.mds", &original);
+    let manifest = read_manifest(dir.path());
+    assert_eq!(
+        manifest["variants"]["default"]["variables"]["--today"],
+        json!({"value": "2024-02-29"})
+    );
     let before = fs::read(dir.path().join(REPORT)).unwrap();
     assert_code(
         &run(

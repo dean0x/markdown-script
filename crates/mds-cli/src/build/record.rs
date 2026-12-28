@@ -507,10 +507,11 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant,
         .flat_map(|answers| answers.iter())
     {
         let name = format!("ask.{name}");
-        record_runtime_input(&mut variant, &allow, name, value)?;
+        let value = allow.contains(name.as_str()).then(|| value.clone());
+        record_runtime_input(&mut variant, name, value)?;
     }
     if let Some(day) = vars.runtime.today {
-        record_runtime_input(&mut variant, &allow, "--today".into(), &day.to_string())?;
+        record_runtime_input(&mut variant, "--today".into(), Some(day.to_string()))?;
     }
     variant.vars_file = provenance.file.as_ref().map(|file| {
         if file.keys.iter().all(|key| allow.contains(key.as_str())) {
@@ -524,9 +525,8 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant,
 
 fn record_runtime_input(
     variant: &mut Variant,
-    allow: &BTreeSet<&str>,
     name: String,
-    text: &str,
+    text: Option<String>,
 ) -> Result<(), MdsError> {
     check_key_bytes(&name)?;
     if variant.variables.contains_key(&name) {
@@ -534,18 +534,13 @@ fn record_runtime_input(
             "A variable override has the same name as a runtime input.",
         ));
     }
-    // Keep unlisted values out of the manifest. A digest lets the lock check compare them.
-    let value = if allow.contains(name.as_str()) {
-        text.to_owned()
-    } else {
-        Sha256(hash_bytes(text.as_bytes())).to_string()
-    };
-    variant.variables.insert(
-        name,
-        VariableRecord::Recorded {
+    let record = match text {
+        Some(value) => VariableRecord::Recorded {
             value: mds::Value::String(value),
         },
-    );
+        None => VariableRecord::Hidden(Unrecorded::Unrecorded),
+    };
+    variant.variables.insert(name, record);
     Ok(())
 }
 
