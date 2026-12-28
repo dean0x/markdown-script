@@ -380,6 +380,7 @@ impl Value {
 
     /// Return a human-readable type name for error messages.
     #[must_use]
+    #[inline(never)]
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::String(_) => "string",

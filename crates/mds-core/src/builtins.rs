@@ -322,6 +322,7 @@ fn require_string<'a>(args: &'a [Value], fn_name: &str) -> Result<&'a str, MdsEr
 }
 
 /// Require the argument at `idx` to be a string.
+#[inline(never)]
 fn require_string_at<'a>(
     args: &'a [Value],
     idx: usize,
