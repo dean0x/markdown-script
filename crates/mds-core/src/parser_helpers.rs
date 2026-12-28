@@ -20,7 +20,8 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    Arg, Condition, ExportDirective, Expr, ImportDirective, Interpolation, Node, Param,
+    Arg, CalcOp, Condition, ExportDirective, Expr, ImportDirective, Interpolation, Node, OrderOp,
+    Param,
 };
 use crate::error::MdsError;
 use crate::limits::{MAX_DOT_SEGMENTS, MAX_LOGICAL_OPERANDS, MAX_NESTING_DEPTH};
@@ -468,6 +469,73 @@ pub(super) fn parse_expr_inner(s: &str) -> Result<Expr, MdsError> {
     )))
 }
 
+/// Scan a calculation before parsing any operands. Calls keep their own grammar.
+fn parse_calculation(s: &str) -> Result<Option<Expr>, MdsError> {
+    let mut operators = Vec::new();
+    let mut start = 0;
+    let mut over_limit = false;
+    scan_bytes(s.as_bytes(), true, |i, ch, depth| {
+        if depth != 0 {
+            return false;
+        }
+        let op = match ch {
+            b'+' => {
+                // A plus sign in a numeric exponent stays with the operand.
+                let prefix = s[start..i].trim_start();
+                if let Some(mantissa) = prefix.strip_suffix(['e', 'E']) {
+                    if looks_like_number(mantissa) && mantissa.parse::<f64>().is_ok() {
+                        return false;
+                    }
+                }
+                CalcOp::Add
+            }
+            // Require whitespace on both sides of binary minus. A minus sign
+            // before a number or inside its exponent stays with that number.
+            b'-' if s[..i].ends_with(char::is_whitespace)
+                && s[i + 1..].starts_with(char::is_whitespace) =>
+            {
+                CalcOp::Subtract
+            }
+            b'*' => CalcOp::Multiply,
+            b'/' => CalcOp::Divide,
+            _ => return false,
+        };
+        if operators.len() == MAX_LOGICAL_OPERANDS - 1 {
+            over_limit = true;
+            return true;
+        }
+        operators.push((i, op));
+        start = i + 1;
+        false
+    });
+    if over_limit {
+        return Err(MdsError::syntax(format!(
+            "A calculation can have at most {MAX_LOGICAL_OPERANDS} operands."
+        )));
+    }
+    let Some(&(end, _)) = operators.first() else {
+        return Ok(None);
+    };
+    let first = Box::new(parse_expr_inner(&s[..end])?);
+    let mut rest = Vec::with_capacity(operators.len());
+    for (index, &(pos, op)) in operators.iter().enumerate() {
+        let next = operators.get(index + 1).map_or(s.len(), |&(pos, _)| pos);
+        rest.push((op, parse_expr_inner(&s[pos + 1..next])?));
+    }
+    Ok(Some(Expr::Calc(first, rest)))
+}
+
+/// A quoted value in an existing directive keeps the legacy literal grammar.
+pub(super) fn parse_calculation_or_expr(s: &str) -> Result<Expr, MdsError> {
+    let s = s.trim();
+    if !is_complete_string_literal(s) {
+        if let Some(expr) = parse_calculation(s)? {
+            return Ok(expr);
+        }
+    }
+    parse_expr_inner(s)
+}
+
 /// Parse a **literal** default value for a `@define` parameter.
 ///
 /// Accepts exactly four forms, returning the matching literal `Expr` variant:
@@ -540,16 +608,9 @@ pub(super) fn parse_cond_value(s: &str) -> Result<Expr, MdsError> {
     ))
 }
 
-/// Scan `s` for the first unquoted `==` or `!=` operator that is outside
-/// both string literals and parentheses.
-///
-/// Tracks whether the scanner is inside a single- or double-quoted string and
-/// whether it is inside parentheses (to handle function-call arguments like
-/// `contains(s, "==")` correctly). Only reports an operator when outside any
-/// string or paren nesting.
-///
-/// Returns `Some((byte_index, "=="` or `"!="))` pointing to the start of the
-/// operator, or `None` if no unquoted operator is present.
+/// Find a comparison operator outside string literals and call arguments.
+/// Prefer `==` and `!=` to preserve the existing grammar of their quoted operands.
+/// Return the operator and its byte offset.
 ///
 /// # Byte-level scan safety
 ///
@@ -566,18 +627,24 @@ pub(super) fn find_unquoted_operator(s: &str) -> Option<(usize, &'static str)> {
     let bytes = s.as_bytes();
     let mut result: Option<(usize, &'static str)> = None;
     scan_bytes(bytes, true, |i, ch, depth| {
-        if depth == 0 {
-            // Check for != (must precede == check to avoid `!` consuming `=`)
-            if ch == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                result = Some((i, "!="));
-                return true; // stop
-            }
-            if ch == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                result = Some((i, "=="));
-                return true; // stop
-            }
+        if depth != 0 {
+            return false;
         }
-        false
+        let has_equals = bytes.get(i + 1) == Some(&b'=');
+        let op = match (ch, has_equals) {
+            (b'!', true) => "!=",
+            (b'=', true) => "==",
+            (b'<', true) => "<=",
+            (b'>', true) => ">=",
+            (b'<', false) => "<",
+            (b'>', false) => ">",
+            _ => return false,
+        };
+        let equality = matches!(op, "==" | "!=");
+        if result.is_none() || equality {
+            result = Some((i, op));
+        }
+        equality
     });
     result
 }
@@ -754,7 +821,7 @@ fn parse_simple_condition(s: &str) -> Result<Condition, MdsError> {
         return parse_negation_condition(rest);
     }
 
-    // Equality/inequality operators (only outside quotes and parens)
+    // Comparison operators (only outside quotes and calls).
     if let Some((op_pos, op)) = find_unquoted_operator(s) {
         let lhs = s[..op_pos].trim();
         let rhs_start = op_pos + op.len();
@@ -769,16 +836,35 @@ fn parse_simple_condition(s: &str) -> Result<Condition, MdsError> {
             return Err(MdsError::syntax(format!("expected value after '{op}'")));
         }
 
-        let lhs_expr = parse_expr_inner(lhs)?;
-        let rhs_expr = parse_expr_inner(rhs)?;
-
-        return match op {
-            "==" => Ok(Condition::Eq(lhs_expr, rhs_expr)),
-            "!=" => Ok(Condition::NotEq(lhs_expr, rhs_expr)),
-            other => Err(MdsError::syntax(format!(
-                "internal error: unrecognised operator '{other}' in @if condition"
-            ))),
+        let order = match op {
+            "==" => {
+                return Ok(Condition::Eq(
+                    parse_calculation_or_expr(lhs)?,
+                    parse_calculation_or_expr(rhs)?,
+                ))
+            }
+            "!=" => {
+                return Ok(Condition::NotEq(
+                    parse_calculation_or_expr(lhs)?,
+                    parse_calculation_or_expr(rhs)?,
+                ))
+            }
+            "<" => OrderOp::Less,
+            "<=" => OrderOp::LessEqual,
+            ">" => OrderOp::Greater,
+            ">=" => OrderOp::GreaterEqual,
+            _ => return Err(MdsError::syntax("Unknown comparison operator.")),
         };
+        if find_unquoted_operator(rhs).is_some() {
+            return Err(MdsError::syntax(
+                "Use only one comparison operator per condition operand.",
+            ));
+        }
+        return Ok(Condition::Order(
+            order,
+            parse_calculation_or_expr(lhs)?,
+            parse_calculation_or_expr(rhs)?,
+        ));
     }
 
     // Check for bare `=` (not `==`) — give a targeted hint.
@@ -1120,6 +1206,14 @@ pub(super) fn parse_interpolation_expr(
 ) -> Result<Interpolation, MdsError> {
     let content = content.trim();
     let len = content.len();
+    if let Some(expr) = parse_calculation(content).map_err(|mut err| {
+        if let Some((start, len)) = crate::error::interpolation_span(source, offset, len) {
+            err.at_expression(file, source, start, len);
+        }
+        err
+    })? {
+        return Ok(Interpolation { expr, offset, len });
+    }
 
     // Shared call/dot/var dispatch (ADR-010).
     // No literal handling here — that is the deliberate no-literals difference.

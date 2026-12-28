@@ -51,10 +51,30 @@ pub enum Condition {
     Eq(Expr, Expr),
     /// `@if role != "admin":` or `@if func(a) != func(b):` — strict inequality
     NotEq(Expr, Expr),
+    /// Order comparison between two expressions.
+    Order(OrderOp, Expr, Expr),
     /// `@if a && b && c:` — all operands must be truthy (short-circuits on first false)
     And(Vec<Condition>),
     /// `@if a || b || c:` — any operand must be truthy (short-circuits on first true)
     Or(Vec<Condition>),
+}
+
+/// An ordering test, independent of the values it compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderOp {
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+/// An operator in a flat calculation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalcOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
 }
 
 /// YAML frontmatter block.
@@ -162,6 +182,8 @@ pub enum Expr {
     BooleanLiteral(bool),
     /// The null literal used in condition comparisons: `null`
     NullLiteral,
+    /// A flat sequence. Operands never contain another calculation.
+    Calc(Box<Expr>, Vec<(CalcOp, Expr)>),
 }
 
 /// A function argument — a string literal, variable reference, or nested call.

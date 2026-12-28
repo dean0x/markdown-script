@@ -616,7 +616,7 @@ impl Parser<'_> {
         {
             // Dynamic role expression: @message {{role_var}}:
             let inner = role_trimmed[2..role_trimmed.len() - 2].trim();
-            parse_expr_inner(inner) // safe: state not yet mutated
+            parse_calculation_or_expr(inner) // safe: state not yet mutated
                 .map_err(|e| {
                     e.or_span(
                         self.file,

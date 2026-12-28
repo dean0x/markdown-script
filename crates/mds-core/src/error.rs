@@ -253,6 +253,18 @@ pub(crate) struct SourceLoc<'a> {
     pub(crate) len: usize,
 }
 
+/// The interpolation token starts at `{{`, but its stored text is trimmed.
+pub(crate) fn interpolation_span(
+    source: &str,
+    offset: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    let rest = source.get(offset..)?.strip_prefix("{{")?;
+    let trimmed = rest.trim_start();
+    trimmed.get(..len)?;
+    Some((source.len() - trimmed.len(), len))
+}
+
 /// Build the `(span, src)` pair shared by all `_at` constructors.
 ///
 /// Defense-in-depth guard: if `offset` or `offset + len` is out of bounds for
@@ -449,6 +461,33 @@ pub enum MdsError {
         lhs_type: String,
         rhs_type: String,
         #[label("cross-type comparison")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
+
+    /// An operand has the wrong type for a numeric expression.
+    #[error("{operation} requires numbers. Got {got}.")]
+    #[diagnostic(code(mds::type_mismatch))]
+    #[non_exhaustive]
+    NumericTypeMismatch {
+        operation: &'static str,
+        got: &'static str,
+        #[help]
+        help: Option<&'static str>,
+        #[label("wrong operand type")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
+
+    /// A calculation cannot produce a finite number.
+    #[error("{reason}")]
+    #[diagnostic(code(mds::calculation))]
+    #[non_exhaustive]
+    Calculation {
+        reason: &'static str,
+        #[label("invalid calculation")]
         span: Option<SourceSpan>,
         #[source_code]
         src: Option<Arc<miette::NamedSource<String>>>,
@@ -959,6 +998,45 @@ impl MdsError {
             rhs_type: rhs_type.into(),
             span,
             src,
+        }
+    }
+
+    pub(crate) fn numeric_type_mismatch(
+        operation: &'static str,
+        got: &'static str,
+        help: Option<&'static str>,
+    ) -> Self {
+        Self::NumericTypeMismatch {
+            operation,
+            got,
+            help,
+            span: None,
+            src: None,
+        }
+    }
+
+    pub(crate) fn calculation(reason: &'static str) -> Self {
+        Self::Calculation {
+            reason,
+            span: None,
+            src: None,
+        }
+    }
+
+    /// Keep an inner error's location when an expression calls another module.
+    pub(crate) fn at_expression(&mut self, file: &str, source: &str, offset: usize, len: usize) {
+        match self {
+            Self::Syntax { span, src, .. }
+            | Self::BuiltinError { span, src, .. }
+            | Self::TypeError { span, src, .. }
+            | Self::NumericTypeMismatch { span, src, .. }
+            | Self::Calculation { span, src, .. }
+            | Self::Data { span, src, .. }
+                if span.is_none() && src.is_none() =>
+            {
+                (*span, *src) = at(file, source, offset, len);
+            }
+            _ => {}
         }
     }
 
@@ -1491,6 +1569,8 @@ impl MdsError {
             | MdsError::ArityMismatch { span, src, .. }
             | MdsError::TypeError { span, src, .. }
             | MdsError::TypeMismatch { span, src, .. }
+            | MdsError::NumericTypeMismatch { span, src, .. }
+            | MdsError::Calculation { span, src, .. }
             | MdsError::CircularImport { span, src, .. }
             | MdsError::FileNotFound { span, src, .. }
             | MdsError::NotMdsFile { span, src, .. }
@@ -1616,6 +1696,8 @@ impl MdsError {
             | MdsError::ArityMismatch { src, .. }
             | MdsError::TypeError { src, .. }
             | MdsError::TypeMismatch { src, .. }
+            | MdsError::NumericTypeMismatch { src, .. }
+            | MdsError::Calculation { src, .. }
             | MdsError::CircularImport { src, .. }
             | MdsError::FileNotFound { src, .. }
             | MdsError::NotMdsFile { src, .. }

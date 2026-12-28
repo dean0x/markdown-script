@@ -813,6 +813,12 @@ fn extract_expr_refs(expr: &Expr, ctx: &mut AnalysisContext) {
                 extract_arg_refs(arg, ctx);
             }
         }
+        Expr::Calc(first, rest) => {
+            extract_expr_refs(first, ctx);
+            for (_, operand) in rest {
+                extract_expr_refs(operand, ctx);
+            }
+        }
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
         | Expr::BooleanLiteral(_)
@@ -846,7 +852,7 @@ fn extract_arg_refs(arg: &Arg, ctx: &mut AnalysisContext) {
 fn extract_condition_refs(cond: &Condition, ctx: &mut AnalysisContext) {
     match cond {
         Condition::Truthy(expr) | Condition::Not(expr) => extract_expr_refs(expr, ctx),
-        Condition::Eq(l, r) | Condition::NotEq(l, r) => {
+        Condition::Eq(l, r) | Condition::NotEq(l, r) | Condition::Order(_, l, r) => {
             extract_expr_refs(l, ctx);
             extract_expr_refs(r, ctx);
         }

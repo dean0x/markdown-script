@@ -49,6 +49,14 @@ pub(crate) fn exprs_eq(a: &Expr, b: &Expr) -> bool {
                 fields: f2,
             },
         ) => o1 == o2 && f1 == f2,
+        (Expr::Calc(first1, rest1), Expr::Calc(first2, rest2)) => {
+            exprs_eq(first1, first2)
+                && rest1.len() == rest2.len()
+                && rest1
+                    .iter()
+                    .zip(rest2)
+                    .all(|((op1, e1), (op2, e2))| op1 == op2 && exprs_eq(e1, e2))
+        }
         _ => false,
     }
 }
@@ -91,6 +99,9 @@ pub(crate) fn conditions_eq(a: &Condition, b: &Condition) -> bool {
         (Condition::Eq(l1, r1), Condition::Eq(l2, r2)) => exprs_eq(l1, l2) && exprs_eq(r1, r2),
         (Condition::NotEq(l1, r1), Condition::NotEq(l2, r2)) => {
             exprs_eq(l1, l2) && exprs_eq(r1, r2)
+        }
+        (Condition::Order(op1, l1, r1), Condition::Order(op2, l2, r2)) => {
+            op1 == op2 && exprs_eq(l1, l2) && exprs_eq(r1, r2)
         }
         (Condition::And(v1), Condition::And(v2)) | (Condition::Or(v1), Condition::Or(v2)) => {
             v1.len() == v2.len() && v1.iter().zip(v2).all(|(x, y)| conditions_eq(x, y))

@@ -12,8 +12,8 @@ use held::{call_held, evaluate_held};
 
 use crate::arity::check_arity;
 use crate::ast::{
-    render_signature, required_param_count, Arg, BlockNode, Condition, Expr, ForBlock, IfBlock,
-    IncludeDirective, MessageBlock, Node,
+    render_signature, required_param_count, Arg, BlockNode, CalcOp, Condition, Expr, ForBlock,
+    IfBlock, IncludeDirective, MessageBlock, Node, OrderOp,
 };
 use crate::builtins::{Bound, BuiltinMeta};
 use crate::error::MdsError;
@@ -369,7 +369,17 @@ fn evaluate_nodes(
                         // absolute position.
                         map.cursor = abs_out;
                     }
-                    slot = evaluate_expr(&interp.expr, scope, ctx)?;
+                    slot = evaluate_expr(&interp.expr, scope, ctx).map_err(|error| {
+                        if matches!(interp.expr, Expr::Calc(..)) {
+                            return locate_expression_error(
+                                error,
+                                ctx,
+                                interp.offset,
+                                Some(interp.len),
+                            );
+                        }
+                        error
+                    })?;
                     rendered = render_expr(&interp.expr, &slot, &mut ctx.budget.mem)?;
                     if let Some(ref mut map) = ctx.map {
                         if map.suppress == 0 && !ctx.fn_body_owned {
@@ -575,11 +585,72 @@ fn evaluate_expr(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Resul
             }
             resolve_dot_path(object, fields, scope, &mut ctx.budget.mem)
         }
+        Expr::Calc(first, rest) => evaluate_calculation(first, rest, scope, ctx),
         literal => {
             charge_literal(&mut ctx.budget.mem, literal_text_len(literal))?;
             literal_expr_to_value(literal).map(Slot::from)
         }
     }
+}
+
+/// Reduce each product or quotient before the pending sum or difference.
+fn evaluate_calculation(
+    first: &Expr,
+    rest: &[(CalcOp, Expr)],
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+) -> Result<Slot, MdsError> {
+    let mut term = numeric_operand(first, scope, ctx)?;
+    let mut pending = None;
+    for (op, operand) in rest {
+        match op {
+            CalcOp::Add | CalcOp::Subtract => {
+                if let Some((left, previous)) = pending {
+                    term = calculate(previous, left, term)?;
+                }
+                pending = Some((term, *op));
+                term = numeric_operand(operand, scope, ctx)?;
+            }
+            _ => term = calculate(*op, term, numeric_operand(operand, scope, ctx)?)?,
+        }
+    }
+    if let Some((left, op)) = pending {
+        term = calculate(op, left, term)?;
+    }
+    charge_literal(&mut ctx.budget.mem, 0)?;
+    Ok(Slot::from(Value::Number(term)))
+}
+
+fn numeric_operand(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Result<f64, MdsError> {
+    let mark = ctx.budget.mem.mark();
+    let result = evaluate_held(expr, scope, ctx).and_then(|slot| {
+        match slot.get().ok_or_else(invalid_projection)? {
+            Value::Number(number) => Ok(*number),
+            value => Err(MdsError::numeric_type_mismatch(
+                "A calculation",
+                value.type_name(),
+                None,
+            )),
+        }
+    });
+    ctx.budget.mem.release_to(mark);
+    result
+}
+
+fn calculate(op: CalcOp, lhs: f64, rhs: f64) -> Result<f64, MdsError> {
+    let result = match op {
+        CalcOp::Add => lhs + rhs,
+        CalcOp::Subtract => lhs - rhs,
+        CalcOp::Multiply => lhs * rhs,
+        CalcOp::Divide if rhs == 0.0 => return Err(MdsError::calculation("Division by zero.")),
+        CalcOp::Divide => lhs / rhs,
+    };
+    if !result.is_finite() {
+        return Err(MdsError::calculation(
+            "The calculation result is not finite.",
+        ));
+    }
+    Ok(result)
 }
 
 /// Render an evaluated expression. Borrow strings and reject direct object interpolation.
@@ -691,7 +762,8 @@ pub(crate) fn literal_expr_to_value(expr: &Expr) -> Result<Value, MdsError> {
         Expr::Var(_)
         | Expr::Call { .. }
         | Expr::QualifiedCall { .. }
-        | Expr::MemberAccess { .. } => Err(MdsError::syntax(
+        | Expr::MemberAccess { .. }
+        | Expr::Calc(..) => Err(MdsError::syntax(
             "internal error: non-literal expression in parameter default position",
         )),
     }
@@ -1156,6 +1228,63 @@ fn values_equal_same_type(lhs: &Value, rhs: &Value) -> Option<bool> {
     (std::mem::discriminant(lhs) == std::mem::discriminant(rhs)).then(|| lhs == rhs)
 }
 
+fn expression_source<'a>(ctx: &'a EvalContext<'_>) -> (&'a str, &'a str) {
+    if let Some(origin) = &ctx.body_origin {
+        (origin.display.as_ref(), origin.source.as_ref())
+    } else {
+        (ctx.file, ctx.source)
+    }
+}
+
+fn locate_expression_error(
+    mut error: MdsError,
+    ctx: &EvalContext<'_>,
+    anchor: usize,
+    interpolation_len: Option<usize>,
+) -> MdsError {
+    let (file, source) = expression_source(ctx);
+    let location = if let Some(len) = interpolation_len {
+        crate::error::interpolation_span(source, anchor, len)
+    } else {
+        source
+            .get(anchor..)
+            .map(|line| (anchor, line.find('\n').unwrap_or(line.len())))
+    };
+    if let Some((offset, len)) = location {
+        error.at_expression(file, source, offset, len);
+    }
+    error
+}
+
+fn compare_ordered(op: OrderOp, lhs: &Value, rhs: &Value) -> Result<bool, MdsError> {
+    let ordering = match (lhs, rhs) {
+        (Value::Number(left), Value::Number(right)) => left
+            .partial_cmp(right)
+            .filter(|_| left.is_finite() && right.is_finite())
+            .ok_or_else(|| MdsError::calculation("You cannot compare a non-finite number."))?,
+        (Value::String(_), Value::String(_)) => {
+            return Err(MdsError::numeric_type_mismatch(
+                "An order comparison",
+                "two strings",
+                Some("Version texts such as \"1.10\" and \"1.9\" do not compare as numbers."),
+            ));
+        }
+        (Value::Number(_), other) | (other, _) => {
+            return Err(MdsError::numeric_type_mismatch(
+                "An order comparison",
+                other.type_name(),
+                None,
+            ));
+        }
+    };
+    Ok(match op {
+        OrderOp::Less => ordering.is_lt(),
+        OrderOp::LessEqual => ordering.is_le(),
+        OrderOp::Greater => ordering.is_gt(),
+        OrderOp::GreaterEqual => ordering.is_ge(),
+    })
+}
+
 /// Build a `TypeMismatch` error, with or without a source span.
 ///
 /// Source selection (applies PF-012 — avoids cross-source offset mis-attribution):
@@ -1186,11 +1315,7 @@ fn build_type_mismatch(
     // else fall back to the top-level module context (applies PF-012 / R3).
     // Use origin.display (root-relative) rather than origin.file (canonical key) so
     // type-mismatch spans in @define bodies show safe display paths (CWE-209).
-    let (file, source) = if let Some(ref origin) = ctx.body_origin {
-        (origin.display.as_ref(), origin.source.as_ref())
-    } else {
-        (ctx.file, ctx.source)
-    };
+    let (file, source) = expression_source(ctx);
 
     if !source.is_empty() && off <= source.len() && source.is_char_boundary(off) {
         // Span covers the full directive line (from `off` to just before `\n`).
@@ -1238,6 +1363,15 @@ fn evaluate_condition(
             })?;
             Ok(eq != matches!(condition, Condition::NotEq(..)))
         }
+        Condition::Order(op, lhs, rhs) => {
+            let lhs = evaluate_held(lhs, scope, ctx)?;
+            let rhs = evaluate_held(rhs, scope, ctx)?;
+            compare_ordered(
+                *op,
+                lhs.get().ok_or_else(invalid_projection)?,
+                rhs.get().ok_or_else(invalid_projection)?,
+            )
+        }
         // Short-circuit And: return false on first false operand.
         // Parser invariant: And operands are always leaf conditions (parse_and_level calls
         // parse_simple_condition for each part). The total operand count is bounded at
@@ -1276,7 +1410,17 @@ fn evaluate_condition(
         }
     })();
     ctx.budget.mem.release_to(mark);
-    result
+    let has_numeric_operand = match condition {
+        Condition::Order(..) => true,
+        Condition::Eq(lhs, rhs) | Condition::NotEq(lhs, rhs) => {
+            matches!(lhs, Expr::Calc(..)) || matches!(rhs, Expr::Calc(..))
+        }
+        _ => false,
+    };
+    result.map_err(|error| match anchor {
+        Some(offset) if has_numeric_operand => locate_expression_error(error, ctx, offset, None),
+        _ => error,
+    })
 }
 
 fn evaluate_if(
@@ -1675,13 +1819,22 @@ fn collect_single_message(
     out: &mut Vec<EvalMessage>,
 ) -> Result<(), MdsError> {
     // A data source must not choose the role. A scope that reaches no data skips the check.
+    let locate_role_error = |error, ctx| {
+        if matches!(block.role, Expr::Calc(..)) {
+            return locate_expression_error(error, ctx, block.offset, None);
+        }
+        error
+    };
     if scope.reaches_data() && expr_reads_data(&block.role, scope)? {
-        return Err(MdsError::data(
-            ctx.file,
-            None,
-            None,
-            "@message role must not depend on a data entry",
-            Some("write a literal role, or select a literal role with @if".into()),
+        return Err(locate_role_error(
+            MdsError::data(
+                ctx.file,
+                None,
+                None,
+                "@message role must not depend on a data entry",
+                Some("write a literal role, or select a literal role with @if".into()),
+            ),
+            ctx,
         ));
     }
     let mark = ctx.budget.mem.mark();
@@ -1759,7 +1912,7 @@ fn collect_single_message(
         Ok(())
     })();
     ctx.budget.mem.release_to(mark);
-    result
+    result.map_err(|error| locate_role_error(error, ctx))
 }
 
 /// Return `true` when the value of `expr` can come from data. Call this only
@@ -1775,6 +1928,17 @@ fn expr_reads_data(expr: &Expr, scope: &Scope) -> Result<bool, MdsError> {
         }
         Expr::Call { name, args } => call_reads_data(name, args, scope, 0),
         Expr::QualifiedCall { .. } => Ok(true),
+        Expr::Calc(first, rest) => {
+            if expr_reads_data(first, scope)? {
+                return Ok(true);
+            }
+            for (_, operand) in rest {
+                if expr_reads_data(operand, scope)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
         | Expr::BooleanLiteral(_)
