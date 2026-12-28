@@ -6,7 +6,7 @@ use super::read_set::{lend, PageReadSet, ReadClass, SetRef};
 use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
-    spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions,
+    spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions, EvalEnd,
     ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Node,
     Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
@@ -1015,7 +1015,7 @@ impl ModuleCache {
                 builder,
                 self.budget.start_module(),
                 &mut body_raw,
-                true,
+                EvalEnd::Entry,
             )?;
             Some((returned, map_origin_bytes))
         } else {
@@ -1027,7 +1027,7 @@ impl ModuleCache {
                 ctx.source,
                 self.budget.start_module(),
                 &mut body_raw,
-                true,
+                EvalEnd::Entry,
             )?;
             None
         };
@@ -1315,7 +1315,7 @@ impl ModuleCache {
                 builder,
                 self.budget.start_module(),
                 &mut body_raw,
-                false,
+                EvalEnd::Prompt,
             )?)
         } else {
             evaluate_seeded(
@@ -1326,7 +1326,7 @@ impl ModuleCache {
                 ctx.source,
                 self.budget.start_module(),
                 &mut body_raw,
-                false,
+                EvalEnd::Prompt,
             )?;
             None
         };

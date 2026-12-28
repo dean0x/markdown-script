@@ -440,6 +440,38 @@ fn referenced_src_indices(mappings: &str) -> std::collections::HashSet<u32> {
 
 // ── CP3 integration tests ─────────────────────────────────────────────────────
 
+#[test]
+fn a_heading_join_keeps_the_include_map_aligned_after_the_brace() {
+    let result = vfs_with_map(
+        HashMap::from([
+            (
+                "main.mds".into(),
+                "@import \"./part.mds\" as part\n@include part\n===\nNext.\n".into(),
+            ),
+            (
+                "part.mds".into(),
+                "---\ndata: {x: ./value.json}\n---\nTitle {{x}} \n".into(),
+            ),
+            ("value.json".into(), r#""{#sample}""#.into()),
+        ]),
+        "main.mds",
+    );
+    let points = mapped_points(result.source_map.as_ref().unwrap());
+    let line = "Title {#sample&#125;";
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        format!("{line} \n===\nNext.\n")
+    );
+    assert!(
+        points.contains(&(0, line.len() as i64, "part.mds".into(), 3, 11)),
+        "{points:?}"
+    );
+    assert!(
+        points.contains(&(1, 0, "main.mds".into(), 2, 0)),
+        "{points:?}"
+    );
+}
+
 /// S6 / 2-file attribution: entry @import s + @include s a partial; the
 /// produced source map must list both files in `sources` and attribute the
 /// partial's output bytes to source index 1.

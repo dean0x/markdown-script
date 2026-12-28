@@ -1269,11 +1269,7 @@ fn normal_values_keep_their_text_across_fragment_boundaries() {
             (
                 "@import \"./part.mds\" as part\n@include part",
                 format!("{HEAD}{{{{x}}}}"),
-                if raw == r#"{"a": 1}"# {
-                    "&#123;\"a\": 1&#125;\n".to_owned()
-                } else {
-                    format!("{raw}\n")
-                },
+                format!("{raw}\n"),
             ),
             (
                 "@import \"./part.mds\" as part\n@include part\n- {{x}}",
@@ -1296,6 +1292,78 @@ fn normal_values_keep_their_text_across_fragment_boundaries() {
             assert_eq!(result.into_markdown().unwrap(), expected, "{main}: {raw:?}");
         }
     }
+}
+
+#[test]
+fn json_stays_literal_in_a_message() {
+    let value = r#"{"a": 1}"#;
+    let messages = compile("@message user:\n{{x}}\n@end", json!(value))
+        .into_messages()
+        .unwrap();
+    assert_eq!(messages[0].content, value);
+}
+
+#[test]
+fn json_stays_literal_in_a_branch_or_loop() {
+    let value = r#"{"a": 1}"#;
+    for body in [
+        "@if x:\n{{x}}\n@end",
+        "@for value in split(x, \"!\"):\n{{x}}\n@end",
+    ] {
+        check(body, json!(value), value);
+    }
+}
+
+#[test]
+fn three_data_fields_print_on_three_json_lines() {
+    check(
+        "{\"a\": \"{{x.a}}\",\n \"b\": \"{{x.b}}\",\n \"c\": \"{{x.c}}\"}",
+        json!({"a":"one","b":"two","c":"three"}),
+        "{\"a\": \"one\",\n \"b\": \"two\",\n \"c\": \"three\"}",
+    );
+}
+
+#[test]
+fn a_blank_or_plain_line_after_an_include_keeps_json_literal() {
+    let value = r#"{"a": 1}"#;
+    for (part_end, tail) in [("\n", "\n==="), ("\n", "Next line."), ("\n\n", "===")] {
+        let files = HashMap::from([
+            (
+                "main.mds".into(),
+                format!("@import \"./part.mds\" as part\n@include part\n{tail}"),
+            ),
+            ("part.mds".into(), format!("{HEAD}{{{{x}}}}{part_end}")),
+            ("value.json".into(), json!(value).to_string()),
+        ]);
+        let result = mds::compile_virtual_fs(
+            VirtualFs::new(files),
+            "main.mds",
+            None,
+            CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result.into_markdown().unwrap(),
+            format!("{value}{part_end}{tail}\n")
+        );
+    }
+}
+
+#[test]
+fn json_stays_literal_before_a_known_plain_extends_region() {
+    let fs = VirtualFs::new(HashMap::from([
+        (
+            "child.mds".into(),
+            format!("{HEAD}@extends \"./base.mds\"\n"),
+        ),
+        (
+            "base.mds".into(),
+            "@block body:\n{{x}}\n@end\nNext line.\n".into(),
+        ),
+        ("value.json".into(), json!(r#"{"a": 1}"#).to_string()),
+    ]));
+    let result = mds::compile_virtual_fs(fs, "child.mds", None, CompileOptions::default()).unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "{\"a\": 1}\nNext line.\n");
 }
 
 #[test]

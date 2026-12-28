@@ -215,6 +215,8 @@ const HEADINGS: &[Position] = &[
     file("setext adjacent values", "Title {{x}}{{y}}\n---"),
     file("setext define", "@define f(a):\n{{a}}\n@end\nTitle {{f(x)}}\n==="),
     file("setext after branch", "@if x:\nTitle {{x}}\n@end\n==="),
+    modules("setext dash after include", "@import \"./part.mds\" as part\n@include part\n---", &[("part.mds", "Title {{x}}\n")]),
+    modules("setext after imported prompt", "@import {prompt} from \"./part.mds\"\n{{prompt}}===", &[("part.mds", "Title {{x}}\n")]),
     modules("setext after include", "@import \"./part.mds\" as part\n@include part\n===", &[("part.mds", "Title {{x}}\n")]),
     modules("setext after base block", "@extends \"./base.mds\"", &[("base.mds", "@block title:\nTitle {{x}}\n@end\n===")]),
     Position { input: Input::Message, ..file("heading in message", "@message user:\n# Name {{ask.note}}\n@end") },
@@ -622,6 +624,10 @@ fn headings_do_not_take_attributes_from_data() {
     let quotes = [
         file("setext quote", "{{quote(x)}}\n> ==="),
         file("heading quote", "# Name {{quote(x)}}"),
+        file(
+            "setext between loop passes",
+            "@for pass in split(\"a,b\", \",\"):\n---\nTitle {{x}}\n@end",
+        ),
     ];
     for &at in HEADINGS.iter().chain(&quotes) {
         assert_control(at);

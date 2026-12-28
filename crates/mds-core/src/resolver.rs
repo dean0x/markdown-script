@@ -77,7 +77,8 @@ use crate::ast::{BlockNode, DefineBlock, ExportDirective, ImportDirective, Modul
 use crate::error::MdsError;
 use crate::evaluator::budget::{bytes, MemBudget, Part};
 use crate::evaluator::{
-    evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, EvalBudget,
+    evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, heading_after_block,
+    EvalBudget, EvalEnd,
 };
 use crate::fs::{FileSystem, NativeFs, VirtualFs};
 use crate::lexer::{
@@ -972,7 +973,22 @@ impl ModuleCache {
 
         let last = regions.iter().rposition(|(nodes, _)| !nodes.is_empty());
         for (i, (nodes, origin)) in regions.iter().enumerate() {
-            let end_known = entry && Some(i) == last;
+            let end = if Some(i) == last {
+                if entry {
+                    EvalEnd::Entry
+                } else {
+                    EvalEnd::Prompt
+                }
+            } else {
+                let heading = regions[i + 1..]
+                    .iter()
+                    .take(32)
+                    .find(|(next, _)| !next.is_empty())
+                    .map_or(Some(true), |(next, _)| {
+                        heading_after_block(next, false, Some(true))
+                    });
+                EvalEnd::Region(heading)
+            };
             // Switch the builder's current source to the one that owns this region —
             // switched for every region, a reused index included, so no region relies
             // on the one before it having restored it.
@@ -993,7 +1009,7 @@ impl ModuleCache {
                     builder,
                     budget,
                     &mut output,
-                    end_known,
+                    end,
                 )?);
             } else {
                 evaluate_seeded(
@@ -1004,7 +1020,7 @@ impl ModuleCache {
                     &origin.source,
                     budget,
                     &mut output,
-                    end_known,
+                    end,
                 )?;
             }
         }

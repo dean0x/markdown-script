@@ -174,7 +174,7 @@ impl PrintState {
             emitted_code: false,
             span_edges: true,
             heading_first: false,
-            heading_after: Some(true),
+            heading_after: Some(false),
             quote_tail: QuoteTail::default(),
         }
     }
@@ -241,9 +241,17 @@ pub fn evaluate(
         source,
         &mut EvalBudget::default(),
         &mut out,
-        true,
+        EvalEnd::Entry,
     )?;
     Ok(out)
+}
+
+/// A prompt is cached before its caller is known. A spliced region is not.
+#[derive(Clone, Copy)]
+pub(crate) enum EvalEnd {
+    Entry,
+    Prompt,
+    Region(Option<bool>),
 }
 
 /// Evaluate a module body with the caller's cumulative budget.
@@ -260,11 +268,13 @@ pub(crate) fn evaluate_seeded(
     source: &str,
     budget: &mut EvalBudget,
     out: &mut String,
-    end_known: bool,
+    end: EvalEnd,
 ) -> Result<(), MdsError> {
     let mut ctx = EvalContext::new(file, source, warnings, *budget);
-    ctx.print.heading_first = !end_known && out.is_empty();
-    let result = evaluate_region(nodes, scope, &mut ctx, out, end_known);
+    if let EvalEnd::Region(after) = end {
+        ctx.print.heading_after = after;
+    }
+    let result = evaluate_region(nodes, scope, &mut ctx, out, matches!(end, EvalEnd::Entry));
     ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result
@@ -299,7 +309,7 @@ fn evaluate_with_map(
         builder,
         &mut EvalBudget::default(),
         &mut out,
-        true,
+        EvalEnd::Entry,
     )?;
     Ok((out, map))
 }
@@ -327,7 +337,7 @@ pub(crate) fn evaluate_with_map_seeded(
     builder: crate::sourcemap::MapBuilder,
     budget: &mut EvalBudget,
     out: &mut String,
-    end_known: bool,
+    end: EvalEnd,
 ) -> Result<crate::sourcemap::MapBuilder, MdsError> {
     // Take the current source's Origin before moving builder into EvalContext.map.
     // This is the single source of truth for diagnostic span attribution —
@@ -345,8 +355,10 @@ pub(crate) fn evaluate_with_map_seeded(
     })?;
     let mut ctx = EvalContext::new(&origin.display, &origin.source, warnings, *budget);
     ctx.map = Some(builder);
-    ctx.print.heading_first = !end_known && out.is_empty();
-    let result = evaluate_region(nodes, scope, &mut ctx, out, end_known);
+    if let EvalEnd::Region(after) = end {
+        ctx.print.heading_after = after;
+    }
+    let result = evaluate_region(nodes, scope, &mut ctx, out, matches!(end, EvalEnd::Entry));
     ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result?;
@@ -394,9 +406,18 @@ fn evaluate_region(
             _ => {
                 let previous = ctx.print.heading_after;
                 if matches!(node, Node::If(_) | Node::For(_) | Node::Block(_)) {
-                    ctx.print.heading_after = Some(true);
+                    ctx.print.heading_after =
+                        heading_after_block(&nodes[index + 1..], known_end, previous);
                 }
-                let result = evaluate_other_node(node, abs_out, scope, ctx, out);
+                let result = evaluate_other_node(
+                    node,
+                    abs_out,
+                    &nodes[index + 1..],
+                    known_end,
+                    scope,
+                    ctx,
+                    out,
+                );
                 ctx.print.heading_after = previous;
                 result
             }
@@ -416,6 +437,8 @@ fn evaluate_region(
 fn evaluate_other_node(
     node: &Node,
     abs_out: u32,
+    after: &[Node],
+    known_end: bool,
     scope: &mut Scope,
     ctx: &mut EvalContext,
     out: &mut String,
@@ -484,7 +507,7 @@ fn evaluate_other_node(
             if let Some(ref mut map) = ctx.map {
                 map.cursor = abs_out;
             }
-            evaluate_include(inc, scope, ctx, out)?;
+            evaluate_include(inc, after, known_end, scope, ctx, out)?;
             None
         }
         Node::Message(block) => {
@@ -551,7 +574,7 @@ fn prepare_interpolation(
     let reaches_data = !ctx.print.held_value && scope.reaches_data();
     let define = reaches_data && is_define_call(expr, scope);
     if define {
-        ctx.print.heading_after = heading_tail(after, known_end, ctx.print.heading_after);
+        ctx.print.heading_after = heading_tail(after, known_end, ctx.print.heading_after, false);
         ctx.print.heading_first = ctx.print.heading_after.is_some()
             && crate::safe_text::heading_before(out, ctx.print.heading_first, false);
         // A function body has its own buffer. Its edges qualify
@@ -644,7 +667,7 @@ enum RawReason {
     AuthorValue,
     Scalar,
     LocalPageBody,
-    ImportedPrompt,
+    ImportedPrompt { data: bool },
     DirectQuote,
     RenderedDefine { guard_escape: bool },
     CodeBlock,
@@ -674,7 +697,9 @@ fn print_mode(expr: &Expr, slot: &Slot, scope: &Scope, effects: PrintEffects) ->
     ) {
         Scalar
     } else if matches!(expr, Expr::Var(name) if scope.is_imported_prompt(name)) {
-        ImportedPrompt
+        ImportedPrompt {
+            data: effects.data_value,
+        }
     } else if is_local_page_body(expr, scope) {
         LocalPageBody
     } else if !effects.data_value {
@@ -760,6 +785,11 @@ fn print_interpolation(
         let len = text.render(prefix, MAX_OUTPUT_SIZE - out.len(), None)?;
         reserve_capped(out, len, &mut ctx.budget.mem)?;
         text.render(prefix, len, Some(out))?;
+    } else if matches!(
+        mode,
+        PrintMode::Raw(RawReason::ImportedPrompt { data: true })
+    ) {
+        push_prompt(out, &rendered, &nodes[index + 1..], known_end, ctx)?;
     } else {
         push_capped(out, rendered.as_ref(), &mut ctx.budget.mem)?;
     }
@@ -918,9 +948,12 @@ fn quote_tail(before: &str, after: &[Node], known_end: bool, ctx: &EvalContext) 
     QuoteTail {
         next: place.next,
         protect_pipe: place.protect_pipe,
-        heading: heading_tail(after, known_end, ctx.print.heading_after).is_some_and(|underline| {
-            underline || crate::safe_text::heading_before(before, ctx.print.heading_first, false)
-        }),
+        heading: heading_tail(after, known_end, ctx.print.heading_after, false).is_some_and(
+            |underline| {
+                underline
+                    || crate::safe_text::heading_before(before, ctx.print.heading_first, false)
+            },
+        ),
     }
 }
 
@@ -983,9 +1016,11 @@ fn safe_text_place<'a>(
         protect
     };
     let heading = value.contains(['{', '}'])
-        && heading_tail(nodes, end_known, ctx.print.heading_after).is_some_and(|underline| {
-            crate::safe_text::heading_before(before, ctx.print.heading_first, underline)
-        });
+        && heading_tail(nodes, end_known, ctx.print.heading_after, false).is_some_and(
+            |underline| {
+                crate::safe_text::heading_before(before, ctx.print.heading_first, underline)
+            },
+        );
     Place {
         before,
         start_known,
@@ -1000,7 +1035,12 @@ fn safe_text_place<'a>(
 /// `None` rules out a trailing attribute. Otherwise report whether a Setext underline
 /// is possible. Unknown template output can end a heading or add its underline.
 #[inline(never)]
-fn heading_tail(nodes: &[Node], end_known: bool, inherited: Option<bool>) -> Option<bool> {
+fn heading_tail(
+    nodes: &[Node],
+    end_known: bool,
+    inherited: Option<bool>,
+    line_start: bool,
+) -> Option<bool> {
     let end = if end_known { Some(false) } else { inherited };
     let [first, ..] = nodes else { return end };
     let Node::Text(text) = first else {
@@ -1009,18 +1049,23 @@ fn heading_tail(nodes: &[Node], end_known: bool, inherited: Option<bool>) -> Opt
     use crate::safe_text::{bounded_prefix, PLACE_BYTES};
     let sample = bounded_prefix(&text.text, PLACE_BYTES);
     let complete = sample.len() == text.text.len() && nodes.len() == 1;
-    let (suffix, next) = sample
-        .split_once('\n')
-        .map_or((sample, None), |(a, b)| (a, Some(b)));
-    if next.is_none() && sample.len() != text.text.len() {
-        return Some(true);
-    }
-    let suffix = suffix.trim();
-    if !suffix.contains('}') && !suffix.bytes().all(|b| b == b'#') {
-        return None;
-    }
-    let Some(next) = next else {
-        return if complete { end } else { Some(true) };
+    let next = if line_start {
+        sample
+    } else {
+        let (suffix, next) = sample
+            .split_once('\n')
+            .map_or((sample, None), |(a, b)| (a, Some(b)));
+        if next.is_none() && sample.len() != text.text.len() {
+            return Some(true);
+        }
+        let suffix = suffix.trim();
+        if !suffix.contains('}') && !suffix.bytes().all(|b| b == b'#') {
+            return None;
+        }
+        match next {
+            Some(next) => next,
+            None => return if complete { end } else { Some(true) },
+        }
     };
     let (line, rest) = next
         .split_once('\n')
@@ -1036,6 +1081,63 @@ fn heading_tail(nodes: &[Node], end_known: bool, inherited: Option<bool>) -> Opt
     } else {
         Some(true)
     }
+}
+
+pub(crate) fn heading_after_block(
+    nodes: &[Node],
+    end_known: bool,
+    inherited: Option<bool>,
+) -> Option<bool> {
+    if heading_tail(nodes, end_known, inherited, true) == Some(true) {
+        Some(true)
+    } else {
+        heading_tail(nodes, end_known, inherited, false).or(Some(false))
+    }
+}
+
+/// Cached Markdown does not see its caller's underline or heading line.
+#[inline(never)]
+fn push_prompt(
+    out: &mut String,
+    text: &str,
+    after: &[Node],
+    known_end: bool,
+    ctx: &mut EvalContext,
+) -> Result<(), MdsError> {
+    let tail = text.trim_end();
+    let lines = text[tail.len()..]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .take(2)
+        .count();
+    if tail.ends_with('}')
+        && lines < 2
+        && heading_tail(after, known_end, ctx.print.heading_after, lines == 1).is_some_and(
+            |underline| {
+                underline
+                    || !tail.contains('\n')
+                        && crate::safe_text::heading_before(out, ctx.print.heading_first, false)
+            },
+        )
+    {
+        let at = tail.len() - 1;
+        let entity = "&#125;";
+        reserve_capped(
+            out,
+            text.len()
+                .checked_add(entity.len() - 1)
+                .ok_or_else(MdsError::output_size_exceeded)?,
+            &mut ctx.budget.mem,
+        )?;
+        if let Some(map) = ctx.map.as_mut().filter(|map| map.suppress == 0) {
+            map.shift_segments(map.cursor + at as u32 + 1, entity.len() as u32 - 1);
+        }
+        out.push_str(&text[..at]);
+        out.push_str(entity);
+        out.push_str(&text[at + 1..]);
+        return Ok(());
+    }
+    push_capped(out, text, &mut ctx.budget.mem)
 }
 
 /// Append `add` to `out` after the size and memory checks pass.
@@ -2136,7 +2238,7 @@ fn evaluate_if(
 /// scope already bound; the closure accumulates results into whatever output
 /// type each mode needs.
 ///
-/// The closure signature is `FnMut(&mut Scope, &mut EvalContext) ->
+/// The closure signature is `FnMut(&mut Scope, &mut EvalContext, bool) ->
 /// Result<(), MdsError>`. Using `impl FnMut` (not `Box<dyn FnMut>`) keeps
 /// both call sites monomorphized so there is no heap allocation or virtual
 /// dispatch on the hot loop-body path.
@@ -2147,7 +2249,7 @@ fn drive_for<F>(
     mut body: F,
 ) -> Result<(), MdsError>
 where
-    F: FnMut(&mut Scope, &mut EvalContext) -> Result<(), MdsError>,
+    F: FnMut(&mut Scope, &mut EvalContext, bool) -> Result<(), MdsError>,
 {
     let mark = ctx.budget.mem.mark();
     let result = (|| {
@@ -2189,7 +2291,8 @@ where
             let mut keys: Vec<_> = map.keys().collect();
             keys.sort_unstable();
 
-            for key in keys {
+            let count = keys.len();
+            for (i, key) in keys.into_iter().enumerate() {
                 ctx.budget.iterations += 1;
                 if ctx.budget.iterations > MAX_TOTAL_ITERATIONS {
                     return Err(MdsError::resource_limit(format!(
@@ -2218,7 +2321,7 @@ where
                     origin,
                 );
                 scope.set_slot(&block.var, slot.project(PathStep::Key(key.clone())), origin);
-                let result = body(scope, ctx);
+                let result = body(scope, ctx, i + 1 < count);
                 let result = prefer_first_error(result, scope.pop());
                 ctx.budget.mem.release_to(pass);
                 result?;
@@ -2271,7 +2374,7 @@ where
                 BindingOrigin::Author
             };
             scope.set_slot(&block.var, slot.project(PathStep::Index(i)), origin);
-            let result = body(scope, ctx);
+            let result = body(scope, ctx, i + 1 < array.len());
             let result = prefer_first_error(result, scope.pop());
             ctx.budget.mem.release_to(pass);
             result?;
@@ -2288,7 +2391,10 @@ fn evaluate_for(
     ctx: &mut EvalContext,
     out: &mut String,
 ) -> Result<(), MdsError> {
-    drive_for(block, scope, ctx, |scope, ctx| {
+    let after = ctx.print.heading_after;
+    let repeats = heading_tail(&block.body, true, after, true) == Some(true);
+    drive_for(block, scope, ctx, |scope, ctx, more| {
+        ctx.print.heading_after = if more && repeats { Some(true) } else { after };
         evaluate_nodes(&block.body, scope, ctx, out)
     })
 }
@@ -2306,6 +2412,8 @@ fn push_warning(ctx: &mut EvalContext, args: fmt::Arguments<'_>) -> Result<(), M
 
 fn evaluate_include(
     inc: &IncludeDirective,
+    after: &[Node],
+    known_end: bool,
     scope: &Scope,
     ctx: &mut EvalContext,
     out: &mut String,
@@ -2372,7 +2480,11 @@ fn evaluate_include(
         }
     }
 
-    push_capped(out, prompt_body, &mut ctx.budget.mem)?;
+    if ns.prompt_uses_data && !ctx.print.held_value {
+        push_prompt(out, prompt_body, after, known_end, ctx)?;
+    } else {
+        push_capped(out, prompt_body, &mut ctx.budget.mem)?;
+    }
     if has_code && !prompt_body.ends_with(['\n', '\r']) {
         push_capped(out, "\n", &mut ctx.budget.mem)?;
     }
@@ -2558,7 +2670,7 @@ fn collect_single_message(
         // safety model without any corresponding formatter change.
         let mut content = String::new();
         ctx.budget.code_html = CodeHtml::default();
-        if let Err(error) = evaluate_nodes(&block.body, scope, ctx, &mut content) {
+        if let Err(error) = evaluate_region(&block.body, scope, ctx, &mut content, true) {
             ctx.budget.mem.release_buffers(content.capacity());
             return Err(error);
         }
@@ -2728,7 +2840,7 @@ fn collect_messages_from_for(
     file: &str,
     source: &str,
 ) -> Result<(), MdsError> {
-    drive_for(block, scope, ctx, |scope, ctx| {
+    drive_for(block, scope, ctx, |scope, ctx, _| {
         collect_messages_strict(&block.body, scope, ctx, out, file, source)
     })
 }
@@ -2812,7 +2924,7 @@ mod tests {
         seed_headroom(&mut ctx, MAX_LOOP_ITERATIONS * size_of::<&String>() + 512);
         let before = ctx.budget.mem;
         let mut passes = 0;
-        drive_for(&block, &mut scope, &mut ctx, |_, _| {
+        drive_for(&block, &mut scope, &mut ctx, |_, _, _| {
             passes += 1;
             Ok(())
         })
@@ -2937,7 +3049,7 @@ mod tests {
         let (result, held) = charge_boundary(need, |ctx| {
             let mut scope = Scope::new();
             scope.set_var("items", Value::Array(vec![Value::Null; 2]));
-            drive_for(&block, &mut scope, ctx, |_, _| {
+            drive_for(&block, &mut scope, ctx, |_, _, _| {
                 passes += 1;
                 Ok(())
             })
@@ -2962,7 +3074,7 @@ mod tests {
             let mut scope = Scope::new();
             let entries = std::collections::HashMap::from([(key.clone(), Value::Null)]);
             scope.set_var("entries", Value::Object(entries));
-            drive_for(&block, &mut scope, ctx, |_, _| Ok(()))
+            drive_for(&block, &mut scope, ctx, |_, _, _| Ok(()))
         });
         result.unwrap();
         assert_eq!(held, [0, 0]);
@@ -3143,7 +3255,7 @@ mod tests {
             let mut scope = Scope::new();
             let entries = (0..KEYS).map(|i| (format!("{i:04}"), Value::Null));
             scope.set_var("entries", Value::Object(entries.collect()));
-            drive_for(&block, &mut scope, ctx, |_, _| {
+            drive_for(&block, &mut scope, ctx, |_, _, _| {
                 passes += 1;
                 Ok(())
             })
@@ -3271,14 +3383,14 @@ mod tests {
         let mut warnings = Vec::new();
         let mut ctx = test_context(&mut warnings);
         let mut shared = Vec::new();
-        drive_for(&outer, &mut scope, &mut ctx, |scope, ctx| {
+        drive_for(&outer, &mut scope, &mut ctx, |scope, ctx, _| {
             let item = &scope.get_var("items").unwrap().as_array().unwrap()[0];
             let leaf = std::ptr::from_ref(&item.as_array().unwrap()[0]);
             let root = scope.get_slot("items").unwrap().root();
             let outer_slot = scope.get_slot("item").unwrap();
             assert!(Arc::ptr_eq(root, outer_slot.root()));
             shared.push(std::ptr::eq(outer_slot.get().unwrap(), item));
-            drive_for(&inner, scope, ctx, |scope, _| {
+            drive_for(&inner, scope, ctx, |scope, _, _| {
                 let root = scope.get_slot("items").unwrap().root();
                 let leaf_slot = scope.get_slot("leaf").unwrap();
                 assert!(Arc::ptr_eq(root, leaf_slot.root()));
@@ -3310,7 +3422,7 @@ mod tests {
         let iterable = evaluate_expr(&block.iterable, &mut scope, &mut ctx).unwrap();
         assert!(Arc::ptr_eq(iterable.root(), &config));
         let mut shared = vec![std::ptr::eq(iterable.get().unwrap(), items)];
-        drive_for(&block, &mut scope, &mut ctx, |scope, _| {
+        drive_for(&block, &mut scope, &mut ctx, |scope, _, _| {
             let slot = scope.get_slot("item").unwrap();
             assert!(Arc::ptr_eq(slot.root(), &config));
             shared.push(std::ptr::eq(
@@ -3382,7 +3494,7 @@ mod tests {
             &block,
             &mut scope,
             &mut test_context(&mut Vec::new()),
-            |scope, _| {
+            |scope, _, _| {
                 let key = scope.get_var("key").unwrap().to_string();
                 let Value::Object(entries) = scope.get_var("entries").unwrap() else {
                     panic!("expected object");
@@ -3445,7 +3557,7 @@ mod tests {
             &block,
             &mut scope,
             &mut test_context(&mut Vec::new()),
-            |_, _| {
+            |_, _, _| {
                 passes += 1;
                 Ok(())
             },
@@ -4034,7 +4146,7 @@ mod tests {
             "",
             &mut budget,
             &mut out,
-            true,
+            EvalEnd::Entry,
         );
         (result.map(|()| out), budget)
     }
@@ -5085,7 +5197,7 @@ mod tests {
             "",
             &mut budget,
             &mut out,
-            true,
+            EvalEnd::Entry,
         )
         .expect("a fresh budget must admit one iteration");
         assert_eq!(out, ".\n");
@@ -5104,7 +5216,7 @@ mod tests {
             "",
             &mut budget,
             &mut String::new(),
-            true,
+            EvalEnd::Entry,
         )
         .expect("the last iteration under the cap must run");
         assert_eq!(budget.iterations, MAX_TOTAL_ITERATIONS);
@@ -5119,7 +5231,7 @@ mod tests {
                 "",
                 &mut budget,
                 &mut String::new(),
-                true,
+                EvalEnd::Entry,
             ),
             ITERATION_LIMIT_MSG,
         );
@@ -5148,7 +5260,7 @@ mod tests {
             builder(),
             &mut budget,
             &mut out,
-            true,
+            EvalEnd::Entry,
         )
         .expect("a fresh budget must admit one iteration");
         assert_eq!(out, ".\n");
@@ -5166,7 +5278,7 @@ mod tests {
             builder(),
             &mut budget,
             &mut String::new(),
-            true,
+            EvalEnd::Entry,
         )
         .expect("the last iteration under the cap must run");
         assert_eq!(budget.iterations, MAX_TOTAL_ITERATIONS);
@@ -5179,7 +5291,7 @@ mod tests {
                 builder(),
                 &mut budget,
                 &mut String::new(),
-                true,
+                EvalEnd::Entry,
             ),
             ITERATION_LIMIT_MSG,
         );
