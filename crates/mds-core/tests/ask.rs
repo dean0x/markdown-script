@@ -111,6 +111,48 @@ fn tools_reject_bad_question_forms_without_reading_data() {
 }
 
 #[test]
+fn question_and_choice_limits_apply_to_declared_and_derived_lists() {
+    for count in [8, 9] {
+        let rules = (0..count)
+            .map(|i| format!("q{i}: text"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!("---\nask: {{{rules}}}\n---\nBody");
+        if count == 8 {
+            assert!(check_str(&source).is_ok());
+        } else {
+            assert!(check_str(&source).unwrap_err().to_string().contains("8"));
+        }
+    }
+
+    for (choices, accepted) in [
+        ((0..200).map(|i| format!("choice{i}")).collect(), true),
+        ((0..201).map(|i| format!("choice{i}")).collect(), false),
+        (vec!["é".repeat(200)], true),
+        (vec!["é".repeat(201)], false),
+        (vec![], false),
+    ] {
+        let list = serde_json::to_string(&choices).unwrap();
+        let declared = format!("---\nask: {{pick: {list}}}\n---\n{{{{ask.pick}}}}");
+        let derived =
+            "---\nask: {pick: {from: choices}}\ndata: {choices: ./choices.json}\n---\n{{ask.pick}}";
+        let vars = mds::load_vars_str(&format!(r#"{{"choices":{list}}}"#)).unwrap();
+        let answer = choices.first().map_or("unused", String::as_str);
+        for (source, vars) in [(declared.as_str(), None), (derived, Some(vars))] {
+            let result =
+                mds::compile_str_with_deps_opts(source, None, vars, answers(&[("pick", answer)]));
+            if accepted {
+                assert_eq!(result.unwrap().into_markdown().unwrap().trim(), answer);
+            } else {
+                let error = result.unwrap_err().serialize();
+                assert_eq!(error.code, "mds::yaml");
+                assert!(error.message.contains("200"));
+            }
+        }
+    }
+}
+
+#[test]
 fn missing_answers_report_every_question_in_order() {
     let error = compile_str("---\nask: {service: [billing, search], note: text}\n---\nBody")
         .unwrap_err()
@@ -212,6 +254,49 @@ fn shared_answers_keep_the_question_list_when_an_answer_is_missing() {
     let message = error.to_string();
     assert!(message.contains("missing answer for city"), "{message}");
     assert!(!message.contains("value-marker"));
+}
+
+#[test]
+fn a_url_can_read_an_answer_only_in_the_entry_module() {
+    let header = "---\nask: {region: text}\n---\n";
+    let import = "@import \"./lib.mds\" as lib\n@include lib\n";
+    let data = "data: {remote: 'https://fixture.example/{{ask.region}}'}\n";
+    let control = HashMap::from([
+        (
+            "main.mds".into(),
+            format!("---\nask: {{region: text}}\n{data}---\n{import}"),
+        ),
+        ("lib.mds".into(), "---\ntitle: Page\n---\nBody\n".into()),
+    ]);
+    assert!(check_virtual(control, "main.mds", None).is_ok());
+
+    let files = HashMap::from([
+        ("main.mds".into(), format!("{header}{import}")),
+        (
+            "lib.mds".into(),
+            format!("---\ntitle: Page\n{data}---\nBody\n"),
+        ),
+    ]);
+    let error = check_virtual(files, "main.mds", None)
+        .unwrap_err()
+        .serialize();
+    assert_eq!(error.code, "mds::data");
+    assert!(error
+        .message
+        .contains("must name a question of the entry module"));
+}
+
+#[test]
+fn date_errors_do_not_repeat_answers() {
+    let source = "---\nask: {note: text}\n---\n{{date(ask.note)}}";
+    let valid = render(source, &[("note", "2024-02-29")]).unwrap();
+    assert_eq!(valid.trim(), "2024-02-29");
+
+    let marker = "not-a-calendar-date";
+    let error = render(source, &[("note", marker)]).unwrap_err().serialize();
+    assert_eq!(error.code, "mds::builtin");
+    assert!(error.message.contains("YYYY-MM-DD"));
+    assert!(!error.message.contains(marker));
 }
 
 #[test]

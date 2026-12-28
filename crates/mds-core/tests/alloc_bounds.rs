@@ -220,4 +220,45 @@ fn peak_heap_growth_stays_within_the_output_cap() {
         *control_peak >= 40 * 1024 * 1024,
         "the allocator must see the control's 40 MiB result; {report}"
     );
+
+    // Take the length inside the template so that the final newline is not part of the cap.
+    let line = "a".repeat(80) + "\n";
+    let quoted_line = line.len() + 2;
+    let quote_input = line.repeat((MAX_OUTPUT_SIZE - 2) / quoted_line)
+        + &"a".repeat((MAX_OUTPUT_SIZE - 2) % quoted_line);
+    for (call, text, error_fragment) in [
+        (
+            "{{length(quote(s))}}",
+            quote_input,
+            "output exceeds maximum size",
+        ),
+        (
+            "{{length(code(s))}}",
+            "`".repeat((MAX_OUTPUT_SIZE - 5) / 3) + "a",
+            "code() output exceeds maximum size",
+        ),
+    ] {
+        let measure = |text: String| {
+            compile_measured(call, HashMap::from([("s".into(), Value::String(text))]))
+        };
+        let (over, over_peak) = measure(text.clone() + "a");
+        let message = error_message(over, call);
+        assert!(message.contains(error_fragment), "{call}: {message}");
+        assert!(
+            message.contains(&MAX_OUTPUT_SIZE.to_string()),
+            "{call}: {message}"
+        );
+
+        let (control, control_peak) = measure(text);
+        assert_eq!(
+            control.unwrap().into_markdown().unwrap().trim(),
+            MAX_OUTPUT_SIZE.to_string(),
+            "{call} at the cap"
+        );
+        assert!(control_peak >= MAX_OUTPUT_SIZE, "{call}: {control_peak}");
+        assert!(
+            over_peak + MAX_OUTPUT_SIZE - SLACK <= control_peak,
+            "{call}: over-cap peak {over_peak}; control peak {control_peak}"
+        );
+    }
 }

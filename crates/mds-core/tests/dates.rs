@@ -21,6 +21,17 @@ fn dates_print_the_utc_day_and_discard_time() {
 }
 
 #[test]
+fn lowercase_t_and_z_allow_a_leap_second_at_month_end() {
+    assert_eq!(
+        render(r#"{{date("2024-02-29t23:59:60z")}}"#).trim(),
+        "2024-02-29"
+    );
+    let err = error(r#"{{date("2024-02-28t23:59:60z")}}"#);
+    assert_eq!(err.code, "mds::builtin");
+    assert!(err.message.contains("YYYY-MM-DD"));
+}
+
+#[test]
 fn rejects_invalid_dates_and_timestamps() {
     for text in [
         "0000-01-01",
