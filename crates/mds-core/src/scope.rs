@@ -429,6 +429,17 @@ struct Frame {
     page_item: bool,
 }
 
+/// A dynamic binding must name its source at the point of insertion.
+#[derive(Clone, Copy)]
+pub(crate) enum BindingOrigin {
+    Author,
+    Data,
+    LocalPageAlias,
+    LocalPageItem,
+    // The frame classifies each argument before it binds the parameters.
+    Parameter,
+}
+
 impl Frame {
     fn capture(&self) -> Option<&CapturedScope> {
         self.callee.as_deref().map(|function| &function.captured)
@@ -577,14 +588,28 @@ impl Scope {
     /// never empty. Converting to `Result` would add unwrap noise at every call site
     /// for an invariant that is structurally guaranteed by private fields.
     pub fn set_var(&mut self, name: &str, value: Value) {
-        self.set_var_shared(name, Arc::new(value));
+        self.set_var_shared(name, Arc::new(value), BindingOrigin::Author);
     }
 
-    pub(crate) fn set_var_shared(&mut self, name: &str, root: Arc<Value>) {
-        self.set_slot(name, Slot::from_root(root));
+    pub(crate) fn set_var_shared(&mut self, name: &str, root: Arc<Value>, origin: BindingOrigin) {
+        self.set_slot(name, Slot::from_root(root), origin);
     }
 
-    pub(crate) fn set_slot(&mut self, name: &str, slot: Slot) {
+    pub(crate) fn set_slot(&mut self, name: &str, slot: Slot, origin: BindingOrigin) {
+        match origin {
+            BindingOrigin::Author | BindingOrigin::Parameter => (),
+            BindingOrigin::Data => self.mark_frame_data(),
+            BindingOrigin::LocalPageAlias => {
+                Arc::make_mut(self.page_aliases.get_or_insert_with(Default::default))
+                    .insert(name.to_owned());
+            }
+            BindingOrigin::LocalPageItem => {
+                self.mark_frame_data();
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.page_item = true;
+                }
+            }
+        }
         if self.frames.len() == 1 {
             self.vars_generation = self.vars_generation.wrapping_add(1);
             if self.vars_generation == 0 {
@@ -599,9 +624,7 @@ impl Scope {
     }
 
     pub(crate) fn set_page_alias(&mut self, name: &str, value: Arc<Value>) {
-        Arc::make_mut(self.page_aliases.get_or_insert_with(Default::default))
-            .insert(name.to_owned());
-        self.set_var_shared(name, value);
+        self.set_var_shared(name, value, BindingOrigin::LocalPageAlias);
     }
 
     pub(crate) fn is_page_alias(&self, name: &str) -> bool {
@@ -652,7 +675,7 @@ impl Scope {
 
     /// Mark the variables of the innermost frame as data, and the scope as one
     /// that reaches data.
-    pub(crate) fn mark_frame_data(&mut self) {
+    fn mark_frame_data(&mut self) {
         let frame = self.frames.last_mut().expect("BUG: scope has no frames");
         if !frame.data && frame.data_params.is_none() {
             self.data_frames += 1;
@@ -682,12 +705,6 @@ impl Scope {
                 .frames
                 .iter()
                 .any(|frame| frame.callee.is_some() || frame.vars.contains_key(name))
-    }
-
-    pub(crate) fn mark_page_item(&mut self) {
-        if let Some(frame) = self.frames.last_mut() {
-            frame.page_item = true;
-        }
     }
 
     pub(crate) fn is_local_page_body(&self, name: &str) -> bool {

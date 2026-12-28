@@ -35,9 +35,10 @@ impl ModuleCache {
         scope: &mut crate::scope::Scope,
         warnings: &mut Vec<String>,
         budget: &mut EvalBudget,
+        entry: bool,
     ) -> Result<(String, Option<crate::sourcemap::MapBuilder>), MdsError> {
         let builder = seed.map(|origin| crate::sourcemap::MapBuilder::new(origin.clone()));
-        Self::evaluate_regions_with_map(regions, scope, warnings, builder, budget)
+        Self::evaluate_regions_with_map(regions, scope, warnings, builder, budget, entry)
     }
 
     /// Messages-mode twin of [`Self::evaluate_regions_with_map`]: collect the
@@ -540,6 +541,7 @@ impl ModuleCache {
                 &mut scope,
                 warnings,
                 self.budget.start_module(),
+                false,
             )?;
             self.prompt_body_and_map(body_raw, builder, ctx.file_str, warnings)
         };

@@ -158,8 +158,10 @@ pub(super) fn spliced_regions<'a>(
     skeleton_origin: &'a Origin,
 ) -> Vec<(&'a [Node], &'a Origin)> {
     let mut regions = Vec::with_capacity(skeleton.len());
-    for node in skeleton {
-        if let Node::Block(skeleton_block) = node {
+    for run in
+        skeleton.chunk_by(|a, b| !matches!(a, Node::Block(_)) && !matches!(b, Node::Block(_)))
+    {
+        if let [Node::Block(skeleton_block)] = run {
             let eff_block = effective_blocks.get(&skeleton_block.name);
             // Enforced in release too, not `debug_assert!` (#220): the map is built
             // from this very skeleton by `seed_effective_blocks` /
@@ -179,7 +181,7 @@ pub(super) fn spliced_regions<'a>(
             }
         } else {
             // Non-block skeleton nodes: validated against the skeleton origin.
-            regions.push((std::slice::from_ref(node), skeleton_origin));
+            regions.push((run, skeleton_origin));
         }
     }
     regions

@@ -4675,11 +4675,7 @@ fn spliced_regions_pairs_every_skeleton_block_with_its_effective_entry() {
     );
 
     let regions = spliced_regions(&skeleton, &effective, &skeleton_origin);
-    assert_eq!(
-        regions.len(),
-        2,
-        "one region per skeleton node (text + block placeholder)"
-    );
+    assert_eq!(regions.len(), 2, "one skeleton run and one effective block");
     assert_eq!(
         regions[1].0.len(),
         1,
@@ -4931,6 +4927,7 @@ fn stripped_fence_opener_maps_its_prefix_and_one_source_byte() {
         &mut vec![],
         Some(crate::sourcemap::MapBuilder::new(origin.clone())),
         &mut EvalBudget::default(),
+        true,
     )
     .unwrap();
 
@@ -4974,6 +4971,7 @@ fn map_builder_shares_origin_arc_across_regions() {
         &mut vec![],
         Some(crate::sourcemap::MapBuilder::new(base.clone())),
         &mut EvalBudget::default(),
+        true,
     )
     .expect("regions must evaluate");
     let map = map.expect("the builder must be handed back");
@@ -5139,6 +5137,7 @@ fn region_first_registered_by_a_splice_names_its_display_path() {
             &mut vec![],
             map,
             &mut EvalBudget::default(),
+            true,
         ) {
             Ok(_) => panic!("a cross-type comparison must fail"),
             Err(err) => err,

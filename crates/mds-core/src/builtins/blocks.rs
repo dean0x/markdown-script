@@ -51,6 +51,7 @@ fn quote_lines(
         start_known: true,
         next: Some(Some('\n')),
         protect_pipe: false,
+        ..Place::default()
     };
     for _ in 0..=text.len() {
         let split = text.find(line_break);
@@ -66,7 +67,10 @@ fn quote_lines(
         }
         first = false;
         let bytes = if let Some(tail) = data {
-            let mut place = place;
+            let mut place = Place {
+                references: tail.references,
+                ..place
+            };
             if split.is_none() {
                 place.next = tail.next;
                 place.protect_pipe = tail.protect_pipe;

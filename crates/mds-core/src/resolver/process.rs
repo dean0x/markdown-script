@@ -887,6 +887,7 @@ impl ModuleCache {
             &mut scope,
             warnings,
             self.budget.start_module(),
+            true,
         )?;
         self.finalize_markdown(
             body_raw,
@@ -1014,6 +1015,7 @@ impl ModuleCache {
                 builder,
                 self.budget.start_module(),
                 &mut body_raw,
+                true,
             )?;
             Some((returned, map_origin_bytes))
         } else {
@@ -1025,6 +1027,7 @@ impl ModuleCache {
                 ctx.source,
                 self.budget.start_module(),
                 &mut body_raw,
+                true,
             )?;
             None
         };
@@ -1311,6 +1314,7 @@ impl ModuleCache {
                 builder,
                 self.budget.start_module(),
                 &mut body_raw,
+                false,
             )?)
         } else {
             evaluate_seeded(
@@ -1321,6 +1325,7 @@ impl ModuleCache {
                 ctx.source,
                 self.budget.start_module(),
                 &mut body_raw,
+                false,
             )?;
             None
         };

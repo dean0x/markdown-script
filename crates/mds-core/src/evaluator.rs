@@ -21,7 +21,7 @@ use crate::limits::{
     MAX_ARRAY_ELEMENTS, MAX_DOT_SEGMENTS, MAX_ELSEIF_BRANCHES, MAX_MESSAGES_TOTAL_SIZE,
     MAX_MESSAGE_COUNT, MAX_OUTPUT_SIZE, MAX_TOTAL_FUNCTION_CALLS,
 };
-use crate::scope::{FunctionDef, PathStep, Scope, Slot};
+use crate::scope::{BindingOrigin, FunctionDef, PathStep, Scope, Slot};
 use crate::value::Value;
 
 /// Maximum call depth to prevent stack overflow from deeply nested calls.
@@ -120,16 +120,9 @@ pub(crate) struct EvalContext<'a> {
     ///
     /// Irrelevant (always `false`) when `map` is `None` — zero-cost path.
     fn_body_owned: bool,
-    // Inside an expression whose output belongs to another operation.
-    held_value: bool,
-    // The current expression produces a block, even through another operation.
-    block_value: bool,
-    // The current printed fragment contains a code block.
-    emitted_code: bool,
-    // The caller cannot join its text to a code span at this buffer's edges.
-    span_edges: bool,
-    // Context for the last line of a directly printed quote.
-    quote_tail: QuoteTail,
+    print: PrintState,
+    // The module can supply a Markdown reference definition.
+    references: bool,
     /// Display path of the current module, used for `type_mismatch_at` spans.
     ///
     /// Matches the `file_str` field in `ModuleCtx` (`resolver/context.rs`).  Set to `""`
@@ -157,6 +150,48 @@ pub(crate) struct EvalContext<'a> {
     body_origin: Option<crate::sourcemap::Origin>,
 }
 
+#[derive(Clone, Copy)]
+struct PrintState {
+    // Inside an expression whose output belongs to another operation.
+    held_value: bool,
+    // The current expression produces a block, even through another operation.
+    block_value: bool,
+    // The current printed fragment contains a code block.
+    emitted_code: bool,
+    // The caller cannot join its text to a code span at this buffer's edges.
+    span_edges: bool,
+    // Context for the last line of a directly printed quote.
+    quote_tail: QuoteTail,
+}
+
+impl PrintState {
+    fn new() -> Self {
+        Self {
+            held_value: false,
+            block_value: false,
+            emitted_code: false,
+            span_edges: true,
+            quote_tail: QuoteTail::default(),
+        }
+    }
+
+    fn begin_expression(&mut self) -> Self {
+        let outer = *self;
+        self.block_value = false;
+        self.emitted_code = false;
+        outer
+    }
+
+    fn end_expression(&mut self, outer: Self, output: Output) -> (bool, bool) {
+        let block = self.block_value;
+        let code = !self.held_value && (output == Output::Code || self.emitted_code);
+        *self = outer;
+        self.block_value |= block;
+        self.emitted_code |= code;
+        (block, code)
+    }
+}
+
 impl<'a> EvalContext<'a> {
     fn new(
         file: &'a str,
@@ -170,11 +205,8 @@ impl<'a> EvalContext<'a> {
             warnings,
             map: None,
             fn_body_owned: false,
-            held_value: false,
-            block_value: false,
-            emitted_code: false,
-            span_edges: true,
-            quote_tail: QuoteTail::default(),
+            print: PrintState::new(),
+            references: source.contains("]:") || source.contains("@include"),
             file,
             source,
             body_origin: None,
@@ -206,6 +238,7 @@ pub fn evaluate(
         source,
         &mut EvalBudget::default(),
         &mut out,
+        true,
     )?;
     Ok(out)
 }
@@ -215,6 +248,7 @@ pub fn evaluate(
 /// Used to evaluate several node slices that make up ONE module (the spliced regions
 /// of an `@extends` chain) under one set of caps. `budget` holds the running totals
 /// when this returns, on success and on error alike. Append to the caller's `out`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_seeded(
     nodes: &[Node],
     scope: &mut Scope,
@@ -223,10 +257,11 @@ pub(crate) fn evaluate_seeded(
     source: &str,
     budget: &mut EvalBudget,
     out: &mut String,
+    end_known: bool,
 ) -> Result<(), MdsError> {
     let mut ctx = EvalContext::new(file, source, warnings, *budget);
-    let result = evaluate_region(nodes, scope, &mut ctx, out, true);
-    ctx.budget.emitted_code |= ctx.emitted_code;
+    let result = evaluate_region(nodes, scope, &mut ctx, out, end_known);
+    ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result
 }
@@ -260,6 +295,7 @@ fn evaluate_with_map(
         builder,
         &mut EvalBudget::default(),
         &mut out,
+        true,
     )?;
     Ok((out, map))
 }
@@ -287,6 +323,7 @@ pub(crate) fn evaluate_with_map_seeded(
     builder: crate::sourcemap::MapBuilder,
     budget: &mut EvalBudget,
     out: &mut String,
+    end_known: bool,
 ) -> Result<crate::sourcemap::MapBuilder, MdsError> {
     // Take the current source's Origin before moving builder into EvalContext.map.
     // This is the single source of truth for diagnostic span attribution —
@@ -304,8 +341,8 @@ pub(crate) fn evaluate_with_map_seeded(
     })?;
     let mut ctx = EvalContext::new(&origin.display, &origin.source, warnings, *budget);
     ctx.map = Some(builder);
-    let result = evaluate_region(nodes, scope, &mut ctx, out, true);
-    ctx.budget.emitted_code |= ctx.emitted_code;
+    let result = evaluate_region(nodes, scope, &mut ctx, out, end_known);
+    ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result?;
     ctx.map.take().ok_or_else(|| {
@@ -337,9 +374,18 @@ fn evaluate_region(
         let mark = ctx.budget.mem.mark();
         let abs_out = saved_cursor + (out.len() - start_len) as u32;
         let result = match node {
-            Node::Interpolation(interp) => {
-                evaluate_interpolation(interp, nodes, index, known_end, abs_out, scope, ctx, out)
-            }
+            Node::Interpolation(interp) => evaluate_interpolation(
+                interp,
+                PrintPlace {
+                    nodes,
+                    index,
+                    known_end,
+                    abs_out,
+                },
+                scope,
+                ctx,
+                out,
+            ),
             _ => evaluate_other_node(node, abs_out, scope, ctx, out),
         };
         ctx.budget.mem.release_to(mark);
@@ -487,13 +533,13 @@ fn prepare_interpolation(
         // absolute position.
         map.cursor = abs_out;
     }
-    let edges = ctx.span_edges;
-    let reaches_data = !ctx.held_value && scope.reaches_data();
+    let edges = ctx.print.span_edges;
+    let reaches_data = !ctx.print.held_value && scope.reaches_data();
     let define = reaches_data && is_define_call(expr, scope);
     if define {
         // A function body has its own buffer. Its edges qualify
         // only when the caller cannot merge either tick run.
-        ctx.span_edges = edges && (out.is_empty() || out.ends_with("\n\n"))
+        ctx.print.span_edges = edges && (out.is_empty() || out.ends_with("\n\n"))
             && after.first().is_none_or(|node| {
                 matches!(node, Node::Text(t) if !t.text.is_empty() && !t.text.starts_with('`'))
             });
@@ -508,33 +554,27 @@ fn prepare_interpolation(
     (reaches_data, define, output)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_interpolation(
     interp: &crate::ast::Interpolation,
-    nodes: &[Node],
-    index: usize,
-    known_end: bool,
-    abs_out: u32,
+    place: PrintPlace<'_>,
     scope: &mut Scope,
     ctx: &mut EvalContext,
     out: &mut String,
 ) -> Result<(), MdsError> {
-    let edges = ctx.span_edges;
+    let PrintPlace {
+        nodes,
+        index,
+        known_end,
+        abs_out,
+    } = place;
+    let outer = ctx.print.begin_expression();
     let (reaches_data, define, output) =
         prepare_interpolation(abs_out, &interp.expr, scope, ctx, out, &nodes[index + 1..]);
-    let prev_code = std::mem::take(&mut ctx.emitted_code);
-    let prior_block = std::mem::take(&mut ctx.block_value);
-    let prior_quote_tail = ctx.quote_tail;
     if output == Output::Quote {
-        ctx.quote_tail = quote_tail(out, &nodes[index + 1..], known_end, ctx);
+        ctx.print.quote_tail = quote_tail(out, &nodes[index + 1..], known_end, ctx);
     }
     let evaluated = evaluate_expr(&interp.expr, scope, ctx);
-    ctx.quote_tail = prior_quote_tail;
-    let block_value = ctx.block_value;
-    ctx.block_value |= prior_block;
-    let code = !ctx.held_value && (output == Output::Code || ctx.emitted_code);
-    ctx.emitted_code = prev_code || code;
-    ctx.span_edges = edges;
+    let (block_value, code) = ctx.print.end_expression(outer, output);
     let slot = evaluated.map_err(|error| {
         if matches!(interp.expr, Expr::Calc(..)) {
             locate_expression_error(error, ctx, interp.offset, Some(interp.len))
@@ -547,7 +587,7 @@ fn evaluate_interpolation(
         &slot,
         scope,
         PrintEffects {
-            held: ctx.held_value,
+            held: ctx.print.held_value,
             code,
             output,
             define: define || block_value && is_define_call(&interp.expr, scope),
@@ -555,19 +595,7 @@ fn evaluate_interpolation(
             reaches_data,
         },
     )?;
-    print_interpolation(
-        interp,
-        &slot,
-        PrintPlace {
-            nodes,
-            index,
-            known_end,
-            abs_out,
-        },
-        mode,
-        ctx,
-        out,
-    )
+    print_interpolation(interp, &slot, place, mode, ctx, out)
 }
 
 struct PrintPlace<'a> {
@@ -620,7 +648,10 @@ fn print_mode(
         }
     } else if effects.output == Output::Quote {
         DirectQuote
-    } else if !matches!(slot.get(), Some(Value::String(_) | Value::Array(_))) {
+    } else if !matches!(
+        slot.get(),
+        Some(Value::String(_) | Value::Array(_) | Value::Number(_))
+    ) {
         Scalar
     } else if !effects.block_value && is_local_page_body(expr, scope) {
         LocalPageBody
@@ -648,7 +679,7 @@ fn print_interpolation(
         known_end,
         abs_out,
     } = place;
-    let edges = ctx.span_edges;
+    let edges = ctx.print.span_edges;
     let rendered = render_expr(&interp.expr, slot, &mut ctx.budget.mem)?;
     // A define has its own buffer. Protect escapes at its start.
     let prefix = match mode {
@@ -700,7 +731,7 @@ fn print_interpolation(
             rendered.as_ref(),
             edges,
             known_end,
-            !ctx.call_stack.is_empty(),
+            ctx,
         );
         let text = crate::safe_text::SafeText::new(rendered.as_ref(), code, place);
         let prefix = text.prefix_slash(out);
@@ -861,17 +892,11 @@ fn code_prefix(
 
 #[inline(never)]
 fn quote_tail(before: &str, after: &[Node], known_end: bool, ctx: &EvalContext) -> QuoteTail {
-    let place = safe_text_place(
-        before,
-        after,
-        "|",
-        true,
-        known_end,
-        !ctx.call_stack.is_empty(),
-    );
+    let place = safe_text_place(before, after, "|", true, known_end, ctx);
     QuoteTail {
         next: place.next,
         protect_pipe: place.protect_pipe,
+        references: place.references,
     }
 }
 
@@ -881,12 +906,13 @@ fn safe_text_place<'a>(
     value: &str,
     start_known: bool,
     end_known: bool,
-    trims_end: bool,
+    ctx: &EvalContext,
 ) -> crate::safe_text::Place<'a> {
     use crate::safe_text::{bounded_prefix, table_delimiter, Place, PLACE_BYTES};
 
-    let stable_text =
-        |text: &str| !trims_end || !bounded_prefix(text, PLACE_BYTES).trim().is_empty();
+    let stable_text = |text: &str| {
+        ctx.call_stack.is_empty() || !bounded_prefix(text, PLACE_BYTES).trim().is_empty()
+    };
     let next = match nodes {
         [Node::Text(text), ..] if stable_text(&text.text) => text.text.chars().next().map(Some),
         [] if end_known => Some(None),
@@ -895,7 +921,7 @@ fn safe_text_place<'a>(
     let protect_pipe = value.contains('|') && {
         let mut left = PLACE_BYTES;
         let mut protect = !end_known || nodes.len() > 32;
-        for node in nodes.iter().take(32) {
+        for (index, node) in nodes.iter().take(32).enumerate() {
             match node {
                 Node::Interpolation(_) => (),
                 Node::Text(text) => {
@@ -912,7 +938,10 @@ fn safe_text_place<'a>(
                         let next_line = rest.split('\n').next().unwrap_or_default();
                         protect = !stable_text(rest)
                             || table_delimiter(next_line)
-                            || (len < text.text.len() && !rest.contains('\n'));
+                            || (!rest.contains('\n')
+                                && (len < text.text.len()
+                                    || (rest.is_empty()
+                                        && (!end_known || index + 1 != nodes.len()))));
                         break;
                     }
                     if len < text.text.len() {
@@ -934,6 +963,9 @@ fn safe_text_place<'a>(
         start_known,
         next,
         protect_pipe,
+        references: ctx.references,
+        list_suffix: matches!(nodes.first(), Some(Node::Text(t)) if t.text
+            .strip_prefix(['.', ')']).is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n']))),
     }
 }
 
@@ -1193,10 +1225,10 @@ fn resolve_args(
     check_arg_depth(depth, args.len(), &mut ctx.budget.mem)?;
     let mut slots = Vec::with_capacity(args.len());
     for (i, arg) in args.iter().enumerate() {
-        let previous = std::mem::take(&mut ctx.block_value);
+        let previous = std::mem::take(&mut ctx.print.block_value);
         let slot = resolve_arg(arg, scope, ctx, depth);
-        let block_value = ctx.block_value;
-        ctx.block_value |= previous;
+        let block_value = ctx.print.block_value;
+        ctx.print.block_value |= previous;
         if let (true, Some(indices)) = (block_value, &mut block_args) {
             note_block_arg(indices, i, args.len(), &mut ctx.budget.mem)?;
         }
@@ -1426,7 +1458,7 @@ fn bind_call_params(
             )?;
             literal_expr_to_value(default)?.into()
         };
-        scope.set_slot(&param.name, slot);
+        scope.set_slot(&param.name, slot, BindingOrigin::Parameter);
     }
     Ok(())
 }
@@ -1623,10 +1655,10 @@ fn invoke_builtin(
     depth: usize,
 ) -> Result<Slot, MdsError> {
     let mark = ctx.budget.mem.mark();
-    let previous = std::mem::take(&mut ctx.block_value);
+    let previous = std::mem::take(&mut ctx.print.block_value);
     let slots = resolve_args(args, scope, ctx, depth, None);
-    let block_arg = ctx.block_value;
-    ctx.block_value |= previous;
+    let block_arg = ctx.print.block_value;
+    ctx.print.block_value |= previous;
     finish_builtin_call(meta, args, slots, block_arg, scope, ctx, mark)
 }
 
@@ -1690,10 +1722,14 @@ fn run_builtin(
         }
         Handler::Managed(output, handler) => {
             let data = output == Output::Quote
-                && !ctx.held_value
+                && !ctx.print.held_value
                 && (block_arg || scope.reaches_data() && arg_reads_data(&args[0], scope, 0)?);
-            let value = handler(&values, data.then_some(ctx.quote_tail), &mut ctx.budget.mem)?;
-            ctx.block_value |= output != Output::Plain;
+            let value = handler(
+                &values,
+                data.then_some(ctx.print.quote_tail),
+                &mut ctx.budget.mem,
+            )?;
+            ctx.print.block_value |= output != Output::Plain;
             Ok((value, None))
         }
     }
@@ -2077,10 +2113,10 @@ where
         // The loop variables of an iterable from data hold data too.
         let data = scope.reaches_data() && expr_reads_data(&block.iterable, scope)?;
         // The iterable gives the items; the text of a call in it is not output.
-        let previous = std::mem::take(&mut ctx.block_value);
+        let previous = std::mem::take(&mut ctx.print.block_value);
         let slot = evaluate_held(&block.iterable, scope, ctx);
-        let data = data || ctx.block_value;
-        ctx.block_value |= previous;
+        let data = data || ctx.print.block_value;
+        ctx.print.block_value |= previous;
         let slot = slot?;
         let iterable = slot.get().ok_or_else(invalid_projection)?;
 
@@ -2131,11 +2167,17 @@ where
                     .and_then(|(key_entry, value_entry)| key_entry.checked_add(value_entry));
                 ctx.budget.mem.charge(Part::Temp, entries)?;
                 scope.push();
-                if data {
-                    scope.mark_frame_data();
-                }
-                scope.set_var(key_var, Value::String(key.clone()));
-                scope.set_slot(&block.var, slot.project(PathStep::Key(key.clone())));
+                let origin = if data {
+                    BindingOrigin::Data
+                } else {
+                    BindingOrigin::Author
+                };
+                scope.set_var_shared(
+                    key_var,
+                    std::sync::Arc::new(Value::String(key.clone())),
+                    origin,
+                );
+                scope.set_slot(&block.var, slot.project(PathStep::Key(key.clone())), origin);
                 let result = body(scope, ctx);
                 let result = prefer_first_error(result, scope.pop());
                 ctx.budget.mem.release_to(pass);
@@ -2181,13 +2223,14 @@ where
                 entry_bytes(&block.var, Some(Slot::PROJECTION_BYTES)),
             )?;
             scope.push();
-            if data {
-                scope.mark_frame_data();
-            }
-            if local_pages {
-                scope.mark_page_item();
-            }
-            scope.set_slot(&block.var, slot.project(PathStep::Index(i)));
+            let origin = if local_pages {
+                BindingOrigin::LocalPageItem
+            } else if data {
+                BindingOrigin::Data
+            } else {
+                BindingOrigin::Author
+            };
+            scope.set_slot(&block.var, slot.project(PathStep::Index(i)), origin);
             let result = body(scope, ctx);
             let result = prefer_first_error(result, scope.pop());
             ctx.budget.mem.release_to(pass);
@@ -2264,14 +2307,14 @@ fn evaluate_include(
         }
     };
 
-    let has_code = prompt_body.has_code && !ctx.held_value;
+    let has_code = prompt_body.has_code && !ctx.print.held_value;
     if has_code {
         let prefix = code_prefix(out, &[], prompt_body, &mut ctx.budget.code_html)?;
         push_capped(out, prefix, &mut ctx.budget.mem)?;
         if let Some(map) = ctx.map.as_mut() {
             map.cursor = map.cursor.saturating_add(prefix.len() as u32);
         }
-        ctx.emitted_code = true;
+        ctx.print.emitted_code = true;
     }
 
     // S6: splice the included module's source-map fragment when a builder is active.
@@ -2335,7 +2378,7 @@ pub(crate) fn evaluate_messages_seeded(
 ) -> Result<(), MdsError> {
     let mut ctx = EvalContext::new(file, source, warnings, *budget);
     let result = collect_messages_strict(nodes, scope, &mut ctx, out, file, source);
-    ctx.budget.emitted_code |= ctx.emitted_code;
+    ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result
 }
@@ -3318,8 +3361,16 @@ mod tests {
     fn shared_reads_broken_projection_is_undefined_not_null() {
         let root = Slot::from(Value::Array(vec![Value::Null]));
         let mut scope = Scope::new();
-        scope.set_slot("broken", root.project(PathStep::Index(1)));
-        scope.set_slot("valid", root.project(PathStep::Index(0)));
+        scope.set_slot(
+            "broken",
+            root.project(PathStep::Index(1)),
+            BindingOrigin::Author,
+        );
+        scope.set_slot(
+            "valid",
+            root.project(PathStep::Index(0)),
+            BindingOrigin::Author,
+        );
         let mut warnings = Vec::new();
         let mut ctx = test_context(&mut warnings);
         assert_eq!(scope.get_var("broken"), None);
@@ -3944,6 +3995,7 @@ mod tests {
             "",
             &mut budget,
             &mut out,
+            true,
         );
         (result.map(|()| out), budget)
     }
@@ -4993,6 +5045,7 @@ mod tests {
             "",
             &mut budget,
             &mut out,
+            true,
         )
         .expect("a fresh budget must admit one iteration");
         assert_eq!(out, ".\n");
@@ -5011,6 +5064,7 @@ mod tests {
             "",
             &mut budget,
             &mut String::new(),
+            true,
         )
         .expect("the last iteration under the cap must run");
         assert_eq!(budget.iterations, MAX_TOTAL_ITERATIONS);
@@ -5025,6 +5079,7 @@ mod tests {
                 "",
                 &mut budget,
                 &mut String::new(),
+                true,
             ),
             ITERATION_LIMIT_MSG,
         );
@@ -5053,6 +5108,7 @@ mod tests {
             builder(),
             &mut budget,
             &mut out,
+            true,
         )
         .expect("a fresh budget must admit one iteration");
         assert_eq!(out, ".\n");
@@ -5070,6 +5126,7 @@ mod tests {
             builder(),
             &mut budget,
             &mut String::new(),
+            true,
         )
         .expect("the last iteration under the cap must run");
         assert_eq!(budget.iterations, MAX_TOTAL_ITERATIONS);
@@ -5082,6 +5139,7 @@ mod tests {
                 builder(),
                 &mut budget,
                 &mut String::new(),
+                true,
             ),
             ITERATION_LIMIT_MSG,
         );

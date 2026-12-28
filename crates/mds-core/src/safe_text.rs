@@ -9,8 +9,12 @@ pub(crate) fn line_break(ch: char) -> bool {
     )
 }
 
+pub(crate) fn whitespace(ch: char) -> bool {
+    ch.is_whitespace()
+}
+
 fn space_or_end(ch: Option<char>) -> bool {
-    ch.is_none_or(|ch| matches!(ch, ' ' | '\t') || line_break(ch))
+    ch.is_none_or(whitespace)
 }
 
 /// The byte offset of a block mark, if one starts the value.
@@ -39,9 +43,9 @@ fn block_mark(text: &str) -> Option<usize> {
         _ => return None,
     };
     (run.bytes().any(|b| matches!(b, b'-' | b'*' | b'_' | b'='))
-        && run.chars().all(|ch| {
-            matches!(ch, '-' | '*' | '_' | '=' | ':' | '|' | ' ' | '\t') || line_break(ch)
-        }))
+        && run
+            .chars()
+            .all(|ch| matches!(ch, '-' | '*' | '_' | '=' | ':' | '|') || whitespace(ch)))
     .then_some(0)
 }
 
@@ -105,6 +109,8 @@ pub(crate) struct Place<'a> {
     // None is unknown. Some(None) is a known end.
     pub(crate) next: Option<Option<char>>,
     pub(crate) protect_pipe: bool,
+    pub(crate) references: bool,
+    pub(crate) list_suffix: bool,
 }
 
 /// One safe line. Count and check its length before reserving output, then write
@@ -120,22 +126,33 @@ pub(crate) struct SafeText<'a> {
     open_brackets: bool,
     close_end: Option<usize>,
     slash_end: bool,
+    image: Option<usize>,
+    angle_tail: bool,
+    bracket_context: bool,
+    last_brace: Option<usize>,
+    list_digits: bool,
 }
 
 impl<'a> SafeText<'a> {
     pub(crate) fn new(text: &'a str, code: bool, place: Place<'_>) -> Self {
-        let text = text.trim_start_matches(|ch| matches!(ch, ' ' | '\t') || line_break(ch));
-        // A define can trim the last spaces before the caller adds more text.
-        // Check the exposed edge, but keep all spaces in the output buffer.
-        let visible = if place.next.is_none() {
-            text.trim_end()
+        let text = text.trim_start_matches(whitespace);
+        let visible = text.trim_end_matches(whitespace);
+        // Two spaces produced by the value must not create a hard break.
+        let text = if matches!(place.next, None | Some(Some('\r' | '\n')))
+            && text[visible.len()..].chars().take(2).count() == 2
+        {
+            visible
         } else {
             text
         };
         let pipe = text.contains('|');
         let block = block_mark(visible);
-        let needs_before =
-            pipe || block.is_some() || text.starts_with(['(', ':', '`']) || visible.ends_with('`');
+        let needs_before = pipe
+            || place.list_suffix
+            || text.contains(['[', ']'])
+            || block.is_some()
+            || text.starts_with(['(', ':', '`'])
+            || visible.ends_with('`');
         let (cut, before) = if needs_before {
             let start = place.before.len().saturating_sub(PLACE_BYTES);
             (start..=start.saturating_add(3).min(place.before.len()))
@@ -152,38 +169,53 @@ impl<'a> SafeText<'a> {
         // Tables split cells before the inline parser can read their code spans.
         let code = code && !pipe;
         let line_has_text = (cut == 0 || prior.is_some())
-            && line.bytes().any(|b| {
-                !matches!(
-                    b,
-                    b' ' | b'\t' | b'0'
-                        ..=b'9'
-                            | b'>'
-                            | b'-'
-                            | b'+'
-                            | b'*'
-                            | b'.'
-                            | b')'
-                            | b'#'
-                            | b'='
-                            | b'_'
-                            | b'~'
-                            | b':'
-                )
+            && line.chars().any(|ch| {
+                !whitespace(ch)
+                    && !matches!(
+                        ch,
+                        '0'..='9'
+                            | '>'
+                            | '-'
+                            | '+'
+                            | '*'
+                            | '.'
+                            | ')'
+                            | '#'
+                            | '='
+                            | '_'
+                            | '~'
+                            | ':'
+                            | '|'
+                    )
             });
         // A define trims leading whitespace before it returns.
+        let definition = text.starts_with(':')
+            && !line_has_text
+            && (cut != 0
+                || prior.is_some_and(|text| !text.trim_end_matches(whitespace).is_empty()));
         let link = text.starts_with(['(', ':'])
             && (line.strip_suffix(']').is_some_and(|s| !odd_backslashes(s))
                 || !start_known && line.trim_end().is_empty());
+        let bracket_context = line.rfind('[') > line.rfind(']') || line.ends_with(']');
         let brackets_at_start = text.starts_with('[')
             && (text.contains("]:")
+                || text.starts_with("[!")
                 || (matches!(text.as_bytes().get(..3), Some(b"[ ]" | b"[x]" | b"[X]"))
-                    && text[3..].chars().next().is_some_and(char::is_whitespace)));
+                    && text[3..]
+                        .chars()
+                        .next()
+                        .or(place.next.flatten())
+                        .is_none_or(whitespace)));
         Self {
             text,
-            end: visible.len(),
+            end: if place.next.is_none() {
+                visible.len()
+            } else {
+                text.len()
+            },
             block: if code || (!link && line_has_text) {
                 None
-            } else if link {
+            } else if link || definition {
                 Some(0)
             } else {
                 block
@@ -203,11 +235,23 @@ impl<'a> SafeText<'a> {
                             .any(table_delimiter)
                     })),
             last_close: text.rfind(']'),
-            open_brackets: brackets_at_start,
+            open_brackets: brackets_at_start || place.references,
             close_end: match place.next {
                 None | Some(Some('(' | '[' | ':')) => visible.strip_suffix(']').map(str::len),
                 _ => None,
             },
+            image: if matches!(place.next, None | Some(Some('['))) {
+                visible.strip_suffix('!').map(str::len)
+            } else {
+                None
+            },
+            angle_tail: place.next.is_none(),
+            bracket_context,
+            last_brace: text.rfind('}'),
+            list_digits: place.list_suffix
+                && !line_has_text
+                && !visible.is_empty()
+                && visible.bytes().all(|b| b.is_ascii_digit()),
             slash_end: !matches!(place.next, Some(Some(ch)) if ch == ' ' || ch.is_alphanumeric()),
         }
     }
@@ -251,8 +295,13 @@ impl<'a> SafeText<'a> {
                     || prev == ']'
                     || self.last_close.is_none_or(|end| end < i)))
             || self.close_end == Some(i)
+            || self.image == Some(i)
+            || (self.bracket_context && matches!(ch, '[' | ']'))
+            || (i == 0 && self.list_digits)
             || (ch == '(' && prev == ']')
-            || (ch == '<' && (i + 1 == self.end || word.needs_entity(self.text, i, next)))
+            || (ch == '{' && self.last_brace.is_some_and(|last| i < last))
+            || (ch == '<'
+                && (i + 1 == self.end || word.needs_entity(self.text, i, next, self.angle_tail)))
     }
 
     /// With no output buffer, count the exact bytes. With a buffer, the caller
@@ -286,9 +335,31 @@ impl<'a> SafeText<'a> {
                 slashes += 1;
                 continue;
             }
-            let entity = escape && ch == '<';
+            let entity = if escape {
+                match ch {
+                    '<' => "&lt;",
+                    '{' => "&#123;",
+                    '[' if self.bracket_context => "&#91;",
+                    ']' if self.bracket_context => "&#93;",
+                    '0' => "&#48;",
+                    '1' => "&#49;",
+                    '2' => "&#50;",
+                    '3' => "&#51;",
+                    '4' => "&#52;",
+                    '5' => "&#53;",
+                    '6' => "&#54;",
+                    '7' => "&#55;",
+                    '8' => "&#56;",
+                    '9' => "&#57;",
+                    _ => "",
+                }
+            } else {
+                ""
+            };
             if escape {
-                slashes = slashes * 2 + usize::from(!entity) + usize::from(first && prefix_slash);
+                slashes = slashes * 2
+                    + usize::from(entity.is_empty())
+                    + usize::from(first && prefix_slash);
             } else if i == self.end {
                 slashes *= 2;
             }
@@ -299,7 +370,7 @@ impl<'a> SafeText<'a> {
         if self.slash_end {
             slashes *= 2;
         }
-        emit(&mut out, &mut count, limit, slashes, None, false)?;
+        emit(&mut out, &mut count, limit, slashes, None, "")?;
         Ok(count)
     }
 }
@@ -324,10 +395,11 @@ fn plain_ticks(text: &str, before: &str, start_known: bool, next: Option<Option<
 struct AngleWord {
     end: usize,
     last_at: Option<usize>,
+    open: bool,
 }
 
 impl AngleWord {
-    fn needs_entity(&mut self, text: &str, i: usize, next: Option<char>) -> bool {
+    fn needs_entity(&mut self, text: &str, i: usize, next: Option<char>, angle_tail: bool) -> bool {
         match next {
             None | Some('/' | '!' | '?') => return true,
             Some(ch) if ch.is_ascii_alphabetic() => return true,
@@ -340,15 +412,17 @@ impl AngleWord {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             self.end = i + 1 + end;
             self.last_at = rest[..end].rfind('@').map(|at| i + 1 + at);
+            self.open = angle_tail && end == rest.len() && !rest[..end].contains('>');
         }
         self.last_at.is_some_and(|at| i < at)
+            || (self.open && next.is_some_and(|ch| ch.is_ascii_digit()))
     }
 }
 
 /// A caller's final backslash must not cancel this fragment's initial escape.
 pub(crate) fn guard_rendered_escape(before: &str, fragment: &str) -> bool {
     before.ends_with('\\')
-        && (fragment.starts_with("&lt;")
+        && ((fragment.starts_with("&lt;") || fragment.starts_with("&#"))
             || fragment.starts_with('\\')
                 && fragment
                     .trim_start_matches('\\')
@@ -366,13 +440,12 @@ fn emit(
     limit: usize,
     slashes: usize,
     ch: Option<char>,
-    entity: bool,
+    entity: &str,
 ) -> Result<(), MdsError> {
-    const LESS_THAN: &str = "&lt;";
-    let bytes = if entity {
-        LESS_THAN.len()
-    } else {
+    let bytes = if entity.is_empty() {
         ch.map_or(0, char::len_utf8)
+    } else {
+        entity.len()
     };
     *count = count
         .checked_add(slashes)
@@ -381,8 +454,8 @@ fn emit(
         .ok_or_else(MdsError::output_size_exceeded)?;
     if let Some(out) = out {
         out.extend(std::iter::repeat_n('\\', slashes));
-        if entity {
-            out.push_str(LESS_THAN);
+        if !entity.is_empty() {
+            out.push_str(entity);
         } else if let Some(ch) = ch {
             out.push(ch);
         }

@@ -72,11 +72,13 @@ impl ModuleCache {
                 .get_var("prompt")
                 .is_some_and(|old| std::ptr::eq(old, &*prompt));
             ctx.give("prompt", NameKind::Prompt, !same);
-            scope.set_var_shared("prompt", prompt);
-            if resolved.data {
-                // Imports bind the global frame, so its variables can now hold data.
-                scope.mark_frame_data();
-            }
+            use crate::scope::BindingOrigin;
+            let origin = if resolved.data {
+                BindingOrigin::Data
+            } else {
+                BindingOrigin::Author
+            };
+            scope.set_var_shared("prompt", prompt, origin);
             true
         } else if self.data.pending && resolved.is_exported("prompt") {
             // It is not known if this file has text, so it is not known to replace a prompt.

@@ -1137,3 +1137,36 @@ fn shared_safe_value_vectors_match_the_core() {
         }
     }
 }
+
+#[test]
+fn safe_line_uses_bounded_context() {
+    for (fill, angle) in [(1023, "<tag>"), (1024, "&lt;tag>")] {
+        let prefix = "a".repeat(fill);
+        check(
+            &format!("{prefix}`{{{{x}}}}`"),
+            json!("<tag>"),
+            &format!("{prefix}`{angle}`"),
+        );
+    }
+    for (width, pipe) in [(1024, "|"), (1025, "\\|")] {
+        let text = "a".repeat(width);
+        check(
+            &format!("{text}{{{{x}}}}"),
+            json!("|"),
+            &format!("{text}{pipe}"),
+        );
+        check(
+            &format!("{{{{x}}}}{text}"),
+            json!("|"),
+            &format!("{pipe}{text}"),
+        );
+    }
+    for (calls, pipe) in [(31, "|"), (32, "\\|")] {
+        let rest = r#"{{trim("a")}}"#.repeat(calls);
+        check(
+            &format!("{{{{x}}}}{rest} tail"),
+            json!("|"),
+            &format!("{pipe}{} tail", "a".repeat(calls)),
+        );
+    }
+}

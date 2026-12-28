@@ -321,10 +321,12 @@ const VALUES: &[&str] = &[
 fn shrink(at: Position, value: &str, expected: &Structure) -> String {
     let mut value: Vec<char> = value.chars().collect();
     for _ in 0..value.len() {
-        let next = (0..value.len()).find_map(|i| {
+        let next = (0..value.len()).find(|&i| {
             let candidate: String = value[..i].iter().chain(&value[i + 1..]).collect();
             let has_text = candidate.chars().any(|ch| !ch.is_whitespace());
-            (has_text && structure(&at.with(&candidate, "x")) != *expected).then_some(i)
+            has_text
+                && !refused_by_data_file(&candidate)
+                && structure(&at.with(&candidate, "x")) != *expected
         });
         let Some(i) = next else { break };
         value.remove(i);

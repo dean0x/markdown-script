@@ -962,6 +962,7 @@ impl ModuleCache {
         warnings: &mut Vec<String>,
         map: Option<crate::sourcemap::MapBuilder>,
         budget: &mut EvalBudget,
+        entry: bool,
     ) -> Result<(String, Option<crate::sourcemap::MapBuilder>), MdsError> {
         let mut output = String::new();
         let mut current_map = map;
@@ -969,7 +970,9 @@ impl ModuleCache {
         // file (every between-block skeleton node) reuse the index without a lookup.
         let mut previous: Option<(&Origin, SourceIndex)> = None;
 
-        for (nodes, origin) in regions {
+        let last = regions.iter().rposition(|(nodes, _)| !nodes.is_empty());
+        for (i, (nodes, origin)) in regions.iter().enumerate() {
+            let end_known = entry && Some(i) == last;
             // Switch the builder's current source to the one that owns this region —
             // switched for every region, a reused index included, so no region relies
             // on the one before it having restored it.
@@ -990,6 +993,7 @@ impl ModuleCache {
                     builder,
                     budget,
                     &mut output,
+                    end_known,
                 )?);
             } else {
                 evaluate_seeded(
@@ -1000,6 +1004,7 @@ impl ModuleCache {
                     &origin.source,
                     budget,
                     &mut output,
+                    end_known,
                 )?;
             }
         }
