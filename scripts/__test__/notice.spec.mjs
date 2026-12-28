@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +14,8 @@ const ci = read('.github/workflows/ci.yml');
 const release = read('.github/workflows/release.yml');
 const header = 'Rust crate license notices (#136)\n\n'
   + 'This notice covers Rust crates resolved from Cargo.lock for the shipped targets.\n'
-  + 'It does not cover the Rust standard library, toolchain parts, crates.io source packages, or npm dependencies.\n';
+  + 'It also covers the musl C library, which is a part of the static Linux program.\n'
+  + 'It does not cover the Rust standard library, other toolchain parts, crates.io source packages, or npm dependencies.\n';
 const marker = '\n=== LICENSE ===\n';
 const section = 'MIT\nCrates: alpha, zeta\n\nExample license text\n';
 const fixture = `${header}${marker}${section}`;
@@ -27,10 +29,28 @@ function noticeProblem(input) {
   if (result.status === 1) return result.stderr.toString().trim();
   assert.equal(result.status, 0, result.error?.message);
   if (!input.equals(result.stdout)) return 'NOTICE is not in canonical form';
-  if (!input.toString('utf8').startsWith(header + marker)) return 'Wrong NOTICE scope';
+  const text = input.toString('utf8');
+  if (!text.startsWith(header) || !text.includes(marker)) return 'Wrong NOTICE scope';
   return null;
 }
 
+// The hash of the COPYRIGHT file of the musl 1.2.5 release archive.
+const muslHash = 'f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af';
+const muslTitle = '\n=== musl COPYRIGHT ===\n\n';
+function muslProblem(text) {
+  const [head] = text.split(marker);
+  const at = head.indexOf(muslTitle);
+  if (at < 0) return 'NOTICE has no musl copyright';
+  const file = `${head.slice(at + muslTitle.length).trimEnd()}\n`;
+  return createHash('sha256').update(file).digest('hex') === muslHash ? null : 'The musl copyright is not the upstream file';
+}
+test('NOTICE and its template carry the COPYRIGHT file of musl in full (#136)', () => {
+  for (const text of [notice.toString('utf8'), template.split('{{#each licenses}}')[0] + marker]) {
+    assert.equal(muslProblem(text), null);
+    assert.equal(muslProblem(text.replace(muslTitle, '\n')), 'NOTICE has no musl copyright');
+    assert.equal(muslProblem(text.replace('Rich Felker, et al.', 'another')), 'The musl copyright is not the upstream file');
+  }
+});
 test('NOTICE has the stated scope and canonical bytes (#136)', () => {
   assert.equal(noticeProblem(notice), null);
   assert.equal(noticeProblem(Buffer.from(fixture)), null);
