@@ -578,6 +578,21 @@ fn only_proven_template_code_spans_use_code_text() {
 }
 
 #[test]
+fn held_defines_keep_author_markdown_and_mark_only_data_arguments() {
+    let defs = "@define list():\n- one\n- two\n@end\n@define note():\n{{x}}\n@end\n@define box(a, b):\n## Box\n{{a}}\n{{b}}\n@end\n";
+    check(
+        &format!("{defs}{{{{box(list(), note())}}}}\n"),
+        json!(RAW),
+        "## Box\n- one\n- two\n\\# New line",
+    );
+    check(
+        &format!("{defs}{{{{trim(list())}}}}\n"),
+        json!(RAW),
+        "- one\n- two",
+    );
+}
+
+#[test]
 fn captures_and_parameters_keep_data_separate_from_other_arguments() {
     let sample = "---\ndata: {x: ./value.json}\nlocal: |\n  # Local\n  line\n---\n@import { echo } from \"./part.mds\"\n@define outer(a, b = \"# Default\"):\n{{echo(a, b)}}\n@end\n@define capture():\n{{x}}\n@end\n{{outer(x)}}\n{{outer(local)}}\n{{capture()}}\n{{local}}";
     let fs = VirtualFs::new(HashMap::from([
@@ -767,6 +782,39 @@ fn key_loops_expressions_and_scalar_values_preserve_their_types() {
         &format!("{SAFE} = # New line"),
     );
     check("{{x.n - 6}} / {{x.b}} / {{x.z}} / {{f(\"# literal\", -2, true, null)}}\n@define f(a, b, c, d):\n{{a}} {{b}} {{c}} {{d}}\n@end", json!({"n":1,"b":true,"z":null}), "-5 / true /  / # literal -2 true");
+}
+
+#[test]
+fn an_imported_prompt_matches_the_included_markdown() {
+    let render = |body: &str| {
+        mds::compile_virtual_fs(
+            VirtualFs::new(HashMap::from([
+                ("main.mds".into(), body.into()),
+                ("part.mds".into(), format!("{HEAD}# Status\n\n{{{{x}}}}\n")),
+                ("value.json".into(), json!(RAW).to_string()),
+            ])),
+            "main.mds",
+            None,
+            CompileOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{body}: {error}"))
+        .into_markdown()
+        .unwrap()
+    };
+    let included = render("@import \"./part.mds\" as part\n@include part\n");
+    assert_eq!(included, "# Status\n\n\\# New line\n");
+    assert_eq!(
+        render("@import { prompt } from \"./part.mds\"\n{{prompt}}\n"),
+        included,
+    );
+    assert_eq!(
+        render("@import \"./part.mds\" as part\n{{part.prompt}}\n"),
+        included,
+    );
+    assert_eq!(
+        render("@import { prompt } from \"./part.mds\"\n{{upper(prompt)}}\n"),
+        "\\# STATUS  \\# NEW LINE\n",
+    );
 }
 
 #[test]

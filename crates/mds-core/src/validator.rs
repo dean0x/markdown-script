@@ -200,6 +200,8 @@ fn validate_for_node(
                 ));
             }
         }
+        Expr::MemberAccess { object, fields }
+            if scope.prompt_namespace(object, fields).is_some() => {}
         Expr::MemberAccess { object, .. } => {
             // Validate that the root object exists; field type is checked at runtime.
             validate_var(object, scope, file, source, block.offset)?;
@@ -415,6 +417,11 @@ fn validate_expr(
     len: usize,
 ) -> Result<(), MdsError> {
     match expr {
+        Expr::MemberAccess { object, fields }
+            if scope.prompt_namespace(object, fields).is_some() =>
+        {
+            Ok(())
+        }
         Expr::Var(name) | Expr::MemberAccess { object: name, .. } => {
             validate_var(name, scope, file, source, offset).map(|_| ())
         }
@@ -489,6 +496,8 @@ fn validate_var_args(
             | Arg::NumberLiteral(_)
             | Arg::BooleanLiteral(_)
             | Arg::NullLiteral => {}
+            Arg::MemberAccess { object, fields }
+                if scope.prompt_namespace(object, fields).is_some() => {}
             Arg::Var(name) | Arg::MemberAccess { object: name, .. } => {
                 validate_var(name, scope, file, source, offset)?;
             }

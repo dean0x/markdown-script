@@ -243,6 +243,15 @@ const POSITIONS: &[Position] = &[
         ..file("page field", "{{note.meta.title}}")
     },
     DEFINE,
+    file(
+        "held define result",
+        "@define inner():\n{{x}}\n@end\n@define outer(p):\n{{p}}\n@end\n{{outer(inner())}}",
+    ),
+    modules(
+        "imported prompt",
+        "@import { prompt } from \"./part.mds\"\n{{prompt}}",
+        &[("part.mds", "# Status\n\n{{x}}\n")],
+    ),
     MESSAGE,
     TASK,
     ALERT,

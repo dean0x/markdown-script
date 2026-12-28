@@ -73,10 +73,8 @@ impl ModuleCache {
                 .is_some_and(|old| std::ptr::eq(old, &*prompt));
             ctx.give("prompt", NameKind::Prompt, !same);
             use crate::scope::BindingOrigin;
-            let origin = if resolved.data {
-                BindingOrigin::Data
-            } else {
-                BindingOrigin::Author
+            let origin = BindingOrigin::ImportedPrompt {
+                data: resolved.data,
             };
             scope.set_var_shared("prompt", prompt, origin);
             true

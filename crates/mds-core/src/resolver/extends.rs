@@ -552,6 +552,8 @@ impl ModuleCache {
             &explicit_exports,
             prompt_body.as_ref(),
             prompt_map.as_ref(),
+            scope.reaches_data(),
+            self.data.pending,
         );
         self.keep(merged_mapping_bytes);
         Ok(ResolvedModule {
@@ -848,6 +850,8 @@ impl ModuleCache {
             &explicit_exports,
             prompt_body.as_ref(),
             None,
+            false,
+            false,
         );
         Ok(ResolvedModule {
             functions,

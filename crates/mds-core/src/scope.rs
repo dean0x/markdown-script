@@ -21,6 +21,7 @@ pub struct CapturedScope {
     data_names: Option<Arc<HashSet<String>>>,
     page_aliases: Option<Arc<HashSet<String>>>,
     own_data: bool,
+    own_prompt: bool,
     /// The definition scope reached data, so a call can return data.
     pub(crate) data: bool,
     head: Option<Arc<CaptureLink>>,
@@ -324,7 +325,7 @@ impl From<Value> for Slot {
 impl Slot {
     pub(crate) const PROJECTION_BYTES: usize = size_of::<PathNode>() + 2 * size_of::<usize>();
 
-    fn from_root(root: Arc<Value>) -> Self {
+    pub(crate) fn from_root(root: Arc<Value>) -> Self {
         Self { root, path: None }
     }
 
@@ -427,6 +428,7 @@ struct Frame {
     data: bool,
     data_params: Option<HashSet<String>>,
     page_item: bool,
+    imported_prompt: bool,
 }
 
 /// A dynamic binding must name its source at the point of insertion.
@@ -434,6 +436,7 @@ struct Frame {
 pub(crate) enum BindingOrigin {
     Author,
     Data,
+    ImportedPrompt { data: bool },
     LocalPageAlias,
     LocalPageItem,
     // The frame classifies each argument before it binds the parameters.
@@ -494,6 +497,8 @@ pub struct NamespaceScope {
     pub functions: HashMap<String, Arc<FunctionDef>>,
     /// The compiled prompt body of the imported module.
     pub(crate) prompt_body: Option<PromptText>,
+    pub(crate) prompt_uses_data: bool,
+    pub(crate) prompt_pending: bool,
     /// Pre-computed source-map fragment for the module's `prompt` body.
     ///
     /// Populated when the parent compilation runs in source-map mode and the
@@ -597,8 +602,12 @@ impl Scope {
 
     pub(crate) fn set_slot(&mut self, name: &str, slot: Slot, origin: BindingOrigin) {
         match origin {
-            BindingOrigin::Author | BindingOrigin::Parameter => (),
-            BindingOrigin::Data => self.mark_frame_data(),
+            BindingOrigin::Author
+            | BindingOrigin::Parameter
+            | BindingOrigin::ImportedPrompt { data: false } => (),
+            BindingOrigin::Data | BindingOrigin::ImportedPrompt { data: true } => {
+                self.mark_frame_data();
+            }
             BindingOrigin::LocalPageAlias => {
                 Arc::make_mut(self.page_aliases.get_or_insert_with(Default::default))
                     .insert(name.to_owned());
@@ -616,11 +625,11 @@ impl Scope {
                 self.own_vars_snapshot = None;
             }
         }
-        self.frames
-            .last_mut()
-            .expect("BUG: scope has no frames")
-            .vars
-            .insert(name.to_string(), slot);
+        let frame = self.frames.last_mut().expect("BUG: scope has no frames");
+        if name == "prompt" {
+            frame.imported_prompt = matches!(origin, BindingOrigin::ImportedPrompt { .. });
+        }
+        frame.vars.insert(name.to_string(), slot);
     }
 
     pub(crate) fn set_page_alias(&mut self, name: &str, value: Arc<Value>) {
@@ -705,6 +714,38 @@ impl Scope {
                 .frames
                 .iter()
                 .any(|frame| frame.callee.is_some() || frame.vars.contains_key(name))
+    }
+
+    /// A direct read of a rendered prompt uses the mark of the binding it resolves to.
+    pub(crate) fn is_imported_prompt(&self, name: &str) -> bool {
+        if name != "prompt" {
+            return false;
+        }
+        for frame in self.frames.iter().rev() {
+            if frame.vars.contains_key(name) {
+                return frame.imported_prompt;
+            }
+            if let Some(captured) = frame
+                .capture()
+                .filter(|scope| scope.get_slot(name).is_some())
+            {
+                return captured.own_prompt;
+            }
+        }
+        false
+    }
+
+    /// An object binding takes precedence over a namespace's prompt export.
+    pub(crate) fn prompt_namespace(
+        &self,
+        name: &str,
+        fields: &[String],
+    ) -> Option<&NamespaceScope> {
+        if fields != ["prompt"] || self.get_slot(name).is_some() || self.is_pending_data(name) {
+            return None;
+        }
+        self.get_namespace(name)
+            .filter(|ns| ns.prompt_pending || ns.prompt_body.is_some())
     }
 
     pub(crate) fn is_local_page_body(&self, name: &str) -> bool {
@@ -840,7 +881,8 @@ impl Scope {
     pub fn set_namespace(&mut self, alias: &str, ns: impl Into<Arc<NamespaceScope>>) {
         let ns = ns.into();
         if !self.bound_data {
-            self.bound_data = ns.functions.values().any(|func| func.captured.data);
+            self.bound_data =
+                ns.prompt_uses_data || ns.functions.values().any(|func| func.captured.data);
         }
         if self.frames.len() == 1 {
             self.pending_namespaces
@@ -944,6 +986,7 @@ impl Scope {
             data_names: self.data_names.clone(),
             page_aliases: self.page_aliases.clone(),
             own_data: frame.data,
+            own_prompt: frame.imported_prompt,
             data: self.reaches_data(),
             head: self.head.clone(),
         })
@@ -1119,6 +1162,8 @@ mod tests {
             functions: HashMap::new(),
             prompt_body: None,
             prompt_map: None,
+            prompt_uses_data: false,
+            prompt_pending: false,
             prompt_suppressed_by_exports: false,
         }
     }
@@ -1140,6 +1185,8 @@ mod tests {
                 functions: HashMap::new(),
                 prompt_body: Some("outer".to_owned().into()),
                 prompt_map: None,
+                prompt_uses_data: false,
+                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             },
         );
@@ -1150,6 +1197,8 @@ mod tests {
                 functions: HashMap::new(),
                 prompt_body: Some("inner".to_owned().into()),
                 prompt_map: None,
+                prompt_uses_data: false,
+                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             },
         );

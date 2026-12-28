@@ -152,8 +152,8 @@ pub(crate) struct EvalContext<'a> {
 struct PrintState {
     // Inside an expression whose output belongs to another operation.
     held_value: bool,
-    // The current expression produces a block, even through another operation.
-    block_value: bool,
+    // The current expression read data or produced a block through another operation.
+    data_value: bool,
     // The current printed fragment contains a code block.
     emitted_code: bool,
     // The caller cannot join its text to a code span at this buffer's edges.
@@ -166,7 +166,7 @@ impl PrintState {
     fn new() -> Self {
         Self {
             held_value: false,
-            block_value: false,
+            data_value: false,
             emitted_code: false,
             span_edges: true,
             quote_tail: QuoteTail::default(),
@@ -175,18 +175,18 @@ impl PrintState {
 
     fn begin_expression(&mut self) -> Self {
         let outer = *self;
-        self.block_value = false;
+        self.data_value = false;
         self.emitted_code = false;
         outer
     }
 
     fn end_expression(&mut self, outer: Self, output: Output) -> (bool, bool) {
-        let block = self.block_value;
+        let data = self.data_value;
         let code = !self.held_value && (output == Output::Code || self.emitted_code);
         *self = outer;
-        self.block_value |= block;
+        self.data_value |= data;
         self.emitted_code |= code;
-        (block, code)
+        (data, code)
     }
 }
 
@@ -571,7 +571,7 @@ fn evaluate_interpolation(
         ctx.print.quote_tail = quote_tail(out, &nodes[index + 1..], known_end, ctx);
     }
     let evaluated = evaluate_expr(&interp.expr, scope, ctx);
-    let (block_value, code) = ctx.print.end_expression(outer, output);
+    let (data_value, code) = ctx.print.end_expression(outer, output);
     let slot = evaluated.map_err(|error| {
         if matches!(interp.expr, Expr::Calc(..)) {
             locate_expression_error(error, ctx, interp.offset, Some(interp.len))
@@ -587,11 +587,11 @@ fn evaluate_interpolation(
             held: ctx.print.held_value,
             code,
             output,
-            define: define || block_value && is_define_call(&interp.expr, scope),
-            block_value,
+            define: define || data_value && is_define_call(&interp.expr, scope),
+            data_value,
             reaches_data,
         },
-    )?;
+    );
     print_interpolation(interp, &slot, place, mode, ctx, out)
 }
 
@@ -607,7 +607,7 @@ struct PrintEffects {
     code: bool,
     output: Output,
     define: bool,
-    block_value: bool,
+    data_value: bool,
     reaches_data: bool,
 }
 
@@ -617,6 +617,7 @@ enum RawReason {
     AuthorValue,
     Scalar,
     LocalPageBody,
+    ImportedPrompt,
     DirectQuote,
     RenderedDefine { guard_escape: bool },
     CodeBlock,
@@ -628,12 +629,7 @@ enum PrintMode {
     Raw(RawReason),
 }
 
-fn print_mode(
-    expr: &Expr,
-    slot: &Slot,
-    scope: &Scope,
-    effects: PrintEffects,
-) -> Result<PrintMode, MdsError> {
+fn print_mode(expr: &Expr, slot: &Slot, scope: &Scope, effects: PrintEffects) -> PrintMode {
     use RawReason::*;
     let reason = if effects.code {
         CodeBlock
@@ -650,14 +646,16 @@ fn print_mode(
         Some(Value::String(_) | Value::Array(_) | Value::Number(_))
     ) {
         Scalar
-    } else if !effects.block_value && is_local_page_body(expr, scope) {
+    } else if is_imported_prompt(expr, scope) {
+        ImportedPrompt
+    } else if is_local_page_body(expr, scope) {
         LocalPageBody
-    } else if !effects.block_value && (!effects.reaches_data || !expr_reads_data(expr, scope)?) {
+    } else if !effects.data_value {
         AuthorValue
     } else {
-        return Ok(PrintMode::Safe);
+        return PrintMode::Safe;
     };
-    Ok(PrintMode::Raw(reason))
+    PrintMode::Raw(reason)
 }
 
 // Keep render-only work off the stack while the evaluator descends into a define.
@@ -1043,8 +1041,9 @@ fn evaluate_block(
 }
 
 /// Resolve an author binding before the host day.
-fn resolve_var(name: &str, scope: &Scope, budget: &mut EvalBudget) -> Result<Slot, MdsError> {
+fn resolve_var(name: &str, scope: &Scope, ctx: &mut EvalContext) -> Result<Slot, MdsError> {
     if let Some(slot) = scope.get_slot(name).filter(|slot| slot.get().is_some()) {
+        ctx.print.data_value |= scope.reaches_data() && scope.is_data_binding(name);
         return Ok(slot.clone());
     }
     if scope.is_pending_data(name) {
@@ -1053,12 +1052,12 @@ fn resolve_var(name: &str, scope: &Scope, budget: &mut EvalBudget) -> Result<Slo
     if !scope.can_use_today(name) {
         return Err(MdsError::undefined_var(name));
     }
-    let day = budget.today.ok_or_else(|| {
+    let day = ctx.budget.today.ok_or_else(|| {
         MdsError::invalid_options(
             "Set the today option to a UTC date. For mds build, use --today YYYY-MM-DD.",
         )
     })?;
-    charge_literal(&mut budget.mem, 0)?;
+    charge_literal(&mut ctx.budget.mem, 0)?;
     Ok(Slot::from(Value::Date(day)))
 }
 
@@ -1071,14 +1070,20 @@ fn resolve_dot_path(
     root: &str,
     fields: &[String],
     scope: &Scope,
-    budget: &mut EvalBudget,
+    ctx: &mut EvalContext,
 ) -> Result<Slot, MdsError> {
     if fields.len() > MAX_DOT_SEGMENTS {
         return Err(MdsError::syntax(format!(
             "dot path exceeds maximum segment count of {MAX_DOT_SEGMENTS}"
         )));
     }
-    let mut current = resolve_var(root, scope, budget)?;
+    if let Some(ns) = scope.prompt_namespace(root, fields) {
+        if let Some(prompt) = &ns.prompt_body {
+            ctx.print.data_value |= ns.prompt_uses_data;
+            return Ok(Slot::from_root(prompt.shared_value()));
+        }
+    }
+    let mut current = resolve_var(root, scope, ctx)?;
     for (i, field) in fields.iter().enumerate() {
         // Build the traversed path for error messages (e.g. "a.b" when failing at "c").
         let traversed_path = || {
@@ -1089,7 +1094,7 @@ fn resolve_dot_path(
         };
         match current.get().ok_or_else(invalid_projection)? {
             Value::Object(map) if map.contains_key(field) => {
-                budget
+                ctx.budget
                     .mem
                     .charge(Part::Temp, Slot::PROJECTION_BYTES.checked_add(field.len()))?;
                 current = current.project(PathStep::Key(field.clone()));
@@ -1117,7 +1122,7 @@ fn resolve_dot_path(
 /// This is the core expression evaluator used by interpolation and directive expressions.
 fn evaluate_expr(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Result<Slot, MdsError> {
     match expr {
-        Expr::Var(name) => resolve_var(name, scope, &mut ctx.budget),
+        Expr::Var(name) => resolve_var(name, scope, ctx),
         Expr::Call { name, args } => call_function(name, args, scope, ctx, 0),
         Expr::QualifiedCall {
             namespace,
@@ -1125,28 +1130,27 @@ fn evaluate_expr(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Resul
             args,
         } => call_qualified_function(namespace, name, args, scope, ctx),
         Expr::Calc(first, rest) => evaluate_calculation(first, rest, scope, ctx),
-        value => evaluate_leaf_expr(value, scope, &mut ctx.budget),
+        value => evaluate_leaf_expr(value, scope, ctx),
     }
 }
 
 #[inline(never)]
-fn evaluate_leaf_expr(
-    expr: &Expr,
-    scope: &Scope,
-    budget: &mut EvalBudget,
-) -> Result<Slot, MdsError> {
+fn evaluate_leaf_expr(expr: &Expr, scope: &Scope, ctx: &mut EvalContext) -> Result<Slot, MdsError> {
     match expr {
         Expr::MemberAccess { object, fields } => {
             // Report a namespace used as a variable before the ordinary lookup.
-            if scope.get_slot(object).is_none() && scope.get_namespace(object).is_some() {
+            if scope.get_slot(object).is_none()
+                && scope.get_namespace(object).is_some()
+                && scope.prompt_namespace(object, fields).is_none()
+            {
                 return Err(MdsError::syntax(format!(
                     "'{object}' is an imported module, not a variable — to call a function use {{{object}.func()}}"
                 )));
             }
-            resolve_dot_path(object, fields, scope, budget)
+            resolve_dot_path(object, fields, scope, ctx)
         }
         literal => {
-            charge_literal(&mut budget.mem, literal_text_len(literal))?;
+            charge_literal(&mut ctx.budget.mem, literal_text_len(literal))?;
             literal_expr_to_value(literal).map(Slot::from)
         }
     }
@@ -1243,17 +1247,17 @@ fn resolve_args(
     scope: &mut Scope,
     ctx: &mut EvalContext,
     depth: usize,
-    mut block_args: Option<&mut Vec<usize>>,
+    mut data_args: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Slot>, MdsError> {
     check_arg_depth(depth, args.len(), &mut ctx.budget.mem)?;
     let mut slots = Vec::with_capacity(args.len());
     for (i, arg) in args.iter().enumerate() {
-        let previous = std::mem::take(&mut ctx.print.block_value);
+        let previous = std::mem::take(&mut ctx.print.data_value);
         let slot = resolve_arg(arg, scope, ctx, depth);
-        let block_value = ctx.print.block_value;
-        ctx.print.block_value |= previous;
-        if let (true, Some(indices)) = (block_value, &mut block_args) {
-            note_block_arg(indices, i, args.len(), &mut ctx.budget.mem)?;
+        let data_value = ctx.print.data_value;
+        ctx.print.data_value |= previous;
+        if let (true, Some(indices)) = (data_value, &mut data_args) {
+            note_data_arg(indices, i, args.len(), &mut ctx.budget.mem)?;
         }
         slots.push(slot?);
     }
@@ -1272,7 +1276,7 @@ fn check_arg_depth(depth: usize, count: usize, mem: &mut MemBudget) -> Result<()
 }
 
 #[inline(never)]
-fn note_block_arg(
+fn note_data_arg(
     indices: &mut Vec<usize>,
     index: usize,
     arg_count: usize,
@@ -1293,11 +1297,9 @@ fn resolve_arg(
     depth: usize,
 ) -> Result<Slot, MdsError> {
     match arg {
-        Arg::Var(name) => resolve_var(name, scope, &mut ctx.budget),
+        Arg::Var(name) => resolve_var(name, scope, ctx),
         Arg::Call { name, args } => call_held(name, args, scope, ctx, depth + 1),
-        Arg::MemberAccess { object, fields } => {
-            resolve_dot_path(object, fields, scope, &mut ctx.budget)
-        }
+        Arg::MemberAccess { object, fields } => resolve_dot_path(object, fields, scope, ctx),
         literal => resolve_arg_literal(literal, &mut ctx.budget.mem),
     }
 }
@@ -1606,9 +1608,9 @@ fn call_function(
     // User-defined functions take priority (shadowing built-ins).
     if let Some(func) = scope.get_function(name).cloned() {
         check_function_arity(&func, name, args.len())?;
-        let mut block_args = Vec::new();
-        let slots = resolve_args(args, scope, ctx, depth, Some(&mut block_args))?;
-        return invoke_with_args(&func, name, &slots, args, &block_args, scope, ctx);
+        let mut data_args = Vec::new();
+        let slots = resolve_args(args, scope, ctx, depth, Some(&mut data_args))?;
+        return invoke_with_args(&func, name, &slots, &data_args, scope, ctx);
     }
     // Fall back to built-ins.
     if let Some(meta) = crate::builtins::get_builtin(name) {
@@ -1635,37 +1637,28 @@ fn invoke_with_args(
     func: &Arc<FunctionDef>,
     call_key: &str,
     slots: &[Slot],
-    args: &[Arg],
-    block_args: &[usize],
+    data_args: &[usize],
     scope: &mut Scope,
     ctx: &mut EvalContext,
 ) -> Result<Slot, MdsError> {
-    let data_params = collect_data_params(func, args, block_args, scope, &mut ctx.budget.mem)?;
+    let data_params = collect_data_params(func, data_args, &mut ctx.budget.mem)?;
     invoke_function(func, call_key, slots, data_params, scope, ctx).map(|s| Value::String(s).into())
 }
 
 #[inline(never)]
 fn collect_data_params(
     func: &FunctionDef,
-    args: &[Arg],
-    block_args: &[usize],
-    scope: &Scope,
+    data_args: &[usize],
     mem: &mut MemBudget,
 ) -> Result<Option<std::collections::HashSet<String>>, MdsError> {
     mem.charge(Part::Temp, Some(VALUE_ROOT))?;
     let mut data_params = None::<std::collections::HashSet<String>>;
-    let reaches_data = scope.reaches_data();
-    if reaches_data || !block_args.is_empty() {
-        for (i, (param, arg)) in func.params.iter().zip(args).enumerate() {
-            if block_args.binary_search(&i).is_ok()
-                || reaches_data && arg_reads_data(arg, scope, 0)?
-            {
-                mem.charge(Part::Temp, entry_bytes(&param.name, Some(0)))?;
-                data_params
-                    .get_or_insert_with(Default::default)
-                    .insert(param.name.clone());
-            }
-        }
+    for &index in data_args {
+        let param = func.params.get(index).ok_or_else(MdsError::internal)?;
+        mem.charge(Part::Temp, entry_bytes(&param.name, Some(0)))?;
+        data_params
+            .get_or_insert_with(Default::default)
+            .insert(param.name.clone());
     }
     Ok(data_params)
 }
@@ -1678,24 +1671,22 @@ fn invoke_builtin(
     depth: usize,
 ) -> Result<Slot, MdsError> {
     let mark = ctx.budget.mem.mark();
-    let previous = std::mem::take(&mut ctx.print.block_value);
+    let previous = std::mem::take(&mut ctx.print.data_value);
     let slots = resolve_args(args, scope, ctx, depth, None);
-    let block_arg = ctx.print.block_value;
-    ctx.print.block_value |= previous;
-    finish_builtin_call(meta, args, slots, block_arg, scope, ctx, mark)
+    let data_arg = ctx.print.data_value;
+    ctx.print.data_value |= previous;
+    finish_builtin_call(meta, slots, data_arg, ctx, mark)
 }
 
 #[inline(never)]
 fn finish_builtin_call(
     meta: &BuiltinMeta,
-    args: &[Arg],
     slots: Result<Vec<Slot>, MdsError>,
-    block_arg: bool,
-    scope: &Scope,
+    data_arg: bool,
     ctx: &mut EvalContext,
     mark: usize,
 ) -> Result<Slot, MdsError> {
-    let result = slots.and_then(|slots| run_builtin(meta, args, slots, block_arg, scope, ctx));
+    let result = slots.and_then(|slots| run_builtin(meta, slots, data_arg, ctx));
     ctx.budget.mem.release_to(mark);
     let (value, bound) = result?;
     let size = if matches!(meta.bound, Bound::Input | Bound::Managed) {
@@ -1709,10 +1700,8 @@ fn finish_builtin_call(
 
 fn run_builtin(
     meta: &BuiltinMeta,
-    args: &[Arg],
     slots: Vec<Slot>,
-    block_arg: bool,
-    scope: &Scope,
+    data_arg: bool,
     ctx: &mut EvalContext,
 ) -> Result<(Value, Option<usize>), MdsError> {
     ctx.budget
@@ -1744,15 +1733,13 @@ fn run_builtin(
             handler(&values).map(|value| (value, bound.flatten()))
         }
         Handler::Managed(output, handler) => {
-            let data = output == Output::Quote
-                && !ctx.print.held_value
-                && (block_arg || scope.reaches_data() && arg_reads_data(&args[0], scope, 0)?);
+            let data = output == Output::Quote && !ctx.print.held_value && data_arg;
             let value = handler(
                 &values,
                 data.then_some(ctx.print.quote_tail),
                 &mut ctx.budget.mem,
             )?;
-            ctx.print.block_value |= output != Output::Plain;
+            ctx.print.data_value |= output != Output::Plain;
             Ok((value, None))
         }
     }
@@ -1845,17 +1832,9 @@ fn call_qualified_function(
         check_function_arity(func, &qualified_name, args.len())?;
     }
     // Defer a lookup error until after the arguments have been evaluated.
-    let mut block_args = Vec::new();
-    let slots = resolve_args(args, scope, ctx, 0, Some(&mut block_args))?;
-    invoke_with_args(
-        &callee?,
-        &qualified_name,
-        &slots,
-        args,
-        &block_args,
-        scope,
-        ctx,
-    )
+    let mut data_args = Vec::new();
+    let slots = resolve_args(args, scope, ctx, 0, Some(&mut data_args))?;
+    invoke_with_args(&callee?, &qualified_name, &slots, &data_args, scope, ctx)
 }
 
 /// Compare two runtime `Value` instances for strict same-type equality.
@@ -2134,12 +2113,11 @@ where
     let mark = ctx.budget.mem.mark();
     let result = (|| {
         // The loop variables of an iterable from data hold data too.
-        let data = scope.reaches_data() && expr_reads_data(&block.iterable, scope)?;
         // The iterable gives the items; the text of a call in it is not output.
-        let previous = std::mem::take(&mut ctx.print.block_value);
+        let previous = std::mem::take(&mut ctx.print.data_value);
         let slot = evaluate_held(&block.iterable, scope, ctx);
-        let data = data || ctx.print.block_value;
-        ctx.print.block_value |= previous;
+        let data = ctx.print.data_value;
+        ctx.print.data_value |= previous;
         let slot = slot?;
         let iterable = slot.get().ok_or_else(invalid_projection)?;
 
@@ -2330,6 +2308,7 @@ fn evaluate_include(
         }
     };
 
+    ctx.print.data_value |= ns.prompt_uses_data || prompt_body.has_code;
     let has_code = prompt_body.has_code && !ctx.print.held_value;
     if has_code {
         let prefix = code_prefix(out, &[], prompt_body, &mut ctx.budget.code_html)?;
@@ -2598,9 +2577,8 @@ fn collect_single_message(
 /// counts: its body can read data through its own scope or through the caller.
 fn expr_reads_data(expr: &Expr, scope: &Scope) -> Result<bool, MdsError> {
     match expr {
-        Expr::Var(name) | Expr::MemberAccess { object: name, .. } => {
-            Ok(scope.is_data_binding(name))
-        }
+        Expr::Var(name) => Ok(scope.is_data_binding(name)),
+        Expr::MemberAccess { object, fields } => Ok(member_reads_data(scope, object, fields)),
         Expr::Call { name, args } => call_reads_data(name, args, scope, 0),
         Expr::QualifiedCall { .. } => Ok(true),
         Expr::Calc(first, rest) => {
@@ -2648,7 +2626,8 @@ fn call_reads_data(
 
 fn arg_reads_data(arg: &Arg, scope: &Scope, depth: usize) -> Result<bool, MdsError> {
     match arg {
-        Arg::Var(name) | Arg::MemberAccess { object: name, .. } => Ok(scope.is_data_binding(name)),
+        Arg::Var(name) => Ok(scope.is_data_binding(name)),
+        Arg::MemberAccess { object, fields } => Ok(member_reads_data(scope, object, fields)),
         Arg::Call { name, args } => call_reads_data(name, args, scope, depth + 1),
         Arg::StringLiteral(_)
         | Arg::NumberLiteral(_)
@@ -2660,6 +2639,21 @@ fn arg_reads_data(arg: &Arg, scope: &Scope, depth: usize) -> Result<bool, MdsErr
 fn is_define_call(expr: &Expr, scope: &Scope) -> bool {
     matches!(expr, Expr::QualifiedCall { .. })
         || matches!(expr, Expr::Call { name, .. } if scope.get_function(name).is_some())
+}
+
+fn member_reads_data(scope: &Scope, object: &str, fields: &[String]) -> bool {
+    scope.is_data_binding(object)
+        || scope
+            .prompt_namespace(object, fields)
+            .is_some_and(|ns| ns.prompt_uses_data)
+}
+
+fn is_imported_prompt(expr: &Expr, scope: &Scope) -> bool {
+    match expr {
+        Expr::Var(name) => scope.is_imported_prompt(name),
+        Expr::MemberAccess { object, fields } => scope.prompt_namespace(object, fields).is_some(),
+        _ => false,
+    }
 }
 
 fn is_local_page_body(expr: &Expr, scope: &Scope) -> bool {
@@ -3169,6 +3163,8 @@ mod tests {
                 functions: std::collections::HashMap::new(),
                 prompt_body: None,
                 prompt_map: None,
+                prompt_uses_data: false,
+                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             },
         );
@@ -3477,11 +3473,11 @@ mod tests {
     fn evaluator_refuses_pending_variable_reads() {
         let mut scope = Scope::new();
         scope.set_pending_data(["item".to_owned()].into_iter().collect());
-        let err = resolve_var("item", &scope, &mut EvalBudget::default()).unwrap_err();
+        let err = resolve_var("item", &scope, &mut test_context(&mut Vec::new())).unwrap_err();
         assert_eq!(err.serialize().code, "mds::internal");
         scope.set_var("item", Value::from("known"));
         assert_eq!(
-            resolve_var("item", &scope, &mut EvalBudget::default())
+            resolve_var("item", &scope, &mut test_context(&mut Vec::new()))
                 .unwrap()
                 .get(),
             Some(&Value::from("known"))
@@ -4442,6 +4438,8 @@ mod tests {
                 functions: [("f".into(), function)].into_iter().collect(),
                 prompt_body: None,
                 prompt_map: None,
+                prompt_uses_data: false,
+                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             }),
         );
@@ -5193,6 +5191,8 @@ mod tests {
             functions: std::collections::HashMap::new(),
             prompt_body: Some("mmmm hhhh\n".to_owned().into()),
             prompt_map: Some(Arc::new(b.into_fragment())),
+            prompt_uses_data: false,
+            prompt_pending: false,
             prompt_suppressed_by_exports: false,
         }
     }
