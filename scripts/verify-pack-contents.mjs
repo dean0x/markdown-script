@@ -248,7 +248,7 @@ export function readProgramHeader(data) {
  * @param {Buffer} tarball — the .tgz bytes
  * @returns {{ path: string, mode: number, type: string, data: Buffer }[]}
  */
-function readTarball(tarball) {
+export function readTarball(tarball) {
   const bytes = gunzipSync(tarball, { maxOutputLength: MAX_UNPACKED_BYTES });
   const entries = [];
   for (let at = 0; at + TAR_BLOCK <= bytes.length;) {
