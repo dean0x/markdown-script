@@ -176,7 +176,7 @@ bounded `GET /actions/runs?head_sha=` call maps each check-suite id to its workf
 | Tier | Membership | Passing condition |
 |---|---|---|
 | **Tier A** (required) | The contexts that the branch protection API returns (17 after #136) | `completed+success` |
-| **Tier A+ (local)** | `EXPECTED_CONTEXTS` (6 entries): `Source hygiene`, `Python — build & test`, `examples/ gitignore coverage`, `Python — wheel install smoke`, `Rust — clippy, test (windows-latest)`, `Rust — cargo-deny licenses, bans, sources` | `completed+success`, presence required even before branch protection lists the context |
+| **Tier A+ (local)** | `EXPECTED_CONTEXTS` (7 entries): `Source hygiene`, `Python — build & test`, `examples/ gitignore coverage`, `Python — wheel install smoke`, `Rust — clippy, test (windows-latest)`, `Rust — test (macos-latest)`, `Rust — cargo-deny licenses, bans, sources` | `completed+success`, presence required even before branch protection lists the context |
 | **Tier B** | Everything else | `completed+success`; `skipped` tolerated ONLY for the five names in `TIER_B_EXPECTED_SKIPPED` AND only when the check-run belongs to a `release.yml` check suite |
 
 `TIER_B_EXPECTED_SKIPPED` (5 names):

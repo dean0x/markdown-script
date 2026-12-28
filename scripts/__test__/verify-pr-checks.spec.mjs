@@ -109,6 +109,12 @@ const RUST_WINDOWS_PASS = {
   status: 'completed',
   conclusion: 'success',
 };
+// The fixtures also predate the macOS Rust CI job.
+const RUST_MACOS_PASS = {
+  name: 'Rust — test (macos-latest)',
+  status: 'completed',
+  conclusion: 'success',
+};
 const CARGO_DENY_PASS = {
   name: 'Rust — cargo-deny licenses, bans, sources',
   status: 'completed',
@@ -124,7 +130,7 @@ const ADVISORIES_PASS = {
 };
 
 function syntheticPasses(omitName) {
-  return [SOURCE_HYGIENE_PASS, RUST_WINDOWS_PASS, CARGO_DENY_PASS]
+  return [SOURCE_HYGIENE_PASS, RUST_WINDOWS_PASS, RUST_MACOS_PASS, CARGO_DENY_PASS]
     .filter(run => run.name !== omitName)
     .map(run => ({ ...run }));
 }
@@ -136,7 +142,7 @@ describe('AC-21 AC-22: historical fixture evaluation', () => {
 
   test('113f472 passes with all current expected runs', () => {
     const checkRuns = [...loadCheckRuns('checks-main-113f472.json'), ...syntheticPasses()];
-    assert.equal(checkRuns.length, 21, 'fixture must have 18+3 check-runs');
+    assert.equal(checkRuns.length, 22, 'fixture must have 18+4 check-runs');
     const result = evaluateChecks({ requiredContexts: REQUIRED, checkRuns, statuses: [], headSha: HEAD_113F472 });
     assert.equal(result.exitCode, 0, `expected PASS; lines: ${result.lines.join('\n')}`);
     assert.ok(result.pass, 'evaluateChecks must return pass=true');
@@ -188,7 +194,7 @@ describe('AC-23: partial case (5 of 6 required present)', () => {
     const allRuns = loadCheckRuns('checks-main-113f472.json');
     const msrvName = 'MSRV (Rust 1.88)';
     const withoutMsrv = [...allRuns.filter(cr => cr.name !== msrvName), ...syntheticPasses()];
-    assert.equal(withoutMsrv.length, 20, 'should have 17+3 runs after removing MSRV');
+    assert.equal(withoutMsrv.length, 21, 'should have 17+4 runs after removing MSRV');
 
     const result = evaluateChecks({
       requiredContexts: REQUIRED,
@@ -555,7 +561,7 @@ const CHECKS_OK = JSON.parse(readFileSync(join(FIXTURES, 'checks-main-113f472.js
 const CHECKS_OK_WITH_HYGIENE = {
   ...CHECKS_OK,
   check_runs: [...CHECKS_OK.check_runs, ...syntheticPasses()],
-  total_count: CHECKS_OK.total_count + 3,
+  total_count: CHECKS_OK.total_count + syntheticPasses().length,
 };
 
 function verifyFiles(files, checks = [], workflowRuns = []) {
@@ -1198,7 +1204,7 @@ describe('Tier C: pending non-required status is reported as advisory', () => {
 });
 
 // ---------------------------------------------------------------------------
-// The historical fixture includes three of the six expected contexts.
+// The historical fixture includes three of the seven expected contexts.
 // Add the rest as synthetic passes. Omit only the context under test.
 // ---------------------------------------------------------------------------
 describe('The verifier requires each expected context', () => {
@@ -1259,7 +1265,7 @@ describe('The verifier requires each expected context', () => {
     assert.ok(allLines.includes('failure'), `must quote the conclusion; got:\n${allLines}`);
   });
 
-  for (const run of [RUST_WINDOWS_PASS, CARGO_DENY_PASS]) {
+  for (const run of [RUST_WINDOWS_PASS, RUST_MACOS_PASS, CARGO_DENY_PASS]) {
     test(`Tier A+ rejects an absent ${run.name} run`, () => {
       const checkRuns = [...loadCheckRuns('checks-main-113f472.json'), ...syntheticPasses(run.name)];
       const result = evaluateChecks({ requiredContexts: REQUIRED, checkRuns, statuses: [], headSha: HEAD_113F472 });
@@ -1300,19 +1306,19 @@ describe('The verifier requires each expected context', () => {
     assert.equal(evaluate([{ ...CARGO_DENY_PASS, app: { id: 1 } }], []), 1);
   });
 
-  test('the verifier passes when all six expected contexts pass', () => {
+  test('the verifier passes when all seven expected contexts pass', () => {
     const checkRuns = [...loadCheckRuns('checks-main-113f472.json'), ...syntheticPasses()];
     const result = evaluateChecks({ requiredContexts: REQUIRED, checkRuns, statuses: [], headSha: HEAD_113F472 });
     assert.equal(result.exitCode, 0);
   });
 
-  test('the six expected context names match CI job names', () => {
+  test('the seven expected context names match CI job names', () => {
     const ciYml = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
     const jobNames = ciYml
       .split('\n')
       .filter(line => /^    name: /.test(line))
       .map(line => line.replace(/^    name:\s+/, '').trim());
-    assert.equal(EXPECTED_CONTEXTS.length, 6);
+    assert.equal(EXPECTED_CONTEXTS.length, 7);
     for (const ctx of EXPECTED_CONTEXTS) {
       assert.ok(
         jobNames.includes(ctx),
@@ -2634,12 +2640,12 @@ describe('current fixtures (2026-09): live-shaped evaluation', () => {
   const REQUIRED_2026_09 = PROTECTION_2026_09.required_status_checks.contexts;
   const CHECK_RUNS_PR366 = CHECKS_PR366.check_runs;
 
-  // The fixture has Source hygiene but lacks the two later Rust jobs.
+  // The fixture has Source hygiene but lacks the three later Rust jobs.
   const CHECK_RUNS_PR366_WITH_WINDOWS = [...CHECK_RUNS_PR366, ...syntheticPasses(SOURCE_HYGIENE_PASS.name)];
   const CHECKS_PR366_WITH_WINDOWS = {
     ...CHECKS_PR366,
     check_runs: CHECK_RUNS_PR366_WITH_WINDOWS,
-    total_count: CHECKS_PR366.total_count + 2,
+    total_count: CHECK_RUNS_PR366_WITH_WINDOWS.length,
   };
 
   const PR366_HEAD = 'e02bcf280dc50bb8df032744aa2a2520c02865ee';
