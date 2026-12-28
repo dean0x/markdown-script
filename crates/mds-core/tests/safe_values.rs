@@ -400,3 +400,60 @@ fn a_define_can_prove_a_code_span_when_the_caller_starts_a_paragraph() {
         "`a'b|c`",
     );
 }
+
+#[test]
+fn every_expression_form_has_an_output_row() {
+    let rows = [
+        ("Var", "@for v in x.list:\n{{v}}\n@end", SAFE),
+        ("MemberAccess", "{{x.text}}", SAFE),
+        ("Call", "{{trim(x.text)}}", SAFE),
+        (
+            "QualifiedCall",
+            "@import \"./part.mds\" as part\n{{part.echo(x.text)}}",
+            SAFE,
+        ),
+        ("Calc", "{{x.n - 6}} / {{x.text}}", "-5 / \\# New line"),
+        (
+            "StringLiteral",
+            "@if x.word == \"yes\":\n{{x.text}}\n@end",
+            SAFE,
+        ),
+        ("NumberLiteral", "@if x.n == 1:\n{{x.text}}\n@end", SAFE),
+        ("BooleanLiteral", "@if x.b == true:\n{{x.text}}\n@end", SAFE),
+        ("NullLiteral", "@if x.z == null:\n{{x.text}}\n@end", SAFE),
+    ];
+    let variants = include_str!("../src/ast.rs")
+        .split_once("pub enum Expr {\n")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0
+        .lines()
+        .filter_map(|line| {
+            let name = line
+                .strip_prefix("    ")?
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .next()?;
+            name.starts_with(|ch: char| ch.is_ascii_uppercase())
+                .then_some(name)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(variants, rows.iter().map(|(name, _, _)| *name).collect());
+    let value = json!({"text": RAW, "list": [RAW], "word": "yes", "n": 1, "b": true, "z": null})
+        .to_string();
+    for (name, body, expected) in rows {
+        let fs = VirtualFs::new(HashMap::from([
+            ("main.mds".into(), format!("{HEAD}{body}")),
+            ("part.mds".into(), "@define echo(a):\n{{a}}\n@end\n".into()),
+            ("value.json".into(), value.clone()),
+        ]));
+        let result =
+            mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap();
+        assert_eq!(
+            result.into_markdown().unwrap(),
+            format!("{expected}\n"),
+            "{name}"
+        );
+    }
+}
