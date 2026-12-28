@@ -26,6 +26,8 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 - Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
 - Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.
 - Use `ask:` to declare questions. Pass answers and a day from the CLI, libraries, or bundler plugins.
+- Share one `ask` map across pages in a folder build or bundler build. Each page uses only the answers it needs.
+  The folder build rejects unused answer names. Bundlers report unused names after a successful build.
 - Read the questions of an `mds::ask` error as data from `err.questions` in Python and in Node.js with the native addon. See [the fields of a question](docs/libraries.md#the-fields-of-a-question).
 - Use `quote()`, `code()` and `parse_json()` to work with structured values and blocks. Try the [decision example](examples/README.md#a-decision-with-a-date-and-an-answer).
 

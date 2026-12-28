@@ -34,7 +34,14 @@ import systemPrompt from './prompts/system.mds';
 | [`@mdscript/rspack-loader`](../packages/rspack-loader/README.md) | Rspack | ^1 \|\| ^2 |
 
 All plugins require `@mdscript/mds` as a peer dependency.
-The plugin or loader options accept `vars`, `network`, `ask`, and `today`, and pass them to `compileFile`.
+The plugin or loader options accept `vars`, `network`, `ask`, and `today`.
+Each page gets only the answers to the questions it declares.
+After a successful build, the plugin gives one notice with the unused question names, not their values.
+Watch builds report each unused name at most once. A Vite dev server gives no such notice.
+The Webpack and Rspack loaders give no notice if the host does not supply a compiler.
+
+`today` is a fixed UTC day. A dev server or watch process keeps it after midnight UTC.
+Restart the process with a new `today` value to use the new day.
 Use the [JavaScript option types](#javascript-and-typescript).
 Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). Only a proven one-time build (for example `vite build` with no watch) is a one-time build. A dev server, a serve, a watch and a build with no mode signal are repeated builds: there an effect method also needs `allowRepeatedMethods`, and each plugin instance keeps one network session, so it sends an unchanged effect request once (the tests that spec §4.12 "Binding hosts", "Bundler build modes", lists). See each package README for configuration details.
 
@@ -90,7 +97,11 @@ try {
 
 For `compile` and `compileFile`, set `ask` to a `Record<string, string>` and `today` to a `YYYY-MM-DD` string.
 Omit either option or set it to `null` or `undefined` to give no input.
-See [questions and the UTC day](../spec.md#questions-and-the-utc-day) for when the compiler needs them.
+By default, `ask` rejects answers to undeclared questions. Set `askShared: true` to ignore those answers.
+A non-boolean `askShared` value gives `mds::invalid_options`. With no `ask` map, a boolean `askShared` has no effect.
+The result lists the entry's question names in `asked`, in declaration order.
+If the entry has no questions, `asked` is absent, except that `compileFile` with a shared answer map returns `asked: []`.
+See [questions and the UTC day](../spec.md#questions-and-the-utc-day) for when the compiler needs these options.
 
 If an answer is missing or wrong, the error has the code `mds::ask`. With the native addon, `err.questions` gives the questions as data:
 

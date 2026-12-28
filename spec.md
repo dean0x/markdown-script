@@ -68,7 +68,10 @@ A question rule has one of these forms:
 - `{from: catalog.teams}` takes choices from a list in a `data:` entry. Add `each: name` to take one field from each object in the list.
 
 A choice list has 1 to 200 distinct strings. Each choice and answer has 1 to 200 Unicode characters on one line, without tabs or control characters.
-An answer for a list must match a choice exactly. Missing, incorrect, or extra answers give `mds::ask` with the question list.
+An answer for a list must match a choice exactly. Missing or incorrect answers give `mds::ask` with the question list.
+By default, an answer to an undeclared question also gives `mds::ask`.
+With shared answers, the compiler uses only the answers to questions that the entry declares.
+Folder builds and bundler plugins use this mode. JavaScript callers can set `askShared: true` with `ask`.
 The error text shows at most 20 choices for each question. Rust, Python, and Node.js with the native addon also [give all of them as data](docs/libraries.md#the-fields-of-a-question).
 Read a checked answer as `ask.name`. The name `ask` is reserved; do not assign it to a variable, alias, loop name, or function.
 A list of choices cannot depend on an effect request or form a data dependency cycle.
@@ -3337,7 +3340,8 @@ mds build template.mds --all-variants --out-dir dist --manifest ship.json
 Use `--ask <name>=<value>` to answer a [question](#questions-and-the-utc-day). Repeat the flag for each answer.
 Only the first `=` separates the name from the text. If a name repeats, MDS warns once and uses its last value.
 In a folder, each page gets only the answers to the questions it declares.
-For each answer that no page uses, the build reports its question name, not its value.
+If no page declares a supplied answer's question, the folder build fails.
+The error lists all unused question names and no answer values.
 If a page fails to compile, the build does not add an unused-answer error.
 A single-file build still rejects an answer to an undeclared question.
 Use `--today YYYY-MM-DD` to set the same UTC day for the compiles in the run.
