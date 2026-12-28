@@ -752,6 +752,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mds-runtime"
+version = "0.13.1"
+
+[[package]]
 name = "mds-wasm"
 version = "0.13.1"
 dependencies = [

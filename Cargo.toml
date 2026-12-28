@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mds-core", "crates/mds-cli", "crates/mds-wasm", "crates/mds-napi", "crates/mds-python", "crates/mds-fetch"]
+members = ["crates/mds-core", "crates/mds-cli", "crates/mds-wasm", "crates/mds-napi", "crates/mds-python", "crates/mds-fetch", "crates/mds-runtime"]
 resolver = "2"
 
 [workspace.package]

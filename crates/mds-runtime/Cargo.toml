@@ -1,0 +1,15 @@
+[package]
+name = "mds-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "MDS (Markdown Script) compiler — safe file writes for the command line"
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["filesystem", "template-engine"]
+
+# The command line's file writer. mds-core and mds-wasm never depend on this crate:
+# `crates/mds-core/tests/supply_chain.rs` fails if they do.
+[dependencies]
