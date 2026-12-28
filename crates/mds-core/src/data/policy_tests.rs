@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use super::policy::*;
 use super::request::Method;
+use super::sends::{EntrySends, SentSource};
 use super::url::{parse_absolute, CheckedUrl, Origin};
 use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_REDIRECTS, MAX_SECRETS};
 
@@ -611,6 +612,7 @@ fn layer_names_are_distinct_kebab_case_words() {
         Layer::Method,
         Layer::RepeatedBuild,
         Layer::ReferenceOrigin,
+        Layer::ClosedList,
     ]
     .map(Layer::name);
     assert_eq!(
@@ -626,6 +628,7 @@ fn layer_names_are_distinct_kebab_case_words() {
             "method",
             "repeated-build",
             "reference-origin",
+            "closed-list",
         ]
     );
 }
@@ -820,4 +823,49 @@ fn narrow_can_not_add_a_method_or_the_second_grant() {
     assert_eq!(method_refusal(&narrowed, Method::Post), Ok(()));
     let closed = narrowed.for_repeated_build(false);
     assert_eq!(method_refusal(&closed, Method::Post), Err(NO_SECOND_GRANT));
+}
+
+/// A closed list permits a request when one record of the same file, entry, origin and
+/// method names each of its secrets and sources. Fewer names pass, one more name or
+/// another file, entry, origin or method does not. No list permits each request, an
+/// empty list none, and each list of a policy must permit the request.
+#[test]
+fn a_closed_list_permits_only_what_one_record_names() {
+    let origin = |item: &str| AllowItem::parse(item).unwrap().origin();
+    let file = |path: &str| SentSource::DataFile { path: path.into() };
+    let record = EntrySends::new("main.mds", "u", origin("a.example"), Method::Get)
+        .with_secrets(vec!["KEY".into()])
+        .with_sources(vec![file("a.json"), file("b.json")]);
+    let base = policy(&["a.example"]);
+    assert!(base.check_closed_list(&record).is_ok());
+    let listed = base.clone().with_closed_list(vec![record.clone()]);
+    assert!(listed.check_closed_list(&record).is_ok());
+    let fewer = record
+        .clone()
+        .with_secrets(Vec::new())
+        .with_sources(vec![file("b.json")]);
+    assert!(listed.check_closed_list(&fewer).is_ok());
+    let outside = [
+        record.clone().with_secrets(vec!["OTHER".into()]),
+        record.clone().with_sources(vec![file("c.json")]),
+        EntrySends::new("lib.mds", "u", origin("a.example"), Method::Get),
+        EntrySends::new("main.mds", "v", origin("a.example"), Method::Get),
+        EntrySends::new("main.mds", "u", origin("b.example"), Method::Get),
+        EntrySends::new("main.mds", "u", origin("a.example"), Method::Head),
+    ];
+    for sends in outside {
+        let refusal = listed.check_closed_list(&sends).unwrap_err();
+        assert_eq!(refusal.layer(), Layer::ClosedList, "{sends:?}");
+    }
+    let empty = base.clone().with_closed_list(Vec::new());
+    assert!(empty.check_closed_list(&fewer).is_err());
+    assert!(listed
+        .clone()
+        .with_closed_list(vec![fewer.clone()])
+        .check_closed_list(&record)
+        .is_err());
+    assert!(empty
+        .with_closed_list(vec![record.clone()])
+        .check_closed_list(&record)
+        .is_err());
 }

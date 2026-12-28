@@ -38,7 +38,11 @@ impl State {
     /// a scope keeps the names of its frontmatter keys.
     pub(crate) fn traces_sources(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        return self.listed.is_some();
+        return self.listed.is_some()
+            || self
+                .net
+                .as_ref()
+                .is_some_and(|ctx| ctx.policy().has_closed_list());
         #[cfg(target_arch = "wasm32")]
         false
     }

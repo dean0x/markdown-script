@@ -443,7 +443,7 @@ impl ModuleCache {
                 }
                 // Before any read or send of the graph.
                 #[cfg(not(target_arch = "wasm32"))]
-                list_sends(
+                trace_sends(
                     data,
                     &crate::data::sends::Scope {
                         graph,
@@ -609,17 +609,18 @@ impl ModuleCache {
     }
 }
 
-/// Name what each URL entry of the graph of `scope` sends, when the compile lists it. An
-/// entry with a source that is not known fails the compile.
+/// Name what each URL entry of the graph of `scope` sends, when the compile lists it or
+/// holds it to a closed list. An entry with a source that is not known fails the
+/// compile, and so does an entry that the closed list does not permit.
 #[cfg(not(target_arch = "wasm32"))]
-fn list_sends(
+fn trace_sends(
     data: &mut resolve::State,
     scope: &crate::data::sends::Scope<'_, '_>,
     mem: &mut MemBudget,
 ) -> Result<(), MdsError> {
-    let Some(listed) = &mut data.listed else {
+    if !data.traces_sources() {
         return Ok(());
-    };
+    }
     for node in scope.graph.unreplayed() {
         let Source::Url(template) = &node.entry.source else {
             continue;
@@ -628,10 +629,14 @@ fn list_sends(
         let Some(sends) = crate::data::sends::entry_sends(node, template, scope, mem)? else {
             return Err(step::unknown_source(node, template, mem)?);
         };
-        // The list keeps the record.
+        // The list and the step context keep the record.
         let bytes = mem.mark() - mark;
         mem.transfer(Part::Temp, Part::Buffers, bytes);
-        crate::data::sends::add(listed, sends);
+        if let Some(listed) = &mut data.listed {
+            crate::data::sends::add(listed, sends);
+        } else if let Some(ctx) = &mut data.net {
+            ctx.hold_to_list(node, template, sends, mem)?;
+        }
     }
     Ok(())
 }

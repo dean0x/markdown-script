@@ -91,6 +91,18 @@ impl EntrySends {
         Self { sources, ..self }
     }
 
+    /// This record names the file, the entry, the origin and the method of `other`, and
+    /// each secret and source that `other` sends.
+    #[must_use]
+    pub fn covers(&self, other: &Self) -> bool {
+        self.same_request(other)
+            && other.secrets.iter().all(|name| self.secrets.contains(name))
+            && other
+                .sources
+                .iter()
+                .all(|source| self.sources.contains(source))
+    }
+
     /// The two name the same file, entry, origin and method.
     fn same_request(&self, other: &Self) -> bool {
         self.module == other.module

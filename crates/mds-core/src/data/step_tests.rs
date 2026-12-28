@@ -12,6 +12,7 @@ use super::encode::{check_header_value, encode_path_segment, encode_query, Encod
 use super::encode_tests::{vectors, Vector};
 use super::policy::{AllowItem, NetworkPolicy, Secret, SecretValue};
 use super::request::{HeaderValue, Method, Request, RequestId, RunKey};
+use super::sends::EntrySends;
 use super::step::{FetchState, Outcome, RemoteInput, Response, StepCtx, TransportFailure};
 use super::{convert, Accept, DataInput, DataLabel};
 use crate::evaluator::budget::MemBudget;
@@ -2112,4 +2113,29 @@ fn the_engine_scan_reports_each_planted_reach() {
         .flat_map(|(path, text)| engine_reach_findings(path, text))
         .collect();
     assert_eq!(findings, ["resolver/nested/planted.rs:2: scan_secrets"]);
+}
+
+/// With a closed list that misses one entry, the compile needs no request at all: the
+/// listed entry is not in the needed list either. Control: a list of both entries gives
+/// both requests.
+#[test]
+fn a_closed_list_refusal_adds_no_request() {
+    let main = "---\ndata:\n  a: https://a.example/a\n  b: https://a.example/b\n---\n{{a}}{{b}}\n";
+    let base = policy(&["a.example"]);
+    let origin = AllowItem::parse("a.example").unwrap().origin();
+    let record = |entry: &str| EntrySends::new("main.mds", entry, origin.clone(), Method::Get);
+    let run = |list: Vec<EntrySends>| {
+        run_round(
+            &[("main.mds", main)],
+            &Runtime::new(),
+            &base.clone().with_closed_list(list),
+            &Responses::new(),
+        )
+    };
+    let (result, needed) = run(vec![record("a")]);
+    assert!(result.unwrap_err().to_string().contains("closed-list"));
+    assert!(needed.is_empty(), "{needed:?}");
+    let (result, needed) = run(vec![record("a"), record("b")]);
+    assert!(result.is_ok());
+    assert_eq!(needed.len(), 2);
 }

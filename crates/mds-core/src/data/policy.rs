@@ -9,9 +9,13 @@
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 use super::decl::is_credential_header;
 use super::request::Method;
+#[cfg(not(target_arch = "wasm32"))]
+use super::sends::EntrySends;
 use super::url::{self, CheckedUrl, Host, Origin, Scheme};
 use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_REDIRECTS, MAX_SECRETS};
 use crate::parser::is_valid_identifier;
@@ -105,6 +109,18 @@ pub(crate) const SENDER_METHOD_REFUSED: Refusal = Refusal::new(
 pub(crate) const EFFECT_OUTSIDE_ENTRY_MODULE: Refusal = Refusal::new(
     Layer::Method,
     "an effect method is allowed in the entry module only",
+);
+
+/// The refusal of a request that a closed list does not permit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const NOT_LISTED: Refusal =
+    Refusal::new(Layer::ClosedList, "the request is not in the closed list");
+
+/// The refusal of a redirect hop that a closed list does not permit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REDIRECT_NOT_LISTED: Refusal = Refusal::new(
+    Layer::ClosedList,
+    "the redirect target is not in the closed list",
 );
 
 /// The refusal of a value with no known source.
@@ -413,6 +429,9 @@ pub struct NetworkPolicy {
     repeated_methods: bool,
     /// The strict origin option.
     strict: bool,
+    /// The closed lists. Each one must permit each request.
+    #[cfg(not(target_arch = "wasm32"))]
+    closed: Vec<Arc<[EntrySends]>>,
 }
 
 impl NetworkPolicy {
@@ -429,6 +448,8 @@ impl NetworkPolicy {
             repeated: false,
             repeated_methods: false,
             strict: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            closed: Vec::new(),
         })
     }
 
@@ -508,6 +529,39 @@ impl NetworkPolicy {
         }
         self.secrets.push(secret);
         Ok(self)
+    }
+
+    /// Hold each request to a closed list: a request passes only when one record of the
+    /// list names its file, entry, origin and method, and each secret and source that it
+    /// sends ([`EntrySends::covers`]). The core refuses each other request at the
+    /// `closed-list` check before any send and before a stored response is used, and a
+    /// redirect hop to an origin that no record of the entry names before the hop is
+    /// sent. A list only narrows: each other check stays, and a policy with more than
+    /// one list needs each of them to permit a request. An empty list permits none.
+    ///
+    /// Get the records of a template from
+    /// [`list_sends_native_fs`](crate::list_sends_native_fs).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_closed_list(mut self, list: Vec<EntrySends>) -> Self {
+        self.closed.push(list.into());
+        self
+    }
+
+    /// The policy has a closed list ([`NetworkPolicy::with_closed_list`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_closed_list(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// Each closed list has a record that covers `sends`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn check_closed_list(&self, sends: &EntrySends) -> Result<(), Refusal> {
+        self.closed
+            .iter()
+            .all(|list| list.iter().any(|record| record.covers(sends)))
+            .then_some(())
+            .ok_or(NOT_LISTED)
     }
 
     /// A policy with only the grants of `items` and `imports`. Each item must permit no

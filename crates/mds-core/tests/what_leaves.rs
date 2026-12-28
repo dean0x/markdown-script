@@ -3,7 +3,11 @@
 
 use std::collections::HashMap;
 
-use mds::{list_sends_virtual_fs, EntrySends, MdsError, Method, SentSource, Value, VirtualFs};
+use mds::{
+    list_sends_virtual_fs, AllowItem, CompileOptions, EntrySends, FetchContext, FetchState,
+    MdsError, Method, NetworkPolicy, Request, Response, RunKey, Secret, SecretValue, SentSource,
+    Step, Value, VirtualFs,
+};
 
 fn files(files: &[(&str, &str)]) -> VirtualFs {
     VirtualFs::new(
@@ -193,4 +197,243 @@ fn a_reference_to_no_source_gives_no_list() {
     )])
     .unwrap_err();
     assert!(error.to_string().contains("nope"), "{error}");
+}
+
+// ── The closed list ─────────────────────────────────────────────────────────
+
+/// A policy that allows `a.example` and `b.example`, with POST and the secrets `KEY`
+/// and `OTHER` for `a.example`.
+fn policy() -> NetworkPolicy {
+    let origin = |item: &str| AllowItem::parse(item).unwrap().origin();
+    let secret = |name: &str, value: &str| {
+        let value = SecretValue::new(value.into()).unwrap();
+        Secret::new(name, value, origin("a.example")).unwrap()
+    };
+    let items = ["a.example", "b.example"]
+        .map(|item| AllowItem::parse(item).unwrap())
+        .to_vec();
+    NetworkPolicy::new(items)
+        .unwrap()
+        .with_methods(vec![Method::Post])
+        .unwrap()
+        .with_secret(secret("KEY", "k-value"))
+        .unwrap()
+        .with_secret(secret("OTHER", "o-value"))
+        .unwrap()
+}
+
+fn step(main: &str, policy: NetworkPolicy, state: &FetchState) -> Result<Step, MdsError> {
+    let fs = files(&[
+        ("main.mds", main),
+        ("cfg.json", r#"{"id":"1"}"#),
+        ("private.json", r#"{"id":"2"}"#),
+    ]);
+    let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
+    mds::compile_step_virtual_fs(fs, "main.mds", None, CompileOptions::default(), &ctx, state)
+}
+
+fn need(step: Result<Step, MdsError>) -> Vec<Request> {
+    match step {
+        Ok(Step::Need(requests)) => requests,
+        other => panic!("expected requests, got {other:?}"),
+    }
+}
+
+/// The refusal of a request that the closed list does not permit.
+fn assert_not_listed(result: Result<Step, MdsError>, reason: &str) {
+    let error = match result {
+        Err(error) => error.serialize(),
+        Ok(step) => panic!("expected a refusal, got {step:?}"),
+    };
+    assert_eq!(error.code, "mds::network_denied", "{error:?}");
+    assert!(
+        error.message.ends_with(&format!("closed-list: {reason}")),
+        "{}",
+        error.message
+    );
+}
+
+const NOT_LISTED: &str = "the request is not in the closed list";
+const REDIRECT_NOT_LISTED: &str = "the redirect target is not in the closed list";
+
+fn listed(main: &str) -> Vec<EntrySends> {
+    list(&[
+        ("main.mds", main),
+        ("cfg.json", r#"{"id":"1"}"#),
+        ("private.json", r#"{"id":"2"}"#),
+    ])
+    .unwrap()
+}
+
+fn closed(main: &str) -> NetworkPolicy {
+    policy().with_closed_list(listed(main))
+}
+
+const APPROVED: &str = "---\ndata:\n  cfg: ./cfg.json\n  hidden: ./private.json\n  u:\n    url: https://a.example/{{cfg.id}}\n    headers:\n      authorization: {secret: KEY, prefix: ''}\n---\n{{u}}\n";
+
+/// TP-97 (core part): a template that adds a value, a secret, a method or an entry to
+/// what the list permits sends nothing. Control: the listed template needs its request.
+#[test]
+fn a_request_outside_the_closed_list_is_refused_before_any_send() {
+    let empty = FetchState::new();
+    assert_eq!(need(step(APPROVED, closed(APPROVED), &empty)).len(), 1);
+    let changes = [
+        ("{{cfg.id}}", "{{cfg.id}}/{{hidden.id}}"),
+        ("secret: KEY", "secret: OTHER"),
+        ("    headers:\n", "    method: POST\n    headers:\n"),
+        ("a.example", "b.example"),
+        ("  u:\n", "  renamed:\n"),
+    ];
+    for (old, new) in changes {
+        let changed = APPROVED.replace(old, new).replace("{{u}}", "x");
+        let changed = if new == "b.example" {
+            changed.replace(
+                "    headers:\n      authorization: {secret: KEY, prefix: ''}\n",
+                "",
+            )
+        } else {
+            changed
+        };
+        assert_not_listed(step(&changed, closed(APPROVED), &empty), NOT_LISTED);
+        // Control: the list of the changed template permits it.
+        assert_eq!(need(step(&changed, closed(&changed), &empty)).len(), 1);
+    }
+}
+
+/// One entry outside the list refuses the compile, so no request of it goes out, not
+/// even the listed one.
+#[test]
+fn one_entry_outside_the_list_stops_each_request() {
+    let approved = "---\ndata:\n  a: https://a.example/a\n---\n{{a}}\n";
+    let both = "---\ndata:\n  a: https://a.example/a\n  b: https://b.example/b\n---\n{{a}}{{b}}\n";
+    assert_not_listed(step(both, closed(approved), &FetchState::new()), NOT_LISTED);
+    assert_eq!(need(step(both, closed(both), &FetchState::new())).len(), 2);
+}
+
+/// A stored answer of a request outside the list is not used.
+#[test]
+fn a_stored_answer_outside_the_list_is_not_used() {
+    let requests = need(step(APPROVED, policy(), &FetchState::new()));
+    let state = FetchState::new()
+        .with_response(requests[0].id(), Response::http(200, vec![], b"1".to_vec()))
+        .unwrap();
+    assert_not_listed(
+        step(APPROVED, policy().with_closed_list(Vec::new()), &state),
+        NOT_LISTED,
+    );
+    assert!(matches!(
+        step(APPROVED, closed(APPROVED), &state),
+        Ok(Step::Done(_))
+    ));
+}
+
+fn redirected(requests: &[Request], location: &str) -> FetchState {
+    let answer = Response::http(
+        302,
+        vec![("location".into(), location.as_bytes().to_vec())],
+        Vec::new(),
+    );
+    FetchState::new()
+        .with_response(requests[0].id(), answer)
+        .unwrap()
+}
+
+/// A redirect to an origin that the list does not record for the entry stops before the
+/// send. Controls: the same origin is followed, and so is the other origin once the
+/// list records it for the entry.
+#[test]
+fn a_redirect_to_an_origin_outside_the_list_stops() {
+    let approved = "---\ndata:\n  u: https://a.example/a\n---\n{{u}}\n";
+    let requests = need(step(approved, closed(approved), &FetchState::new()));
+    let same = redirected(&requests, "https://a.example/next");
+    assert_eq!(need(step(approved, closed(approved), &same)).len(), 1);
+
+    let other = redirected(&requests, "https://b.example/next");
+    assert_not_listed(
+        step(approved, closed(approved), &other),
+        REDIRECT_NOT_LISTED,
+    );
+    let mut list = listed(approved);
+    let elsewhere = "---\ndata:\n  u: https://b.example/a\n---\n{{u}}\n";
+    list.extend(listed(elsewhere));
+    let next = need(step(approved, policy().with_closed_list(list), &other));
+    assert_eq!(next[0].url().origin().to_string(), "https://b.example");
+}
+
+/// Two entries with one request share its answer. The second entry is held to its own
+/// record on the redirect chain that the first one followed.
+#[test]
+fn a_shared_redirect_chain_is_held_to_each_record() {
+    let main = "---\ndata:\n  u: https://a.example/a\n  v: https://a.example/a\n---\n{{u}}{{v}}\n";
+    let requests = need(step(main, closed(main), &FetchState::new()));
+    let state = redirected(&requests, "https://b.example/next");
+    let mut list = listed(main);
+    let mut also = list[0].clone();
+    also.origin = AllowItem::parse("b.example").unwrap().origin();
+    list.push(also);
+    let policy_u = policy().with_closed_list(list.clone());
+    // `u` may follow the redirect, `v` may not: the compile stops before the send.
+    assert_not_listed(step(main, policy_u, &state), REDIRECT_NOT_LISTED);
+    let mut also = list[1].clone();
+    also.origin = AllowItem::parse("b.example").unwrap().origin();
+    list.push(also);
+    let next = need(step(main, policy().with_closed_list(list.clone()), &state));
+    let state = state
+        .with_response(next[0].id(), Response::http(200, vec![], b"1".to_vec()))
+        .unwrap();
+    assert!(matches!(
+        step(main, policy().with_closed_list(list.clone()), &state),
+        Ok(Step::Done(_))
+    ));
+    list.pop();
+    assert_not_listed(
+        step(main, policy().with_closed_list(list), &state),
+        REDIRECT_NOT_LISTED,
+    );
+}
+
+/// A list only narrows: it permits nothing that the allow list refuses, and a second
+/// list does not widen the first one. Control: with no list, the request is needed.
+#[test]
+fn a_closed_list_only_narrows_the_policy() {
+    let outside = "---\ndata:\n  u: https://c.example/a\n---\n{{u}}\n";
+    let error = step(outside, closed(outside), &FetchState::new()).unwrap_err();
+    assert!(error.to_string().contains("allow-list"), "{error}");
+    let empty = FetchState::new();
+    assert_eq!(need(step(APPROVED, policy(), &empty)).len(), 1);
+    let narrowed = closed(APPROVED)
+        .with_closed_list(Vec::new())
+        .with_closed_list(listed(APPROVED));
+    assert_not_listed(step(APPROVED, narrowed, &empty), NOT_LISTED);
+}
+
+/// A frontmatter value that another file declares is a new item, also for an entry of a
+/// base file. Control: the list of the changed template permits it.
+#[test]
+fn a_frontmatter_value_of_another_file_is_a_new_item() {
+    let base = (
+        "base.mds",
+        "---\nregion: eu\ndata:\n  u: https://a.example/{{region}}\n---\n@block body:\n{{u}}\n@end\n",
+    );
+    let plain = "@extends \"./base.mds\"\n";
+    let child = "---\nregion: us\n---\n@extends \"./base.mds\"\n";
+    let run = |main: &str, list: Vec<EntrySends>| {
+        let ctx = FetchContext::new(
+            policy().with_imports(true).with_closed_list(list),
+            RunKey::from_bytes([7; 32]),
+        );
+        mds::compile_step_virtual_fs(
+            files(&[base, ("main.mds", main)]),
+            "main.mds",
+            None,
+            CompileOptions::default(),
+            &ctx,
+            &FetchState::new(),
+        )
+    };
+    let approved = list(&[base, ("main.mds", plain)]).unwrap();
+    assert_eq!(need(run(plain, approved.clone())).len(), 1);
+    assert_not_listed(run(child, approved), NOT_LISTED);
+    let changed = list(&[base, ("main.mds", child)]).unwrap();
+    assert_eq!(need(run(child, changed)).len(), 1);
 }

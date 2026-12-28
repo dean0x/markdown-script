@@ -1770,6 +1770,18 @@ host secrets. The core checks each request against it before the request leaves 
   `strict_origins_refuse_a_cross_origin_effect_request_before_any_send` in `cli_net.rs`, and
   'TP-104 (JS part, strict): a DELETE that uses a value of another origin fails before any send;
   control: the same origin sends once' in `packages/mds/__test__/net.spec.mjs`.
+- **Closed list (Rust hosts).** `list_sends_native_fs` and `list_sends_virtual_fs` name what
+  each URL entry sends, with no request: the declaring file, the entry, the origin, the method,
+  the secret names, and the source of each value in the URL, the headers and the body. A source
+  is a data file, a page collection, another URL entry, a question, a runtime value or a
+  frontmatter value with its file. A value counts with each source that it comes from, also
+  through other entries. A policy with a closed list of these records
+  (`NetworkPolicy::with_closed_list`) refuses a request that no record covers with
+  `mds::network_denied` (`closed-list`), before any send and before a stored response is used.
+  It also refuses a redirect to an origin that no record of the entry names. A value with no
+  known source fails the same way. A list only narrows the policy. A policy with no closed
+  list does not change. The CLI, Node and Python have no closed list. Tests:
+  `what_leaves.rs`.
 - **Narrowing.** A host can make a narrower policy from a wider one. Each item must permit no
   request that the wider list refuses, and the import opt-in can be on only when the wider
   policy has it. An IP address item with a port can open a refused address (below), so it needs
@@ -2087,8 +2099,8 @@ network access denied for data entries: "main.mds", entry "u", URL "https://api.
 ```
 
 The checks are `allow-list`, `import-opt-in`, `url-parser`, `redirect-check`,
-`secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build` and
-`reference-origin`. Each check has its own fixed help. A `response-check` refusal ends with the
+`secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build`,
+`reference-origin` and `closed-list`. Each check has its own fixed help. A `response-check` refusal ends with the
 secret name, as ` (secret "NAME")`. A transport failure gives `network error in <request>:
 <reason>`. The message never holds the expanded URL, a header value, a body byte, a secret
 value or response text (`layer_names_are_distinct_kebab_case_words` in `policy_tests.rs`,
@@ -3130,7 +3142,7 @@ and I/O failures are described below the table.
 | `mds::yaml` | Frontmatter YAML the parser refuses (syntax, duplicate keys, nesting beyond the parser's limits — §4.1), or a [reserved output key form error](#reserved-output-keys). Also, a syntax error in a YAML or JSON data file. For a data file, the message names the project-relative file and the entry, escaped, without source text. | resolver | 1 / 2 | all |
 | `mds::json` | Malformed JSON, or a non-object root, in `load_vars_str` and other JSON sites except data files | `mds-core` vars API | 1 / 2 | Rust, CLI |
 | `mds::data` | Invalid data declaration or a data value that violates the data rules, such as a duplicate key or a number outside the supported range. The message names the project-relative module and, where applicable, the entry and field. These labels are escaped. Resolver errors normally have no source span. A `parse_json()` error names the function instead of the module. In arithmetic or an order comparison, it can have a source span. | resolver, evaluator | 1 / 2 | CLI, Rust, napi, WASM, Python |
-| `mds::network_denied` | A compile needs a network data entry with no replay value. The message names the entries and their project-relative modules, escaped, with no source span; the help is the replay help. Also a step compile that refuses a request (§4.12 "Step compiles"): the message names the module, the entry, the URL as declared and the origin, escaped, then the check (`allow-list`, `import-opt-in`, `url-parser`, `redirect-check`, `secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build` or `reference-origin`) and its fixed reason, and a secret by name only. The help is fixed text for each check. The Rust constructor is `MdsError::network_refused`. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python |
+| `mds::network_denied` | A compile needs a network data entry with no replay value. The message names the entries and their project-relative modules, escaped, with no source span; the help is the replay help. Also a step compile that refuses a request (§4.12 "Step compiles"): the message names the module, the entry, the URL as declared and the origin, escaped, then the check (`allow-list`, `import-opt-in`, `url-parser`, `redirect-check`, `secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build`, `reference-origin` or `closed-list`) and its fixed reason, and a secret by name only. The help is fixed text for each check. The Rust constructor is `MdsError::network_refused`. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python |
 | `mds::network` | A request of a network data entry failed in transport, or its answer has a status that is not 2xx and the entry has no status envelope (`the server answered with HTTP status <n>`). The message names the project-relative module, the entry, the URL as declared and the origin, escaped, with no source span. It never holds the expanded URL, a header value or a body. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python, `@mdscript/mds` |
 | `mds::invalid_vars` | `--vars` file is malformed JSON or not an object (`load_vars_file`) | `mds-core` vars API | 1 / 2 | CLI, Rust |
 | `mds::var_conflict` | Same key given to both `--set` and `--set-string`. Variant builds and `mds diff` also exit 1 before a compile. | CLI | 1 / 1 | CLI |

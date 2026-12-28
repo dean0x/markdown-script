@@ -72,16 +72,18 @@ use indexmap::IndexMap;
 use super::decl::{is_sender_header, BodyTemplate, HeaderSource, RequestTemplate, Source};
 use super::encode::{self, FieldLabel, Target};
 use super::graph::{Graph, Node};
-#[cfg(not(target_arch = "wasm32"))]
-use super::policy::UNKNOWN_SOURCE;
 use super::policy::{
     HopError, Layer, NetworkPolicy, Refusal, ADDRESS_REFUSED, EFFECT_OUTSIDE_ENTRY_MODULE,
     REFERENCE_ORIGIN_REFUSED, SENDER_METHOD_REFUSED, SENDER_REFUSED,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use super::policy::{NOT_LISTED, REDIRECT_NOT_LISTED, UNKNOWN_SOURCE};
 use super::request::RunKey;
 use super::request::{
     identity_bytes, CacheRule, HeaderValue, Method, Request, RequestHeader, RequestId, RequestParts,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use super::sends::EntrySends;
 use super::url::{self, Host, Origin};
 use super::{convert, envelope, Accept, DataInput, DataLabel};
 use crate::error::request_location;
@@ -389,12 +391,19 @@ pub(crate) struct StepCtx {
     /// the key because one request can bind a body and an envelope of different shapes.
     memo: HashMap<(RequestId, bool), MemoValue>,
     remote: Vec<RemoteInput>,
+    /// With a closed list, what each URL entry sends, by the file and the entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    listed: HashMap<(String, String), EntrySends>,
 }
 
 #[derive(Clone)]
 struct MemoValue {
     value: Arc<Value>,
     envelope_request_id: Option<RequestId>,
+    /// The origins of the requests of the chain that gave the value. An entry that
+    /// shares the value is held to its own record at each of them.
+    #[cfg(not(target_arch = "wasm32"))]
+    hops: Arc<[Origin]>,
 }
 
 /// The result of a step compile.
@@ -423,6 +432,8 @@ impl StepCtx {
             consumed: HashSet::new(),
             memo: HashMap::new(),
             remote: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            listed: HashMap::new(),
         }
     }
 
@@ -464,6 +475,50 @@ impl StepCtx {
             // Pending data with no request, or a request with no pending entry.
             _ => Err(MdsError::internal()),
         }
+    }
+
+    /// Refuse the URL entry of `node` when the closed list does not permit what it
+    /// sends. Keep the record for the redirect hops of its request.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hold_to_list(
+        &mut self,
+        node: Node<'_>,
+        template: &RequestTemplate,
+        sends: EntrySends,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        if let Err(refusal) = self.policy.check_closed_list(&sends) {
+            let literal = literal_origin(&template.url, mem)?;
+            mem.charge(Part::Temp, Some(origin_text_bytes(&literal)))?;
+            return Err(request_label(node, template, &literal).refused(refusal, None));
+        }
+        mem.charge(
+            Part::Buffers,
+            Some(2 * size_of::<((String, String), EntrySends)>()),
+        )?;
+        self.listed
+            .insert((sends.module.clone(), sends.entry.clone()), sends);
+        Ok(())
+    }
+
+    /// With a closed list, refuse a request of the URL entry of `node` to an `origin`
+    /// that the list does not record for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_listed_origin(&self, node: Node<'_>, origin: &Origin) -> Result<(), Refusal> {
+        if !self.policy.has_closed_list() {
+            return Ok(());
+        }
+        let key = (node.module.to_owned(), node.entry.name.clone());
+        let Some(sends) = self.listed.get(&key) else {
+            return Err(NOT_LISTED);
+        };
+        let hop = EntrySends {
+            origin: origin.clone(),
+            ..sends.clone()
+        };
+        self.policy
+            .check_closed_list(&hop)
+            .map_err(|_| REDIRECT_NOT_LISTED)
     }
 
     /// The requests that the compile needs so far, in derive order.
@@ -950,10 +1005,25 @@ fn follow(
 ) -> Result<Bound, MdsError> {
     let responses = Arc::clone(&ctx.responses);
     let mut chain = [None; MAX_REDIRECTS + 1];
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut origins = Vec::new();
     for hop in 0..=MAX_REDIRECTS {
         let id = request.id();
         chain[hop] = Some(id);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let origin = request.url().origin();
+            mem.charge(Part::Temp, Some(origin_text_bytes(&origin)))?;
+            origins.push(origin);
+        }
         if let Some(value) = ctx.memo.get(&(id, shape.envelope)) {
+            #[cfg(not(target_arch = "wasm32"))]
+            for origin in value.hops.iter() {
+                ctx.check_listed_origin(node, origin).map_err(|refusal| {
+                    label.origin = origin.to_string();
+                    label.refused(refusal, None)
+                })?;
+            }
             return bind_value(value.clone(), &chain[..=hop], node, &label, ctx, mem);
         }
         if let Some(needed) = ctx.needed.get_mut(&id) {
@@ -1000,7 +1070,7 @@ fn follow(
         }
         let bound = match status {
             301 | 302 | 303 | 307 | 308 if !request.method().is_effect() => {
-                let next = redirect(&request, shape.accept, headers, hop, &label, ctx, mem)?;
+                let next = redirect(node, &request, shape.accept, headers, hop, &label, ctx, mem)?;
                 let origin = next.url().origin();
                 mem.charge(Part::Temp, Some(origin_text_bytes(&origin)))?;
                 label.origin = origin.to_string();
@@ -1038,9 +1108,18 @@ fn follow(
             Part::Buffers,
             Some(size_of::<Value>() + 2 * size_of::<usize>()),
         )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        mem.charge(
+            Part::Buffers,
+            origins.iter().try_fold(0usize, |sum, origin| {
+                sum.checked_add(origin_text_bytes(origin))
+            }),
+        )?;
         let binding = MemoValue {
             value: Arc::new(value),
             envelope_request_id: shape.envelope.then_some(id),
+            #[cfg(not(target_arch = "wasm32"))]
+            hops: origins.into(),
         };
         return bind_value(binding, &chain[..=hop], node, &label, ctx, mem);
     }
@@ -1050,7 +1129,10 @@ fn follow(
 
 /// The next request of a redirect response to `request`, after the location, the hop
 /// and the header checks.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
 fn redirect(
+    node: Node<'_>,
     request: &Request,
     accept: Accept,
     headers: &[(String, Vec<u8>)],
@@ -1101,6 +1183,10 @@ fn redirect(
             )),
             HopError::Refused(refusal) => label.refused(refusal, None),
         })?;
+    // The closed list narrows what the hop check allows.
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx.check_listed_origin(node, &next.origin())
+        .map_err(|refusal| label.refused(refusal, None))?;
     let mut kept = Vec::with_capacity(request.headers().len());
     for header in request.headers() {
         let secret = matches!(header.value(), HeaderValue::Secret { .. });
