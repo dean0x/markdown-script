@@ -291,6 +291,7 @@ fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
                 ],
                 ("resolver/process.rs", NATIVE) => &[
                     "listing_memo: Option<&'a mut super::PageWalkMemo>,",
+                    "if let Some(set) = self",
                     "let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);",
                     "lend(&mut self.read_set).map(|set| super::walk::ListingPreflight {",
                     "mut listing: Option<super::walk::ListingPreflight<'_>>,",
