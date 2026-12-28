@@ -749,6 +749,8 @@ impl ModuleCache {
         let (own_fm_values, own_fm_bytes) =
             parse_frontmatter_mapping(module.frontmatter.as_ref(), &mut self.budget.mem)?;
 
+        crate::ask::check_entry(own_fm_values.as_ref(), false)?;
+
         // Build scope for @define closure capture (base functions must be available).
         let (mut scope, fm_imports) = build_scope_from_frontmatter(
             module.frontmatter.as_ref(),

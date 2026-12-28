@@ -219,6 +219,7 @@ impl ModuleCache {
         ctx: &ModuleCtx<'_>,
         warnings: &mut Vec<String>,
     ) -> Result<(), MdsError> {
+        crate::ask::check_binding(alias)?;
         let collision =
             || MdsError::name_collision_at(alias, ctx.file_str, ctx.source, offset, alias.len());
         if scope.get_namespace(alias).is_some() || scope.is_page_alias(alias) {

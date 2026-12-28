@@ -58,6 +58,8 @@ pub(crate) const RESERVED_MERGE_KEYS: &[&str] = &[
     "extends",
     crate::lexer::INDENTED_DIRECTIVES,
     "data",
+    crate::ask::NAME,
+    crate::ask::FAULT,
 ];
 
 /// Deep-merge two YAML `Mapping`s with base-wins-if-absent / child-wins-if-present semantics.
@@ -796,6 +798,7 @@ fn parse_alias_entry(
              and contain only alphanumeric characters or '_'"
         )));
     }
+    crate::ask::check_binding(alias)?;
     Ok(FrontmatterImport::Alias {
         path,
         alias: alias.clone(),

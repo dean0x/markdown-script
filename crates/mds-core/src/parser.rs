@@ -544,6 +544,10 @@ impl Parser<'_> {
         let iterable_str = rest[in_idx + 4..].trim();
 
         let (key_var, var) = parse_for_vars(var_part)?;
+        crate::ask::check_binding(&var)?;
+        if let Some(key) = &key_var {
+            crate::ask::check_binding(key)?;
+        }
 
         // Parse iterable as a full expression (variable, dot-path, function call, etc.)
         let iterable = parse_expr_inner(iterable_str).map_err(|e| {
@@ -744,7 +748,11 @@ impl Parser<'_> {
         }
 
         let params_str = &rest[paren_start + 1..paren_end];
+        crate::ask::check_binding(&name)?;
         let params = parse_define_params(params_str, &name)?;
+        for param in &params {
+            crate::ask::check_binding(&param.name)?;
+        }
 
         let body = self.parse_body(&["@end"], &[])?;
 

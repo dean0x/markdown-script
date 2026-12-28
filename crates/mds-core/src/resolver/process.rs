@@ -375,6 +375,7 @@ impl DataGraphWalk<'_> {
         let module = super::parse_with_ctx(&tokens, &display, source)?;
         drop(tokens);
         let (mapping, _) = parse_frontmatter_mapping(module.frontmatter.as_ref(), mem)?;
+        crate::ask::check_entry(mapping.as_ref(), supplied_dir.is_some())?;
         let imports = mapping
             .as_ref()
             .and_then(|m| m.get("imports"))
@@ -1168,6 +1169,8 @@ impl ModuleCache {
         // module entry keeps the tree.
         let (frontmatter_values, frontmatter_bytes) =
             parse_frontmatter_mapping(module.frontmatter.as_ref(), &mut self.budget.mem)?;
+
+        crate::ask::check_entry(frontmatter_values.as_ref(), self.resolving.len() == 1)?;
 
         // Branch: child template (@extends) vs. standalone module.
         if let Some(ext) = module.extends.clone() {

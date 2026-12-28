@@ -253,8 +253,14 @@ impl Declarations {
 // SYNC POINT: a reserved frontmatter key is not a scope name. Audit
 // `RESERVED_OUTPUT_KEYS` in lib.rs and the sites that it names.
 fn is_scope_key(name: &str, is_md: bool) -> bool {
-    !(matches!(name, "data" | "imports" | crate::lexer::INDENTED_DIRECTIVES)
-        || is_md && name == "type")
+    !(matches!(
+        name,
+        "data"
+            | "imports"
+            | crate::lexer::INDENTED_DIRECTIVES
+            | crate::ask::NAME
+            | crate::ask::FAULT
+    ) || is_md && name == "type")
 }
 
 fn sorted_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {

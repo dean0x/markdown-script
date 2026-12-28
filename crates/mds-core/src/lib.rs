@@ -40,6 +40,7 @@
 //! ```
 
 pub(crate) mod arity;
+pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod builtins;
 pub(crate) mod data;
@@ -1231,6 +1232,16 @@ pub(crate) const RESERVED_OUTPUT_KEYS: &[ReservedOutputKey] = &[
         name: "data",
         only_value: None,
         form_message: "write `data:` at the start of a line",
+    },
+    ReservedOutputKey {
+        name: ask::NAME,
+        only_value: None,
+        form_message: "write `ask:` at the start of a line",
+    },
+    ReservedOutputKey {
+        name: ask::FAULT,
+        only_value: None,
+        form_message: "write `on_fault:` at the start of a line",
     },
 ];
 const RESERVED_KEY_FORM: &str = "write reserved frontmatter keys at the start of a line";

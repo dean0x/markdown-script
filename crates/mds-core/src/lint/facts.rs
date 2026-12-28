@@ -329,6 +329,8 @@ pub(super) const RESERVED: &[&str] = &[
     "extends",
     "prompt",
     "data",
+    crate::ask::NAME,
+    crate::ask::FAULT,
     crate::lexer::INDENTED_DIRECTIVES,
 ];
 

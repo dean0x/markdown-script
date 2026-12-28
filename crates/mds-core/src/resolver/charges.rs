@@ -80,7 +80,8 @@ impl ModuleCache {
             let bytes = runtime
                 .bytes()
                 .and_then(|n| n.checked_add(self.pages.retained_bytes()));
-            layer = self.budget.mem.charge(Part::Buffers, bytes);
+            layer = crate::ask::check_runtime(runtime)
+                .and_then(|()| self.budget.mem.charge(Part::Buffers, bytes));
         }
         self.resolving.insert(key.to_string());
         layer

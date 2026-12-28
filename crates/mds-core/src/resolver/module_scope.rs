@@ -210,7 +210,11 @@ fn frontmatter_layer(
             continue;
         };
         // SYNC POINT: audit the output, merge and lint reserved keys.
-        if key_str == INDENTED_DIRECTIVES || (key_str == "type" && is_md) {
+        if matches!(
+            key_str.as_str(),
+            INDENTED_DIRECTIVES | crate::ask::NAME | crate::ask::FAULT
+        ) || (key_str == "type" && is_md)
+        {
             continue;
         }
         if key_str == "data" && is_mds {

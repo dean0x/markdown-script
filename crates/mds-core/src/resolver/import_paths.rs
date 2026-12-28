@@ -277,5 +277,8 @@ pub(super) fn parse_frontmatter_mapping(
         }
     }
     crate::prove_reserved_strip(raw, map.as_ref(), mem)?;
+    if let Some(map) = &map {
+        crate::ask::validate_header(map)?;
+    }
     Ok((map, spent))
 }

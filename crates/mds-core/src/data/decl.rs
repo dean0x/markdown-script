@@ -21,12 +21,14 @@ use crate::{escape_path_for_message, MdsError};
 
 // SYNC POINT: each reserved frontmatter key is a reserved entry name. Audit
 // `RESERVED_OUTPUT_KEYS` in lib.rs and the sites that it names.
-pub(crate) const RESERVED_NAMES: [&str; 6] = [
+pub(crate) const RESERVED_NAMES: [&str; 8] = [
     "prompt",
     "imports",
     "type",
     "extends",
     "data",
+    crate::ask::NAME,
+    crate::ask::FAULT,
     "indented-directives",
 ];
 const RENAME_HELP: &str = "`data` is reserved for data sources; rename the variable";
@@ -262,7 +264,7 @@ fn parse_mapping(
             input: crate::data::DataInput::Declaration,
         };
         if RESERVED_NAMES.contains(&name.as_str()) {
-            return Err(label.error(None, "data entry name is reserved"));
+            return Err(label.error(None, "data entry name is reserved; rename the entry"));
         }
         if !is_valid_identifier(name) {
             return Err(label.error(None, "data entry name must be an identifier"));
