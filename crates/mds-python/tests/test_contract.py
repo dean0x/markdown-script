@@ -234,9 +234,11 @@ def test_tp122_the_compile_functions_take_network_after_the_input_options() -> N
         "network",
         "source_map",
         "sources_content",
+        "ask",
+        "today",
     ]
-    assert keyword_names(m.compile_file) == ["vars", "network", "source_map", "sources_content"]
-    assert keyword_names(m.compile_virtual) == ["vars", "network", "source_map", "sources_content"]
+    assert keyword_names(m.compile_file) == ["vars", "network", "source_map", "sources_content", "ask", "today"]
+    assert keyword_names(m.compile_virtual) == ["vars", "network", "source_map", "sources_content", "ask", "today"]
     # compile_step takes the keywords of compile and the state after network.
     assert keyword_names(m.compile_step) == [
         "vars",
@@ -245,6 +247,8 @@ def test_tp122_the_compile_functions_take_network_after_the_input_options() -> N
         "state",
         "source_map",
         "sources_content",
+        "ask",
+        "today",
     ]
 
 
