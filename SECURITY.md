@@ -280,8 +280,9 @@ The compiler enforces several defense-in-depth controls:
   containment check vacuous.
 - **Replace-by-rename writes, below an anchor**: `mds fmt`, `mds lint --fix`, `mds init`,
   and `mds build`/`mds watch` outputs and `.map` sidecars are written to a
-  same-directory temp file and renamed over the target (`mds-cli/src/write.rs`,
-  `atomic_write_file`; enforced by `crates/mds-cli/tests/write_funnel.rs`), so on a
+  same-directory temp file and renamed over the target (`mds-runtime/src/write.rs`,
+  `atomic_write_file`; enforced by the `write_funnel.rs` tests of `mds-cli` and
+  `mds-runtime`), so on a
   local filesystem a crash or kill of the run never leaves a truncated target (a
   network or FUSE filesystem can report a full disk only when the file is closed, which
   the write does not check). Every write is made below an anchor —
