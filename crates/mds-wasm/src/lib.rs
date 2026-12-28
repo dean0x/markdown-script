@@ -518,9 +518,18 @@ fn apply_runtime_options(
             Ok(JsValue::UNDEFINED)
         }
     };
+    let shared = own("askShared")?;
+    let shared = if shared.is_undefined() {
+        false
+    } else {
+        shared
+            .as_bool()
+            .ok_or_else(|| options_error("options.askShared must be a boolean"))?
+    };
     let ask = own("ask")?;
     if !ask.is_null() && !ask.is_undefined() {
         opts = opts.with_answers(extract_answers(&ask)?);
+        opts.shared_answers = shared;
     }
     let day = own("today")?;
     if !day.is_null() && !day.is_undefined() {
@@ -580,6 +589,9 @@ pub fn preflight_runtime_options(options: &js_sys::Object) -> Result<js_sys::Obj
             set_prop(&map, key, &JsValue::from_str(value));
         }
         set_prop(&copy, "ask", &map);
+        if opts.shared_answers {
+            set_prop(&copy, "askShared", &JsValue::TRUE);
+        }
     }
     Ok(copy)
 }
@@ -629,7 +641,7 @@ fn parse_options(options: JsValue) -> Result<ParsedOptions, JsValue> {
 
 /// The keys of the `compile` options. The `network` key is not one of them: a plain
 /// compile never opens the network.
-const COMPILE_KEYS: [&str; 8] = [
+const COMPILE_KEYS: [&str; 9] = [
     "filename",
     "modules",
     "moduleAliases",
@@ -637,6 +649,7 @@ const COMPILE_KEYS: [&str; 8] = [
     "sourceMap",
     "sourcesContent",
     "ask",
+    "askShared",
     "today",
 ];
 
@@ -660,7 +673,7 @@ fn read_compile_options(obj: &js_sys::Object) -> Result<ParsedOptions, JsValue> 
 // ── Step options ──────────────────────────────────────────────────────────────
 
 /// The keys of the `compileStep` options: the `compile` keys and `network`.
-const COMPILE_STEP_KEYS: [&str; 9] = [
+const COMPILE_STEP_KEYS: [&str; 10] = [
     "filename",
     "modules",
     "moduleAliases",
@@ -668,6 +681,7 @@ const COMPILE_STEP_KEYS: [&str; 9] = [
     "sourceMap",
     "sourcesContent",
     "ask",
+    "askShared",
     "today",
     "network",
 ];

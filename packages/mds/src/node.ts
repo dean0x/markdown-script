@@ -117,10 +117,10 @@ function wrapWithFileOps(
         if (bpErr != null) throw bpErr;
       }
       const session = sessionOf(options?.session, options?.network);
-      const { ask, today, ...other } = options ?? {};
-      const compileOptions = ask == null && today == null
+      const { ask, askShared, today, ...other } = options ?? {};
+      const compileOptions = ask == null && askShared === undefined && today == null
         ? options
-        : { ...other, ...wasmModule.preflightRuntimeOptions({ ask, today }) };
+        : { ...other, ...wasmModule.preflightRuntimeOptions({ ask, askShared, today }) };
       const { source, opts, dataRefusals } = await prepareFileArgs(path, compileOptions, true);
       const network = options?.network;
       if (network != null) {
@@ -367,10 +367,8 @@ export function check(source: string, options?: CheckOptions): CheckResult {
  * Returns a discriminated-union CompileResult. Requires init() to have been called and awaited first.
  * With `options.network`, the URL data entries are filled as `compileAsync` fills them.
  *
- * Non-async: all option-validation errors — unknown keys, basePath, a bad network
- * option and a bad session — throw synchronously before any I/O. Callers using
- * `try { compileFile(f, opts) } catch` capture each of these error classes. `.catch()`
- * on the returned promise does NOT receive option-validation errors.
+ * Unknown option keys, an invalid `basePath`, a bad network option, and a bad session
+ * throw before this function returns a promise. Other option errors reject the promise.
  */
 export function compileFile(path: string, options?: CompileFileOptions): Promise<CompileResult> {
   if (options != null) {
@@ -385,7 +383,9 @@ export function compileFile(path: string, options?: CompileFileOptions): Promise
   // A bad network option or session throws here too, before any read or send.
   if (options?.network != null) ready.checkNetwork(options.network);
   sessionOf(options?.session, options?.network);
-  return ready.compileFile(path, options);
+  const result = ready.compileFile(path, options);
+  if (options?.askShared !== true || options.ask == null) return result;
+  return result.then((page) => page.asked === undefined ? { ...page, asked: [] } : page);
 }
 
 /**

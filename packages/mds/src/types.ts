@@ -73,6 +73,8 @@ export interface MarkdownResult {
    * the compile filled one or more.
    */
   remoteInputs?: RemoteInput[];
+  /** Questions in entry declaration order. Shared-answer file compiles report an empty array for a page with no questions. */
+  asked?: string[];
   /** Pages in first-read order. Absent if the compile reads no page. */
   pages?: PageRecord[];
 }
@@ -102,6 +104,8 @@ export interface MessagesResult {
    * the compile filled one or more.
    */
   remoteInputs?: RemoteInput[];
+  /** Questions in entry declaration order. Shared-answer file compiles report an empty array for a page with no questions. */
+  asked?: string[];
   /** Pages in first-read order. Absent if the compile reads no page. */
   pages?: PageRecord[];
 }
@@ -182,6 +186,8 @@ export interface CheckOptions {
 export interface CompileOptions extends CheckOptions {
   /** Text answers to the questions in the entry. */
   ask?: Record<string, string> | null | undefined;
+  /** Use only the answers to questions that the entry declares. Defaults to false. */
+  askShared?: boolean | undefined;
   /** UTC day as text in YYYY-MM-DD form. */
   today?: string | null | undefined;
   /**
@@ -214,6 +220,8 @@ export interface CompileOptions extends CheckOptions {
 export interface CompileFileOptions {
   /** Text answers to the questions in the entry. */
   ask?: Record<string, string> | null | undefined;
+  /** Use only the answers to questions that the entry declares. Defaults to false. */
+  askShared?: boolean | undefined;
   /** UTC day as text in YYYY-MM-DD form. */
   today?: string | null | undefined;
   /** Runtime variables made available for interpolation in the template. */

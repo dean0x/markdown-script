@@ -18,7 +18,7 @@ import type {
   StepNetworkOptions,
   StepResult,
 } from '../types.js';
-import { forwardOpts, getBasePathError } from '../util/options.js';
+import { forwardOpts, getBasePathError, snapshotAnswers } from '../util/options.js';
 import {
   assertResultShape,
   makeShapeError,
@@ -43,6 +43,7 @@ type NapiCompileOpts = {
   basePath?: string;
   vars?: Record<string, unknown>;
   ask?: Record<string, string> | null;
+  askShared?: boolean;
   today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
@@ -58,6 +59,7 @@ type NapiCheckOpts = {
 type NapiFileCompileOpts = {
   vars?: Record<string, unknown>;
   ask?: Record<string, string> | null;
+  askShared?: boolean;
   today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
@@ -75,8 +77,8 @@ type NapiLintFileOpts = { vars?: Record<string, unknown>; rules?: Record<string,
 
 /**
  * Shape of the napi addon exports.
- * compile/check accept { basePath?, vars?, sourceMap?, sourcesContent? } for string sources.
- * compileFile accepts { vars?, sourceMap?, sourcesContent? }; checkFile accepts { vars? } only.
+ * `compile` accepts the string compile options; `compileFile` does not accept `basePath`.
+ * `check` accepts `basePath` and `vars`; `checkFile` accepts only `vars`.
  * lint accepts { basePath?, vars?, rules? }; lintFile/lintVirtual accept only
  * { vars?, rules? } — napi rejects `basePath` on both (parse_lint_file_opts /
  * parse_lint_virtual_opts in crates/mds-napi/src/lib.rs).
@@ -206,9 +208,12 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
       if (network == null) return (async () => compile(source, options))();
       addon.checkNetwork(network);
       const forwarded = forwardOpts(options, 'compileAsync');
-      return net.drive(network, session, (stepNetwork, state) =>
-        addon.compileStep(source, { ...forwarded, network: stepNetwork }, state),
-      );
+      return (async () => {
+        const opts = snapshotAnswers(forwarded ?? {});
+        return net.drive(network, session, (stepNetwork, state) =>
+          addon.compileStep(source, { ...opts, network: stepNetwork }, state),
+        );
+      })();
     },
 
     compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult {
@@ -240,8 +245,9 @@ export function createNativeBackend(addon: NapiAddon): MdsNodeBackend {
       const forwarded = forwardOpts(options, 'compileFile');
       const network = options?.network;
       if (network != null) {
+        const opts = snapshotAnswers(forwarded ?? {});
         return net.drive(network, session, (stepNetwork, state) =>
-          addon.compileFileStep(path, { ...forwarded, network: stepNetwork }, state),
+          addon.compileFileStep(path, { ...opts, network: stepNetwork }, state),
         );
       }
       const result: unknown = await addon.compileFile(path, forwarded);

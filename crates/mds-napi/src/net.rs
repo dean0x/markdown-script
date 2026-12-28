@@ -32,22 +32,24 @@ use crate::{
 };
 
 /// The option keys of `compileStep`: the `compile` keys, then `network`.
-const COMPILE_STEP_KEYS: [&str; 7] = [
+const COMPILE_STEP_KEYS: [&str; 8] = [
     "basePath",
     "vars",
     "sourceMap",
     "sourcesContent",
     "ask",
+    "askShared",
     "today",
     "network",
 ];
 
 /// The option keys of `compileFileStep`: the `compileFile` keys, then `network`.
-const COMPILE_FILE_STEP_KEYS: [&str; 6] = [
+const COMPILE_FILE_STEP_KEYS: [&str; 7] = [
     "vars",
     "sourceMap",
     "sourcesContent",
     "ask",
+    "askShared",
     "today",
     "network",
 ];
@@ -649,10 +651,16 @@ mod tests {
     /// The step key lists are the sync lists, in the same order, then `network`.
     #[test]
     fn the_step_key_lists_are_the_sync_lists_then_network() {
-        assert_eq!(COMPILE_STEP_KEYS[..6], COMPILE_KEYS);
-        assert_eq!(COMPILE_FILE_STEP_KEYS[..5], COMPILE_FILE_KEYS);
-        assert_eq!(COMPILE_STEP_KEYS[6], "network");
-        assert_eq!(COMPILE_FILE_STEP_KEYS[5], "network");
+        assert_eq!(COMPILE_STEP_KEYS[..COMPILE_KEYS.len()], COMPILE_KEYS);
+        assert_eq!(
+            COMPILE_FILE_STEP_KEYS[..COMPILE_FILE_KEYS.len()],
+            COMPILE_FILE_KEYS
+        );
+        assert_eq!(COMPILE_STEP_KEYS[COMPILE_KEYS.len()..], ["network"]);
+        assert_eq!(
+            COMPILE_FILE_STEP_KEYS[COMPILE_FILE_KEYS.len()..],
+            ["network"]
+        );
     }
 
     /// The core output that the napi step tests compare the addon with.

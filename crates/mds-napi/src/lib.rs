@@ -703,11 +703,28 @@ fn apply_runtime_options(
     obj: &Object,
     mut opts: mds::CompileOptions,
 ) -> napi::Result<mds::CompileOptions> {
+    let mut shared = false;
+    if obj.has_own_property("askShared")? {
+        let value: Unknown = obj.get_named_property_unchecked("askShared")?;
+        match value.get_type()? {
+            ValueType::Undefined => (),
+            ValueType::Boolean => {
+                // SAFETY: get_type checked for a boolean before the cast.
+                shared = unsafe { value.cast()? };
+            }
+            _ => {
+                return Err(throw_options_error(
+                    env,
+                    "options.askShared must be a boolean",
+                ))
+            }
+        }
+    }
     if obj.has_own_property("ask")? {
         let ask: Unknown = obj.get_named_property_unchecked("ask")?;
-        match ask.get_type()? {
-            ValueType::Null | ValueType::Undefined => (),
-            _ => opts = opts.with_answers(extract_answers(env, ask)?),
+        if !matches!(ask.get_type()?, ValueType::Null | ValueType::Undefined) {
+            opts = opts.with_answers(extract_answers(env, ask)?);
+            opts.shared_answers = shared;
         }
     }
     if obj.has_own_property("today")? {
@@ -805,17 +822,25 @@ type CompileOpts = (
 );
 
 /// The option keys of `compile`. `compileStep` takes these keys and `network`.
-const COMPILE_KEYS: [&str; 6] = [
+const COMPILE_KEYS: [&str; 7] = [
     "basePath",
     "vars",
     "sourceMap",
     "sourcesContent",
     "ask",
+    "askShared",
     "today",
 ];
 
 /// The option keys of `compileFile`. `compileFileStep` takes these keys and `network`.
-const COMPILE_FILE_KEYS: [&str; 5] = ["vars", "sourceMap", "sourcesContent", "ask", "today"];
+const COMPILE_FILE_KEYS: [&str; 6] = [
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+    "ask",
+    "askShared",
+    "today",
+];
 
 fn parse_compile_opts(env: &Env, opts: Option<Object>) -> napi::Result<CompileOpts> {
     let Some(opts_obj) = opts else {

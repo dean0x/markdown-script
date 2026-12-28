@@ -19,7 +19,7 @@ import type {
   StepResult,
 } from '../types.js';
 import { assertResultShape, readWasmNetLimits, validateBackendMethods, WASM_EXPORTS } from './contract.js';
-import { forwardOpts } from '../util/options.js';
+import { forwardOpts, snapshotAnswers } from '../util/options.js';
 import { drive, groupRound, recordRound, START_STATE, stepResult } from '../net/driver.js';
 import { wasmRequest } from '../net/request.js';
 import { networkRun, sessionOf } from '../net/session.js';
@@ -64,6 +64,7 @@ export interface WasmModule {
     moduleAliases?: Record<string, string>;
     vars?: Record<string, unknown>;
     ask?: Record<string, string> | null;
+    askShared?: boolean;
     today?: string | null;
     sourceMap?: boolean;
     sourcesContent?: boolean;
@@ -115,8 +116,8 @@ export interface WasmModule {
    * bytes, as for `preflightModule`.
    */
   preflightData(bytes: Uint8Array, display: string): string;
-  /** Read and copy answers and the day before the host reads files. */
-  preflightRuntimeOptions(options: object): Pick<CompileOptions, 'ask' | 'today'>;
+  /** Read and copy runtime options before the host reads files. */
+  preflightRuntimeOptions(options: object): Pick<CompileOptions, 'ask' | 'askShared' | 'today'>;
   /**
    * One step compile: the `compile` options and `network` (with its run key), and the
    * fetch state. Returns the step form: `{ kind: 'need', requests, bodyBytesLeft }` or
@@ -445,6 +446,7 @@ function compileOpts(
   modules: Record<string, string>;
   vars?: Record<string, unknown>;
   ask?: Record<string, string> | null;
+  askShared?: boolean;
   today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
@@ -494,6 +496,7 @@ export function fileOpts(
   moduleAliases?: Record<string, string>;
   vars?: Record<string, unknown>;
   ask?: Record<string, string> | null;
+  askShared?: boolean;
   today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
@@ -634,16 +637,19 @@ export function createWasmBackend(
     compile,
 
     compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
-      // Each option error throws here, before the Promise exists.
+      // Base path, session, and network errors throw before the Promise exists.
       if (options?.basePath != null) throwWasmBasePathError();
       const session = sessionOf(options?.session, options?.network);
       const network = options?.network;
       if (network == null) return (async () => compile(source, options))();
       wasmModule.checkNetwork(network);
       const forwarded = forwardOpts(options, 'compileAsync');
-      return driveWasm(wasmModule, transport, network, session, (stepNetwork, state) =>
-        wasmStep(wasmModule, source, stepOpts({ ...forwarded, network: stepNetwork }), state),
-      );
+      return (async () => {
+        const opts = snapshotAnswers(forwarded ?? {});
+        return driveWasm(wasmModule, transport, network, session, (stepNetwork, state) =>
+          wasmStep(wasmModule, source, stepOpts({ ...opts, network: stepNetwork }), state),
+        );
+      })();
     },
 
     compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult {
