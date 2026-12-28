@@ -3459,7 +3459,7 @@ fn compile_step_lists_all_recognised_keys_in_order() {
         mds_wasm::compile_step(ONE, to_js_object(&options), to_js_object(&start_state())),
         concat!(
             r#"unknown option key "extra"; recognised keys are: "#,
-            "filename, modules, moduleAliases, vars, sourceMap, sourcesContent, ask, today, network",
+            "filename, modules, moduleAliases, vars, sourceMap, sourcesContent, ask, askShared, today, network",
         ),
     );
 }
@@ -3477,7 +3477,7 @@ fn without_a_network_option_no_export_asks_for_a_request() {
     let granted = serde_json::json!({ "network": step_network(&["a.example"]) });
     assert_options_error(
         mds_wasm::compile(ONE, to_js_object(&granted)),
-        r#"unknown option key "network"; recognised keys are: filename, modules, moduleAliases, vars, sourceMap, sourcesContent, ask, today"#,
+        r#"unknown option key "network"; recognised keys are: filename, modules, moduleAliases, vars, sourceMap, sourcesContent, ask, askShared, today"#,
     );
     for result in [
         mds_wasm::check(ONE, to_js_object(&granted)),
