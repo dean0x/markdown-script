@@ -7,9 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Before you upgrade
+
+- A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+- Rename old `ask` bindings and old `ask:` or `on_fault:` metadata. MDS reserves these names for [runtime inputs](spec.md#questions-and-the-utc-day).
+- Data prints on [one safe line](spec.md#the-safe-line). This includes answers, page fields, and data entry overrides from `vars`, `--vars`, `--set`, or `--set-string`.
+- A typed override of a `data:` entry must pass the data character and number checks.
+- Do not use imported OKF page fields for a dynamic `@message` role. Use them in the message body instead.
+- To print a data list on separate lines, use a loop instead of `join` with a line break.
+- Use `quote()` for a quote block or `code()` for a code block.
+- If a manifest build rejects a variable named `ask.<name>` or `--today`, rename the variable or omit the runtime flag that uses that name.
+
+### Added
+
+- Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
+- Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.
+- Use `ask:` to declare questions. Pass answers and a day from the CLI, libraries, or bundler plugins.
+- Use `quote()`, `code()` and `parse_json()` to work with structured values and blocks. Try the [decision example](examples/README.md#a-decision-with-a-date-and-an-answer).
+
 ### Changed
 
-- Interpolation prints each data value on one line. To print a data list on separate lines, use a loop instead of `join` with a line break.
+- Build manifests now record answer names and the supplied UTC day. The manifest version is unchanged. See the [lock rules](spec.md#712-build-manifest).
 
 ## [0.13.1] — 2026-12-27
 
