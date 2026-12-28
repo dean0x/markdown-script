@@ -602,11 +602,8 @@ impl Scope {
             .is_some_and(|names| names.contains(name))
     }
 
-    pub(crate) fn take_page_aliases(&mut self) -> HashSet<String> {
-        self.page_aliases
-            .take()
-            .map(Arc::unwrap_or_clone)
-            .unwrap_or_default()
+    pub(crate) fn shared_page_aliases(&self) -> Arc<HashSet<String>> {
+        self.page_aliases.clone().unwrap_or_default()
     }
 
     pub(crate) fn set_pending_data(&mut self, names: HashSet<String>) {

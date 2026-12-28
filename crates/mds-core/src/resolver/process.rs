@@ -835,7 +835,7 @@ impl ModuleCache {
         self.mark_today_pending(&scope);
 
         ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
-        self.keep_lint_page_aliases(&mut scope);
+        self.keep_lint_page_aliases(&scope);
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
         }
@@ -908,10 +908,10 @@ impl ModuleCache {
         }
     }
 
-    // Move the alias names after validation. Evaluation uses their bound values.
-    fn keep_lint_page_aliases(&mut self, scope: &mut Scope) {
+    // Keep the alias names for lint without removing data provenance.
+    fn keep_lint_page_aliases(&mut self, scope: &Scope) {
         if let Some(aliases) = &mut self.lint_page_aliases {
-            *aliases = scope.take_page_aliases();
+            *aliases = scope.shared_page_aliases();
         }
     }
 
@@ -946,7 +946,7 @@ impl ModuleCache {
         self.mark_today_pending(&scope);
 
         ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
-        self.keep_lint_page_aliases(&mut scope);
+        self.keep_lint_page_aliases(&scope);
 
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));

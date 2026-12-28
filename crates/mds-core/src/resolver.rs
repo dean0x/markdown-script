@@ -47,7 +47,7 @@ use page::{is_page_target, ImportForm};
 /// What the check gate finds about the names of the entry, for the lint rules.
 #[derive(Default)]
 pub(crate) struct LintNames {
-    pub(crate) page_aliases: Option<HashSet<String>>,
+    pub(crate) page_aliases: Option<Arc<HashSet<String>>>,
     pub(crate) conflicts: Vec<crate::lint::LintDiagnostic>,
 }
 
@@ -219,7 +219,7 @@ pub struct ModuleCache {
     walked_directories: crate::directory_observations::WalkedDirectories,
     check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
-    lint_page_aliases: Option<HashSet<String>>,
+    lint_page_aliases: Option<Arc<HashSet<String>>>,
     /// The names of the entry that a later import or definition replaces.
     lint_conflicts: Vec<crate::lint::LintDiagnostic>,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
@@ -358,7 +358,7 @@ impl ModuleCache {
 
     pub(crate) fn linting(fs: Box<dyn FileSystem>) -> Self {
         let mut cache = Self::tooling(fs);
-        cache.lint_page_aliases = Some(HashSet::new());
+        cache.lint_page_aliases = Some(Arc::default());
         cache
     }
 
