@@ -1315,6 +1315,96 @@ fn json_stays_literal_in_a_branch_or_loop() {
 }
 
 #[test]
+fn repeated_data_keeps_literal_braces_in_markdown() {
+    let value = r#"{"a": 1}"#;
+    for (body, line) in [
+        ("{{item.json}}\n", value.to_owned()),
+        ("| {{item.json}} | B |\n", format!("| {value} | B |")),
+    ] {
+        check(
+            &format!("@for item in x:\n{body}@end"),
+            json!([{"json":value}, {"json":value}]),
+            &format!("{line}\n{line}"),
+        );
+    }
+    check(
+        "@for pass in split(\"a,b\", \",\"):\n{{x}}\n@end",
+        json!(value),
+        &format!("{value}\n{value}"),
+    );
+}
+
+#[test]
+fn a_repeated_list_item_keeps_literal_braces() {
+    let value = r#"{"a": 1}"#;
+    for (body, line) in [
+        ("- {{x}}", format!("- {value}")),
+        ("- {{x}}\n  Note", format!("- {value}\n  Note")),
+        ("- Note\n\n1. {{x}}", format!("- Note\n\n1. {value}")),
+    ] {
+        check(
+            &format!("@for pass in split(\"a,b\", \",\"):\n{body}\n@end"),
+            json!(value),
+            &format!("{line}\n{line}"),
+        );
+    }
+}
+
+#[test]
+fn a_data_line_after_a_fragment_keeps_json_literal() {
+    let value = r#"{"a": 1}"#;
+    for body in [
+        "{{x}}\n{{x}}",
+        "@if x:\n{{x}}\n@end\n{{x}}",
+        "@block body:\n{{x}}\n@end\n{{x}}",
+        "@define f(p):\n{{p}}\n@end\n{{f(x)}}\n{{x}}",
+    ] {
+        check(body, json!(value), &format!("{value}\n{value}"));
+    }
+    let files = HashMap::from([
+        (
+            "main.mds".into(),
+            format!("{HEAD}@import \"./part.mds\" as part\n@include part\n{{{{x}}}}"),
+        ),
+        ("part.mds".into(), format!("{HEAD}{{{{x}}}}\n")),
+        ("value.json".into(), json!(value).to_string()),
+    ]);
+    let result = mds::compile_virtual_fs(
+        VirtualFs::new(files),
+        "main.mds",
+        None,
+        CompileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        format!("{value}\n{value}\n")
+    );
+}
+
+#[test]
+fn repeated_data_keeps_literal_braces_in_a_define() {
+    let value = r#"{"a": 1}"#;
+    check(
+        "@define f(items):\n@for item in items:\n{{item}}\n@end\n@end\n{{f(x)}}",
+        json!([value, value]),
+        &format!("{value}\n{value}"),
+    );
+}
+
+#[test]
+fn repeated_data_keeps_literal_braces_in_a_message() {
+    let value = r#"{"a": 1}"#;
+    let messages = compile(
+        "@message user:\n@for item in x:\n{{item}}\n@end\n@end",
+        json!([value, value]),
+    )
+    .into_messages()
+    .unwrap();
+    assert_eq!(messages[0].content, format!("{value}\n{value}"));
+}
+
+#[test]
 fn three_data_fields_print_on_three_json_lines() {
     check(
         "{\"a\": \"{{x.a}}\",\n \"b\": \"{{x.b}}\",\n \"c\": \"{{x.c}}\"}",

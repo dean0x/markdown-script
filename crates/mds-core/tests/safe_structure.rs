@@ -246,6 +246,14 @@ const POSITIONS: &[Position] = &[
     file("after reference", "[ref]{{x}}\n\n[ref]: path"),
     file("near reference definition", "{{x}}\n\n[ref]: path"),
     file("for body", "@for item in items:\n{{item}}\n@end\n---|---"),
+    file(
+        "repeated value",
+        "@for pass in split(\"a,b\", \",\"):\n{{x}}\n@end",
+    ),
+    file(
+        "repeated pair",
+        "@for pass in split(\"a,b\", \",\"):\n{{x}}{{y}}\n@end",
+    ),
     file("after list number", "{{x}}. Item"),
     file("before image target", "{{x}}[label](path)"),
     file("before line break", "Text {{x}}\nNext"),
@@ -615,6 +623,80 @@ fn data_labels_can_refer_only_to_template_definitions() {
     let output = at.with("[ref]: other", "x");
     assert!(output.contains("other"));
     assert_eq!(structure(&output), plain);
+}
+
+#[test]
+fn loop_boundaries_keep_heading_attributes_author_only() {
+    for (body, control) in [
+        (
+            "@for pass in split(\"a,b\", \",\"):\n===\nTitle {{x}}\n@end",
+            "===\nTitle text {#author}\n===\nTitle text\n",
+        ),
+        (
+            "@for pass in split(\"a,b\", \",\"):\n---\nTitle {{x}}\n@end",
+            "---\nTitle text {#author}\n---\nTitle text\n",
+        ),
+        (
+            "@for pass in split(\"===,===\", \",\"):\n{{pass}}\nTitle {{x}}\n@end",
+            "===\nTitle text {#author}\n===\nTitle text\n",
+        ),
+        (
+            "@for a in split(\"item,\", \",\"):\n- {{a}}\n\nText {{x}}\n@end",
+            "- item\n\nText text {#author}\n- \n\nText text\n",
+        ),
+        (
+            "@for pass in split(\"a,b\", \",\"):\n- Label {{x}}\n  ===\n@end",
+            "- Label text {#author}\n  ===\n- Label text\n  ===\n",
+        ),
+        (
+            "@for pass in split(\"a,b\", \",\"):\n- Item\n\n    Text {{x}}\n    ===\n@end",
+            "- Item\n\n    Text text {#author}\n    ===\n- Item\n\n    Text text\n    ===\n",
+        ),
+    ] {
+        assert!(
+            parser(control).any(|event| matches!(event,
+            Event::Start(Tag::Heading { id: Some(id), .. }) if id.as_ref() == "author")),
+            "{control}"
+        );
+        let at = file("loop heading", body);
+        let output = at.with("text {#data}", "x");
+        assert_eq!(output.matches("text ").count(), 2, "{output}");
+        assert_eq!(
+            structure(&output),
+            structure(&at.with("text", "x")),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_heading_close_brace_from_the_template_does_not_complete_a_data_attribute() {
+    let at = file(
+        "heading before an author close brace",
+        "# Name {{x}}{{y}} tail{{trim(\"}\")}}",
+    );
+    assert!(
+        parser("# Name {#author words tail}\n").any(|event| matches!(event,
+        Event::Start(Tag::Heading { id: Some(id), .. }) if id.as_ref() == "author"))
+    );
+    let output = at.with("{#data ", "words");
+    assert!(output.contains("words tail}"), "{output}");
+    assert_eq!(structure(&output), structure(&at.with("text ", "words")));
+}
+
+#[test]
+fn a_define_list_mark_can_join_the_callers_heading() {
+    let at = file(
+        "list mark in a define",
+        "@define f():\n- {{x}}\n@end\nTitle {{f()}}\n===",
+    );
+    assert!(
+        parser("Title - text {#author}\n===\n").any(|event| matches!(event,
+        Event::Start(Tag::Heading { id: Some(id), .. }) if id.as_ref() == "author"))
+    );
+    let output = at.with("text {#data}", "x");
+    assert!(output.contains("Title - text "), "{output}");
+    assert_eq!(structure(&output), structure(&at.with("text", "x")));
 }
 
 #[test]

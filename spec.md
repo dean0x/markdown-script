@@ -1384,6 +1384,7 @@ It turns each remaining LF, CR, CRLF pair, VT, FF, U+0085, U+2028, or U+2029 int
 MDS uses a backslash or an HTML character reference only where a mark can act.
 This includes positions where a mark can change a Markdown block, link, image, heading attribute, or raw HTML.
 MDS uses the escape when it cannot rule out that effect. It does not assume that an include, block, or branch ends the page.
+MDS escapes data braces at a possible heading end, for example before an underline or unknown output that can supply one.
 For example, on a list line, `1. First step` becomes `1\. First step`, and `List<String>` becomes `List&lt;String>`.
 In a proved template code span, a data backtick becomes an apostrophe.
 

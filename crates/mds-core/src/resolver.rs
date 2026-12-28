@@ -91,6 +91,7 @@ use crate::limits::{
 };
 use crate::names::{Kind as NameKind, Names, Origin as NameOrigin};
 use crate::parser::parse_with_ctx;
+use crate::safe_text::HeadingTail;
 use crate::scope::{FunctionDef, NamespaceScope, PromptText, Scope, VarLayer};
 // The defining module supplies its canonical key, display path, and source text for source maps (S7/S8).
 // Keep Origin in sourcemap.rs so scope does not depend on the resolver.
@@ -984,8 +985,8 @@ impl ModuleCache {
                     .iter()
                     .take(32)
                     .find(|(next, _)| !next.is_empty())
-                    .map_or(Some(true), |(next, _)| {
-                        heading_after_block(next, false, Some(true))
+                    .map_or(HeadingTail::Underline, |(next, _)| {
+                        heading_after_block(next, false, HeadingTail::Underline, scope)
                     });
                 EvalEnd::Region(heading)
             };

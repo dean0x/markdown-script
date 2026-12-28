@@ -378,20 +378,66 @@ impl<'a> SafeText<'a> {
     }
 }
 
-pub(crate) fn heading_before(before: &str, inherited: bool, underline: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadingTail {
+    NotTrailing,
+    SameLine,
+    Underline,
+    UnindentedUnderline,
+}
+
+impl HeadingTail {
+    pub(crate) fn can_underline(self) -> bool {
+        matches!(self, Self::Underline | Self::UnindentedUnderline)
+    }
+}
+
+pub(crate) fn heading_before(
+    before: &str,
+    inherited: bool,
+    tail: HeadingTail,
+    mut start_known: bool,
+) -> bool {
+    if tail == HeadingTail::NotTrailing {
+        return false;
+    }
     let start = before.len().saturating_sub(PLACE_BYTES);
-    let tail = &before.as_bytes()[start..];
-    let line = if let Some(i) = tail.iter().rposition(|&b| b == b'\n') {
-        if inherited && (start != 0 || before[..start + i].trim().is_empty()) {
+    let bytes = &before.as_bytes()[start..];
+    let mut may_be_nested = !start_known;
+    let line = if let Some(i) = bytes.iter().rposition(|&b| b == b'\n') {
+        // A define trims leading blank lines, so those lines do not prove an edge.
+        let earlier_text = before
+            .get(start..start + i)
+            .is_some_and(|s| !s.trim().is_empty());
+        if inherited && (start != 0 || !earlier_text) {
             return true;
         }
+        start_known |= earlier_text;
+        may_be_nested |= earlier_text || start != 0;
         &before[start + i + 1..]
     } else if start != 0 || inherited {
         return true;
     } else {
         before
     };
-    atx_heading(line) || underline && !line.starts_with(['\t']) && !line.starts_with("    ")
+    // A list can consume indentation that would otherwise make a code block.
+    let content = if may_be_nested {
+        line.trim_start_matches([' ', '\t'])
+    } else {
+        line
+    };
+    if atx_heading(content) {
+        return true;
+    }
+    if !tail.can_underline() || content.starts_with('\t') || content.starts_with("    ") {
+        return false;
+    }
+    // A flush underline cannot stay inside a nonempty list item.
+    tail != HeadingTail::UnindentedUnderline
+        || !start_known
+        || !line
+            .split_once([' ', '\t'])
+            .is_some_and(|(mark, _)| matches!(mark, "-" | "+" | "*" | "1." | "1)"))
 }
 
 fn atx_heading(mut line: &str) -> bool {
