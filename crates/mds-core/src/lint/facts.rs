@@ -389,6 +389,11 @@ fn collect_frontmatter_vars(
             Some((key, source.get(key..start.checked_add(fm.raw.len())?)?))
         });
         collect_data_entries(data, region, ctx);
+        if let Some(questions) = crate::ask::Questions::new(Some(mapping), "") {
+            for name in questions.sources() {
+                ctx.used_vars.insert(name.to_owned());
+            }
+        }
     }
 
     Ok(())

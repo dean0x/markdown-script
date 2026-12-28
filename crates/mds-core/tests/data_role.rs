@@ -291,6 +291,16 @@ fn lint_counts_a_data_reference_as_a_use() {
 }
 
 #[test]
+fn lint_counts_a_question_choice_source_as_a_data_use() {
+    let source = "---\ndata: {catalog: ./items.json, other: ./unused.json}\nask: {team: {from: catalog.teams, each: name}}\n---\n{{ask.team}}\n";
+    let result = lint(source, "main.mds", &[], &LintConfig::default());
+    assert_eq!(
+        messages(result, "unused-variable"),
+        ["Data entry 'other' is declared in frontmatter but never referenced in the body."]
+    );
+}
+
+#[test]
 fn lint_rejects_page_data_as_a_message_role() {
     let extra = [("note.md", "---\ntype: Rule\ntitle: user\n---\nPage.\n")];
     let control = "@import \"./note.md\" as note\n@message user:\n{{note.meta.title}}\n@end\n";
