@@ -97,7 +97,7 @@ impl Declarations {
                 .into_iter()
                 .flatten()
                 .filter_map(|(key, _)| {
-                    let name = key.as_str()?;
+                    let name = string_of(key)?;
                     is_scope_key(name, site.is_md).then_some(name)
                 })
         };
@@ -105,11 +105,11 @@ impl Declarations {
             imports
                 .iter()
                 .filter_map(|import| match import {
-                    FrontmatterImport::Alias { alias, .. } => Some(alias.as_str()),
+                    FrontmatterImport::Alias { alias, .. } => Some(alias),
                     _ => None,
                 })
                 .chain(body.iter().filter_map(|node| match node {
-                    Node::Import(ImportDirective::Alias { alias, .. }) => Some(alias.as_str()),
+                    Node::Import(ImportDirective::Alias { alias, .. }) => Some(alias),
                     _ => None,
                 }))
         };
@@ -282,10 +282,21 @@ fn is_scope_key(name: &str, is_md: bool) -> bool {
     ) || is_md && name == "type")
 }
 
-fn sorted_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut names: Vec<_> = names.map(str::to_owned).collect();
+fn string_of(key: &serde_yaml_ng::Value) -> Option<&String> {
+    let key = match key {
+        serde_yaml_ng::Value::Tagged(tagged) => &tagged.value,
+        key => key,
+    };
+    match key {
+        serde_yaml_ng::Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn sorted_names<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut names: Vec<_> = names.collect();
     names.sort_unstable();
-    names
+    names.into_iter().cloned().collect()
 }
 
 fn has_name(names: &[String], name: &str) -> bool {
