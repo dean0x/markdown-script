@@ -270,6 +270,114 @@ fn code_checks_included_pages_and_counts_its_extra_line_in_source_maps() {
 }
 
 #[test]
+fn code_allows_an_html_mark_in_running_text() {
+    check(
+        "Never add `<script>` tags.\n{{code(x)}}",
+        json!("text"),
+        "Never add `<script>` tags.\n\n```\ntext\n```",
+    );
+}
+
+#[test]
+fn code_allows_raw_html_marks_inside_a_define_fence() {
+    check(
+        "@define show(p):\n{{code(p)}}\n@end\n{{show(x)}}\n{{code(42)}}",
+        json!("<pre>"),
+        "```\n<pre>\n```\n\n```\n42\n```",
+    );
+}
+
+#[test]
+fn code_allows_raw_html_marks_inside_an_include_fence() {
+    let fs = VirtualFs::new(HashMap::from([
+        (
+            "main.mds".into(),
+            "@import \"./part.mds\" as part\n@include part\n{{code(42)}}".into(),
+        ),
+        ("part.mds".into(), "{{code('<pre>')}}".into()),
+    ]));
+    let result = mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap();
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        "```\n<pre>\n```\n\n```\n42\n```\n"
+    );
+}
+
+#[test]
+fn code_allows_raw_html_marks_inside_template_fences() {
+    for fence in ["```", "~~~~"] {
+        let template = format!("{fence}html\n<script>\n{fence}\n{{{{code(x)}}}}");
+        let expected = format!("{fence}html\n<script>\n{fence}\n\n```\ntext\n```");
+        check(&template, json!("text"), &expected);
+    }
+}
+
+#[test]
+fn code_refuses_raw_html_at_a_line_start_across_a_blank_line() {
+    for mark in ["<pre>", "<!--", "<script>", "<PRE>", "<SCRIPT>"] {
+        for indent in ["", " ", "  ", "   "] {
+            let body = format!("{indent}{mark}\n\n{{{{code(x)}}}}");
+            let error = compile_error(&body, json!("text"));
+            assert!(error.message.contains("outside of raw HTML"), "{body}");
+        }
+    }
+}
+
+#[test]
+fn a_fence_line_inside_an_html_block_does_not_hide_a_raw_open_mark() {
+    let source = "{{prefix}}\n{{code('text')}}";
+    for prefix in ["<div>\n```\n\n<pre>", "   ```\n<pre>"] {
+        let vars = HashMap::from([("prefix".into(), Value::String(prefix.into()))]);
+        let error = mds::compile_str_with(source, None, Some(vars)).unwrap_err();
+        assert!(error.to_string().contains("outside of raw HTML"), "{prefix}");
+    }
+}
+
+#[test]
+fn code_refuses_a_raw_block_opened_by_an_include_or_a_define() {
+    let fs = VirtualFs::new(HashMap::from([
+        (
+            "main.mds".into(),
+            "@import \"./part.mds\" as part\n@include part\n\n{{code(42)}}".into(),
+        ),
+        ("part.mds".into(), "<pre>\n".into()),
+    ]));
+    let error =
+        mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("outside of raw HTML"));
+
+    let error = compile_error(
+        "@define section():\n<!--\n@end\n{{section()}}\n\n{{code(x)}}",
+        json!("text"),
+    );
+    assert!(error.message.contains("outside of raw HTML"));
+}
+
+#[test]
+fn code_allows_an_html_block_that_closes_before_it() {
+    for html in ["  <PRE>text</PRE> <script>", "<pre>\n\nText\n</pre>"] {
+        check(
+            &format!("{html}\n{{{{code(x)}}}}"),
+            json!("text"),
+            &format!("{html}\n\n```\ntext\n```"),
+        );
+    }
+}
+
+#[test]
+fn code_keeps_an_empty_line_after_markdown_drops_cr_bytes() {
+    for suffix in ["\r", "\r\r", "\r\n\r"] {
+        let vars = HashMap::from([("prefix".into(), Value::String(format!("Text{suffix}")))]);
+        let result = mds::compile_str_with("{{prefix}}{{code('text')}}", None, Some(vars)).unwrap();
+        assert_eq!(
+            result.into_markdown().unwrap(),
+            "Text\n\n```\ntext\n```\n",
+            "{suffix:?}"
+        );
+    }
+}
+
+#[test]
 fn code_prints_sorted_nested_json_for_an_object_and_a_list() {
     let data = json!({"z": [1.0, true, null, {"fence":"````"}], "a": {"value": 42}});
     let object = "`````json\n{\n  \"a\": {\n    \"value\": 42\n  },\n  \"z\": [\n    1,\n    true,\n    null,\n    {\n      \"fence\": \"````\"\n    }\n  ]\n}\n`````";

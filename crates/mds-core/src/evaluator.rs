@@ -636,10 +636,7 @@ fn print_interpolation(
             map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
         }
     }
-    if code && output == Output::Code {
-        push_capped(out, rendered.as_ref(), &mut ctx.budget.mem)?;
-        ctx.budget.code_html.cursor = out.len();
-    } else if !code
+    if !code
         && !define
         && output != Output::Quote
         && !ctx.held_value
@@ -677,12 +674,20 @@ fn print_interpolation(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CodeHtml {
     cursor: usize,
-    close: Option<&'static [u8]>,
+    block: CodeBlock,
+    html_since_blank: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CodeBlock {
+    #[default]
+    None,
+    Raw(&'static [u8]),
+    Fence(u8, usize),
 }
 
 impl CodeHtml {
-    // Unlike ordinary HTML blocks, these forms persist across a blank line.
-    // Scan each newly appended byte once. Do not treat code payload as Markdown.
+    // Scan only the new lines. Match the bytes that remain in Markdown output.
     fn active_at(&mut self, before: &str) -> bool {
         const RAW: &[(&[u8], &[u8])] = &[
             (b"<!--", b"-->"),
@@ -694,42 +699,79 @@ impl CodeHtml {
             (b"<style", b"</style>"),
             (b"<textarea", b"</textarea>"),
         ];
-        let bytes = before.as_bytes();
-        let start = self.cursor.min(bytes.len());
-        let mut i = start;
-        for _ in start..bytes.len() {
-            let Some(rest) = bytes.get(i..).filter(|rest| !rest.is_empty()) else {
-                break;
-            };
-            if let Some(close) = self.close {
-                if rest
-                    .get(..close.len())
-                    .is_some_and(|lead| lead.eq_ignore_ascii_case(close))
-                {
-                    self.close = None;
-                    i += close.len();
-                    continue;
+        let Some(new) = before.get(self.cursor..) else {
+            return true;
+        };
+        for line in new.split_terminator('\n') {
+            let bytes = line.bytes().filter(|&b| b != b'\r');
+            let mut tail = bytes.clone().peekable();
+            if let Some(mark @ (b'`' | b'~')) = tail.peek().copied() {
+                if !self.html_since_blank || matches!(self.block, CodeBlock::Fence(..)) {
+                    let width = (0..line.len())
+                        .take_while(|_| tail.next_if_eq(&mark).is_some())
+                        .count();
+                    match self.block {
+                        CodeBlock::None
+                            if width >= 3 && (mark == b'~' || !tail.any(|b| b == mark)) =>
+                        {
+                            self.block = CodeBlock::Fence(mark, width);
+                            continue;
+                        }
+                        CodeBlock::Fence(m, n)
+                            if m == mark
+                                && width >= n
+                                && tail.all(|b| matches!(b, b' ' | b'\t')) =>
+                        {
+                            self.block = CodeBlock::None;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-            } else if rest[0] == b'<' {
-                for &(open, close) in RAW {
-                    if rest
-                        .get(..open.len())
-                        .is_some_and(|lead| lead.eq_ignore_ascii_case(open))
-                        && (!open[1].is_ascii_alphabetic()
-                            || rest
-                                .get(open.len())
-                                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>'))
+            }
+            if matches!(self.block, CodeBlock::Fence(..)) {
+                continue;
+            }
+            let mut body = bytes.skip_while(|&b| matches!(b, b' ' | b'\t')).peekable();
+            match body.peek() {
+                None => self.html_since_blank = false,
+                Some(b'<') => {
+                    self.html_since_blank = true;
+                    if self.block == CodeBlock::None {
+                        for &(open, close) in RAW {
+                            let mut rest = body.clone();
+                            if open
+                                .iter()
+                                .all(|b| rest.next().is_some_and(|c| c.eq_ignore_ascii_case(b)))
+                                && (!open[1].is_ascii_alphabetic()
+                                    || rest.next().is_none_or(|b| b.is_ascii_whitespace() || b == b'>'))
+                            {
+                                self.block = CodeBlock::Raw(close);
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let CodeBlock::Raw(close) = self.block {
+                for _ in 0..line.len() {
+                    let Some(b) = body.next() else { break };
+                    if b.eq_ignore_ascii_case(&close[0])
+                        && body
+                            .clone()
+                            .take(close.len() - 1)
+                            .map(|b| b.to_ascii_lowercase())
+                            .eq(close[1..].iter().copied())
                     {
-                        self.close = Some(close);
-                        i += open.len() - 1;
+                        self.block = CodeBlock::None;
                         break;
                     }
                 }
             }
-            i += 1;
         }
-        self.cursor = bytes.len();
-        self.close.is_some()
+        self.cursor = before.len();
+        self.block != CodeBlock::None
     }
 }
 
@@ -742,24 +784,36 @@ fn code_prefix(
     let at_start = before.is_empty() || before.ends_with(['\n', '\r']);
     let after_break = match after.first() {
         None => true,
-        Some(Node::Text(text)) => text.text.starts_with(['\n', '\r']),
+        Some(Node::Text(text)) => text.text.trim_start_matches('\r').starts_with('\n'),
         _ => false,
     };
     if !at_start || !after_break {
         return Err(MdsError::builtin_error("code() must be alone on its line."));
     }
     if html.active_at(before) {
-        return Err(MdsError::builtin_error("Print code() outside of raw HTML."));
+        return Err(MdsError::builtin_error(
+            "Print code() outside of raw HTML or an open fence.",
+        ));
     }
-    let blank = before.is_empty()
-        || before.ends_with("\n\n")
-        || before.ends_with("\r\n\r\n")
-        || before.ends_with("\r\r");
-    Ok(if blank || rendered.starts_with(['\r', '\n']) {
+    let before = before.trim_end_matches('\r');
+    let prefix = if before.is_empty() {
         ""
+    } else if let Some(previous) = before.strip_suffix('\n') {
+        if previous.trim_end_matches('\r').ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        }
     } else {
-        "\n"
-    })
+        "\n\n"
+    };
+    Ok(
+        if !prefix.is_empty() && rendered.trim_start_matches('\r').starts_with('\n') {
+            &prefix[1..]
+        } else {
+            prefix
+        },
+    )
 }
 
 #[inline(never)]
