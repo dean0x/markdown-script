@@ -443,6 +443,7 @@ pub(super) enum WriteOutcome {
     BuiltWithStaleError,
     BudgetBreach(miette::Report),
     Failed,
+    RuntimeDrift,
     Stop(mds::MdsError),
 }
 

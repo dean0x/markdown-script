@@ -522,7 +522,7 @@ impl std::fmt::Display for DigestRecord {
     }
 }
 
-#[derive(PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum VariableRecord {
     Recorded {

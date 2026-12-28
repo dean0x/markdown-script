@@ -642,7 +642,10 @@ fn run_build_directory(
             let result =
                 run.compile_directory_file(file, &mut writer, net.as_ref().or(shared), None)?;
             let outcome = result.map_or_else(|outcome| outcome, |_| directory::WriteOutcome::Built);
-            if matches!(outcome, directory::WriteOutcome::Failed) {
+            if matches!(
+                outcome,
+                directory::WriteOutcome::Failed | directory::WriteOutcome::RuntimeDrift
+            ) {
                 if let Some((lock, record)) = writer.lock.as_mut().zip(writer.manifest.as_ref()) {
                     let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
                     lock.note_failed_entry(
@@ -892,6 +895,7 @@ impl DirectorySummary {
                 self.verdict = higher_ranked_exit_code(self.verdict, 1);
                 self.fail_count += 1;
             }
+            WriteOutcome::RuntimeDrift => {}
             WriteOutcome::Stop(error) => return Err(error),
         }
         Ok(())
@@ -1160,6 +1164,18 @@ impl DirectoryCompile<'_> {
                 cache_reads,
                 record.as_ref(),
             ),
+            Ok(Err(error))
+                if lock::inputs_blocked(&error)
+                    && writer
+                        .lock
+                        .as_ref()
+                        .zip(writer.manifest.as_ref())
+                        .is_some_and(|(lock, record)| {
+                            lock.runtime_inputs_changed(record.variant())
+                        }) =>
+            {
+                Err(WriteOutcome::RuntimeDrift)
+            }
             Ok(Err(error)) => {
                 crate::output::eprint_file_failure(error);
                 Err(WriteOutcome::Failed)

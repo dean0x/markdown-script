@@ -324,6 +324,15 @@ fn build_single(
         // The panic hook reported the failure. Do not publish a manifest.
         return Ok(PANIC_EXIT);
     };
+    if let (Err(error), Some(disk)) = (&compiled, &disk) {
+        if super::lock::inputs_blocked(error) {
+            if let Some(mismatch) =
+                disk.report_runtime_drift(&variant, run.all_variants().then_some(name))
+            {
+                return Err(mismatch.into());
+            }
+        }
+    }
     let (checked, output, record) = compiled?;
     let compiled = checked.compiled;
     let budget = checked.budget;

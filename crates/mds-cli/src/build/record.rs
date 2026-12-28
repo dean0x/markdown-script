@@ -376,6 +376,10 @@ impl<'a> DirectoryRecord<'a> {
         })
     }
 
+    pub(super) fn variant(&self) -> &Variant {
+        &self.variant
+    }
+
     pub(super) fn finish_compile(
         &self,
         capture: CompileCapture,
@@ -496,6 +500,18 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant,
         };
         variant.variables.insert(name.clone(), record);
     }
+    for (name, value) in vars
+        .runtime
+        .answers
+        .iter()
+        .flat_map(|answers| answers.iter())
+    {
+        let name = format!("ask.{name}");
+        record_runtime_input(&mut variant, &allow, name, value)?;
+    }
+    if let Some(day) = vars.runtime.today {
+        record_runtime_input(&mut variant, &allow, "--today".into(), &day.to_string())?;
+    }
     variant.vars_file = provenance.file.as_ref().map(|file| {
         if file.keys.iter().all(|key| allow.contains(key.as_str())) {
             DigestRecord::Digest(Sha256(file.digest))
@@ -504,6 +520,33 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant,
         }
     });
     Ok(variant)
+}
+
+fn record_runtime_input(
+    variant: &mut Variant,
+    allow: &BTreeSet<&str>,
+    name: String,
+    text: &str,
+) -> Result<(), MdsError> {
+    check_key_bytes(&name)?;
+    if variant.variables.contains_key(&name) {
+        return Err(MdsError::invalid_options(
+            "A variable override has the same name as a runtime input.",
+        ));
+    }
+    // Keep unlisted values out of the manifest. A digest lets the lock check compare them.
+    let value = if allow.contains(name.as_str()) {
+        text.to_owned()
+    } else {
+        Sha256(hash_bytes(text.as_bytes())).to_string()
+    };
+    variant.variables.insert(
+        name,
+        VariableRecord::Recorded {
+            value: mds::Value::String(value),
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]
