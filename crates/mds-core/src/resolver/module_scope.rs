@@ -236,6 +236,21 @@ fn frontmatter_layer(
     Ok((frontmatter_vars, fm_imports))
 }
 
+#[derive(Default)]
+pub(super) struct DataBindings {
+    names: HashSet<String>,
+    pending: HashSet<String>,
+    collections: HashSet<String>,
+}
+
+impl DataBindings {
+    pub(super) fn apply(self, scope: &mut Scope) {
+        scope.set_data_names(self.names);
+        scope.set_pending_data(self.pending);
+        scope.set_collections(self.collections);
+    }
+}
+
 impl ModuleCache {
     /// Bind the module's own entries before it can capture or use the scope.
     pub(super) fn build_scope_from_frontmatter(
@@ -260,11 +275,9 @@ impl ModuleCache {
         } else {
             None
         };
-        let (names, pending) =
-            self.bind_data(&data, mapping, is_md, ctx.runtime_vars, &mut vars)?;
+        let bindings = self.bind_data(&data, mapping, is_md, ctx.runtime_vars, &mut vars)?;
         let mut scope = Scope::with_layers(Arc::clone(ctx.runtime_vars), Arc::new(vars));
-        scope.set_data_names(names);
-        scope.set_pending_data(pending);
+        bindings.apply(&mut scope);
         Ok((scope, imports, data))
     }
 
@@ -307,7 +320,7 @@ impl ModuleCache {
         is_md: bool,
         runtime: &VarLayer,
         vars: &mut VarLayer,
-    ) -> Result<(HashSet<String>, HashSet<String>), MdsError> {
+    ) -> Result<DataBindings, MdsError> {
         if !resolve::Declarations::contains_data(chain) {
             return Ok(Default::default());
         }
@@ -358,6 +371,15 @@ impl ModuleCache {
                         }
                     }
                     let name = &node.entry.name;
+                    if data.compile {
+                        if let Some(value) = runtime.value(name) {
+                            value.validate_data_replay(DataLabel {
+                                module: node.module,
+                                entry: name,
+                                input: crate::data::DataInput::Declaration,
+                            })?;
+                        }
+                    }
                     mem.charge(
                         Part::Buffers,
                         name.len().checked_add(2 * size_of::<String>()),
@@ -365,6 +387,7 @@ impl ModuleCache {
                     names.insert(name.clone());
                 }
                 let mut pending = HashSet::new();
+                let mut collections = HashSet::new();
                 if !data.compile {
                     for node in graph.unreplayed() {
                         if !analyze_data {
@@ -383,7 +406,11 @@ impl ModuleCache {
                         )?;
                         pending.insert(name.clone());
                     }
-                    return Ok((names, pending));
+                    return Ok(DataBindings {
+                        names,
+                        pending,
+                        collections,
+                    });
                 }
                 // Only a step compile has a context for its URL entries.
                 if graph.frontier().next().is_some() && data.net.is_none() {
@@ -415,6 +442,11 @@ impl ModuleCache {
                             );
                             mem.release_to(mark);
                             bind_entry(&node.entry.name, Arc::new(value), vars, mem)?;
+                            mem.charge(
+                                Part::Buffers,
+                                node.entry.name.len().checked_add(2 * size_of::<String>()),
+                            )?;
+                            collections.insert(node.entry.name.clone());
                             data.bound_external |= has_pages;
                             continue;
                         }
@@ -470,7 +502,11 @@ impl ModuleCache {
                     bind_entry(&node.entry.name, value, vars, mem)?;
                     data.bound_external = true;
                 }
-                Ok((names, pending))
+                Ok(DataBindings {
+                    names,
+                    pending,
+                    collections,
+                })
             },
         );
         // The page registry owns its charge. Do not move it into the module cache.

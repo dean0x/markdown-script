@@ -18,6 +18,9 @@ pub struct CapturedScope {
     pub(crate) runtime: Option<Arc<VarLayer>>,
     frontmatter: Option<Arc<VarLayer>>,
     pending_data: Option<Arc<HashSet<String>>>,
+    data_names: Option<Arc<HashSet<String>>>,
+    page_aliases: Option<Arc<HashSet<String>>>,
+    own_data: bool,
     /// The definition scope reached data, so a call can return data.
     pub(crate) data: bool,
     head: Option<Arc<CaptureLink>>,
@@ -388,11 +391,13 @@ pub struct Scope {
     frontmatter: Option<Arc<VarLayer>>,
     pending_data: Option<Arc<HashSet<String>>>,
     pending_prompt: bool,
-    page_aliases: Option<HashSet<String>>,
+    page_aliases: Option<Arc<HashSet<String>>>,
+    collections: Option<HashSet<String>>,
     /// The data entry names of this scope, replayed entries included.
     data_names: Option<Arc<HashSet<String>>>,
     /// A function, namespace or prompt bound in this scope can return data.
     bound_data: bool,
+    data_frames: usize,
     vars_generation: u64,
     own_vars_snapshot: Option<OwnVarsSnapshot>,
     pending_functions: HashMap<String, Arc<FunctionDef>>,
@@ -419,6 +424,8 @@ struct Frame {
     callee: Option<Arc<FunctionDef>>,
     /// The variables of this frame can hold data.
     data: bool,
+    data_params: Option<HashSet<String>>,
+    page_item: bool,
 }
 
 impl Frame {
@@ -502,8 +509,10 @@ impl Scope {
             pending_data: None,
             pending_prompt: false,
             page_aliases: None,
+            collections: None,
             data_names: None,
             bound_data: false,
+            data_frames: 0,
             vars_generation: 0,
             own_vars_snapshot: None,
             pending_functions: HashMap::new(),
@@ -543,7 +552,13 @@ impl Scope {
                 "internal error: cannot pop the global scope frame — this is a compiler bug, please report it",
             ));
         }
-        self.frames.pop();
+        if self
+            .frames
+            .pop()
+            .is_some_and(|frame| frame.data || frame.data_params.is_some())
+        {
+            self.data_frames -= 1;
+        }
         Ok(())
     }
 
@@ -576,11 +591,9 @@ impl Scope {
     }
 
     pub(crate) fn set_page_alias(&mut self, name: &str, value: Arc<Value>) {
-        self.page_aliases
-            .get_or_insert_with(HashSet::new)
+        Arc::make_mut(self.page_aliases.get_or_insert_with(Default::default))
             .insert(name.to_owned());
         self.set_var_shared(name, value);
-        self.mark_frame_data();
     }
 
     pub(crate) fn is_page_alias(&self, name: &str) -> bool {
@@ -590,7 +603,10 @@ impl Scope {
     }
 
     pub(crate) fn take_page_aliases(&mut self) -> HashSet<String> {
-        self.page_aliases.take().unwrap_or_default()
+        self.page_aliases
+            .take()
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_pending_data(&mut self, names: HashSet<String>) {
@@ -632,18 +648,65 @@ impl Scope {
     /// Mark the variables of the innermost frame as data, and the scope as one
     /// that reaches data.
     pub(crate) fn mark_frame_data(&mut self) {
-        self.bound_data = true;
-        self.frames
-            .last_mut()
-            .expect("BUG: scope has no frames")
-            .data = true;
+        let frame = self.frames.last_mut().expect("BUG: scope has no frames");
+        if !frame.data && frame.data_params.is_none() {
+            self.data_frames += 1;
+        }
+        frame.data = true;
+    }
+
+    pub(crate) fn set_param_data(&mut self, names: Option<HashSet<String>>) {
+        if let Some(names) = names {
+            let frame = self.frames.last_mut().expect("BUG: scope has no frames");
+            if !frame.data && frame.data_params.is_none() {
+                self.data_frames += 1;
+            }
+            frame.data_params = Some(names);
+        }
+    }
+
+    pub(crate) fn set_collections(&mut self, names: HashSet<String>) {
+        self.collections = (!names.is_empty()).then_some(names);
+    }
+
+    pub(crate) fn is_local_collection(&self, name: &str) -> bool {
+        self.collections
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+            && !self
+                .frames
+                .iter()
+                .any(|frame| frame.callee.is_some() || frame.vars.contains_key(name))
+    }
+
+    pub(crate) fn mark_page_item(&mut self) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.page_item = true;
+        }
+    }
+
+    pub(crate) fn is_local_page_body(&self, name: &str) -> bool {
+        // Only a direct binding to a project file can qualify. A future URL
+        // page import or collection must not set either of these markers.
+        for (index, frame) in self.frames.iter().enumerate().rev() {
+            if frame.callee.is_some() {
+                return false;
+            }
+            if frame.vars.contains_key(name) {
+                return frame.page_item || index == 0 && self.is_page_alias(name);
+            }
+        }
+        false
     }
 
     /// Return `true` when this scope declares data entries or binds a function,
     /// namespace or prompt that can return data. Otherwise no binding of the
     /// scope can hold data.
     pub(crate) fn reaches_data(&self) -> bool {
-        self.data_names.is_some() || self.bound_data
+        self.data_names.is_some()
+            || self.bound_data
+            || self.page_aliases.is_some()
+            || self.data_frames != 0
     }
 
     /// Return `true` when the binding that `name` resolves to can hold data.
@@ -651,11 +714,28 @@ impl Scope {
     pub(crate) fn is_data_binding(&self, name: &str) -> bool {
         for frame in self.frames.iter().rev() {
             if frame.vars.contains_key(name) {
-                return frame.data;
+                return frame.data
+                    || self.is_page_alias(name) && std::ptr::eq(frame, &self.frames[0])
+                    || frame
+                        .data_params
+                        .as_ref()
+                        .is_some_and(|names| names.contains(name));
             }
             if let Some(captured) = frame.capture() {
                 if captured.get_slot(name).is_some() {
-                    return captured.data;
+                    return captured
+                        .data_names
+                        .as_ref()
+                        .is_some_and(|names| names.contains(name))
+                        || captured
+                            .page_aliases
+                            .as_ref()
+                            .is_some_and(|names| names.contains(name))
+                        || captured.own_data
+                            && captured
+                                .own_vars
+                                .as_ref()
+                                .is_some_and(|vars| vars.contains_key(name));
                 }
             }
         }
@@ -839,6 +919,9 @@ impl Scope {
             runtime: self.runtime.clone(),
             frontmatter: self.frontmatter.clone(),
             pending_data: self.pending_data.clone(),
+            data_names: self.data_names.clone(),
+            page_aliases: self.page_aliases.clone(),
+            own_data: frame.data,
             data: self.reaches_data(),
             head: self.head.clone(),
         })

@@ -59,6 +59,7 @@ pub(crate) mod names;
 pub(crate) mod options;
 pub(crate) mod parser;
 pub(crate) mod resolver;
+pub(crate) mod safe_text;
 pub(crate) mod scope;
 pub(crate) mod source_path;
 pub(crate) mod sourcemap;

@@ -1,0 +1,402 @@
+use std::collections::HashMap;
+
+use mds::{
+    AllowItem, CompileOptions, CompileResult, FetchContext, FetchState, NetworkPolicy, Response,
+    RunKey, Step, Value, VirtualFs,
+};
+use serde_json::json;
+
+const HEAD: &str = "---\ndata: {x: ./value.json}\n---\n";
+const RAW: &str = "\n# New\nline";
+const SAFE: &str = "\\# New line";
+
+fn compile(body: &str, value: serde_json::Value) -> CompileResult {
+    let fs = VirtualFs::new(HashMap::from([
+        ("main.mds".into(), format!("{HEAD}{body}")),
+        ("value.json".into(), value.to_string()),
+    ]));
+    mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap()
+}
+
+fn check(body: &str, value: serde_json::Value, expected: &str) {
+    assert_eq!(
+        compile(body, value).into_markdown().unwrap(),
+        format!("{expected}\n"),
+        "{body}"
+    );
+}
+
+#[test]
+fn markdown_marks_at_the_start_and_in_the_middle() {
+    for (raw, safe) in [
+        (" \t\n# New\r\nline", SAFE),
+        ("a\r\nb\nc", "a b c"),
+        ("###### Head", r"\###### Head"),
+        ("- Item", r"\- Item"),
+        ("+ Item", r"\+ Item"),
+        ("* Item", r"\* Item"),
+        ("123456789. Item", r"123456789\. Item"),
+        ("1) Item", r"1\) Item"),
+        (". Item", r"\. Item"),
+        (") Item", r"\) Item"),
+        ("---", r"\---"),
+        ("* * *", r"\* * *"),
+        ("_ _ _", r"\_ _ _"),
+        ("===", r"\==="),
+        (":-:", r"\:-:"),
+        (">Quote", r"\>Quote"),
+        ("~~~lang", r"\~~~lang"),
+        ("~~", r"\~~"),
+        ("[ref]: place", r"\[ref]: place"),
+        ("[open", r"\[open"),
+        ("[link](place) [x][ref", r"\[link]\(place) \[x]\[ref"),
+        ("close]", r"close\]"),
+        (
+            "a|b `x` <tag> <1@example.org> x < y <",
+            r"a\|b \`x\` \<tag> \<1@example.org> x < y \<",
+        ),
+        (r"a\<tag> z\", r"a\\\<tag> z\\"),
+        (
+            "22.11.0 -5 text *in* a_line https://example.org",
+            "22.11.0 -5 text *in* a_line https://example.org",
+        ),
+    ] {
+        check("{{x}}", json!(raw), safe);
+        check("Start {{x}} end", json!(raw), &format!("Start {safe} end"));
+    }
+}
+
+#[test]
+fn adjacent_values_and_template_backslashes_do_not_join_marks() {
+    check(
+        "{{x.n}}{{x.mark}}",
+        json!({"n":"1","mark":". First"}),
+        r"1\. First",
+    );
+    check(
+        "{{x.a}}{{x.b}}{{x.c}}",
+        json!({"a":"[link]","b":"(place)","c":"\\"}),
+        r"\[link\](place)\\",
+    );
+    check(
+        "@define prefix():\n\\\n@end\n{{prefix()}}{{x}}",
+        json!("# New"),
+        r"\\\# New",
+    );
+    check(
+        "@define prefix():\n\\\n@end\n@define f(p):\n{{p}}\n@end\n{{prefix()}}{{f(x)}}",
+        json!("# New"),
+        r"\\\# New",
+    );
+    check("{{x}}(place)", json!("[label]"), r"\[label\](place)");
+}
+
+#[test]
+fn only_proven_template_code_spans_use_code_text() {
+    let raw = json!("\n a`b|c <tag>");
+    check("`{{x}}`", raw.clone(), "`a'b|c <tag>`");
+    let escaped = r"a\`b\|c \<tag>";
+    check(
+        "`closed` {{x}}",
+        raw.clone(),
+        &format!("`closed` {escaped}"),
+    );
+    check("``{{x}}``", raw.clone(), &format!("``{escaped}``"));
+    check(
+        "{{x}} `{{x}}`",
+        raw.clone(),
+        &format!("{escaped} `{escaped}`"),
+    );
+    check(
+        "`previous`\n\n`{{x}}`",
+        raw.clone(),
+        "`previous`\n\n`a'b|c <tag>`",
+    );
+    check(
+        "@define f(p):\n{{p}}\n@end\n`{{f(x)}}`",
+        raw,
+        &format!("`{escaped}`"),
+    );
+}
+
+#[test]
+fn captures_and_parameters_keep_data_separate_from_other_arguments() {
+    let sample = "---\ndata: {x: ./value.json}\nlocal: |\n  # Local\n  line\n---\n@import { echo } from \"./part.mds\"\n@define outer(a, b = \"# Default\"):\n{{echo(a, b)}}\n@end\n@define capture():\n{{x}}\n@end\n{{outer(x)}}\n{{outer(local)}}\n{{capture()}}\n{{local}}";
+    let fs = VirtualFs::new(HashMap::from([
+        ("main.mds".into(), sample.into()),
+        (
+            "part.mds".into(),
+            "@define echo(p, q):\n{{p}} / {{q}}\n@end\n@export echo\n".into(),
+        ),
+        ("value.json".into(), json!(RAW).to_string()),
+    ]));
+    let output = mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default())
+        .unwrap()
+        .into_markdown()
+        .unwrap();
+    assert!(
+        output.ends_with(&format!(
+            "{SAFE} / # Default\n# Local\nline\n / # Default\n{SAFE}\n# Local\nline\n"
+        )),
+        "{output:?}"
+    );
+    check(
+        "@define f(p):\n{{p}}\n@end\n{{f(x)}} / {{upper(f(x))}}",
+        json!(RAW),
+        r"\# New line / \# NEW LINE",
+    );
+}
+
+#[test]
+fn nested_url_data_keeps_its_shape_until_render() {
+    let source = "---\ndata: {x: https://a.example/data}\n---\n@for item in x.rows:\n@if item.keep:\n@if length(item.name) > 4:\n{{item.name}}\n@end\n@end\n@end\n";
+    let files = HashMap::from([("main.mds".into(), source.into())]);
+    let body = json!({"rows":[{"keep":false,"name":"omit"},{"keep":true,"name":RAW}]});
+    assert_eq!(
+        remote(&files, body).into_markdown().unwrap(),
+        format!("{SAFE}\n")
+    );
+}
+
+fn remote(files: &HashMap<String, String>, body: serde_json::Value) -> CompileResult {
+    let ctx = FetchContext::new(
+        NetworkPolicy::new(vec![AllowItem::parse("a.example").unwrap()]).unwrap(),
+        RunKey::from_bytes([7; 32]),
+    );
+    let run = |state: &FetchState| {
+        mds::compile_step_virtual_fs(
+            VirtualFs::new(files.clone()),
+            "main.mds",
+            None,
+            CompileOptions::default(),
+            &ctx,
+            state,
+        )
+        .unwrap()
+    };
+    let Step::Need(requests) = run(&FetchState::new()) else {
+        panic!("expected request")
+    };
+    let state = FetchState::new()
+        .with_response(
+            requests[0].id(),
+            Response::http(200, vec![], body.to_string().into_bytes()),
+        )
+        .unwrap();
+    let Step::Done(result) = run(&state) else {
+        panic!("expected output")
+    };
+    *result
+}
+
+#[test]
+fn only_project_page_bodies_have_the_markdown_exception() {
+    let raw = "# New\nline";
+    let collection = "{pages: ./pages}";
+    let rows = [
+        ("project collection", collection, "rules", raw),
+        ("data file", "./value.json", "rules", SAFE),
+        ("runtime replacement", collection, "rules", SAFE),
+        ("URL", "https://a.example/data", "rules", SAFE),
+        (
+            "URL envelope",
+            "{url: https://a.example/data, envelope: true}",
+            "rules.body",
+            SAFE,
+        ),
+    ];
+    for (case, decl, list, expected) in rows {
+        let body = format!("---\ndata: {{rules: {decl}}}\n---\n@for rule in {list}:\n{{{{rule.body}}}} / {{{{trim(rule.body)}}}}\n@end\n");
+        let values = json!([{"body":raw}]);
+        let files = HashMap::from([
+            ("main.mds".into(), body),
+            ("value.json".into(), values.to_string()),
+            (
+                "pages/rule.md".into(),
+                format!("---\ntype: Rule\ntitle: |\n  # New\n  line\n---\n{raw}"),
+            ),
+        ]);
+        let result = if case.starts_with("URL") {
+            remote(&files, values)
+        } else {
+            let vars = (case == "runtime replacement").then(|| {
+                HashMap::from([(
+                    "rules".into(),
+                    Value::Array(vec![Value::Object(HashMap::from([(
+                        "body".into(),
+                        Value::from(raw),
+                    )]))]),
+                )])
+            });
+            mds::compile_virtual_fs(
+                VirtualFs::new(files),
+                "main.mds",
+                vars,
+                CompileOptions::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            result.into_markdown().unwrap(),
+            format!("{expected} / {expected}\n"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn every_builtin_uses_raw_inputs_and_only_escapes_output_at_render() {
+    let rows = [
+        ("upper", "upper(x.text)", "\\# NEW LINE"),
+        ("lower", "lower(x.text)", "\\# new line"),
+        ("trim", "trim(x.text)", SAFE),
+        (
+            "replace",
+            r#"replace(x.text, "New", "Old")"#,
+            "\\# Old line",
+        ),
+        ("split", r#"split(x.text, "|")"#, SAFE),
+        ("starts_with", "starts_with(x.text, x.start)", "true"),
+        ("ends_with", "ends_with(x.text, x.end)", "true"),
+        ("slice", "slice(x.text, 0, 6)", "\\# New"),
+        ("contains", "contains(x.text, x.part)", "true"),
+        ("join", "join(x.pair, x.separator)", "\\# New line other"),
+        ("length", "length(x.text)", "11"),
+        ("first", "first(x.pair)", SAFE),
+        ("last", "last(x.list)", SAFE),
+        ("reverse", "reverse(x.pair)", "other,  # New line"),
+        ("sort", "sort(x.list)", "\\# New line, other"),
+        ("unique", "unique(x.duplicates)", SAFE),
+        ("string", "string(x.text)", SAFE),
+        ("number", "number(x.num_text)", "-5"),
+        ("date", "date(x.day)", "2026-12-28"),
+        (
+            "days_between",
+            r#"days_between(date(x.day), date("2026-12-29"))"#,
+            "1",
+        ),
+    ];
+    let registry = include_str!("../src/builtins.rs")
+        .split_once("static BUILTINS:")
+        .unwrap()
+        .1
+        .split_once("\n];")
+        .unwrap()
+        .0;
+    let registered: std::collections::BTreeSet<_> = registry
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("name: \"")?.strip_suffix("\","))
+        .collect();
+    assert_eq!(registered, rows.iter().map(|(name, _, _)| *name).collect());
+    let value = json!({"text":RAW,"start":"\n#","end":"\nline","part":"New\nline","separator":"\n","list":["other",RAW],"pair":[RAW,"other"],"duplicates":[RAW,RAW],"num_text":"-5","day":"2026-12-28"});
+    for (_, expr, expected) in rows {
+        check(&format!("{{{{{expr}}}}}"), value.clone(), expected);
+    }
+}
+
+#[test]
+fn key_loops_expressions_and_scalar_values_preserve_their_types() {
+    check(
+        "@for k, v in x:\n{{k}} = {{v}}\n@end",
+        json!({RAW: RAW}),
+        &format!("{SAFE} = {SAFE}"),
+    );
+    check("{{x.n - 6}} / {{x.b}} / {{x.z}} / {{f(\"# literal\", -2, true, null)}}\n@define f(a, b, c, d):\n{{a}} {{b}} {{c}} {{d}}\n@end", json!({"n":1,"b":true,"z":null}), "-5 / true /  / # literal -2 true");
+}
+
+#[test]
+fn a_header_is_data_but_a_direct_import_body_stays_markdown() {
+    let source = "@import \"./note.md\" as note\n{{note.meta.title}}\n{{note.body}} / {{trim(note.body)}}\n{{upper(note.body)}}\n";
+    let fs = VirtualFs::new(HashMap::from([
+        ("main.mds".into(), source.into()),
+        (
+            "note.md".into(),
+            "---\ntype: Rule\ntitle: |\n  # New\n  line\n---\n# New\nline".into(),
+        ),
+    ]));
+    let result = mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap();
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        "\\# New line \n# New\nline / # New\nline\n\\# NEW LINE\n"
+    );
+}
+
+#[test]
+fn ordinary_runtime_values_are_unchanged_beside_data() {
+    let source = format!("{HEAD}{{{{x}}}} / {{{{host}}}}\n");
+    let files = HashMap::from([
+        ("main.mds".into(), source),
+        ("value.json".into(), json!(RAW).to_string()),
+    ]);
+    let vars = HashMap::from([("host".into(), Value::from(RAW))]);
+    let output = mds::compile_virtual_fs(
+        VirtualFs::new(files),
+        "main.mds",
+        Some(vars),
+        CompileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(output.into_markdown().unwrap(), format!("{SAFE} / {RAW}\n"));
+}
+
+#[test]
+fn many_values_and_one_long_value_have_the_expected_length() {
+    let body = format!("{}{{{{x.long}}}}", "{{x.mark}}".repeat(4096));
+    let width = 200_000;
+    let output = compile(&body, json!({"mark":"|", "long":"|".repeat(width)}))
+        .into_markdown()
+        .unwrap();
+    assert_eq!(output.len(), (4096 + width) * 2 + 1);
+    assert_eq!(output.bytes().filter(|&b| b == b'\\').count(), 4096 + width);
+}
+
+#[test]
+fn messages_and_qualified_calls_use_the_same_render_point() {
+    let source = format!(
+        "{HEAD}@import \"./part.mds\" as part\n@message user:\n{{{{part.echo(x)}}}} !\n@end\n"
+    );
+    let fs = VirtualFs::new(HashMap::from([
+        ("main.mds".into(), source),
+        ("part.mds".into(), "@define echo(a):\n{{a}}\n@end\n".into()),
+        ("value.json".into(), json!(RAW).to_string()),
+    ]));
+    let result = mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap();
+    let messages = result.into_messages().unwrap();
+    assert_eq!(messages[0].role, "user");
+    assert_eq!(messages[0].content, format!("{SAFE} !"));
+}
+
+#[test]
+fn source_map_counts_escaped_bytes_before_the_next_text() {
+    let source = format!("{HEAD}{{{{x}}}} tail\n");
+    let fs = VirtualFs::new(HashMap::from([
+        ("main.mds".into(), source),
+        ("value.json".into(), json!("|").to_string()),
+    ]));
+    let result = mds::compile_virtual_fs(
+        fs,
+        "main.mds",
+        None,
+        CompileOptions::default().with_source_map(true),
+    )
+    .unwrap();
+    let map = result.source_map.as_ref().unwrap();
+    assert!(
+        map.mappings.split(';').any(|line| line
+            .split(',')
+            .nth(1)
+            .is_some_and(|segment| segment.starts_with('E'))),
+        "{}",
+        map.mappings
+    );
+    assert_eq!(result.into_markdown().unwrap(), "\\| tail\n");
+}
+
+#[test]
+fn a_define_can_prove_a_code_span_when_the_caller_starts_a_paragraph() {
+    check(
+        "@define f(p):\n`{{p}}`\n@end\n{{f(x)}}",
+        json!("a`b|c"),
+        "`a'b|c`",
+    );
+}

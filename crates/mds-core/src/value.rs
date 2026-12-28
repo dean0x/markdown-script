@@ -84,6 +84,59 @@ impl DataContext<'_> {
         Ok(Value::String(text))
     }
 
+    fn validate_replay(self, value: &Value, depth: usize) -> Result<(), MdsError> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(self.error("data value nesting exceeds the maximum depth"));
+        }
+        match value {
+            Value::String(text) => {
+                self.check_crlf(text)?;
+            }
+            Value::Number(n) => {
+                self.check_number(*n)?;
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let path = DataPath {
+                        parent: self.path,
+                        segment: Segment::Index(i),
+                    };
+                    DataContext {
+                        path: Some(&path),
+                        label: self.label,
+                    }
+                    .validate_replay(item, depth + 1)?;
+                }
+            }
+            Value::Object(items) => {
+                for (key, item) in items {
+                    self.check_chars(key)?;
+                    let path = DataPath {
+                        parent: self.path,
+                        segment: Segment::Key(key),
+                    };
+                    DataContext {
+                        path: Some(&path),
+                        label: self.label,
+                    }
+                    .validate_replay(item, depth + 1)?;
+                }
+            }
+            Value::Boolean(_) | Value::Null | Value::Date(_) => (),
+        }
+        Ok(())
+    }
+
+    fn check_number(self, n: f64) -> Result<(), MdsError> {
+        if !n.is_finite() {
+            return Err(self.error("data numbers must be finite"));
+        }
+        if n.abs() > DATA_NUMBER_LIMIT as f64 {
+            return Err(self.error(DATA_NUMBER_ERROR));
+        }
+        Ok(())
+    }
+
     fn number(self, n: &serde_yaml_ng::Number) -> Result<Value, MdsError> {
         // Check integer magnitudes before a cast can round them to the limit.
         let magnitude = n.as_i64().map(i64::unsigned_abs).or_else(|| n.as_u64());
@@ -92,12 +145,8 @@ impl DataContext<'_> {
         }
         let n = n
             .as_f64()
-            .filter(|n| n.is_finite())
             .ok_or_else(|| self.error("data numbers must be finite"))?;
-        // A parser can report a large integer as a float.
-        if n.abs() > DATA_NUMBER_LIMIT as f64 {
-            return Err(self.error(DATA_NUMBER_ERROR));
-        }
+        self.check_number(n)?;
         Ok(Value::Number(n))
     }
 }
@@ -179,6 +228,11 @@ impl Value {
     /// cloned: only the converted strings are copied.
     pub(crate) fn from_yaml_ref(yaml: &serde_yaml_ng::Value) -> Result<Value, MdsError> {
         Self::from_yaml_inner(yaml, 0, None)
+    }
+
+    /// Apply the data conversion checks to a typed runtime replacement.
+    pub(crate) fn validate_data_replay(&self, label: DataLabel<'_>) -> Result<(), MdsError> {
+        DataContext { label, path: None }.validate_replay(self, 0)
     }
 
     pub(crate) fn from_data_yaml(

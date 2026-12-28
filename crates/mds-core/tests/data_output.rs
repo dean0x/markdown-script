@@ -177,12 +177,9 @@ fn file_data_cannot_make_the_final_markdown_a_module() {
     .unwrap()
     .into_markdown()
     .unwrap();
-    assert_eq!(output, MODULE_OUTPUT);
-    let err = compile_virtual(files(), "main.mds", None)
-        .unwrap_err()
-        .serialize();
-    assert_eq!(err.code, "mds::data");
-    assert!(err.span.is_none());
+    assert_eq!(output, "--- type: mds --- Text.\n");
+    let result = compile_virtual(files(), "main.mds", None).unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "--- type: mds --- Text.\n");
 }
 
 #[test]
@@ -233,8 +230,10 @@ fn a_resumed_url_value_cannot_make_the_final_markdown_a_module() {
         panic!("expected a finished compile");
     };
     assert_eq!(result.into_markdown().unwrap(), "Plain text.\n");
-    let err = run(&answer(MODULE_OUTPUT)).unwrap_err().serialize();
-    assert_eq!(err.code, "mds::data");
+    let Step::Done(result) = run(&answer(MODULE_OUTPUT)).unwrap() else {
+        panic!("expected a finished compile");
+    };
+    assert_eq!(result.into_markdown().unwrap(), "--- type: mds --- Text.\n");
 }
 
 #[test]

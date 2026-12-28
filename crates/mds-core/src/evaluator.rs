@@ -116,6 +116,8 @@ pub(crate) struct EvalContext<'a> {
     ///
     /// Irrelevant (always `false`) when `map` is `None` — zero-cost path.
     fn_body_owned: bool,
+    held_value: bool,
+    span_edges: bool,
     /// Display path of the current module, used for `type_mismatch_at` spans.
     ///
     /// Matches the `file_str` field in `ModuleCtx` (`resolver/context.rs`).  Set to `""`
@@ -194,6 +196,8 @@ pub(crate) fn evaluate_seeded(
         file,
         source,
         body_origin: None,
+        held_value: false,
+        span_edges: true,
     };
     let result = evaluate_nodes(nodes, scope, &mut ctx, out);
     *budget = ctx.budget;
@@ -280,6 +284,8 @@ pub(crate) fn evaluate_with_map_seeded(
         file: &origin.display,
         source: &origin.source,
         body_origin: None,
+        held_value: false,
+        span_edges: true,
     };
     let result = evaluate_nodes(nodes, scope, &mut ctx, out);
     *budget = ctx.budget;
@@ -299,7 +305,7 @@ fn evaluate_nodes(
     // The cursor is absolute even when a function body uses a separate buffer.
     let saved_cursor = ctx.map.as_ref().map_or(0, |map| map.cursor);
 
-    for node in nodes {
+    for (index, node) in nodes.iter().enumerate() {
         let mark = ctx.budget.mem.mark();
         let result = (|| -> Result<(), MdsError> {
             let abs_out = saved_cursor + (out.len() - start_len) as u32;
@@ -370,7 +376,19 @@ fn evaluate_nodes(
                         // absolute position.
                         map.cursor = abs_out;
                     }
-                    slot = evaluate_expr(&interp.expr, scope, ctx).map_err(|error| {
+                    let edges = ctx.span_edges;
+                    let reaches_data = !ctx.held_value && scope.reaches_data();
+                    if reaches_data && is_define_call(&interp.expr, scope) {
+                        // A function body has its own buffer. Its edges qualify
+                        // only when the caller cannot merge either tick run.
+                        ctx.span_edges = edges && (out.is_empty() || out.ends_with("\n\n"))
+                            && nodes.get(index + 1).is_none_or(|node| {
+                                matches!(node, Node::Text(t) if !t.text.is_empty() && !t.text.starts_with('`'))
+                            });
+                    }
+                    let evaluated = evaluate_expr(&interp.expr, scope, ctx);
+                    ctx.span_edges = edges;
+                    slot = evaluated.map_err(|error| {
                         if matches!(interp.expr, Expr::Calc(..)) {
                             return locate_expression_error(
                                 error,
@@ -382,6 +400,29 @@ fn evaluate_nodes(
                         error
                     })?;
                     rendered = render_expr(&interp.expr, &slot, &mut ctx.budget.mem)?;
+                    // A define renders into a separate buffer. A slash at the
+                    // call site must not cancel a leading escape from that body.
+                    if reaches_data
+                        && out.ends_with('\\')
+                        && rendered.starts_with('\\')
+                        && rendered
+                            .trim_start_matches('\\')
+                            .starts_with(|ch: char| ch.is_ascii_punctuation())
+                        && is_define_call(&interp.expr, scope)
+                        && crate::safe_text::odd_backslashes(out)
+                    {
+                        push_capped(out, "\\", &mut ctx.budget.mem)?;
+                        if let Some(map) = ctx
+                            .map
+                            .as_mut()
+                            .filter(|m| m.suppress == 0 && ctx.fn_body_owned)
+                        {
+                            let start = map.segments.partition_point(|s| s.out <= abs_out);
+                            for segment in &mut map.segments[start..] {
+                                segment.out += 1;
+                            }
+                        }
+                    }
                     if let Some(ref mut map) = ctx.map {
                         if map.suppress == 0 && !ctx.fn_body_owned {
                             // S3 path: body was suppressed; record the call-site span.
@@ -390,7 +431,22 @@ fn evaluate_nodes(
                             map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
                         }
                     }
-                    Some(rendered.as_ref())
+                    if reaches_data && needs_safe_text(&interp.expr, &slot, scope)? {
+                        let code = edges && index.checked_sub(1).and_then(|i| nodes.get(i))
+                            .is_some_and(|node| matches!(node, Node::Text(t) if t.text.ends_with('`')))
+                            && nodes.get(index + 1).is_some_and(|node| {
+                                matches!(node, Node::Text(t) if (t.text.len() > 1 || index + 2 == nodes.len())
+                                    && crate::safe_text::code_span(out, &t.text))
+                            });
+                        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code);
+                        let prefix = text.prefix_slash(out);
+                        let len = text.render(prefix, MAX_OUTPUT_SIZE - out.len(), None)?;
+                        reserve_capped(out, len, &mut ctx.budget.mem)?;
+                        text.render(prefix, len, Some(out))?;
+                        None
+                    } else {
+                        Some(rendered.as_ref())
+                    }
                 }
                 Node::If(block) => {
                     if let Some(ref mut map) = ctx.map {
@@ -466,9 +522,15 @@ fn evaluate_nodes(
 ///
 /// The memory budget also counts the capacity of each live output buffer.
 fn push_capped(out: &mut String, add: &str, mem: &mut MemBudget) -> Result<(), MdsError> {
+    reserve_capped(out, add.len(), mem)?;
+    out.push_str(add);
+    Ok(())
+}
+
+fn reserve_capped(out: &mut String, len: usize, mem: &mut MemBudget) -> Result<(), MdsError> {
     let needed = out
         .len()
-        .checked_add(add.len())
+        .checked_add(len)
         .filter(|&needed| needed <= MAX_OUTPUT_SIZE)
         .ok_or_else(MdsError::output_size_exceeded)?;
     if needed > out.capacity() {
@@ -484,7 +546,6 @@ fn push_capped(out: &mut String, add: &str, mem: &mut MemBudget) -> Result<(), M
             mem.charge(Part::Buffers, Some(out.capacity() - target))?;
         }
     }
-    out.push_str(add);
     Ok(())
 }
 
@@ -808,6 +869,7 @@ fn invoke_function(
     func: &Arc<FunctionDef>,
     call_key: &str,
     args: &[Slot],
+    data_params: Option<std::collections::HashSet<String>>,
     scope: &mut Scope,
     ctx: &mut EvalContext,
 ) -> Result<String, MdsError> {
@@ -829,6 +891,7 @@ fn invoke_function(
     ctx.budget.mem.charge(Part::Temp, Some(call_key.len()))?;
     let mut body = String::new();
     scope.push_call(func);
+    scope.set_param_data(data_params);
     let result = evaluate_function_body(func, call_key, args, scope, ctx, &mut body);
     let result = prefer_first_error(result, scope.pop());
     ctx.budget.mem.release_to(mark);
@@ -1048,8 +1111,8 @@ fn call_function(
     // User-defined functions take priority (shadowing built-ins).
     if let Some(func) = scope.get_function(name).cloned() {
         check_function_arity(&func, name, args.len())?;
-        let args = resolve_args(args, scope, ctx, depth)?;
-        return invoke_with_args(&func, name, &args, scope, ctx);
+        let slots = resolve_args(args, scope, ctx, depth)?;
+        return invoke_with_args(&func, name, &slots, args, scope, ctx);
     }
     // Fall back to built-ins.
     if let Some(meta) = crate::builtins::get_builtin(name) {
@@ -1075,12 +1138,26 @@ fn call_function(
 fn invoke_with_args(
     func: &Arc<FunctionDef>,
     call_key: &str,
-    args: &[Slot],
+    slots: &[Slot],
+    args: &[Arg],
     scope: &mut Scope,
     ctx: &mut EvalContext,
 ) -> Result<Slot, MdsError> {
     ctx.budget.mem.charge(Part::Temp, Some(VALUE_ROOT))?;
-    invoke_function(func, call_key, args, scope, ctx).map(|s| Value::String(s).into())
+    let mut data_params = None::<std::collections::HashSet<String>>;
+    if scope.reaches_data() {
+        for (param, arg) in func.params.iter().zip(args) {
+            if arg_reads_data(arg, scope, 0)? {
+                ctx.budget
+                    .mem
+                    .charge(Part::Temp, entry_bytes(&param.name, Some(0)))?;
+                data_params
+                    .get_or_insert_with(Default::default)
+                    .insert(param.name.clone());
+            }
+        }
+    }
+    invoke_function(func, call_key, slots, data_params, scope, ctx).map(|s| Value::String(s).into())
 }
 
 fn invoke_builtin(
@@ -1216,8 +1293,8 @@ fn call_qualified_function(
         check_function_arity(func, &qualified_name, args.len())?;
     }
     // Defer a lookup error until after the arguments have been evaluated.
-    let args = resolve_args(args, scope, ctx, 0)?;
-    invoke_with_args(&callee?, &qualified_name, &args, scope, ctx)
+    let slots = resolve_args(args, scope, ctx, 0)?;
+    invoke_with_args(&callee?, &qualified_name, &slots, args, scope, ctx)
 }
 
 /// Compare two runtime `Value` instances for strict same-type equality.
@@ -1582,6 +1659,8 @@ where
             )));
         }
 
+        let local_pages =
+            matches!(&block.iterable, Expr::Var(name) if scope.is_local_collection(name));
         for i in 0..array.len() {
             ctx.budget.iterations += 1;
             if ctx.budget.iterations > MAX_TOTAL_ITERATIONS {
@@ -1598,6 +1677,9 @@ where
             scope.push();
             if data {
                 scope.mark_frame_data();
+            }
+            if local_pages {
+                scope.mark_page_item();
             }
             scope.set_slot(&block.var, slot.project(PathStep::Index(i)));
             let result = body(scope, ctx);
@@ -1739,6 +1821,8 @@ pub(crate) fn evaluate_messages_seeded(
         file,
         source,
         body_origin: None,
+        held_value: false,
+        span_edges: true,
     };
     let result = collect_messages_strict(nodes, scope, &mut ctx, out, file, source);
     *budget = ctx.budget;
@@ -1975,19 +2059,49 @@ fn call_reads_data(
         return Ok(true);
     }
     for arg in args {
-        let data = match arg {
-            Arg::Var(name) | Arg::MemberAccess { object: name, .. } => scope.is_data_binding(name),
-            Arg::Call { name, args } => call_reads_data(name, args, scope, depth + 1)?,
-            Arg::StringLiteral(_)
-            | Arg::NumberLiteral(_)
-            | Arg::BooleanLiteral(_)
-            | Arg::NullLiteral => false,
-        };
-        if data {
+        if arg_reads_data(arg, scope, depth)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn arg_reads_data(arg: &Arg, scope: &Scope, depth: usize) -> Result<bool, MdsError> {
+    match arg {
+        Arg::Var(name) | Arg::MemberAccess { object: name, .. } => Ok(scope.is_data_binding(name)),
+        Arg::Call { name, args } => call_reads_data(name, args, scope, depth + 1),
+        Arg::StringLiteral(_)
+        | Arg::NumberLiteral(_)
+        | Arg::BooleanLiteral(_)
+        | Arg::NullLiteral => Ok(false),
+    }
+}
+
+fn is_define_call(expr: &Expr, scope: &Scope) -> bool {
+    matches!(expr, Expr::QualifiedCall { .. })
+        || matches!(expr, Expr::Call { name, .. } if scope.get_function(name).is_some())
+}
+
+fn needs_safe_text(expr: &Expr, slot: &Slot, scope: &Scope) -> Result<bool, MdsError> {
+    if !matches!(slot.get(), Some(Value::String(_) | Value::Array(_))) {
+        return Ok(false);
+    }
+    let local_body =
+        |object: &str, fields: &[String]| fields == ["body"] && scope.is_local_page_body(object);
+    if is_define_call(expr, scope) {
+        return Ok(false);
+    }
+    match expr {
+        Expr::Call { name, args } if name == "trim" => {
+            if matches!(args.as_slice(), [Arg::MemberAccess { object, fields }] if local_body(object, fields))
+            {
+                return Ok(false);
+            }
+        }
+        Expr::MemberAccess { object, fields } if local_body(object, fields) => return Ok(false),
+        _ => (),
+    }
+    expr_reads_data(expr, scope)
 }
 
 fn collect_messages_from_if(
@@ -2057,6 +2171,8 @@ mod tests {
             file: "",
             source: "",
             body_origin: None,
+            held_value: false,
+            span_edges: true,
         }
     }
 
@@ -2207,7 +2323,14 @@ mod tests {
         // The call key, then the entry: its name and the slot pair.
         let need = "f".len() + name.len() + FRAME_ENTRY;
         let (result, held) = charge_boundary(need, |ctx| {
-            invoke_function(&func, "f", &[Value::Null.into()], &mut Scope::new(), ctx)
+            invoke_function(
+                &func,
+                "f",
+                &[Value::Null.into()],
+                None,
+                &mut Scope::new(),
+                ctx,
+            )
         });
         assert_eq!(result.unwrap(), "");
         assert_eq!(held, [0, 0]);
@@ -2224,7 +2347,7 @@ mod tests {
         // The call key, then the entry: its name, the slot pair and the default value.
         let need = "f".len() + "p".len() + FRAME_ENTRY + VALUE_ROOT + default.len();
         let (result, held) = charge_boundary(need, |ctx| {
-            invoke_function(&func, "f", &[], &mut Scope::new(), ctx)
+            invoke_function(&func, "f", &[], None, &mut Scope::new(), ctx)
         });
         assert_eq!(result.unwrap(), "");
         assert_eq!(held, [0, 0]);

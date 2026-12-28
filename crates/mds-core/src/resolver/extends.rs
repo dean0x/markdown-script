@@ -142,7 +142,7 @@ impl ModuleCache {
             &child_fm_imports,
             &[],
         )?;
-        let (names, pending) = self.bind_data(
+        let bindings = self.bind_data(
             &data_chain,
             Some(&merged_mapping),
             false,
@@ -150,8 +150,7 @@ impl ModuleCache {
             &mut vars,
         )?;
         let mut scope = Scope::with_layers(Arc::clone(ctx.runtime_vars), Arc::new(vars));
-        scope.set_data_names(names);
-        scope.set_pending_data(pending);
+        bindings.apply(&mut scope);
 
         // 3d-iv: Resolve base frontmatter imports against base_key (frontmatter-first ordering,
         // PF-004 safe via resolve_frontmatter_imports → resolve_import_from).
