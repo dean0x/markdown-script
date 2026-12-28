@@ -121,6 +121,7 @@ pub(crate) struct EvalContext<'a> {
     /// Irrelevant (always `false`) when `map` is `None` — zero-cost path.
     fn_body_owned: bool,
     held_value: bool,
+    block_value: bool,
     emitted_code: bool,
     span_edges: bool,
     /// Display path of the current module, used for `type_mismatch_at` spans.
@@ -202,6 +203,7 @@ pub(crate) fn evaluate_seeded(
         source,
         body_origin: None,
         held_value: false,
+        block_value: false,
         emitted_code: false,
         span_edges: true,
     };
@@ -292,6 +294,7 @@ pub(crate) fn evaluate_with_map_seeded(
         source: &origin.source,
         body_origin: None,
         held_value: false,
+        block_value: false,
         emitted_code: false,
         span_edges: true,
     };
@@ -413,7 +416,10 @@ fn evaluate_region(
                         _ => Output::Plain,
                     };
                     let prev_code = std::mem::take(&mut ctx.emitted_code);
+                    let prior_block = std::mem::take(&mut ctx.block_value);
                     let evaluated = evaluate_expr(&interp.expr, scope, ctx);
+                    let block_value = ctx.block_value;
+                    ctx.block_value |= prior_block;
                     let code = !ctx.held_value && (output == Output::Code || ctx.emitted_code);
                     ctx.emitted_code = prev_code || code;
                     ctx.span_edges = edges;
@@ -433,7 +439,8 @@ fn evaluate_region(
                         index,
                         known_end,
                         abs_out,
-                        define,
+                        define: define || block_value && is_define_call(&interp.expr, scope),
+                        block_value,
                         output,
                         code,
                         reaches_data,
@@ -512,6 +519,7 @@ struct PrintPlace<'a> {
     abs_out: u32,
     define: bool,
     output: Output,
+    block_value: bool,
     code: bool,
     reaches_data: bool,
 }
@@ -533,6 +541,7 @@ fn print_interpolation(
         abs_out,
         define,
         output,
+        block_value,
         code,
         reaches_data,
     } = place;
@@ -585,9 +594,11 @@ fn print_interpolation(
         push_capped(out, rendered.as_ref(), &mut ctx.budget.mem)?;
         ctx.budget.code_html.cursor = out.len();
     } else if !code
+        && !define
         && output != Output::Quote
-        && reaches_data
-        && needs_safe_text(&interp.expr, slot, scope)?
+        && !ctx.held_value
+        && (reaches_data || block_value)
+        && needs_safe_text(&interp.expr, slot, scope, block_value)?
     {
         let code = edges
             && index
@@ -1008,6 +1019,7 @@ fn resolve_args(
     scope: &mut Scope,
     ctx: &mut EvalContext,
     depth: usize,
+    mut block_args: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Slot>, MdsError> {
     if depth > MAX_CALL_DEPTH {
         return Err(MdsError::recursion(format!(
@@ -1018,31 +1030,54 @@ fn resolve_args(
         .mem
         .charge(Part::Temp, bytes(args.len(), size_of::<Slot>()))?;
     args.iter()
-        .map(|arg| {
-            let literal_len = match arg {
-                Arg::StringLiteral(s) => s.len(),
-                Arg::NumberLiteral(_) | Arg::BooleanLiteral(_) | Arg::NullLiteral => 0,
-                Arg::Var(name) => return resolve_var(name, scope, &mut ctx.budget),
-                Arg::Call {
-                    name,
-                    args: inner_args,
-                } => return call_held(name, inner_args, scope, ctx, depth + 1),
-                Arg::MemberAccess { object, fields } => {
-                    return resolve_dot_path(object, fields, scope, &mut ctx.budget)
+        .enumerate()
+        .map(|(i, arg)| {
+            let previous = std::mem::take(&mut ctx.block_value);
+            let slot = resolve_arg(arg, scope, ctx, depth);
+            let block_value = ctx.block_value;
+            ctx.block_value |= previous;
+            if let (true, Some(indices)) = (block_value, &mut block_args) {
+                if indices.is_empty() {
+                    ctx.budget
+                        .mem
+                        .charge(Part::Temp, bytes(args.len(), size_of::<usize>()))?;
+                    indices.reserve_exact(args.len());
                 }
-            };
-            // One charge for every literal, before its value is built.
-            charge_literal(&mut ctx.budget.mem, literal_len)?;
-            Ok(match arg {
-                Arg::StringLiteral(s) => Value::String(s.clone()),
-                Arg::NumberLiteral(n) => Value::Number(*n),
-                Arg::BooleanLiteral(b) => Value::Boolean(*b),
-                // Only literals reach this match; the other arms returned above.
-                _ => Value::Null,
+                indices.push(i);
             }
-            .into())
+            slot
         })
         .collect()
+}
+
+fn resolve_arg(
+    arg: &Arg,
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+    depth: usize,
+) -> Result<Slot, MdsError> {
+    let literal_len = match arg {
+        Arg::StringLiteral(s) => s.len(),
+        Arg::NumberLiteral(_) | Arg::BooleanLiteral(_) | Arg::NullLiteral => 0,
+        Arg::Var(name) => return resolve_var(name, scope, &mut ctx.budget),
+        Arg::Call {
+            name,
+            args: inner_args,
+        } => return call_held(name, inner_args, scope, ctx, depth + 1),
+        Arg::MemberAccess { object, fields } => {
+            return resolve_dot_path(object, fields, scope, &mut ctx.budget)
+        }
+    };
+    // One charge for every literal, before its value is built.
+    charge_literal(&mut ctx.budget.mem, literal_len)?;
+    Ok(match arg {
+        Arg::StringLiteral(s) => Value::String(s.clone()),
+        Arg::NumberLiteral(n) => Value::Number(*n),
+        Arg::BooleanLiteral(b) => Value::Boolean(*b),
+        // Only literals reach this match; the other arms returned above.
+        _ => Value::Null,
+    }
+    .into())
 }
 
 /// On double-fault, prefer the first error over the second.
@@ -1363,8 +1398,9 @@ fn call_function(
     // User-defined functions take priority (shadowing built-ins).
     if let Some(func) = scope.get_function(name).cloned() {
         check_function_arity(&func, name, args.len())?;
-        let slots = resolve_args(args, scope, ctx, depth)?;
-        return invoke_with_args(&func, name, &slots, args, scope, ctx);
+        let mut block_args = Vec::new();
+        let slots = resolve_args(args, scope, ctx, depth, Some(&mut block_args))?;
+        return invoke_with_args(&func, name, &slots, args, &block_args, scope, ctx);
     }
     // Fall back to built-ins.
     if let Some(meta) = crate::builtins::get_builtin(name) {
@@ -1383,7 +1419,7 @@ fn call_function(
         return invoke_builtin(meta, args, scope, ctx, depth);
     }
     // An argument error still takes priority when the callee does not exist.
-    resolve_args(args, scope, ctx, depth)?;
+    resolve_args(args, scope, ctx, depth, None)?;
     Err(MdsError::undefined_fn(name))
 }
 
@@ -1392,14 +1428,18 @@ fn invoke_with_args(
     call_key: &str,
     slots: &[Slot],
     args: &[Arg],
+    block_args: &[usize],
     scope: &mut Scope,
     ctx: &mut EvalContext,
 ) -> Result<Slot, MdsError> {
     ctx.budget.mem.charge(Part::Temp, Some(VALUE_ROOT))?;
     let mut data_params = None::<std::collections::HashSet<String>>;
-    if scope.reaches_data() {
-        for (param, arg) in func.params.iter().zip(args) {
-            if arg_reads_data(arg, scope, 0)? {
+    let reaches_data = scope.reaches_data();
+    if reaches_data || !block_args.is_empty() {
+        for (i, (param, arg)) in func.params.iter().zip(args).enumerate() {
+            if block_args.binary_search(&i).is_ok()
+                || reaches_data && arg_reads_data(arg, scope, 0)?
+            {
                 ctx.budget
                     .mem
                     .charge(Part::Temp, entry_bytes(&param.name, Some(0)))?;
@@ -1421,7 +1461,11 @@ fn invoke_builtin(
 ) -> Result<Slot, MdsError> {
     let mark = ctx.budget.mem.mark();
     let result = (|| {
-        let slots = resolve_args(args, scope, ctx, depth)?;
+        let previous = std::mem::take(&mut ctx.block_value);
+        let slots = resolve_args(args, scope, ctx, depth, None);
+        let block_arg = ctx.block_value;
+        ctx.block_value |= previous;
+        let slots = slots?;
         ctx.budget
             .mem
             .charge(Part::Temp, bytes(slots.len(), NODE))?;
@@ -1453,9 +1497,10 @@ fn invoke_builtin(
             Handler::Managed(output, handler) => {
                 let data = output == Output::Quote
                     && !ctx.held_value
-                    && scope.reaches_data()
-                    && arg_reads_data(&args[0], scope, 0)?;
-                handler(&values, data, &mut ctx.budget.mem).map(|value| (value, None))
+                    && (block_arg || scope.reaches_data() && arg_reads_data(&args[0], scope, 0)?);
+                let value = handler(&values, data, &mut ctx.budget.mem)?;
+                ctx.block_value |= output != Output::Plain;
+                Ok((value, None))
             }
         }
     })();
@@ -1557,8 +1602,17 @@ fn call_qualified_function(
         check_function_arity(func, &qualified_name, args.len())?;
     }
     // Defer a lookup error until after the arguments have been evaluated.
-    let slots = resolve_args(args, scope, ctx, 0)?;
-    invoke_with_args(&callee?, &qualified_name, &slots, args, scope, ctx)
+    let mut block_args = Vec::new();
+    let slots = resolve_args(args, scope, ctx, 0, Some(&mut block_args))?;
+    invoke_with_args(
+        &callee?,
+        &qualified_name,
+        &slots,
+        args,
+        &block_args,
+        scope,
+        ctx,
+    )
 }
 
 /// Compare two runtime `Value` instances for strict same-type equality.
@@ -1839,7 +1893,11 @@ where
         // The loop variables of an iterable from data hold data too.
         let data = scope.reaches_data() && expr_reads_data(&block.iterable, scope)?;
         // The iterable gives the items; the text of a call in it is not output.
-        let slot = evaluate_held(&block.iterable, scope, ctx)?;
+        let previous = std::mem::take(&mut ctx.block_value);
+        let slot = evaluate_held(&block.iterable, scope, ctx);
+        let data = data || ctx.block_value;
+        ctx.block_value |= previous;
+        let slot = slot?;
         let iterable = slot.get().ok_or_else(invalid_projection)?;
 
         if let Some(ref key_var) = block.key_var {
@@ -2101,6 +2159,7 @@ pub(crate) fn evaluate_messages_seeded(
         source,
         body_origin: None,
         held_value: false,
+        block_value: false,
         emitted_code: false,
         span_edges: true,
     };
@@ -2366,14 +2425,19 @@ fn is_define_call(expr: &Expr, scope: &Scope) -> bool {
         || matches!(expr, Expr::Call { name, .. } if scope.get_function(name).is_some())
 }
 
-fn needs_safe_text(expr: &Expr, slot: &Slot, scope: &Scope) -> Result<bool, MdsError> {
+fn needs_safe_text(
+    expr: &Expr,
+    slot: &Slot,
+    scope: &Scope,
+    block_value: bool,
+) -> Result<bool, MdsError> {
     if !matches!(slot.get(), Some(Value::String(_) | Value::Array(_))) {
         return Ok(false);
     }
     let local_body =
         |object: &str, fields: &[String]| fields == ["body"] && scope.is_local_page_body(object);
-    if is_define_call(expr, scope) {
-        return Ok(false);
+    if block_value {
+        return Ok(true);
     }
     match expr {
         Expr::Call { name, args } if name == "trim" => {
@@ -2456,6 +2520,7 @@ mod tests {
             source: "",
             body_origin: None,
             held_value: false,
+            block_value: false,
             emitted_code: false,
             span_edges: true,
         }
@@ -3050,8 +3115,14 @@ mod tests {
                 fields: vec!["item".into()],
             },
         ];
-        let resolved =
-            resolve_args(&args, &mut scope, &mut test_context(&mut Vec::new()), 0).unwrap();
+        let resolved = resolve_args(
+            &args,
+            &mut scope,
+            &mut test_context(&mut Vec::new()),
+            0,
+            None,
+        )
+        .unwrap();
         scope.push();
         bind_call_params(
             &[Param::required("whole"), Param::required("part")],
@@ -3120,7 +3191,7 @@ mod tests {
             );
         }
         assert_eq!(
-            resolve_args(&[Arg::Var("broken".into())], &mut scope, &mut ctx, 0)
+            resolve_args(&[Arg::Var("broken".into())], &mut scope, &mut ctx, 0, None)
                 .unwrap_err()
                 .to_string(),
             expected

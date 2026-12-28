@@ -820,6 +820,30 @@ fn code_span_proof_requires_balanced_earlier_lines() {
 }
 
 #[test]
+fn composed_blocks_are_data_without_external_values() {
+    for (source, expected) in [
+        ("{{trim(quote(\"Text\"))}}", "\\> Text\n"),
+        (
+            "@define f(p):\n{{p}}\n@end\n{{f(quote(\"Text\"))}}",
+            "\\> Text\n",
+        ),
+        (
+            "@define f():\n{{quote(\"Text\")}}\n@end\n{{upper(f())}}",
+            "\\> TEXT\n",
+        ),
+        (
+            "@for word in split(quote(\"Text\"), \" \"):\n{{word}}\n@end",
+            "\\>\nText\n",
+        ),
+    ] {
+        assert_eq!(
+            mds::compile_str(source).unwrap().into_markdown().unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn template_tools_accept_the_new_builtins() {
     let good = "{{quote(\"Text\")}}\n\n{{code(parse_json(\"42\"))}}\n";
     mds::check_str(good).unwrap();
