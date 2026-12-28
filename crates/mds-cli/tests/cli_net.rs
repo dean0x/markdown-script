@@ -69,6 +69,33 @@ fn assert_no_body_marker(out: &Output) {
 
 // ── TP-84, TP-85, TP-99: the flag and mds.json ──────────────────────────────
 
+#[test]
+fn build_binds_an_answer_from_a_network_catalog() {
+    let server = Server::plain(|_| Some(answer("200 OK", "", r#"{"teams":["Red","Blue"]}"#)));
+    let source = format!(
+        "---\nask: {{team: {{from: catalog.teams}}}}\ndata: {{catalog: {{url: '{}'}}}}\n---\n{{{{ask.team}}}} {{{{today}}}}\n",
+        http_url(&server, "/catalog")
+    );
+    let dir = project(&[("main.mds", &source)]);
+    let allow = http_item(&server);
+    let day = ["--today", "2024-02-29"];
+    let out = build(
+        dir.path(),
+        &[&allow],
+        &[&day[..], &["--ask", "team=Blue"]].concat(),
+    );
+    assert_eq!(code_and_stdout(&out), (Some(0), "Blue 2024-02-29\n".into()));
+
+    let missing = build(dir.path(), &[&allow], &day);
+    assert_eq!(code_and_stdout(&missing), (Some(1), String::new()));
+    let text = squash(&stderr_of(&missing));
+    assert!(
+        text.contains("mds::ask") && text.contains("team:Red,Blue"),
+        "{text}"
+    );
+    assert_eq!(server.stop().connections, 2);
+}
+
 /// TP-84: with no `--allow-net`, an `mds.json` that allows the listener opens nothing:
 /// the build fails with `mds::network_denied`, exit 2, and the listener gets no
 /// connection. Control: `--allow-net` with the same origin sends once.

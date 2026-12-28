@@ -918,6 +918,30 @@ test('TP-142 (JS part): a body marker is absent from the JSON, inspect and error
   }
 });
 
+test('network drivers resolve a catalog question before they use its answer', async (t) => {
+  const catalog = '{"teams":["Red","Blue"]}';
+  const server = await listen((_req, res) => reply(res, catalog));
+  t.after(() => server.close());
+  const source = `---\nask: {team: {from: catalog.teams}}\ndata: {catalog: {url: '${server.origin}/catalog'}}\n---\n{{ask.team}} {{today}}\n`;
+  const dir = project({ 'main.mds': source });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'main.mds');
+  const wasmFile = await wasmFileEntry();
+  const options = { network: { allow: [server.origin] }, today: '2024-02-29' };
+  const surfaces = [
+    ...ASYNC_SURFACES.map(([name, compile]) => [name, (opts) => compile(source, opts)]),
+    ['native file', (opts) => node.compileFile(file, opts)],
+    ['WASM file', (opts) => wasmFile.compileFile(file, opts)],
+  ];
+  for (const [name, compile] of surfaces) {
+    assert.equal((await compile({ ...options, ask: { team: 'Blue' } })).output, 'Blue 2024-02-29\n', name);
+    const error = await rejection(compile(options));
+    assert.equal(error.code, 'mds::ask', name);
+    assert.match(error.message, /team: Red, Blue/, name);
+  }
+  assert.deepEqual(server.paths, Array(2 * surfaces.length).fill('/catalog'));
+});
+
 test('network rounds keep one snapshot of ask on native and WASM', { timeout: 10_000 }, async () => {
   const renders = [];
   for (const [, compile] of ASYNC_SURFACES) {
