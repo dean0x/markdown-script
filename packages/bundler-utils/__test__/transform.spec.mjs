@@ -829,5 +829,13 @@ test('forwards answers and the day without a network grant', async () => {
   const options = { ask: { service: 'billing' }, today: '2026-12-28' };
   const transformer = createMdsTransformer(mds, options);
   await transformer.transform('/path/to/file.mds');
-  assert.deepEqual(mds.compileFileCalls[0].options, options);
+  assert.deepEqual(mds.compileFileCalls[0].options, { ...options, askShared: true });
+});
+
+test('a compiler result with no question data does not give an unused answer notice', async () => {
+  const transformer = createMdsTransformer(createMockMds(), { ask: { extra: 'not used' } }, 'once');
+  const page = await transformer.transform('/path/to/file.mds');
+  assert.match(page.code, /compiled:/);
+  assert.equal(transformer.unusedAnswerWarning([page.asked]), undefined);
+  assert.match(transformer.unusedAnswerWarning([[]]), /extra/);
 });

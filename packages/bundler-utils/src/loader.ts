@@ -1,4 +1,4 @@
-import type { BuildMode, MdsApi, MdsPluginOptions } from './types.js';
+import type { BuildMode, MdsApi, MdsPluginOptions, TransformResult } from './types.js';
 import { LazyInit } from './lazy-init.js';
 import { createMdsTransformer } from './transform.js';
 import { formatMdsError } from './errors.js';
@@ -44,6 +44,20 @@ interface CompilerWatchFlag {
   watchMode?: boolean | undefined;
 }
 
+interface Compilation {
+  warnings: Error[];
+}
+
+interface BuildStats {
+  compilation: Compilation;
+  hasErrors(): boolean;
+}
+
+interface LoaderCompiler extends CompilerWatchFlag {
+  root?: CompilerWatchFlag | undefined;
+  hooks?: { done?: { tap(name: string, callback: (stats: BuildStats) => void): void } };
+}
+
 // Hand-rolled rather than `import type { LoaderContext } from 'webpack'` because
 // webpack/rspack use a CJS `export =` shape that is awkward to import in a
 // pure-ESM package. This structural subset captures exactly what the loader uses.
@@ -57,7 +71,9 @@ export interface LoaderContext {
    * The compiler of the compile, which webpack and rspack set: the source of the build
    * mode. `root` is the top compiler; a child compiler of a plugin is not the root.
    */
-  _compiler?: (CompilerWatchFlag & { root?: CompilerWatchFlag | undefined }) | undefined;
+  _compiler?: LoaderCompiler | undefined;
+  _compilation?: Compilation | undefined;
+  cacheable?(flag: boolean): void;
 }
 
 type Transformer = ReturnType<typeof createMdsTransformer>;
@@ -130,6 +146,32 @@ export function createMdsLoader(): MdsLoaderApi {
   // makes a transformer, so the options-drift check only needs to stringify the
   // incoming options once per invocation rather than serializing both objects.
   let captured: { readonly options: MdsPluginOptions; readonly json: string } | null = null;
+  const registered = new WeakSet<LoaderCompiler>();
+  let builds = new WeakMap<Compilation, { transformer: Transformer; pages: TransformResult['asked'][] }>();
+
+  function recordPage(context: LoaderContext, transformer: Transformer, result: TransformResult): void {
+    const compiler = context._compiler;
+    const compilation = context._compilation;
+    const hook = compiler?.hooks?.done;
+    if (compiler === undefined || compilation === undefined || typeof hook?.tap !== 'function') return;
+    if (!registered.has(compiler)) {
+      hook.tap('mds-loader', (stats) => {
+        const build = builds.get(stats.compilation);
+        if (build === undefined) return;
+        builds.delete(stats.compilation);
+        if (stats.hasErrors()) return;
+        const warning = build.transformer.unusedAnswerWarning(build.pages);
+        if (warning !== undefined) stats.compilation.warnings.push(new Error(warning));
+      });
+      registered.add(compiler);
+    }
+    let build = builds.get(compilation);
+    if (build === undefined) {
+      build = { transformer, pages: [] };
+      builds.set(compilation, build);
+    }
+    build.pages.push(result.asked);
+  }
 
   /** The transformer of `mode`, made from the first options `options`. */
   async function loadTransformer(options: MdsPluginOptions, mode: BuildMode): Promise<Transformer> {
@@ -195,8 +237,13 @@ export function createMdsLoader(): MdsLoaderApi {
     const callback = this.async();
     try {
       const options = this.getOptions();
+      const active = captured?.options ?? options;
+      if (active.ask != null || active.today != null || options.ask != null || options.today != null) {
+        this.cacheable?.(false);
+      }
       const t = await getLazy(options, loaderMode(this), this.emitWarning.bind(this)).get();
       const result = await t.transform(this.resourcePath);
+      if (active.ask != null) recordPage(this, t, result);
       for (const dep of result.dependencies) {
         this.addDependency(dep);
       }
@@ -216,6 +263,7 @@ export function createMdsLoader(): MdsLoaderApi {
     injected?.reset();
     injected = null;
     captured = null;
+    builds = new WeakMap();
   }
 
   function _setTransformerForTesting(t: Transformer | null): void {

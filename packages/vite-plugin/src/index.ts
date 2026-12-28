@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { resolve as resolvePath, sep } from 'node:path';
-import type { BuildMode, MdsPluginOptions } from '@mdscript/bundler-utils';
-import { createMdsTransformer, formatMdsError, cleanId, isMdsExtension } from '@mdscript/bundler-utils';
+import type { BuildMode, MdsPluginOptions, QuestionGraph, TransformResult } from '@mdscript/bundler-utils';
+import { createMdsTransformer, formatMdsError, cleanId, graphQuestions, isMdsExtension } from '@mdscript/bundler-utils';
 
 // Structural subset of Vite's PluginContext. We intentionally keep a narrow
 // interface rather than importing `Plugin` from 'vite' because:
@@ -32,7 +32,8 @@ interface VitePlugin {
     this: PluginTransformContext,
     code: string,
     id: string,
-  ) => Promise<{ code: string; map: null } | null>;
+  ) => Promise<{ code: string; map: null; meta?: { mdsQuestions: { asked: TransformResult['asked'] } } } | null>;
+  generateBundle?: (this: PluginTransformContext & QuestionGraph) => void;
   handleHotUpdate?: (ctx: {
     file: string;
     server: { ws: { send(payload: { type: string; path?: string }): void } };
@@ -151,6 +152,8 @@ export default function mdsPlugin(options?: MdsPluginOptions): VitePlugin {
   let transformer: Transformer | null = null;
   // Fail closed: a build is one-time only when a resolved config says so.
   let mode: BuildMode = 'repeated';
+  let isBuild = false;
+  let checkedAnswers = false;
   // The transformer of each build mode. A build watch runs buildStart for each
   // rebuild, and the transformer (with its network session) stays.
   const transformers = new Map<BuildMode, Transformer>();
@@ -168,9 +171,11 @@ export default function mdsPlugin(options?: MdsPluginOptions): VitePlugin {
 
     configResolved(config) {
       mode = viteMode(config);
+      isBuild = config.command === 'build';
     },
 
     async buildStart() {
+      checkedAnswers = false;
       if (_testTransformer !== null) {
         transformer = _testTransformer;
         return;
@@ -210,7 +215,11 @@ export default function mdsPlugin(options?: MdsPluginOptions): VitePlugin {
         for (const warning of result.warnings) {
           this.warn(warning);
         }
-        return { code: result.code, map: null };
+        return {
+          code: result.code,
+          map: null,
+          ...(options?.ask != null ? { meta: { mdsQuestions: { asked: result.asked } } } : {}),
+        };
       } catch (err) {
         const formatted = formatMdsError(err, clean);
         // Vite expects thrown errors (not this.error()) for the error overlay.
@@ -223,6 +232,13 @@ export default function mdsPlugin(options?: MdsPluginOptions): VitePlugin {
         });
         throw error;
       }
+    },
+
+    generateBundle() {
+      if (!isBuild || checkedAnswers || options?.ask == null || transformer === null) return;
+      checkedAnswers = true;
+      const warning = transformer.unusedAnswerWarning(graphQuestions(this));
+      if (warning !== undefined) this.warn(warning);
     },
 
     handleHotUpdate(ctx) {

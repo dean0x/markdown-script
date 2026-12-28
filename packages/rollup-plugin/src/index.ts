@@ -1,5 +1,5 @@
-import type { BuildMode, MdsPluginOptions } from '@mdscript/bundler-utils';
-import { createMdsTransformer, formatMdsError, cleanId } from '@mdscript/bundler-utils';
+import type { BuildMode, MdsPluginOptions, QuestionGraph, TransformResult } from '@mdscript/bundler-utils';
+import { createMdsTransformer, formatMdsError, cleanId, graphQuestions } from '@mdscript/bundler-utils';
 
 // Structural subset of Rollup's PluginContext and Plugin. We intentionally keep
 // narrow interfaces rather than importing `Plugin` from 'rollup' because:
@@ -23,7 +23,8 @@ interface RollupPlugin {
     this: PluginContext,
     code: string,
     id: string,
-  ) => Promise<{ code: string; map: null } | null>;
+  ) => Promise<{ code: string; map: null; meta?: { mdsQuestions: { asked: TransformResult['asked'] } } } | null>;
+  generateBundle?: (this: PluginContext & QuestionGraph) => void;
 }
 
 type Transformer = ReturnType<typeof createMdsTransformer>;
@@ -62,6 +63,7 @@ export function _setTransformerForTesting(t: Transformer | null): void {
  */
 export default function mdsPlugin(options?: MdsPluginOptions): RollupPlugin {
   let transformer: Transformer | null = null;
+  let checkedAnswers = false;
   // The transformer of each build mode. A watch runs buildStart for each rebuild, and
   // the transformer (with its network session) stays.
   const transformers = new Map<BuildMode, Transformer>();
@@ -70,6 +72,7 @@ export default function mdsPlugin(options?: MdsPluginOptions): RollupPlugin {
     name: 'mds',
 
     async buildStart() {
+      checkedAnswers = false;
       if (_testTransformer !== null) {
         transformer = _testTransformer;
         return;
@@ -99,7 +102,11 @@ export default function mdsPlugin(options?: MdsPluginOptions): RollupPlugin {
         for (const warning of result.warnings) {
           this.warn(warning);
         }
-        return { code: result.code, map: null };
+        return {
+          code: result.code,
+          map: null,
+          ...(options?.ask != null ? { meta: { mdsQuestions: { asked: result.asked } } } : {}),
+        };
       } catch (err) {
         const formatted = formatMdsError(err, clean);
         const pos = formatted.line !== undefined
@@ -107,6 +114,13 @@ export default function mdsPlugin(options?: MdsPluginOptions): RollupPlugin {
           : undefined;
         this.error(formatted.message, pos);
       }
+    },
+
+    generateBundle() {
+      if (checkedAnswers || options?.ask == null || transformer === null) return;
+      checkedAnswers = true;
+      const warning = transformer.unusedAnswerWarning(graphQuestions(this));
+      if (warning !== undefined) this.warn(warning);
     },
   };
 }

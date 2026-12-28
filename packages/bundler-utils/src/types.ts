@@ -22,6 +22,7 @@ export interface MdsApi {
     path: string,
     options?: {
       ask?: Record<string, string> | null | undefined;
+      askShared?: boolean | undefined;
       today?: string | null | undefined;
       vars?: Record<string, unknown> | undefined;
       network?: NetworkOptions | undefined;
@@ -74,6 +75,7 @@ export interface MarkdownResult {
    * at the boundary before they reach {@link TransformResult.dependencies}.
    */
   dependencies: string[];
+  asked?: string[];
 }
 
 /** Compile result for a file that compiled to structured chat messages. */
@@ -90,6 +92,7 @@ export interface MessagesResult {
    * at the boundary before they reach {@link TransformResult.dependencies}.
    */
   dependencies: string[];
+  asked?: string[];
 }
 
 /** The JavaScript module code emitted by the transformer and associated metadata. */
@@ -107,6 +110,8 @@ export interface TransformResult {
   dependencies: string[];
   /** Non-fatal compiler warnings from this transform. */
   warnings: string[];
+  /** Entry question names. Absent when the compiler does not report them. */
+  asked?: string[];
 }
 
 /** Options accepted by bundler plugin factories (Vite, Rollup, Webpack, etc.). */
