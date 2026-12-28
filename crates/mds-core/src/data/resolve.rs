@@ -17,6 +17,8 @@ use crate::{FileSystem, MdsError, Value};
 pub(crate) struct State {
     pub(crate) compile: bool,
     pub(crate) answers: Option<Arc<crate::ask::Answers>>,
+    pub(crate) shared_answers: bool,
+    pub(crate) asked: Vec<String>,
     pub(crate) pending: bool,
     /// This compile read a page or bound a file or URL value.
     pub(crate) bound_external: bool,

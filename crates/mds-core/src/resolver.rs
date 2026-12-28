@@ -812,6 +812,10 @@ impl ModuleCache {
             .map(|(result, _)| result)
     }
 
+    pub(crate) fn take_asked(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.data.asked)
+    }
+
     fn resolve_intrinsic_by_key_opts_source(
         &mut self,
         entry: ModuleRef<'_>,

@@ -180,6 +180,10 @@ impl<'a> Questions<'a> {
         })
     }
 
+    pub(crate) fn names(self) -> impl Iterator<Item = &'a str> {
+        self.rules.keys().filter_map(Value::as_str)
+    }
+
     pub(crate) fn source(self, name: &str) -> Option<Option<&'a str>> {
         Some(source_path(self.rules.get(name)?).map(root))
     }
@@ -223,12 +227,14 @@ pub(crate) struct Resolution<'a> {
 }
 
 impl<'a> Resolution<'a> {
-    pub(crate) fn new(questions: Questions<'a>, answers: Option<&'a Answers>) -> Self {
-        let fault = answers.filter(|a| !a.is_empty()).and_then(|a| {
+    pub(crate) fn new(
+        questions: Questions<'a>,
+        answers: Option<&'a Answers>,
+        shared: bool,
+    ) -> Self {
+        let fault = answers.filter(|a| !shared && !a.is_empty()).and_then(|a| {
             let known = questions
-                .rules
-                .keys()
-                .filter_map(Value::as_str)
+                .names()
                 .filter(|name| a.contains_key(*name))
                 .count();
             (known != a.len()).then_some(("an answer names an unknown question", ""))
@@ -336,9 +342,7 @@ impl<'a> Resolution<'a> {
         if let Some((reason, name)) = self.fault {
             let questions = self
                 .questions
-                .rules
-                .keys()
-                .filter_map(Value::as_str)
+                .names()
                 .map(|name| AskQuestion {
                     name: name.to_owned(),
                     choices: self.choices.remove(name).unwrap_or(AskChoices::Pending),

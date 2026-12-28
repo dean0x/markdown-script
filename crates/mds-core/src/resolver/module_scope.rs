@@ -335,10 +335,20 @@ impl ModuleCache {
         vars: &mut VarLayer,
     ) -> Result<DataBindings, MdsError> {
         let questions = frontmatter.questions();
+        let entry = self.resolving.len() == 1;
+        let shared = entry && self.data.shared_answers;
+        if entry {
+            self.data.asked = questions
+                .into_iter()
+                .flat_map(crate::ask::Questions::names)
+                .map(str::to_owned)
+                .collect();
+        }
         let host = self.data.answers.clone();
         let host = host.as_deref();
         if questions.is_none()
-            && self.resolving.len() == 1
+            && entry
+            && !shared
             && self.data.compile
             && host.is_some_and(|answers| !answers.is_empty())
         {
@@ -350,7 +360,7 @@ impl ModuleCache {
         }
         let mut answers = questions
             .filter(|_| self.data.compile)
-            .map(|questions| crate::ask::Resolution::new(questions, host));
+            .map(|questions| crate::ask::Resolution::new(questions, host, shared));
         if !resolve::Declarations::contains_data(chain) {
             let mut bindings = DataBindings::default();
             if let Some(questions) = questions {

@@ -261,6 +261,9 @@ pub struct CompileResult {
     /// One record for each page read, in first-read order. Index files are not pages.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageRecord>,
+    /// The names of the entry's questions in header order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
     /// Absent bundle-root `index.md` probes, in the same path form as `dependencies`.
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
     #[serde(skip)]
@@ -301,6 +304,7 @@ impl CompileResult {
                     )
                 })
                 .collect(),
+            asked: cache.take_asked(),
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
             dependency_dirs: cache.take_walked_directories(path_form),
         }
@@ -413,6 +417,9 @@ impl CompileResult {
         }
         if let Some(inputs) = remote_inputs {
             obj.insert("remoteInputs".into(), inputs);
+        }
+        if !self.asked.is_empty() {
+            obj.insert("asked".into(), self.asked.into());
         }
         if !self.pages.is_empty() {
             let pages = self

@@ -800,6 +800,7 @@ impl ModuleCache {
         self.source_map_mode = opts.source_map;
         self.budget.today = opts.today;
         self.data.answers = opts.answers.clone();
+        self.data.shared_answers = opts.shared_answers;
 
         // The entry holds its tree charge as a temporary until the module closes.
         let module = self.parse_charged(ctx, false)?;

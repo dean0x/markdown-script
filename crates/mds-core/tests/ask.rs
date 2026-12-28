@@ -156,6 +156,65 @@ fn render(source: &str, pairs: &[(&str, &str)]) -> Result<String, mds::MdsError>
 }
 
 #[test]
+fn shared_answers_only_bind_questions_of_the_entry() {
+    let map = HashMap::from([
+        ("team".into(), "Support".into()),
+        ("city".into(), "Paris".into()),
+        ("note".into(), "Hello".into()),
+    ]);
+    let entries = [
+        (
+            "---\nask: {team: text, note: text}\n---\n{{ ask.team }}: {{ ask.note }}",
+            "Support: Hello",
+            &["team", "note"][..],
+        ),
+        (
+            "---\nask: {city: text}\n---\n{{ ask.city }}",
+            "Paris",
+            &["city"],
+        ),
+        ("Body", "Body", &[]),
+    ];
+    for (source, expected, names) in entries {
+        let opts = mds::CompileOptions::default().with_shared_answers(map.clone());
+        let result = mds::compile_str_with_deps_opts(source, None, None, opts).unwrap();
+        let wire = result.to_canonical_json();
+        assert_eq!(wire["output"].as_str().unwrap().trim(), expected);
+        if names.is_empty() {
+            let original = compile_str(source).unwrap().to_canonical_json();
+            assert_eq!(wire.to_string(), original.to_string());
+            assert!(wire.get("asked").is_none());
+        } else {
+            assert_eq!(wire["asked"], serde_json::json!(names));
+        }
+        let opts = mds::CompileOptions::default().with_answers(map.clone());
+        let error = mds::compile_str_with_deps_opts(source, None, None, opts).unwrap_err();
+        assert!(error.to_string().contains("unknown question"));
+    }
+}
+
+#[test]
+fn shared_answers_keep_the_question_list_when_an_answer_is_missing() {
+    let source = "---\nask: {team: text, city: text}\n---\nBody";
+    let opts = mds::CompileOptions::default().with_shared_answers(HashMap::from([
+        ("team".into(), "answer-value-marker".into()),
+        ("extra".into(), "unused-value-marker".into()),
+    ]));
+    let error = mds::compile_str_with_deps_opts(source, None, None, opts).unwrap_err();
+    let mds::MdsError::Ask { questions, .. } = &error else {
+        panic!("{error}");
+    };
+    let names: Vec<_> = questions
+        .iter()
+        .map(|question| question.name.as_str())
+        .collect();
+    assert_eq!(names, ["team", "city"]);
+    let message = error.to_string();
+    assert!(message.contains("missing answer for city"), "{message}");
+    assert!(!message.contains("value-marker"));
+}
+
+#[test]
 fn numeric_errors_do_not_repeat_answers() {
     for (expr, answer, reason) in [
         ("number(ask.note)", "private-text", "cannot convert"),

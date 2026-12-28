@@ -561,6 +561,8 @@ pub struct CompileOptions {
     pub today: Option<crate::Date>,
     /// Answers to the entry module's questions. `None` and an empty map are equivalent.
     pub answers: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
+    /// Ignore answers to questions the entry did not declare.
+    pub shared_answers: bool,
 }
 
 /// Error returned by [`CompileOptions::validate`] when the field combination is invalid.
@@ -575,7 +577,15 @@ impl CompileOptions {
     /// Set the answers to the entry module's questions.
     pub fn with_answers(mut self, answers: std::collections::HashMap<String, String>) -> Self {
         self.answers = (!answers.is_empty()).then(|| std::sync::Arc::new(answers));
+        self.shared_answers = false;
         self
+    }
+
+    /// Set answers shared by several entries. Ignore names this entry does not declare.
+    pub fn with_shared_answers(self, answers: std::collections::HashMap<String, String>) -> Self {
+        let mut opts = self.with_answers(answers);
+        opts.shared_answers = true;
+        opts
     }
 
     /// Set `today` from a UTC day in `YYYY-MM-DD` form.
