@@ -14,7 +14,7 @@ MDS runs in your app: as a plugin of a bundler, or as a library for JavaScript, 
 | [`markdown-script`](../crates/mds-python/README.md) | `pip install markdown-script` | Python 3.11 or later |
 | `mds-core` | `cargo add mds-core` | Rust 1.88 or later |
 
-These packages have no `mds` command. For the command, see [Install the CLI](cli-reference.md#install-the-cli).
+`@mdscript/mds` also gives the `mds` command. `markdown-script` and `mds-core` do not. For the command, see [Install the CLI](cli-reference.md#install-the-cli).
 
 ## Bundlers
 

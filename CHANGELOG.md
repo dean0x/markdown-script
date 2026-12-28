@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The npm package `@mdscript/mds` gives the `mds` command. `npx @mdscript/mds <command>` and
+  `npm install -g @mdscript/mds` need Node.js 22.12 or later. You do not need Rust.
+  The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+  `@mdscript/mds-wasm` and the bundler plugins do not carry the program by themselves.
+- Each install of `@mdscript/mds-napi` gets larger by one program, because its platform package carries it.
+  On macOS arm64, the program is 6.0 MB. The download of the platform package goes from 1.9 MB to 4.9 MB,
+  and its installed size goes from 3.7 MB to 9.8 MB. To keep the old size, stay on version 0.13.1.
+
 ## [0.13.1] — 2026-12-27
 
 ### Fixed
