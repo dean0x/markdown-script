@@ -1322,9 +1322,7 @@ fn evaluate_function_body(
     ctx: &mut EvalContext,
     raw_body: &mut String,
 ) -> Result<(), MdsError> {
-    if let Err(error) = bind_call_params(&func.params, args, scope, &mut ctx.budget.mem) {
-        return Err(error);
-    }
+    bind_call_params(&func.params, args, scope, &mut ctx.budget.mem)?;
     let state = enter_function_body(func, call_key, ctx);
     let result = evaluate_nodes(&func.body, scope, ctx, raw_body);
     leave_function_body(state, result, call_key, ctx, raw_body)
