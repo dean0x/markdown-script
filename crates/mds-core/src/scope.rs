@@ -325,7 +325,7 @@ impl From<Value> for Slot {
 impl Slot {
     pub(crate) const PROJECTION_BYTES: usize = size_of::<PathNode>() + 2 * size_of::<usize>();
 
-    pub(crate) fn from_root(root: Arc<Value>) -> Self {
+    fn from_root(root: Arc<Value>) -> Self {
         Self { root, path: None }
     }
 
@@ -498,7 +498,6 @@ pub struct NamespaceScope {
     /// The compiled prompt body of the imported module.
     pub(crate) prompt_body: Option<PromptText>,
     pub(crate) prompt_uses_data: bool,
-    pub(crate) prompt_pending: bool,
     /// Pre-computed source-map fragment for the module's `prompt` body.
     ///
     /// Populated when the parent compilation runs in source-map mode and the
@@ -733,19 +732,6 @@ impl Scope {
             }
         }
         false
-    }
-
-    /// An object binding takes precedence over a namespace's prompt export.
-    pub(crate) fn prompt_namespace(
-        &self,
-        name: &str,
-        fields: &[String],
-    ) -> Option<&NamespaceScope> {
-        if fields != ["prompt"] || self.get_slot(name).is_some() || self.is_pending_data(name) {
-            return None;
-        }
-        self.get_namespace(name)
-            .filter(|ns| ns.prompt_pending || ns.prompt_body.is_some())
     }
 
     pub(crate) fn is_local_page_body(&self, name: &str) -> bool {
@@ -1163,7 +1149,6 @@ mod tests {
             prompt_body: None,
             prompt_map: None,
             prompt_uses_data: false,
-            prompt_pending: false,
             prompt_suppressed_by_exports: false,
         }
     }
@@ -1186,7 +1171,6 @@ mod tests {
                 prompt_body: Some("outer".to_owned().into()),
                 prompt_map: None,
                 prompt_uses_data: false,
-                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             },
         );
@@ -1198,7 +1182,6 @@ mod tests {
                 prompt_body: Some("inner".to_owned().into()),
                 prompt_map: None,
                 prompt_uses_data: false,
-                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             },
         );

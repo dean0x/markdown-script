@@ -221,7 +221,6 @@ impl ResolvedModule {
         prompt_body: Option<&PromptText>,
         prompt_map: Option<&Arc<crate::sourcemap::FragmentMap>>,
         data: bool,
-        pending: bool,
     ) -> Arc<NamespaceScope> {
         let is_exported = |name| is_visible_export(has_explicit_exports, explicit_exports, name);
         let functions = functions
@@ -238,8 +237,7 @@ impl ResolvedModule {
         };
         Arc::new(NamespaceScope {
             functions,
-            prompt_uses_data: prompt_exported && data && (pending || prompt_body.is_some()),
-            prompt_pending: prompt_exported && pending,
+            prompt_uses_data: prompt_exported && data,
             prompt_body,
             prompt_map,
             prompt_suppressed_by_exports,

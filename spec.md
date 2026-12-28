@@ -1416,7 +1416,7 @@ data: {rules: {pages: ./knowledge}}
 A loop over `slice(rules, ...)` or `reverse(rules)` prints each body on one safe line.
 The same rule applies in a define or when you pass a page body as a define argument.
 
-A direct `{{ prompt }}` or `{{ alias.prompt }}` prints the imported Markdown as `@include` does.
+A direct `{{ prompt }}` prints the imported Markdown as `@include` does.
 If an imported prompt depends on data, a call such as `upper(prompt)` prints its result on one safe line.
 A `@message` role cannot use a prompt that depends on data.
 

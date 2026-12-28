@@ -1222,8 +1222,7 @@ impl ModuleCache {
             &defs.explicit_exports,
             prompt_body.as_ref(),
             prompt_map.as_ref(),
-            scope.reaches_data(),
-            self.data.pending,
+            scope.reaches_data() && (self.data.pending || prompt_body.is_some()),
         );
         Ok(ResolvedModule {
             functions: defs.functions,

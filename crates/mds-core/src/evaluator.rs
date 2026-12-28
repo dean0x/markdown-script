@@ -646,7 +646,7 @@ fn print_mode(expr: &Expr, slot: &Slot, scope: &Scope, effects: PrintEffects) ->
         Some(Value::String(_) | Value::Array(_) | Value::Number(_))
     ) {
         Scalar
-    } else if is_imported_prompt(expr, scope) {
+    } else if matches!(expr, Expr::Var(name) if scope.is_imported_prompt(name)) {
         ImportedPrompt
     } else if is_local_page_body(expr, scope) {
         LocalPageBody
@@ -1077,12 +1077,6 @@ fn resolve_dot_path(
             "dot path exceeds maximum segment count of {MAX_DOT_SEGMENTS}"
         )));
     }
-    if let Some(ns) = scope.prompt_namespace(root, fields) {
-        if let Some(prompt) = &ns.prompt_body {
-            ctx.print.data_value |= ns.prompt_uses_data;
-            return Ok(Slot::from_root(prompt.shared_value()));
-        }
-    }
     let mut current = resolve_var(root, scope, ctx)?;
     for (i, field) in fields.iter().enumerate() {
         // Build the traversed path for error messages (e.g. "a.b" when failing at "c").
@@ -1139,10 +1133,7 @@ fn evaluate_leaf_expr(expr: &Expr, scope: &Scope, ctx: &mut EvalContext) -> Resu
     match expr {
         Expr::MemberAccess { object, fields } => {
             // Report a namespace used as a variable before the ordinary lookup.
-            if scope.get_slot(object).is_none()
-                && scope.get_namespace(object).is_some()
-                && scope.prompt_namespace(object, fields).is_none()
-            {
+            if scope.get_slot(object).is_none() && scope.get_namespace(object).is_some() {
                 return Err(MdsError::syntax(format!(
                     "'{object}' is an imported module, not a variable — to call a function use {{{object}.func()}}"
                 )));
@@ -2577,8 +2568,9 @@ fn collect_single_message(
 /// counts: its body can read data through its own scope or through the caller.
 fn expr_reads_data(expr: &Expr, scope: &Scope) -> Result<bool, MdsError> {
     match expr {
-        Expr::Var(name) => Ok(scope.is_data_binding(name)),
-        Expr::MemberAccess { object, fields } => Ok(member_reads_data(scope, object, fields)),
+        Expr::Var(name) | Expr::MemberAccess { object: name, .. } => {
+            Ok(scope.is_data_binding(name))
+        }
         Expr::Call { name, args } => call_reads_data(name, args, scope, 0),
         Expr::QualifiedCall { .. } => Ok(true),
         Expr::Calc(first, rest) => {
@@ -2617,43 +2609,24 @@ fn call_reads_data(
         return Ok(true);
     }
     for arg in args {
-        if arg_reads_data(arg, scope, depth)? {
+        let reads = match arg {
+            Arg::Var(name) | Arg::MemberAccess { object: name, .. } => scope.is_data_binding(name),
+            Arg::Call { name, args } => call_reads_data(name, args, scope, depth + 1)?,
+            Arg::StringLiteral(_)
+            | Arg::NumberLiteral(_)
+            | Arg::BooleanLiteral(_)
+            | Arg::NullLiteral => false,
+        };
+        if reads {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn arg_reads_data(arg: &Arg, scope: &Scope, depth: usize) -> Result<bool, MdsError> {
-    match arg {
-        Arg::Var(name) => Ok(scope.is_data_binding(name)),
-        Arg::MemberAccess { object, fields } => Ok(member_reads_data(scope, object, fields)),
-        Arg::Call { name, args } => call_reads_data(name, args, scope, depth + 1),
-        Arg::StringLiteral(_)
-        | Arg::NumberLiteral(_)
-        | Arg::BooleanLiteral(_)
-        | Arg::NullLiteral => Ok(false),
-    }
-}
-
 fn is_define_call(expr: &Expr, scope: &Scope) -> bool {
     matches!(expr, Expr::QualifiedCall { .. })
         || matches!(expr, Expr::Call { name, .. } if scope.get_function(name).is_some())
-}
-
-fn member_reads_data(scope: &Scope, object: &str, fields: &[String]) -> bool {
-    scope.is_data_binding(object)
-        || scope
-            .prompt_namespace(object, fields)
-            .is_some_and(|ns| ns.prompt_uses_data)
-}
-
-fn is_imported_prompt(expr: &Expr, scope: &Scope) -> bool {
-    match expr {
-        Expr::Var(name) => scope.is_imported_prompt(name),
-        Expr::MemberAccess { object, fields } => scope.prompt_namespace(object, fields).is_some(),
-        _ => false,
-    }
 }
 
 fn is_local_page_body(expr: &Expr, scope: &Scope) -> bool {
@@ -3164,7 +3137,6 @@ mod tests {
                 prompt_body: None,
                 prompt_map: None,
                 prompt_uses_data: false,
-                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             },
         );
@@ -4439,7 +4411,6 @@ mod tests {
                 prompt_body: None,
                 prompt_map: None,
                 prompt_uses_data: false,
-                prompt_pending: false,
                 prompt_suppressed_by_exports: false,
             }),
         );
@@ -5192,7 +5163,6 @@ mod tests {
             prompt_body: Some("mmmm hhhh\n".to_owned().into()),
             prompt_map: Some(Arc::new(b.into_fragment())),
             prompt_uses_data: false,
-            prompt_pending: false,
             prompt_suppressed_by_exports: false,
         }
     }

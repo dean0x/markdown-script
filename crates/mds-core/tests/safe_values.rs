@@ -808,13 +808,47 @@ fn an_imported_prompt_matches_the_included_markdown() {
         included,
     );
     assert_eq!(
-        render("@import \"./part.mds\" as part\n{{part.prompt}}\n"),
-        included,
-    );
-    assert_eq!(
         render("@import { prompt } from \"./part.mds\"\n{{upper(prompt)}}\n"),
         "\\# STATUS  \\# NEW LINE\n",
     );
+}
+
+#[test]
+fn a_module_alias_does_not_expose_prompt_as_a_field() {
+    let result = mds::compile_virtual_fs(
+        VirtualFs::new(HashMap::from([
+            (
+                "main.mds".into(),
+                "@import \"./part.mds\" as p\n{{p.prompt}}\n".into(),
+            ),
+            ("part.mds".into(), "# Status\n".into()),
+        ])),
+        "main.mds",
+        None,
+        CompileOptions::default(),
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("undefined variable 'p'"));
+}
+
+#[test]
+fn a_held_include_marks_the_define_result_only_if_the_module_uses_data() {
+    let main = "@import \"./part.mds\" as part\n@define get():\n@include part\n@end\n@define show(value):\n{{value}}\n@end\n{{show(get())}}";
+    for (part, expected) in [
+        ("# Title\n\nNote\n".to_owned(), "# Title\n\nNote\n"),
+        (format!("{HEAD}# Title\n\n{{{{x}}}}\n"), "\\# Title  Note\n"),
+    ] {
+        let fs = VirtualFs::new(HashMap::from([
+            ("main.mds".into(), main.into()),
+            ("part.mds".into(), part),
+            ("value.json".into(), json!("Note").to_string()),
+        ]));
+        let result =
+            mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap();
+        assert_eq!(result.into_markdown().unwrap(), expected);
+    }
 }
 
 #[test]
