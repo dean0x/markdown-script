@@ -62,7 +62,8 @@ test('Rollup counts cached pages still in the graph and warns once per name', { 
   const transformed = [];
   const watcher = watch({
     input, output: { file: output, format: 'es' },
-    watch: { chokidar: { usePolling: true, interval: 50 } },
+    // chokidar drops a second change of a file within 50 ms of the first. Poll more slowly than that.
+    watch: { chokidar: { usePolling: true, interval: 250 } },
     plugins: [mdsPlugin({ ask: { team: 'Team marker', city: 'City marker', extra: 'not used' } }), {
       name: 'count-pages',
       transform(_, id) { if (id.endsWith('.mds')) transformed.push(id); },
