@@ -16,11 +16,13 @@ use crate::ast::{
     IfBlock, IncludeDirective, MessageBlock, Node, OrderOp,
 };
 use crate::builtins::{get_builtin, Bound, BuiltinMeta, Handler, Output, QuoteTail};
+use crate::code_site::CodeSite;
 use crate::error::MdsError;
 use crate::limits::{
     MAX_ARRAY_ELEMENTS, MAX_DOT_SEGMENTS, MAX_ELSEIF_BRANCHES, MAX_MESSAGES_TOTAL_SIZE,
     MAX_MESSAGE_COUNT, MAX_OUTPUT_SIZE, MAX_TOTAL_FUNCTION_CALLS,
 };
+
 use crate::safe_text::{heading_before, HeadingTail};
 use crate::scope::{BindingOrigin, FunctionDef, PathStep, PromptBinding, Scope, Slot};
 use crate::value::Value;
@@ -67,7 +69,7 @@ pub(crate) struct EvalBudget {
     pub(crate) mem: MemBudget,
     pub(crate) today: Option<crate::Date>,
     pub(crate) emitted_code: bool,
-    code_html: CodeHtml,
+    code_site: CodeSite,
 }
 
 impl EvalBudget {
@@ -75,7 +77,7 @@ impl EvalBudget {
         self.iterations = 0;
         self.message_bytes = 0;
         self.emitted_code = false;
-        self.code_html = CodeHtml::default();
+        self.code_site = CodeSite::default();
         self
     }
 
@@ -674,7 +676,7 @@ enum RawReason {
     ImportedPrompt { data: bool },
     DirectQuote,
     RenderedDefine { guard_escape: bool },
-    CodeBlock,
+    CodeBlock { imported_prompt: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -685,8 +687,12 @@ enum PrintMode {
 
 fn print_mode(expr: &Expr, slot: &Slot, scope: &Scope, effects: PrintEffects) -> PrintMode {
     use RawReason::*;
+    let imported_prompt =
+        || matches!(expr, Expr::Var(name) if scope.imported_prompt(name).is_some());
     let reason = if effects.code {
-        CodeBlock
+        CodeBlock {
+            imported_prompt: imported_prompt(),
+        }
     } else if effects.held {
         HeldExpression
     } else if effects.define {
@@ -700,7 +706,7 @@ fn print_mode(expr: &Expr, slot: &Slot, scope: &Scope, effects: PrintEffects) ->
         Some(Value::String(_) | Value::Array(_) | Value::Number(_))
     ) {
         Scalar
-    } else if matches!(expr, Expr::Var(name) if scope.imported_prompt(name).is_some()) {
+    } else if imported_prompt() {
         ImportedPrompt {
             data: effects.data_value,
         }
@@ -735,11 +741,11 @@ fn print_interpolation(
     let rendered = render_expr(&interp.expr, slot, &mut ctx.budget.mem)?;
     // A define has its own buffer. Protect escapes at its start.
     let prefix = match mode {
-        PrintMode::Raw(RawReason::CodeBlock) => code_prefix(
+        PrintMode::Raw(RawReason::CodeBlock { .. }) => code_prefix(
             out,
             &nodes[index + 1..],
             &rendered,
-            &mut ctx.budget.code_html,
+            &mut ctx.budget.code_site,
         )
         .map_err(|error| locate_expression_error(error, ctx, interp.offset, Some(interp.len)))?,
         PrintMode::Raw(RawReason::RenderedDefine { guard_escape: true })
@@ -793,7 +799,12 @@ fn print_interpolation(
         text.render(prefix, len, Some(out))?;
     } else if matches!(
         mode,
-        PrintMode::Raw(RawReason::ImportedPrompt { data: true })
+        PrintMode::Raw(
+            RawReason::ImportedPrompt { data: true }
+                | RawReason::CodeBlock {
+                    imported_prompt: true
+                }
+        )
     ) {
         push_prompt(out, &rendered, &nodes[index + 1..], known_end, scope, ctx)?;
     } else {
@@ -802,116 +813,11 @@ fn print_interpolation(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct CodeHtml {
-    cursor: usize,
-    block: CodeBlock,
-    html_since_blank: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum CodeBlock {
-    #[default]
-    None,
-    Raw(&'static [u8]),
-    Fence(u8, usize),
-}
-
-impl CodeHtml {
-    // Scan only the new lines. Match the bytes that remain in Markdown output.
-    fn active_at(&mut self, before: &str) -> bool {
-        const RAW: &[(&[u8], &[u8])] = &[
-            (b"<!--", b"-->"),
-            (b"<![CDATA[", b"]]>"),
-            (b"<?", b"?>"),
-            (b"<!", b">"),
-            (b"<pre", b"</pre>"),
-            (b"<script", b"</script>"),
-            (b"<style", b"</style>"),
-            (b"<textarea", b"</textarea>"),
-        ];
-        let Some(new) = before.get(self.cursor..) else {
-            return true;
-        };
-        for line in new.split_terminator('\n') {
-            let bytes = line.bytes().filter(|&b| b != b'\r');
-            let mut tail = bytes.clone().peekable();
-            if let Some(mark @ (b'`' | b'~')) = tail.peek().copied() {
-                if !self.html_since_blank || matches!(self.block, CodeBlock::Fence(..)) {
-                    let width = (0..line.len())
-                        .take_while(|_| tail.next_if_eq(&mark).is_some())
-                        .count();
-                    match self.block {
-                        CodeBlock::None
-                            if width >= 3 && (mark == b'~' || !tail.any(|b| b == mark)) =>
-                        {
-                            self.block = CodeBlock::Fence(mark, width);
-                            continue;
-                        }
-                        CodeBlock::Fence(m, n)
-                            if m == mark
-                                && width >= n
-                                && tail.all(|b| matches!(b, b' ' | b'\t')) =>
-                        {
-                            self.block = CodeBlock::None;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if matches!(self.block, CodeBlock::Fence(..)) {
-                continue;
-            }
-            let mut body = bytes.skip_while(|&b| matches!(b, b' ' | b'\t')).peekable();
-            match body.peek() {
-                None => self.html_since_blank = false,
-                Some(b'<') if self.block == CodeBlock::None => {
-                    for &(open, close) in RAW {
-                        let mut rest = body.clone();
-                        if open
-                            .iter()
-                            .all(|b| rest.next().is_some_and(|c| c.eq_ignore_ascii_case(b)))
-                            && (!open[1].is_ascii_alphabetic()
-                                || rest
-                                    .next()
-                                    .is_none_or(|b| b.is_ascii_whitespace() || b == b'>'))
-                        {
-                            self.block = CodeBlock::Raw(close);
-                            break;
-                        }
-                    }
-                    // A raw block ends at its close mark, not at an empty line.
-                    self.html_since_blank |= self.block == CodeBlock::None;
-                }
-                _ => {}
-            }
-            if let CodeBlock::Raw(close) = self.block {
-                for _ in 0..line.len() {
-                    let Some(b) = body.next() else { break };
-                    if b.eq_ignore_ascii_case(&close[0])
-                        && body
-                            .clone()
-                            .take(close.len() - 1)
-                            .map(|b| b.to_ascii_lowercase())
-                            .eq(close[1..].iter().copied())
-                    {
-                        self.block = CodeBlock::None;
-                        break;
-                    }
-                }
-            }
-        }
-        self.cursor = before.len();
-        self.block != CodeBlock::None
-    }
-}
-
 fn code_prefix(
     before: &str,
     after: &[Node],
     rendered: &str,
-    html: &mut CodeHtml,
+    site: &mut CodeSite,
 ) -> Result<&'static str, MdsError> {
     let at_start = before.is_empty() || before.ends_with(['\n', '\r']);
     let after_break = match after.first() {
@@ -922,7 +828,7 @@ fn code_prefix(
     if !at_start || !after_break {
         return Err(MdsError::builtin_error("code() must be alone on its line."));
     }
-    if html.active_at(before) {
+    if site.is_blocked(before) {
         return Err(MdsError::builtin_error(
             "Print code() outside of raw HTML or an open fence.",
         ));
@@ -1603,9 +1509,9 @@ fn invoke_function(
     let mut body = String::new();
     scope.push_call(func);
     scope.set_param_data(data_params);
-    let html = std::mem::take(&mut ctx.budget.code_html);
+    let site = std::mem::take(&mut ctx.budget.code_site);
     let result = evaluate_function_body(func, call_key, args, scope, ctx, &mut body);
-    ctx.budget.code_html = html;
+    ctx.budget.code_site = site;
     finish_function_call(result, body, mark, scope, ctx)
 }
 
@@ -2521,7 +2427,7 @@ fn evaluate_include(
     ctx.print.data_value |= ns.prompt_uses_data || prompt_body.has_code;
     let has_code = prompt_body.has_code && !ctx.print.held_value;
     if has_code {
-        let prefix = code_prefix(out, &[], prompt_body, &mut ctx.budget.code_html)?;
+        let prefix = code_prefix(out, &[], prompt_body, &mut ctx.budget.code_site)?;
         push_capped(out, prefix, &mut ctx.budget.mem)?;
         if let Some(map) = ctx.map.as_mut() {
             map.cursor = map.cursor.saturating_add(prefix.len() as u32);
@@ -2732,7 +2638,7 @@ fn collect_single_message(
         // output. Adding a `clean_output` call here would break the formatter's
         // safety model without any corresponding formatter change.
         let mut content = String::new();
-        ctx.budget.code_html = CodeHtml::default();
+        ctx.budget.code_site = CodeSite::default();
         if let Err(error) = evaluate_region(&block.body, scope, ctx, &mut content, true) {
             ctx.budget.mem.release_buffers(content.capacity());
             return Err(error);

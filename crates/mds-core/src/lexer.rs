@@ -109,8 +109,7 @@ fn ascii_case_eq(chars: &[char], ascii: &str) -> bool {
 }
 
 struct OpenFence {
-    ch: char,
-    count: usize,
+    marker: Fence,
     opener: usize,
     conditionals: bool,
     open_ifs: Vec<usize>,
@@ -118,12 +117,13 @@ struct OpenFence {
 
 impl OpenFence {
     fn closes(&self, m: &FenceMatch, chars: &[char]) -> bool {
-        m.fence_char == self.ch
-            && m.fence_count >= self.count
-            && chars[m.info_start..]
+        m.fence.closes(
+            self.marker,
+            chars[m.info_start..]
                 .iter()
-                .take_while(|&&c| !matches!(c, '\r' | '\n'))
-                .all(|&c| is_blank(c))
+                .copied()
+                .take_while(|c| !matches!(c, '\r' | '\n')),
+        )
     }
 
     fn on_conditional(&mut self, keyword: Conditional, offset: usize) -> Result<(), String> {
@@ -478,8 +478,7 @@ impl<'a> Lexer<'a> {
         };
         self.push_fence(kept_end, line_end);
         self.code_fence = Some(OpenFence {
-            ch: m.fence_char,
-            count: m.fence_count,
+            marker: m.fence,
             opener,
             conditionals: opted_in,
             open_ifs: Vec::new(),
@@ -776,40 +775,55 @@ fn is_line_start_chars(chars: &[char], pos: usize) -> bool {
     pos == 0 || chars[pos - 1] == '\n'
 }
 
-struct FenceMatch {
-    fence_char: char,
-    fence_count: usize,
-    fence_start: usize,
-    info_start: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fence {
+    mark: char,
+    width: usize,
 }
 
-/// Accept a `[ \t>]*` prefix before at least three backticks or tildes.
-fn try_scan_fence_at(chars: &[char], pos: usize) -> Option<FenceMatch> {
-    let prefix_len = chars[pos..]
-        .iter()
-        .take_while(|&&c| c == ' ' || c == '\t' || c == '>')
-        .count();
-    let fence_start = pos + prefix_len;
-    if fence_start >= chars.len() {
+impl Fence {
+    pub(crate) fn closes(self, open: Self, mut rest: impl Iterator<Item = char>) -> bool {
+        self.mark == open.mark && self.width >= open.width && rest.all(is_blank)
+    }
+
+    pub(crate) fn opens_markdown(self, info: &str) -> bool {
+        self.mark == '~' || !info.contains('`')
+    }
+}
+
+pub(crate) struct FenceMatch {
+    pub(crate) fence: Fence,
+    fence_start: usize,
+    pub(crate) info_start: usize,
+}
+
+/// Recognize the shared fence marker after the lexer or Markdown prefix.
+pub(crate) fn scan_fence(mut chars: impl Iterator<Item = char>) -> Option<FenceMatch> {
+    let mut fence_start = 0;
+    let mark = chars.by_ref().find(|c| {
+        if matches!(c, ' ' | '\t' | '>') {
+            fence_start += 1;
+            false
+        } else {
+            true
+        }
+    })?;
+    if !matches!(mark, '`' | '~') {
         return None;
     }
-    let fence_char = chars[fence_start];
-    if fence_char != '`' && fence_char != '~' {
-        return None;
-    }
-    let fence_count = chars[fence_start..]
-        .iter()
-        .take_while(|&&c| c == fence_char)
-        .count();
-    if fence_count < 3 {
-        return None;
-    }
-    Some(FenceMatch {
-        fence_char,
-        fence_count,
+    let width = 1 + chars.take_while(|&c| c == mark).count();
+    (width >= 3).then_some(FenceMatch {
+        fence: Fence { mark, width },
         fence_start,
-        info_start: fence_start + fence_count,
+        info_start: fence_start + width,
     })
+}
+
+fn try_scan_fence_at(chars: &[char], pos: usize) -> Option<FenceMatch> {
+    let mut found = scan_fence(chars[pos..].iter().copied())?;
+    found.fence_start += pos;
+    found.info_start += pos;
+    Some(found)
 }
 
 #[derive(Debug, PartialEq, Eq)]

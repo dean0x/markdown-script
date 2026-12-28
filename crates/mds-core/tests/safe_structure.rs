@@ -143,6 +143,161 @@ fn structure(text: &str) -> Structure {
     }
 }
 
+fn code_site(text: &str, at: usize) -> bool {
+    let mut events = parser(text).into_offset_iter();
+    events.any(|(event, span)| matches!(event, Event::Start(Tag::CodeBlock(_))) && span.start == at)
+        && matches!(events.next(), Some((Event::Text(text), _)) if text.as_ref() == "x\n")
+        && matches!(events.next(), Some((Event::End(TagEnd::CodeBlock), _)))
+}
+
+#[test]
+fn code_placement_matches_markdown() {
+    let mut cases: Vec<String> = [
+        "<script>\n",
+        "<pre\n",
+        "<style >\n",
+        "<textarea class=x>\n",
+        "<pre/>\n",
+        "<PRE>\n</pre>\n",
+        "<scripture> in text\n",
+        "<!--\n",
+        "<!-- done -->\n",
+        "<?php\n",
+        "<?php ?>\n",
+        "<!A\n",
+        "<!a\n",
+        "<!DOCTYPE html>\n",
+        "<!5\n",
+        "<![CDATA[\n",
+        "<![CDATA[done]]>\n",
+        "<![cdata[\n",
+        "<div>\n```\n",
+        "<DIV class=x>\n\n",
+        "<diversion> in text\n```\n",
+        "<custom attr='a b'>\n```\n",
+        "</custom>\n\n",
+        "<custom/>\n```\n",
+        "<custom attr=>\n```\n",
+        "<custom> inline\n```\n",
+        "Text\n<custom>\n```\n",
+        "# Heading\n<custom>\n```\n",
+        "Text\n---\n<custom>\n```\n",
+        "<https://example.org>: text\n```\n<?php\n```\n",
+        "<person@example.org>\n```\n<?php\n```\n",
+        "```bad`info\n<?php\n",
+        "````\nx\n```\n",
+        "~~~\nx\n~~~ text\n",
+        "- list\n  ```\n  <?php\n  ```\n",
+        "1. list\n   ~~~\n   <?php\n   ~~~\n",
+        "- ```\n  <?php\n  ```\n",
+        "- list\n  ```\n  <?php\n",
+        "- list\n  <pre>\n",
+        "> ```\n> <?php\n> ```\n",
+        "> ~~~\n> <?php\n",
+        "> <pre>\n",
+        "- list\n  > ```\n  > <?php\n  > ```\n",
+        "> - item\n>   <pre>\n",
+        "- list\n  ```\n\n  <?php\n",
+        "- list\n  <pre>\n\n",
+        "Paragraph\n    <pre>\n",
+        "```\nclosed\n```\n<custom>\n```\n",
+        "```\n> ```\n",
+        "```\n    ```\n",
+        "<custom a b=c d=\"a > b\" e:x='x'>  \n```\n",
+        "<custom attr=`x`>\n```\n",
+        "</custom attr=x>\n```\n",
+        "<search> text\n```\n",
+        "<pre\x0c>\n",
+        "<custom\x0bfoo>\n```\n",
+        "[key]: /path\n<pre>\n",
+        "| a |\n| - |\n| b |\n<custom>\n```\n",
+        "- list\n```\n<?php\n```\n",
+        "A paragraph\n2. Not a list\n   <pre>\n",
+        "A paragraph\n- item\n  <pre>\n",
+        "- list\n- - -\n  <pre>\n",
+        "- list\n  - another\n\n  <pre>\n",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    for mark in ["```", "~~~"] {
+        for indent in ["", " ", "  ", "   ", "    ", "\t"] {
+            let open = format!("{indent}{mark}php\n{indent}<?php\n");
+            cases.push(format!("{open}{indent}{mark}\n"));
+            cases.push(open);
+        }
+    }
+    let mut state = SEED;
+    for _ in 0..RANDOM {
+        let mut prefix = String::new();
+        for _ in 0..16 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            prefix.push(b" \n\n<>!?`~abc/\t"[(state >> 32) as usize % 14] as char);
+        }
+        prefix.push('\n');
+        cases.push(prefix);
+    }
+
+    let mut failures = Vec::new();
+    for prefix in cases {
+        let before = if prefix.ends_with("\n\n") {
+            prefix.clone()
+        } else {
+            format!("{prefix}\n")
+        };
+        let suffix = "\nAfter\n";
+        let plain = format!("{before}```\nx\n```\n{suffix}");
+        let can_print = code_site(&plain, before.len());
+        let vars = HashMap::from([("prefix".into(), mds::Value::String(prefix.clone()))]);
+        match mds::compile_str_with("{{prefix}}{{code('x')}}\n\nAfter\n", None, Some(vars)) {
+            Ok(result) => {
+                let output = result.into_markdown().unwrap();
+                if !can_print
+                    || !code_site(&output, before.len())
+                    || structure(&plain) != structure(&output)
+                {
+                    failures.push(format!("wrong pass: {prefix:?} gives {output:?}"));
+                } else {
+                    let mut without_code = structure(&output);
+                    let at = without_code
+                        .events
+                        .iter()
+                        .rposition(|event| matches!(event, Event::Start(Tag::CodeBlock(_))))
+                        .unwrap();
+                    without_code.events.drain(at..=at + 1);
+                    let mut rest = structure(&before);
+                    rest.events.extend(structure(suffix).events);
+                    assert_eq!(without_code, rest, "{prefix:?}");
+                }
+            }
+            Err(error) if can_print || !error.to_string().contains("outside of raw HTML") => {
+                failures.push(format!("wrong refusal: {prefix:?}: {error}"));
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn code_refuses_an_uncertain_standalone_tag_before_a_fence() {
+    for first in ["> Quote", "- Item", "[key]: /path", "| a |\n| - |"] {
+        let prefix = format!("{first}\n<custom>\n~~~\n~~~\n\n");
+        let plain = format!("{prefix}```\nx\n```\n");
+        assert!(code_site(&plain, prefix.len()), "{prefix:?}");
+        let vars = HashMap::from([("prefix".into(), mds::Value::String(prefix))]);
+        let error = mds::compile_str_with("{{prefix}}{{code('x')}}", None, Some(vars)).unwrap_err();
+        assert!(error.to_string().contains("outside of raw HTML"));
+    }
+    let prefix = "> Quote\n\n<custom>\n~~~\n~~~\n\n";
+    let vars = HashMap::from([("prefix".into(), mds::Value::String(prefix.into()))]);
+    let output = mds::compile_str_with("{{prefix}}{{code('x')}}", None, Some(vars))
+        .unwrap()
+        .into_markdown()
+        .unwrap();
+    assert!(code_site(&output, prefix.len()));
+}
+
 #[test]
 fn permitted_inline_looks_have_controls() {
     for (value, expected) in [

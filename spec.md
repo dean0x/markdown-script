@@ -687,7 +687,9 @@ User-defined functions shadow built-ins with the same name.
 `code()` uses at least three backticks, and one more than the longest run inside its text.
 Give an optional language tag with ASCII letters, digits, `_`, `-`, or `+`, or an empty tag.
 Put the call alone on its line, with no indentation. MDS adds a blank line before the block if necessary.
-MDS refuses a code block in a raw HTML region such as `<pre>` that can continue across a blank line.
+MDS refuses a code block inside an open Markdown fence or a raw HTML block that continues across the added blank line.
+MDS can also refuse if it cannot tell whether a stand-alone HTML tag starts a block before a fence or raw HTML line.
+For example, put a blank line between a quote, list, link definition, or table and a stand-alone tag such as `<custom>`.
 The same placement rules apply to a define call, an include, or `{{ prompt }}` if it prints a code block.
 If another expression uses a prompt with a code block, it prints as data, not as a block.
 For an object or array, `code(value, "json")` prints indented JSON with sorted keys, subject to the size limits.

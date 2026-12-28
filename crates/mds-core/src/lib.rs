@@ -43,6 +43,7 @@ pub(crate) mod arity;
 pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod builtins;
+mod code_site;
 pub(crate) mod data;
 mod date;
 mod directory_observations;
