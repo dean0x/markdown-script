@@ -23,6 +23,11 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 
 ### Added
 
+- For Rust hosts: `list_sends_native_fs` and `list_sends_virtual_fs` name what each URL entry sends,
+  and `NetworkPolicy::with_closed_list` refuses each other request. See [the closed list](spec.md#network-access).
+- For Rust hosts: a request gives its declared `cache` rule (`Request::declared_cache`). A compile
+  result says if the page decides on data (`decides`) and which requests it used (`used_requests`).
+- For Rust hosts: `NativeFs::with_default_root` sets the root of a folder that has no `.git` or `.mdsroot`.
 - Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
   These operators reject non-finite numbers and numbers with an absolute value greater than 2^53 - 1.
 - Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.

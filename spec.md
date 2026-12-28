@@ -3039,6 +3039,10 @@ Two base directories are possible:
 
 **`.git` and `.mdsroot` are not ordered relative to each other.** The rule is nearest-ancestor: whichever marker appears in the closest ancestor wins. A consequence: placing a `.mdsroot` in a subdirectory that is nearer to the input than an existing `.git` narrows the containment boundary — files above that `.mdsroot` but still inside the repository are then outside the project root, and imports to them are rejected.
 
+**Default root (Rust hosts).** A host can give `NativeFs` a default root
+(`NativeFs::with_default_root`). It is the project root only when the walk finds no marker and
+the starting directory is inside it. The CLI, Node and Python set none.
+
 **Marker, not configuration.** The contents of `.mdsroot` are never read. An empty file works; a directory named `.mdsroot` also works.
 
 **Depth limit.** The walk ascends at most 256 directory levels. If no marker is found within that range, the starting directory itself becomes the project root, silently.
