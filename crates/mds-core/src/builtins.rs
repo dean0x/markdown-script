@@ -754,27 +754,17 @@ fn builtin_sort(args: &[Value]) -> Result<Value, MdsError> {
         Value::Array(a) => a,
         other => return Err(type_err("sort", "", "array", other.type_name())),
     };
-    if arr.is_empty() {
+    let Some(first) = arr.first() else {
         return Ok(Value::Array(vec![]));
-    }
-    // Dispatch on the first element's type; helpers validate and sort.
-    match &arr[0] {
-        Value::String(_) | Value::Date(_) => sort_text_or_dates(arr),
-        Value::Number(_) => sort_numbers(arr),
-
-        other => Err(MdsError::builtin_error(format!(
+    };
+    if !matches!(first, Value::String(_) | Value::Number(_) | Value::Date(_)) {
+        return Err(MdsError::builtin_error(format!(
             "sort() requires an array of strings, numbers or dates, got array of {}",
-            other.type_name()
-        ))),
+            first.type_name()
+        )));
     }
-}
 
-/// Sort a non-empty homogeneous array of strings or dates.
-///
-/// Validates homogeneity BEFORE cloning so a type error on a large array pays
-/// no allocation cost.
-fn sort_text_or_dates(arr: &[Value]) -> Result<Value, MdsError> {
-    let first = &arr[0];
+    // Check types and finiteness before the clone. Report the first error.
     for item in arr {
         if std::mem::discriminant(item) != std::mem::discriminant(first) {
             return Err(MdsError::builtin_error(format!(
@@ -783,46 +773,20 @@ fn sort_text_or_dates(arr: &[Value]) -> Result<Value, MdsError> {
                 first.type_name()
             )));
         }
-    }
-    // SAFE to use unstable sort: comparisons here are total on the full
-    // payload — two elements that compare equal are identical values, so any
-    // permutation of ties produces the same observable array (tie-free in effect).
-    let mut sorted = arr.to_vec();
-    sorted.sort_unstable_by(|a, b| match (a, b) {
-        (Value::String(a), Value::String(b)) => a.cmp(b),
-        (Value::Date(a), Value::Date(b)) => a.cmp(b),
-        _ => unreachable!(),
-    });
-    Ok(Value::Array(sorted))
-}
-
-/// Sort a non-empty homogeneous array of finite numbers ascending.
-///
-/// Validates homogeneity and finiteness together before cloning to avoid
-/// paying allocation cost on large arrays with type or NaN errors.
-fn sort_numbers(arr: &[Value]) -> Result<Value, MdsError> {
-    for item in arr {
-        match item {
-            Value::Number(n) if !n.is_finite() => {
+        if let Value::Number(n) = item {
+            if !n.is_finite() {
                 return Err(MdsError::builtin_error(format!(
                     "sort() cannot sort non-finite number: {n}"
                 )));
             }
-            Value::Number(_) => {}
-            _ => {
-                return Err(MdsError::builtin_error(format!(
-                    "sort() requires a homogeneous array; found {} mixed with number",
-                    item.type_name()
-                )));
-            }
         }
     }
-    // SAFE to use unstable sort: `total_cmp` equality implies identical bit patterns —
-    // equal elements are physically identical `f64` values, so any permutation of ties
-    // produces the same observable array (tie-free in effect).
+    // Equal elements have identical values, including the bit patterns of numbers.
     let mut sorted = arr.to_vec();
     sorted.sort_unstable_by(|a, b| match (a, b) {
+        (Value::String(a), Value::String(b)) => a.cmp(b),
         (Value::Number(a), Value::Number(b)) => a.total_cmp(b),
+        (Value::Date(a), Value::Date(b)) => a.cmp(b),
         _ => unreachable!(),
     });
     Ok(Value::Array(sorted))
