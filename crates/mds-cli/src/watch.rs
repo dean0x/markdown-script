@@ -1912,8 +1912,8 @@ impl WatchedPath {
 
     /// Compile the entry, or a source, by its typed path once
     /// [`ensure_unmoved`](Self::ensure_unmoved) has confirmed that it still leads to the
-    /// file being watched. `mds watch` writes no source maps, so the compile takes the
-    /// session does not supply a day. A panic in the compile is caught (#389).
+    /// watched file. `mds watch` writes no source maps and supplies no UTC day.
+    /// The session catches a panic in the compile (#389).
     fn compile(
         &self,
         vars: WatchCompileVars,

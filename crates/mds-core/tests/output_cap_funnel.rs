@@ -94,8 +94,8 @@ const HELPER_DEF: &str = "fn push_capped(";
 const HELPER_CALL: &str = "push_capped(";
 
 /// Every output accumulator: its file under `src/`, the anchor that opens it, and how
-/// many capped appends it makes. Leaf text reaches the one append in
-/// `evaluate_nodes`. Loops and regions pass their buffer to `evaluate_nodes`.
+/// many capped appends it makes. Leaf text reaches the append in
+/// `evaluate_other_node`. Loops and regions share their output buffer.
 const ACCUMULATORS: &[(&str, &str, usize)] = &[
     ("evaluator.rs", "fn evaluate_region(", 0),
     ("evaluator.rs", "fn evaluate_other_node(", 1),

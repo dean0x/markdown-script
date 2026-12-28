@@ -317,7 +317,7 @@ Hello {{name}}!
 **Rules:**
 
 - Double braces: `{{identifier}}` or dot path `{{obj.field}}`
-- An interpolation takes an identifier, dot path, scalar literal, call, or [calculation](#43-conditionals).
+- An interpolation takes an identifier, dot path, call, or [calculation](#43-conditionals). Use a literal as an operand or argument, not by itself.
 - A single `{` or `}` is always literal text — no escaping needed for lone braces
 - Escaping: `\{{` produces a literal `{{` in output (no `\}}` escape — a lone `}}` is just two `}` characters)
 - Non-recursive: interpolated values are never re-scanned — the output of `{{x}}` is always plain text, never further interpreted as MDS
@@ -5003,7 +5003,7 @@ message_role_expr := calc
 
 text          := (raw_text | interpolation | escaped_open)*
 raw_text      := <any run containing no "{{" and no "\{{"; single "{"/"}" is ordinary text>
-interpolation := "{{" ws calc ws "}}"
+interpolation := "{{" ws calc ws "}}"  (* no standalone literal *)
 escaped_open  := "\{{"        (* emits literal "{{" *)
 fence_marker  := "+mds"       (* exact last or only word of a fence info string; see §4.3 *)
 qualified_call  := identifier "." identifier "(" arguments? ")"
