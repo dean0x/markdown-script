@@ -123,7 +123,7 @@ pub(super) fn code(
     let mut count = CodeText::default();
     code_text(value, &mut count, mem)?;
     let fence = (count.longest_tick_run + 1).max(3);
-    let separator = !matches!(count.last, Some(b'\n' | b'\r'));
+    let separator = count.last != Some(b'\n');
     let len = count.len + 2 * fence + lang.len().min(MAX_OUTPUT_SIZE) + 1 + usize::from(separator);
     if len > MAX_OUTPUT_SIZE {
         return Err(builtin_output_too_large("code"));
@@ -180,11 +180,16 @@ impl Write for CodeText {
             }
             out.extend_from_slice(bytes);
         } else {
+            // Markdown output drops CR bytes. Count runs and the final line
+            // as they will appear after that step, but reserve the raw bytes.
             for &b in bytes {
+                if b == b'\r' {
+                    continue;
+                }
+                self.last = Some(b);
                 self.tick_run = if b == b'`' { self.tick_run + 1 } else { 0 };
                 self.longest_tick_run = self.longest_tick_run.max(self.tick_run);
             }
-            self.last = bytes.last().copied().or(self.last);
         }
         Ok(bytes.len())
     }

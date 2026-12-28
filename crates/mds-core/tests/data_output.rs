@@ -22,6 +22,22 @@ fn compile(entry: &str, source: String) -> Result<String, MdsError> {
 }
 
 #[test]
+fn code_fences_survive_carriage_return_removal_after_a_replacement() {
+    let source = "---\ndata: {x: ./item.json}\n---\n{{code(replace(x, sep, \"\"))}}";
+    let vars = [
+        ("x".into(), Value::from("``\r\n+`\nBody\r\n+")),
+        ("sep".into(), Value::from("\n+")),
+    ];
+    let result = compile_virtual(
+        [("main.mds".into(), source.into())].into(),
+        "main.mds",
+        Some(vars.into()),
+    )
+    .unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "````\n```\nBody\n````\n");
+}
+
+#[test]
 fn plain_data_headers_do_not_reach_output() {
     for (header, kept) in [
         (format!("data:\n  local: {MARKER}"), ""),
