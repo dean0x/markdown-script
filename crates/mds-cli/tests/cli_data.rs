@@ -279,6 +279,80 @@ fn replay_through_vars_file_set_and_set_string_reads_no_file() {
     );
 }
 
+#[test]
+fn numeric_operators_reject_large_set_values() {
+    let dir = project(&[
+        ("calc.mds", "{{ x / 2 }}"),
+        ("order.mds", "@if x < 0:\nyes\n@end"),
+    ]);
+    for file in ["calc.mds", "order.mds"] {
+        for value in ["x=-9007199254740994", "x=9007199254740994"] {
+            let out = run(dir.path(), &["build", file, "-o", "-", "--set", value]);
+            let stderr = stderr_of(&out);
+            assert_eq!(
+                code_and_stdout(&out),
+                (Some(1), String::new()),
+                "{value}: {stderr}"
+            );
+            assert!(
+                stderr.contains("mds::calculation") && stderr.contains("allowed range"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains(value), "{stderr}");
+        }
+    }
+    let out = run(
+        dir.path(),
+        &[
+            "build",
+            "calc.mds",
+            "-o",
+            "-",
+            "--set",
+            "x=9007199254740992",
+        ],
+    );
+    assert_eq!(
+        code_and_stdout(&out),
+        (Some(0), "4503599627370496\n".into())
+    );
+}
+
+#[test]
+fn cli_matches_shared_numeric_vectors() {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../mds-core/tests/fixtures/safe-value-vectors.json"
+    ))
+    .unwrap();
+    let dir = project(&[]);
+    for row in rows.iter().filter(|row| {
+        let name = row["name"].as_str().unwrap();
+        name.starts_with("number range") || name == "nonfinite divisor"
+    }) {
+        fs::write(dir.path().join("main.mds"), row["source"].as_str().unwrap()).unwrap();
+        let out = run(dir.path(), &["build", "main.mds", "-o", "-"]);
+        if let Some(code) = row["code"].as_str() {
+            let stderr = stderr_of(&out);
+            assert_eq!(
+                code_and_stdout(&out),
+                (Some(1), String::new()),
+                "{}: {stderr}",
+                row["name"]
+            );
+            assert!(stderr.contains(code));
+            assert!(
+                squash(&stderr).contains(&squash(row["message"].as_str().unwrap())),
+                "{stderr}"
+            );
+        } else {
+            assert_eq!(
+                code_and_stdout(&out),
+                (Some(0), row["output"].as_str().unwrap().into())
+            );
+        }
+    }
+}
+
 /// A runtime variable named `data` is an ordinary variable: through `--vars`, `--set` and
 /// `--set-string` it defines no entry and reads no file (#405, AC-6). Control: the same
 /// entry in frontmatter reads the file and fails once with `mds::yaml`.

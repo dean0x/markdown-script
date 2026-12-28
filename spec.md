@@ -458,7 +458,10 @@ Arithmetic comes before comparison. Comparisons come before `&&`, and `&&` comes
 Use a space on each side of binary `-`. A minus sign in a negative number or exponent does not need spaces.
 Only numbers take part in arithmetic. Use no more than 16 operands. Do not group calculations with parentheses or use them inside call arguments.
 MDS uses IEEE 754 binary64 numbers. `{{ 0.1 + 0.2 }}` prints `0.30000000000000004`, a long number.
-Division by zero or a result that is not finite gives `mds::calculation`.
+For arithmetic and order comparisons, exact means that whole-number operands and results must be in the range -2^53 to 2^53, inclusive.
+MDS checks numeric operand literals against the limit before it uses their rounded values.
+If an input already holds a rounded binary64 value, MDS checks the value it receives.
+Division by zero or a non-finite operand or result gives `mds::calculation`.
 
 **`@elseif`** chains:
 

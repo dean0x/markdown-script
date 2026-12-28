@@ -24,6 +24,7 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 ### Added
 
 - Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
+  These operators reject non-finite numbers and whole numbers outside the range -2^53 to 2^53.
 - Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.
 - Use `ask:` to declare questions. Pass answers and a day from the CLI, libraries, or bundler plugins.
 - Share one `ask` map across pages in a folder build or bundler build. Each page uses only the answers it needs.

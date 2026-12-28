@@ -1019,6 +1019,11 @@ fn every_expression_form_has_an_output_row() {
             SAFE,
         ),
         ("NumberLiteral", "@if x.n == 1:\n{{x.text}}\n@end", SAFE),
+        (
+            "NumericLiteralOverflow",
+            "@if x.n == 1 || 9007199254740993 < 0:\n{{x.text}}\n@end",
+            SAFE,
+        ),
         ("BooleanLiteral", "@if x.b == true:\n{{x.text}}\n@end", SAFE),
         ("NullLiteral", "@if x.z == null:\n{{x.text}}\n@end", SAFE),
     ];

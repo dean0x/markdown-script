@@ -17,11 +17,7 @@ use super::refs::{pieces, Piece};
 use crate::error::{data_location, MdsError};
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::limits::{MAX_HEADER_VALUE_BYTES, MAX_REQUEST_BODY_BYTES, MAX_URL_BYTES};
-use crate::value::Value;
-
-/// The largest integer up to which an `f64` holds every integer exactly: 2^53.
-pub(crate) const MAX_EXACT_INTEGER_U64: u64 = 1 << 53;
-pub(crate) const MAX_EXACT_INTEGER: f64 = MAX_EXACT_INTEGER_U64 as f64;
+use crate::value::{check_number, Value};
 
 /// Where a reference value goes in a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +124,7 @@ pub(crate) fn scalar_text<'v>(
 }
 
 fn is_exact_integer(number: f64) -> bool {
-    number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_EXACT_INTEGER
+    check_number(number).is_ok() && number.fract() == 0.0
 }
 
 /// Encode a value for one URL path segment. Every byte outside the RFC 3986 unreserved

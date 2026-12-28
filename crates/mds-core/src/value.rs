@@ -5,8 +5,50 @@ use crate::data::DataLabel;
 use crate::error::MdsError;
 use crate::escape_class::is_control_char;
 
-const DATA_NUMBER_LIMIT: u64 = 1 << 53;
+/// The largest integer up to which binary64 holds every integer exactly.
+pub(crate) const MAX_EXACT_INTEGER: u64 = 1 << 53;
 const DATA_NUMBER_ERROR: &str = "number exceeds the allowed range of -2^53 to 2^53";
+
+pub(crate) enum NumberFault {
+    NonFinite,
+    OutOfRange,
+}
+
+pub(crate) fn check_number(number: f64) -> Result<f64, NumberFault> {
+    if !number.is_finite() {
+        return Err(NumberFault::NonFinite);
+    }
+    // Every finite binary64 value with a greater magnitude is a whole number.
+    if number.abs() > MAX_EXACT_INTEGER as f64 {
+        return Err(NumberFault::OutOfRange);
+    }
+    Ok(number)
+}
+
+pub(crate) fn check_yaml_number(number: &serde_yaml_ng::Number) -> Result<f64, NumberFault> {
+    // Check integer magnitudes before a cast can round them to the limit.
+    let magnitude = number
+        .as_i64()
+        .map(i64::unsigned_abs)
+        .or_else(|| number.as_u64());
+    if magnitude.is_some_and(|n| n > MAX_EXACT_INTEGER) {
+        return Err(NumberFault::OutOfRange);
+    }
+    check_number(number.as_f64().ok_or(NumberFault::NonFinite)?)
+}
+
+impl NumberFault {
+    pub(crate) fn calculation(self, nonfinite: &'static str) -> MdsError {
+        match self {
+            Self::NonFinite => MdsError::calculation(nonfinite),
+            Self::OutOfRange => Self::range_calculation(),
+        }
+    }
+
+    pub(crate) fn range_calculation() -> MdsError {
+        MdsError::calculation("Number exceeds the allowed range of -2^53 to 2^53.")
+    }
+}
 
 type DataPolicy<'a> = Option<DataContext<'a>>;
 
@@ -93,7 +135,7 @@ impl DataContext<'_> {
                 self.check_crlf(text)?;
             }
             Value::Number(n) => {
-                self.check_number(*n)?;
+                check_number(*n).map_err(|fault| self.number_error(fault))?;
             }
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
@@ -127,27 +169,17 @@ impl DataContext<'_> {
         Ok(())
     }
 
-    fn check_number(self, n: f64) -> Result<(), MdsError> {
-        if !n.is_finite() {
-            return Err(self.error("data numbers must be finite"));
-        }
-        if n.abs() > DATA_NUMBER_LIMIT as f64 {
-            return Err(self.error(DATA_NUMBER_ERROR));
-        }
-        Ok(())
+    fn number_error(self, fault: NumberFault) -> MdsError {
+        self.error(match fault {
+            NumberFault::NonFinite => "data numbers must be finite",
+            NumberFault::OutOfRange => DATA_NUMBER_ERROR,
+        })
     }
 
     fn number(self, n: &serde_yaml_ng::Number) -> Result<Value, MdsError> {
-        // Check integer magnitudes before a cast can round them to the limit.
-        let magnitude = n.as_i64().map(i64::unsigned_abs).or_else(|| n.as_u64());
-        if magnitude.is_some_and(|n| n > DATA_NUMBER_LIMIT) {
-            return Err(self.error(DATA_NUMBER_ERROR));
-        }
-        let n = n
-            .as_f64()
-            .ok_or_else(|| self.error("data numbers must be finite"))?;
-        self.check_number(n)?;
-        Ok(Value::Number(n))
+        check_yaml_number(n)
+            .map(Value::Number)
+            .map_err(|fault| self.number_error(fault))
     }
 }
 

@@ -24,7 +24,7 @@ use crate::limits::{
 };
 use crate::safe_text::{heading_before, HeadingTail};
 use crate::scope::{BindingOrigin, FunctionDef, PathStep, PromptBinding, Scope, Slot};
-use crate::value::Value;
+use crate::value::{check_number, NumberFault, Value, MAX_EXACT_INTEGER};
 
 /// Maximum call depth to prevent stack overflow from deeply nested calls.
 const MAX_CALL_DEPTH: usize = 128;
@@ -1293,7 +1293,7 @@ fn numeric_operand(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Res
     let mark = ctx.budget.mem.mark();
     let result = evaluate_held(expr, scope, ctx).and_then(|slot| {
         match slot.get().ok_or_else(invalid_projection)? {
-            Value::Number(number) => Ok(*number),
+            Value::Number(number) => check_operand(*number),
             value => Err(MdsError::numeric_type_mismatch(
                 "A calculation",
                 "numbers",
@@ -1306,6 +1306,10 @@ fn numeric_operand(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Res
     result
 }
 
+fn check_operand(number: f64) -> Result<f64, MdsError> {
+    check_number(number).map_err(|fault| fault.calculation("A numeric operand must be finite."))
+}
+
 fn calculate(op: CalcOp, lhs: f64, rhs: f64) -> Result<f64, MdsError> {
     let result = match op {
         CalcOp::Add => lhs + rhs,
@@ -1314,12 +1318,28 @@ fn calculate(op: CalcOp, lhs: f64, rhs: f64) -> Result<f64, MdsError> {
         CalcOp::Divide if rhs == 0.0 => return Err(MdsError::calculation("Division by zero.")),
         CalcOp::Divide => lhs / rhs,
     };
-    if !result.is_finite() {
-        return Err(MdsError::calculation(
-            "The calculation result is not finite.",
-        ));
+    check_number(result)
+        .map_err(|fault| fault.calculation("The calculation result is not finite."))?;
+    // A value just outside the range can round to its boundary. Check which side
+    // of the boundary the operation reached before rounding.
+    if result.abs() == MAX_EXACT_INTEGER as f64 && crossed_number_limit(op, lhs, rhs) {
+        return Err(NumberFault::range_calculation());
     }
     Ok(result)
+}
+
+fn crossed_number_limit(op: CalcOp, lhs: f64, rhs: f64) -> bool {
+    let limit = MAX_EXACT_INTEGER as f64;
+    let a = lhs.abs();
+    let b = rhs.abs();
+    match op {
+        CalcOp::Add | CalcOp::Subtract => {
+            let same_sign = lhs.is_sign_negative() == rhs.is_sign_negative();
+            (same_sign == matches!(op, CalcOp::Add)) && a.min(b) > limit - a.max(b)
+        }
+        CalcOp::Multiply => a.mul_add(b, -limit) > 0.0,
+        CalcOp::Divide => a > b * limit,
+    }
 }
 
 /// Render an evaluated expression. Borrow strings and reject direct object interpolation.
@@ -1458,6 +1478,7 @@ pub(crate) fn literal_expr_to_value(expr: &Expr) -> Result<Value, MdsError> {
     match expr {
         Expr::StringLiteral(s) => Ok(Value::String(s.clone())),
         Expr::NumberLiteral(n) => Ok(Value::Number(*n)),
+        Expr::NumericLiteralOverflow => Err(NumberFault::range_calculation()),
         Expr::BooleanLiteral(b) => Ok(Value::Boolean(*b)),
         Expr::NullLiteral => Ok(Value::Null),
         Expr::Var(_)
@@ -1989,10 +2010,12 @@ fn locate_expression_error(
 
 fn compare_ordered(op: OrderOp, lhs: &Value, rhs: &Value) -> Result<bool, MdsError> {
     let ordering = match (lhs, rhs) {
-        (Value::Number(left), Value::Number(right)) => left
-            .partial_cmp(right)
-            .filter(|_| left.is_finite() && right.is_finite())
-            .ok_or_else(|| MdsError::calculation("You cannot compare a non-finite number."))?,
+        (Value::Number(left), Value::Number(right)) => {
+            let left = check_operand(*left)?;
+            let right = check_operand(*right)?;
+            left.partial_cmp(&right)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }
         (Value::Date(left), Value::Date(right)) => left.cmp(right),
 
         (Value::String(_), Value::String(_)) => {
@@ -2714,6 +2737,7 @@ fn expr_reads_data(expr: &Expr, scope: &Scope) -> Result<bool, MdsError> {
         }
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
+        | Expr::NumericLiteralOverflow
         | Expr::BooleanLiteral(_)
         | Expr::NullLiteral => Ok(false),
     }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use mds::{
     check_str, compile_str, compile_virtual, compile_virtual_with_deps_opts, format_str, lint_str,
-    CompileOptions, SerializedError,
+    CompileOptions, SerializedError, Value,
 };
 
 fn render(source: &str) -> String {
@@ -93,12 +93,160 @@ fn source_map_attributes_calculation_output_to_the_interpolation() {
 fn reports_division_by_zero_and_nonfinite_results_separately() {
     for (source, message) in [
         ("{{ 1 / -0 }}", "Division by zero"),
-        ("{{ 1e308 * 2 / 2 }}", "not finite"),
+        ("{{ 1 / 1e-309 }}", "not finite"),
     ] {
         let error = compile_error(source);
         assert!(error.message.contains(message), "{error:?}");
         assert_eq!(error.span.unwrap().line, Some(1));
     }
+}
+
+fn assert_range_error(result: Result<mds::CompileResult, mds::MdsError>, line: usize, case: &str) {
+    let error = result.expect_err(case).serialize();
+    assert_eq!(error.code, "mds::calculation", "{case}: {error:?}");
+    assert!(error.message.contains("allowed range"), "{case}: {error:?}");
+    assert!(!error.message.contains("900719925474099"), "{error:?}");
+    assert_eq!(error.span.unwrap().line, Some(line));
+}
+
+#[test]
+fn rejects_out_of_range_literal_operands_before_rounding() {
+    for literal in [
+        "9007199254740993",
+        "-9007199254740993",
+        "9.007199254740993e15",
+        "-90071992547409920.1e-1",
+    ] {
+        for body in [
+            format!("{{{{ {literal} / 2 }}}}"),
+            format!("{{{{ 0 + {literal} }}}}"),
+            format!("@if {literal} > 0:\nyes\n@end"),
+            format!("@if 0 <= {literal}:\nyes\n@end"),
+        ] {
+            assert_range_error(compile_str(&body), 1, &body);
+        }
+    }
+}
+
+#[test]
+fn rejects_out_of_range_results_including_a_result_rounded_to_the_limit() {
+    for calc in [
+        "9007199254740992 + 1",
+        "-9007199254740992 - 1",
+        "9007199254740992 + 2",
+        "-9007199254740992 - 2",
+        "4503599627370497 * 2",
+        "-4503599627370497 * 2",
+        "3002399751580331 * 3",
+        "-3002399751580331 * 3",
+        "4503599627370495.5 * 2.0000000000000004",
+        "4503599627370497 / 0.5",
+        "-4503599627370497 / 0.5",
+        "9007199254740992 + 1 - 1",
+    ] {
+        let body = format!("{{{{ {calc} }}}}");
+        assert_range_error(compile_str(&body), 1, &body);
+    }
+}
+
+#[test]
+fn accepts_exact_limits_and_binary64_fractions() {
+    for (calc, expected) in [
+        ("9007199254740991 + 1", "9007199254740992"),
+        ("-9007199254740991 - 1", "-9007199254740992"),
+        ("4503599627370496 * 2", "9007199254740992"),
+        ("-4503599627370496 / 0.5", "-9007199254740992"),
+        ("0.1 + 0.2", "0.30000000000000004"),
+        ("5 / 2", "2.5"),
+        ("9007199254740991.5 + 0", "9007199254740992"),
+    ] {
+        assert_eq!(
+            render(&format!("{{{{ {calc} }}}}")).trim(),
+            expected,
+            "{calc}"
+        );
+    }
+    assert_eq!(
+        render("@if -9007199254740992 < 9007199254740992:\nyes\n@end").trim(),
+        "yes"
+    );
+    assert_eq!(
+        render("@if 1 == 1 || 9007199254740993 < 0:\nyes\n@end").trim(),
+        "yes"
+    );
+    assert_eq!(
+        render(r#"{{ days_between(date("0001-01-01"), date("9999-12-31")) + 9007199251088934 }}"#)
+            .trim(),
+        "9007199254740992"
+    );
+}
+
+#[test]
+fn rejects_out_of_range_header_and_host_operands() {
+    for value in [-9_007_199_254_740_994.0, 9_007_199_254_740_994.0] {
+        for body in [
+            "{{ x / 2 }}",
+            "@if x >= 0:\nyes\n@end",
+            "@if 0 < x:\nyes\n@end",
+        ] {
+            let source = format!("---\nx: {value}\n---\n{body}");
+            assert_range_error(compile_str(&source), 4, &source);
+            let vars = HashMap::from([("x".into(), Value::Number(value))]);
+            assert_range_error(mds::compile_str_with(body, None, Some(vars)), 1, body);
+        }
+    }
+}
+
+#[test]
+fn rejects_results_past_the_limit_from_data_file_operands() {
+    for (value, op, expected) in [
+        ("9007199254740992", "+", "9007199254740992"),
+        ("-9007199254740992", "-", "-9007199254740992"),
+    ] {
+        let compile = |increment| {
+            let files = HashMap::from([
+                (
+                    "main.mds".into(),
+                    format!("---\ndata: {{x: ./x.json}}\n---\n{{{{ x {op} {increment} }}}}"),
+                ),
+                ("x.json".into(), value.into()),
+            ]);
+            compile_virtual(files, "main.mds", None)
+        };
+        assert_eq!(
+            compile(0).unwrap().into_markdown().unwrap().trim(),
+            expected
+        );
+        assert_range_error(compile(1), 4, value);
+    }
+}
+
+#[test]
+fn rejects_nonfinite_header_and_host_operands() {
+    for (text, value) in [
+        (".inf", f64::INFINITY),
+        ("-.inf", f64::NEG_INFINITY),
+        (".nan", f64::NAN),
+    ] {
+        for body in ["{{ 100 / x }}", "@if x > 5:\nyes\n@end"] {
+            let vars = HashMap::from([("x".into(), Value::Number(value))]);
+            for (result, line) in [
+                (compile_str(&format!("---\nx: {text}\n---\n{body}")), 4),
+                (mds::compile_str_with(body, None, Some(vars)), 1),
+            ] {
+                let error = result.expect_err(body).serialize();
+                assert_eq!(error.code, "mds::calculation");
+                assert!(error.message.contains("finite"), "{error:?}");
+                assert_eq!(error.span.unwrap().line, Some(line));
+            }
+        }
+    }
+}
+
+#[test]
+fn large_numbers_keep_legacy_output_and_equality_outside_numeric_operators() {
+    let source = "---\nx: 9007199254740993\ny: 9223372036854775808\n---\n@if x == 9007199254740992:\n{{x}}; {{y}}\n@end";
+    assert!(render(source).ends_with("9007199254740992; 9223372036854775807\n"));
 }
 
 #[test]
