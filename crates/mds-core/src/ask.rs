@@ -384,7 +384,6 @@ pub(crate) fn answer_error(reason: &str, name: &str, questions: Vec<AskQuestion>
 }
 
 /// The action of the live engine when a value is not available.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnFault {
     /// Publish no answer.
@@ -394,7 +393,6 @@ pub enum OnFault {
 }
 
 /// The runtime keys in a source header.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeHeader {
     /// The source declares `ask:`. Compile to get its available choices.
@@ -407,7 +405,6 @@ pub struct RuntimeHeader {
 ///
 /// # Errors
 /// Returns an error if the source is too large or its header is invalid.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn inspect_runtime_header(source: &str) -> Result<RuntimeHeader, MdsError> {
     crate::ModuleCache::check_source_size(source)?;
     let header = crate::lexer::header(source)?;

@@ -263,7 +263,6 @@ fn starts_frontmatter(source: &str) -> bool {
     source.starts_with("---\n") || source.starts_with("---\r\n")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn header(source: &str) -> Result<Option<crate::ast::Frontmatter>, MdsError> {
     if !starts_frontmatter(source) {
         return Ok(None);
