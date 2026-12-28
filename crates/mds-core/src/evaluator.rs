@@ -744,7 +744,9 @@ impl CodeHtml {
                                 .iter()
                                 .all(|b| rest.next().is_some_and(|c| c.eq_ignore_ascii_case(b)))
                                 && (!open[1].is_ascii_alphabetic()
-                                    || rest.next().is_none_or(|b| b.is_ascii_whitespace() || b == b'>'))
+                                    || rest
+                                        .next()
+                                        .is_none_or(|b| b.is_ascii_whitespace() || b == b'>'))
                             {
                                 self.block = CodeBlock::Raw(close);
                                 break;

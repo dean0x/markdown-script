@@ -329,7 +329,10 @@ fn a_fence_line_inside_an_html_block_does_not_hide_a_raw_open_mark() {
     for prefix in ["<div>\n```\n\n<pre>", "   ```\n<pre>"] {
         let vars = HashMap::from([("prefix".into(), Value::String(prefix.into()))]);
         let error = mds::compile_str_with(source, None, Some(vars)).unwrap_err();
-        assert!(error.to_string().contains("outside of raw HTML"), "{prefix}");
+        assert!(
+            error.to_string().contains("outside of raw HTML"),
+            "{prefix}"
+        );
     }
 }
 

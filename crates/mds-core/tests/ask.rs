@@ -6,14 +6,18 @@ use mds::{
 };
 
 #[test]
-fn fault_policy_is_validated_in_build_and_check() {
+fn fault_policy_is_validated_in_build_check_and_lint() {
     for (header, expected) in [
         ("on_fault: retry", "no_answer"),
         ("on_fault: true", "no_answer"),
         ("on_fault: old\nask: {note: text}", "old"),
     ] {
         let source = format!("---\n{header}\n---\nBody");
-        for error in [compile_str(&source).err(), check_str(&source).err()] {
+        for error in [
+            compile_str(&source).err(),
+            check_str(&source).err(),
+            lint_str(&source).err(),
+        ] {
             assert!(
                 error.is_some_and(|err| err.to_string().contains(expected)),
                 "{header}"

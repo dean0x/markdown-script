@@ -13570,10 +13570,10 @@ fn a_watch_compile_of_today_returns_a_recoverable_error() {
 
 #[cfg(test)]
 #[test]
-fn watch_entry_and_folder_use_text_answers() {
+fn watch_entry_and_folder_use_text_answers_with_on_fault() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("answer.mds");
-    let source = "---\nask: {n: ['5']}\n---\n{{ ask.n }}\n";
+    let source = "---\nask: {n: ['5']}\non_fault: no_answer\n---\n{{ ask.n }}\n";
     std::fs::write(&path, source).unwrap();
     let canonical = mds::NativeFs::check_symlink(&path).unwrap();
     let entry = WatchedPath {
@@ -13583,6 +13583,15 @@ fn watch_entry_and_folder_use_text_answers() {
     };
     let runtime = RuntimeInputs::from_flags(vec!["n=5".into()], None).unwrap();
     let log = Arc::new(mds::ReadLog::new());
+    let CompileFailure::Error(error) = entry
+        .compile(WatchCompileVars::default(), true, &log)
+        .err()
+        .expect("on_fault must not replace the missing answer error")
+    else {
+        panic!("watch must keep the compile error and continue");
+    };
+    assert!(error.to_string().contains("missing answer for"));
+
     let compile_vars = || WatchCompileVars {
         map: None,
         options: runtime.compile_options(),
