@@ -2,11 +2,11 @@
 type: mds
 topic: Frontmatter Imports
 imports:
-  - path: ../prompt-library/formatting.mds
+  - path: ../prompt-library/_formatting.mds
     as: fmt
-  - path: ../prompt-library/guardrails.mds
+  - path: ../prompt-library/_guardrails.mds
     names: [safety_rules, tone_professional]
-  - path: ../prompt-library/personas.mds
+  - path: ../prompt-library/_personas.mds
 ---
 
 # {{fmt.bold(topic)}}

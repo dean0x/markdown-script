@@ -2,8 +2,8 @@
 name: World
 ---
 
-@import { bold, badge } from "../prompt-library/formatting.mds"
-@import { teacher } from "../prompt-library/personas.mds"
+@import { bold, badge } from "../prompt-library/_formatting.mds"
+@import { teacher } from "../prompt-library/_personas.mds"
 
 # Welcome
 

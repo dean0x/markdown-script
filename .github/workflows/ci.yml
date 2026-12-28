@@ -573,7 +573,8 @@ jobs:
         run: |
           MDS=./target/debug/mds
 
-          # Directories that compile cleanly without runtime variables.
+          # Directories that compile cleanly without runtime variables. prompt-library/
+          # has only partials, so a folder build of it exits 1; the others import it.
           for dir in \
             examples/ai-agent \
             examples/api-docs \
@@ -581,7 +582,6 @@ jobs:
             examples/formatting \
             examples/inheritance \
             examples/linting \
-            examples/prompt-library \
             examples/python \
             examples/source-maps \
             examples/watch \
