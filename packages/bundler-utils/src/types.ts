@@ -21,6 +21,8 @@ export interface MdsApi {
   compileFile(
     path: string,
     options?: {
+      ask?: Record<string, string> | null | undefined;
+      today?: string | null | undefined;
       vars?: Record<string, unknown> | undefined;
       network?: NetworkOptions | undefined;
       session?: unknown;
@@ -109,6 +111,10 @@ export interface TransformResult {
 
 /** Options accepted by bundler plugin factories (Vite, Rollup, Webpack, etc.). */
 export interface MdsPluginOptions {
+  /** Text answers to the questions in the entry. */
+  ask?: Record<string, string> | null | undefined;
+  /** UTC day as text in YYYY-MM-DD form. */
+  today?: string | null | undefined;
   /** Runtime variables made available for interpolation in .mds templates. */
   vars?: Record<string, unknown> | undefined;
   /**

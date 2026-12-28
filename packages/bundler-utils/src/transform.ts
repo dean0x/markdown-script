@@ -55,20 +55,22 @@ export function safeJsonForJs(value: unknown): string {
 type CompileFileOptions = NonNullable<Parameters<MdsApi['compileFile']>[1]>;
 
 /**
- * The options of each {@link MdsApi.compileFile} call: `vars` and `network`, each only
+ * The options of each {@link MdsApi.compileFile} call, each only
  * when the plugin options set it, and `session` when the transformer has one. A `network`
  * value other than `undefined` goes to `compileFile` as given, because `compileFile`
- * checks it. With neither key, the call gets no options.
+ * checks it. With no options, the call gets no options.
  */
 function compileFileOptions(
   options: MdsPluginOptions | undefined,
   session: unknown,
 ): CompileFileOptions | undefined {
   if (options == null) return undefined;
-  const { vars, network } = options;
-  if (vars === undefined && network === undefined) return undefined;
+  const { vars, ask, today, network } = options;
+  if (vars === undefined && ask === undefined && today === undefined && network === undefined) return undefined;
   return {
     ...(vars !== undefined ? { vars } : {}),
+    ...(ask !== undefined ? { ask } : {}),
+    ...(today !== undefined ? { today } : {}),
     ...(network !== undefined ? { network } : {}),
     ...(session !== undefined ? { session } : {}),
   };
@@ -97,7 +99,7 @@ function newSession(mds: MdsApi): unknown {
  * @param mds - The MDS compiler API (satisfies {@link MdsApi}).  Pass the result
  *   of `import('@mdscript/mds')` or a compatible test double.
  * @param options - The plugin options, or `undefined`.  `options.vars` (the runtime
- *   template variables) and `options.network` (the network grant) go to every
+ *   template variables), answers, the day and the network grant go to every
  *   {@link MdsApi.compileFile} call.
  * @param mode - The {@link BuildMode} of the bundler build, `'repeated'` when absent.
  *   Only `'once'` is a one-time build: each other value counts as `'repeated'`. In a

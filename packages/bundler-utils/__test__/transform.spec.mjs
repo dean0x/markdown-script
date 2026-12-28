@@ -823,3 +823,11 @@ describe('stripWindowsVerbatimPrefix (J1)', () => {
     }
   });
 });
+
+test('forwards answers and the day without a network grant', async () => {
+  const mds = createMockMds();
+  const options = { ask: { service: 'billing' }, today: '2026-12-28' };
+  const transformer = createMdsTransformer(mds, options);
+  await transformer.transform('/path/to/file.mds');
+  assert.deepEqual(mds.compileFileCalls[0].options, options);
+});
