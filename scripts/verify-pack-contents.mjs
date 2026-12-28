@@ -14,7 +14,8 @@
 //   2. No packed .js/.cjs/.mjs/.d.ts/.d.cts/.d.mts file contains a
 //      `sourceMappingURL=` trailer (a map file could be pruned from "files"
 //      while the comment pointing at it ships regardless).
-//   3. The WASM package has root LICENSE and NOTICE entries (#136).
+//   3. The WASM package has root LICENSE and NOTICE entries (#136), and
+//      @mdscript/mds has the file of its `mds` command.
 //
 // With --programs, it checks the .tgz files of the current folder instead: each
 // of the seven napi platform packages has the `mds` program of its system, with
@@ -61,10 +62,13 @@ const TRAILER_EXTENSIONS = ['.js', '.cjs', '.mjs', '.d.ts', '.d.cts', '.d.mts'];
 // package contents never trips them — only a broken/empty scan does):
 //   8 workspaces is the exact publishable set; a lower count means a workspace
 //   was skipped (npm pack failed silently, or WORKSPACES drifted from reality).
-//   40 files is comfortably below the 59 trailer-candidate files the 8 packages pack today.
+//   40 files is comfortably below the 60 trailer-candidate files the 8 packages pack today.
 const MIN_PACKAGES = 8;
 const MIN_FILES_CHECKED = 40;
-const REQUIRED_PACKED = { '@mdscript/mds-wasm': ['LICENSE', 'NOTICE'] };
+const REQUIRED_PACKED = {
+  '@mdscript/mds': ['bin/mds.js'],
+  '@mdscript/mds-wasm': ['LICENSE', 'NOTICE'],
+};
 
 /**
  * True when this module is the process entry point (see verify-no-control-bytes.mjs

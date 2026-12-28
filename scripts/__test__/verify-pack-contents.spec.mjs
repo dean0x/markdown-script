@@ -155,6 +155,17 @@ describe('summarize', () => {
     });
   }
 
+  for (const [paths, missing] of [
+    [['package.json', 'dist/node.js', 'bin/mds.js'], []],
+    [['package.json', 'dist/node.js', 'dist/bin/mds.js'], ['bin/mds.js']],
+  ]) {
+    test(`the @mdscript/mds pack with ${paths.join(', ')} reports ${missing.join(', ') || 'no missing files'}`, async () => {
+      const { findMissingRequired } = await import('../verify-pack-contents.mjs');
+      const listing = { files: paths.map(path => ({ path })) };
+      assert.deepEqual(findMissingRequired('@mdscript/mds', listing), missing);
+    });
+  }
+
   test('a run without the missing-file list fails (#136)', () => {
     assert.deepEqual(summarize(totals), {
       ok: false, message: 'the list of missing required files must be an array',
