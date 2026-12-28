@@ -45,7 +45,7 @@ impl ModuleCache {
     /// opts variants reach the resolver as an in-memory `&str` that never passes those
     /// guards (PF-004). The message shape mirrors `fs.rs` so callers matching on
     /// "too large" behave identically across paths.
-    pub(super) fn check_source_size(source: &str) -> Result<(), MdsError> {
+    pub(crate) fn check_source_size(source: &str) -> Result<(), MdsError> {
         if source.len() as u64 > MAX_FILE_SIZE {
             return Err(MdsError::resource_limit(format!(
                 "file too large ({} bytes, max {} bytes): {SOURCE_LABEL}",

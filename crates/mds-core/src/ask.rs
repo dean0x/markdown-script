@@ -382,3 +382,49 @@ pub(crate) fn answer_error(reason: &str, name: &str, questions: Vec<AskQuestion>
     }
     MdsError::Ask { message, questions }
 }
+
+/// The action of the live engine when a value is not available.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnFault {
+    /// Publish no answer.
+    NoAnswer,
+    /// Keep the last answer.
+    Old,
+}
+
+/// The runtime keys in a source header.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeHeader {
+    /// The source declares `ask:`. Compile to get its available choices.
+    pub has_ask: bool,
+    /// The declared policy, if present.
+    pub on_fault: Option<OnFault>,
+}
+
+/// Read the runtime keys of the source header. This does not evaluate the body or read data.
+///
+/// # Errors
+/// Returns an error if the source is too large or its header is invalid.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn inspect_runtime_header(source: &str) -> Result<RuntimeHeader, MdsError> {
+    crate::ModuleCache::check_source_size(source)?;
+    let header = crate::lexer::header(source)?;
+    let (mapping, _) =
+        crate::resolver::parse_frontmatter_mapping(header.as_ref(), &mut MemBudget::default())?;
+    let Some(map) = mapping else {
+        return Ok(RuntimeHeader::default());
+    };
+    let on_fault = map.get(FAULT).map(|value| {
+        if value.as_str() == Some("old") {
+            OnFault::Old
+        } else {
+            OnFault::NoAnswer
+        }
+    });
+    Ok(RuntimeHeader {
+        has_ask: map.contains_key(NAME),
+        on_fault,
+    })
+}

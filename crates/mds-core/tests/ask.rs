@@ -385,6 +385,21 @@ fn a_request_that_uses_a_derived_answer_waits_for_the_catalog() {
     assert_eq!(err.serialize().code, "mds::ask");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_header_inspection_does_not_compile_the_body() {
+    let source = "---\r\nask: {note: text}\r\non_fault: no_answer\r\n---\r\n{{not_closed";
+    assert!(compile_str(source).is_err());
+    let header = mds::inspect_runtime_header(source).unwrap();
+    assert!(header.has_ask);
+    assert_eq!(header.on_fault, Some(mds::OnFault::NoAnswer));
+    assert_eq!(
+        mds::inspect_runtime_header("Body").unwrap(),
+        mds::RuntimeHeader::default()
+    );
+    assert!(mds::inspect_runtime_header("---\non_fault: other\n---\nBody").is_err());
+}
+
 #[test]
 fn imported_okf_page_cannot_declare_runtime_headers() {
     for header in ["ask: {note: text}", "on_fault: no_answer"] {

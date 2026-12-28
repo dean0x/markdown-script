@@ -259,6 +259,23 @@ pub fn tokenize(source: &str, file: &str) -> Result<Vec<Token>, MdsError> {
     Lexer::new(source, file).run()
 }
 
+fn starts_frontmatter(source: &str) -> bool {
+    source.starts_with("---\n") || source.starts_with("---\r\n")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn header(source: &str) -> Result<Option<crate::ast::Frontmatter>, MdsError> {
+    if !starts_frontmatter(source) {
+        return Ok(None);
+    }
+    let mut lexer = Lexer::new(source, "<source>");
+    lexer.scan_frontmatter()?;
+    match lexer.tokens.into_iter().nth(1) {
+        Some(Token::FrontmatterContent(raw, _)) => Ok(Some(crate::ast::Frontmatter { raw })),
+        _ => Err(MdsError::internal()),
+    }
+}
+
 /// Find the index of the first `}}` outside quotes, after an opening `{{`.
 /// The input supplies indices in the caller's units (bytes or characters).
 pub(crate) fn find_interpolation_close(
@@ -632,8 +649,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn step(&mut self) -> Result<(), MdsError> {
-        if self.pos == 0 && (self.source.starts_with("---\n") || self.source.starts_with("---\r\n"))
-        {
+        if self.pos == 0 && starts_frontmatter(self.source) {
             return self.scan_frontmatter();
         }
 

@@ -230,7 +230,7 @@ fn trim_marks(mut head: &[u8]) -> &[u8] {
 /// The spent bytes stay charged as a temporary; a caller that keeps the tree moves
 /// them to the module's kept bytes. The mapping is `None` when there is no
 /// frontmatter or when the YAML is not a mapping.
-pub(super) fn parse_frontmatter_mapping(
+pub(crate) fn parse_frontmatter_mapping(
     frontmatter: Option<&crate::ast::Frontmatter>,
     mem: &mut MemBudget,
 ) -> Result<(Option<serde_yaml_ng::Mapping>, usize), MdsError> {

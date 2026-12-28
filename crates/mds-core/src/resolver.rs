@@ -109,13 +109,12 @@ pub(crate) use frontmatter::{
     parse_frontmatter_imports_from_yaml, parse_frontmatter_yaml, parse_frontmatter_yaml_with,
     Allowance, FrontmatterImport,
 };
-pub(crate) use import_paths::import_entry_spans;
 #[cfg(test)]
 use import_paths::ImportPathViolation;
 use import_paths::{
-    attach_frontmatter_import, build_cycle_string, import_path_violation,
-    parse_frontmatter_mapping, validate_import_path,
+    attach_frontmatter_import, build_cycle_string, import_path_violation, validate_import_path,
 };
+pub(crate) use import_paths::{import_entry_spans, parse_frontmatter_mapping};
 use inheritance::{
     apply_block_overrides, check_child_only_blocks, seed_effective_blocks, spliced_regions,
 };
