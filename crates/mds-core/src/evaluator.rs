@@ -120,10 +120,15 @@ pub(crate) struct EvalContext<'a> {
     ///
     /// Irrelevant (always `false`) when `map` is `None` — zero-cost path.
     fn_body_owned: bool,
+    // Inside an expression whose output belongs to another operation.
     held_value: bool,
+    // The current expression produces a block, even through another operation.
     block_value: bool,
+    // The current printed fragment contains a code block.
     emitted_code: bool,
+    // The caller cannot join its text to a code span at this buffer's edges.
     span_edges: bool,
+    // Context for the last line of a directly printed quote.
     quote_tail: QuoteTail,
     /// Display path of the current module, used for `type_mismatch_at` spans.
     ///
@@ -150,6 +155,31 @@ pub(crate) struct EvalContext<'a> {
     ///
     /// `None` when not currently evaluating any function body.
     body_origin: Option<crate::sourcemap::Origin>,
+}
+
+impl<'a> EvalContext<'a> {
+    fn new(
+        file: &'a str,
+        source: &'a str,
+        warnings: &'a mut Vec<String>,
+        budget: EvalBudget,
+    ) -> Self {
+        Self {
+            call_stack: Vec::new(),
+            budget,
+            warnings,
+            map: None,
+            fn_body_owned: false,
+            held_value: false,
+            block_value: false,
+            emitted_code: false,
+            span_edges: true,
+            quote_tail: QuoteTail::default(),
+            file,
+            source,
+            body_origin: None,
+        }
+    }
 }
 
 /// Evaluate a module body into a final rendered string.
@@ -194,21 +224,7 @@ pub(crate) fn evaluate_seeded(
     budget: &mut EvalBudget,
     out: &mut String,
 ) -> Result<(), MdsError> {
-    let mut ctx = EvalContext {
-        call_stack: Vec::new(),
-        budget: *budget,
-        warnings,
-        map: None,
-        fn_body_owned: false,
-        file,
-        source,
-        body_origin: None,
-        held_value: false,
-        block_value: false,
-        emitted_code: false,
-        span_edges: true,
-        quote_tail: QuoteTail::default(),
-    };
+    let mut ctx = EvalContext::new(file, source, warnings, *budget);
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
     ctx.budget.emitted_code |= ctx.emitted_code;
     *budget = ctx.budget;
@@ -286,21 +302,8 @@ pub(crate) fn evaluate_with_map_seeded(
             "internal: MapBuilder current_src names no registered source — compiler bug",
         )
     })?;
-    let mut ctx = EvalContext {
-        call_stack: Vec::new(),
-        budget: *budget,
-        warnings,
-        map: Some(builder),
-        fn_body_owned: false,
-        file: &origin.display,
-        source: &origin.source,
-        body_origin: None,
-        held_value: false,
-        block_value: false,
-        emitted_code: false,
-        span_edges: true,
-        quote_tail: QuoteTail::default(),
-    };
+    let mut ctx = EvalContext::new(&origin.display, &origin.source, warnings, *budget);
+    ctx.map = Some(builder);
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
     ctx.budget.emitted_code |= ctx.emitted_code;
     *budget = ctx.budget;
@@ -532,33 +535,39 @@ fn evaluate_interpolation(
     let code = !ctx.held_value && (output == Output::Code || ctx.emitted_code);
     ctx.emitted_code = prev_code || code;
     ctx.span_edges = edges;
-    match evaluated {
-        Ok(slot) => print_interpolation(
-            interp,
-            &slot,
-            PrintPlace {
-                nodes,
-                index,
-                known_end,
-                abs_out,
-                define: define || block_value && is_define_call(&interp.expr, scope),
-                block_value,
-                output,
-                code,
-                reaches_data,
-            },
-            scope,
-            ctx,
-            out,
-        ),
-        Err(error) if matches!(interp.expr, Expr::Calc(..)) => Err(locate_expression_error(
-            error,
-            ctx,
-            interp.offset,
-            Some(interp.len),
-        )),
-        Err(error) => Err(error),
-    }
+    let slot = evaluated.map_err(|error| {
+        if matches!(interp.expr, Expr::Calc(..)) {
+            locate_expression_error(error, ctx, interp.offset, Some(interp.len))
+        } else {
+            error
+        }
+    })?;
+    let mode = print_mode(
+        &interp.expr,
+        &slot,
+        scope,
+        PrintEffects {
+            held: ctx.held_value,
+            code,
+            output,
+            define: define || block_value && is_define_call(&interp.expr, scope),
+            block_value,
+            reaches_data,
+        },
+    )?;
+    print_interpolation(
+        interp,
+        &slot,
+        PrintPlace {
+            nodes,
+            index,
+            known_end,
+            abs_out,
+        },
+        mode,
+        ctx,
+        out,
+    )
 }
 
 struct PrintPlace<'a> {
@@ -566,11 +575,61 @@ struct PrintPlace<'a> {
     index: usize,
     known_end: bool,
     abs_out: u32,
-    define: bool,
-    output: Output,
-    block_value: bool,
+}
+
+struct PrintEffects {
+    held: bool,
     code: bool,
+    output: Output,
+    define: bool,
+    block_value: bool,
     reaches_data: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RawReason {
+    HeldExpression,
+    AuthorValue,
+    Scalar,
+    LocalPageBody,
+    DirectQuote,
+    RenderedDefine { guard_escape: bool },
+    CodeBlock,
+}
+
+#[derive(Clone, Copy)]
+enum PrintMode {
+    Safe,
+    Raw(RawReason),
+}
+
+fn print_mode(
+    expr: &Expr,
+    slot: &Slot,
+    scope: &Scope,
+    effects: PrintEffects,
+) -> Result<PrintMode, MdsError> {
+    use RawReason::*;
+    let reason = if effects.code {
+        CodeBlock
+    } else if effects.held {
+        HeldExpression
+    } else if effects.define {
+        RenderedDefine {
+            guard_escape: effects.reaches_data,
+        }
+    } else if effects.output == Output::Quote {
+        DirectQuote
+    } else if !matches!(slot.get(), Some(Value::String(_) | Value::Array(_))) {
+        Scalar
+    } else if !effects.block_value && is_local_page_body(expr, scope) {
+        LocalPageBody
+    } else if !effects.block_value && (!effects.reaches_data || !expr_reads_data(expr, scope)?) {
+        AuthorValue
+    } else {
+        return Ok(PrintMode::Safe);
+    };
+    Ok(PrintMode::Raw(reason))
 }
 
 // Keep render-only work off the stack while the evaluator descends into a define.
@@ -579,7 +638,7 @@ fn print_interpolation(
     interp: &crate::ast::Interpolation,
     slot: &Slot,
     place: PrintPlace<'_>,
-    scope: &Scope,
+    mode: PrintMode,
     ctx: &mut EvalContext,
     out: &mut String,
 ) -> Result<(), MdsError> {
@@ -588,35 +647,24 @@ fn print_interpolation(
         index,
         known_end,
         abs_out,
-        define,
-        output,
-        block_value,
-        code,
-        reaches_data,
     } = place;
     let edges = ctx.span_edges;
     let rendered = render_expr(&interp.expr, slot, &mut ctx.budget.mem)?;
     // A define has its own buffer. Protect escapes at its start.
-    let prefix = if code {
-        code_prefix(
+    let prefix = match mode {
+        PrintMode::Raw(RawReason::CodeBlock) => code_prefix(
             out,
             &nodes[index + 1..],
             &rendered,
             &mut ctx.budget.code_html,
         )
-        .map_err(|error| locate_expression_error(error, ctx, interp.offset, Some(interp.len)))?
-    } else if reaches_data
-        && define
-        && crate::safe_text::odd_backslashes(out)
-        && (rendered.starts_with('\\')
-            && rendered
-                .trim_start_matches('\\')
-                .starts_with(|ch: char| ch.is_ascii_punctuation())
-            || rendered.starts_with("&lt;"))
-    {
-        "\\"
-    } else {
-        ""
+        .map_err(|error| locate_expression_error(error, ctx, interp.offset, Some(interp.len)))?,
+        PrintMode::Raw(RawReason::RenderedDefine { guard_escape: true })
+            if crate::safe_text::guard_rendered_escape(out, &rendered) =>
+        {
+            "\\"
+        }
+        _ => "",
     };
     if !prefix.is_empty() {
         push_capped(out, prefix, &mut ctx.budget.mem)?;
@@ -636,13 +684,7 @@ fn print_interpolation(
             map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
         }
     }
-    if !code
-        && !define
-        && output != Output::Quote
-        && !ctx.held_value
-        && (reaches_data || block_value)
-        && needs_safe_text(&interp.expr, slot, scope, block_value)?
-    {
+    if matches!(mode, PrintMode::Safe) {
         let code = edges
             && index
                 .checked_sub(1)
@@ -2291,21 +2333,7 @@ pub(crate) fn evaluate_messages_seeded(
     budget: &mut EvalBudget,
     out: &mut Vec<EvalMessage>,
 ) -> Result<(), MdsError> {
-    let mut ctx = EvalContext {
-        call_stack: Vec::new(),
-        budget: *budget,
-        warnings,
-        map: None,
-        fn_body_owned: false,
-        file,
-        source,
-        body_origin: None,
-        held_value: false,
-        block_value: false,
-        emitted_code: false,
-        span_edges: true,
-        quote_tail: QuoteTail::default(),
-    };
+    let mut ctx = EvalContext::new(file, source, warnings, *budget);
     let result = collect_messages_strict(nodes, scope, &mut ctx, out, file, source);
     ctx.budget.emitted_code |= ctx.emitted_code;
     *budget = ctx.budget;
@@ -2568,31 +2596,16 @@ fn is_define_call(expr: &Expr, scope: &Scope) -> bool {
         || matches!(expr, Expr::Call { name, .. } if scope.get_function(name).is_some())
 }
 
-fn needs_safe_text(
-    expr: &Expr,
-    slot: &Slot,
-    scope: &Scope,
-    block_value: bool,
-) -> Result<bool, MdsError> {
-    if !matches!(slot.get(), Some(Value::String(_) | Value::Array(_))) {
-        return Ok(false);
-    }
+fn is_local_page_body(expr: &Expr, scope: &Scope) -> bool {
     let local_body =
         |object: &str, fields: &[String]| fields == ["body"] && scope.is_local_page_body(object);
-    if block_value {
-        return Ok(true);
-    }
     match expr {
         Expr::Call { name, args } if name == "trim" => {
-            if matches!(args.as_slice(), [Arg::MemberAccess { object, fields }] if local_body(object, fields))
-            {
-                return Ok(false);
-            }
+            matches!(args.as_slice(), [Arg::MemberAccess { object, fields }] if local_body(object, fields))
         }
-        Expr::MemberAccess { object, fields } if local_body(object, fields) => return Ok(false),
-        _ => (),
+        Expr::MemberAccess { object, fields } => local_body(object, fields),
+        _ => false,
     }
-    expr_reads_data(expr, scope)
 }
 
 fn collect_messages_from_if(
@@ -2653,21 +2666,7 @@ mod tests {
     }
 
     fn test_context(warnings: &mut Vec<String>) -> EvalContext<'_> {
-        EvalContext {
-            call_stack: Vec::new(),
-            budget: EvalBudget::default(),
-            warnings,
-            map: None,
-            fn_body_owned: false,
-            file: "",
-            source: "",
-            body_origin: None,
-            held_value: false,
-            block_value: false,
-            emitted_code: false,
-            span_edges: true,
-            quote_tail: QuoteTail::default(),
-        }
+        EvalContext::new("", "", warnings, EvalBudget::default())
     }
 
     fn seed_headroom(ctx: &mut EvalContext<'_>, available: usize) {

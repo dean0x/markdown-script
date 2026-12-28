@@ -224,7 +224,10 @@ const POSITIONS: &[Position] = &[
     file("after list number", "{{x}}. Item"),
     file("before image target", "{{x}}[label](path)"),
     file("before line break", "Text {{x}}\nNext"),
-    file("template backslash", "@define slash():\n\\\n@end\n{{slash()}}{{x}}"),
+    file(
+        "template backslash",
+        "@define slash():\n\\\n@end\n{{slash()}}{{x}}",
+    ),
     file("template code span", "`{{x}}`"),
     Position {
         input: Input::Answer,

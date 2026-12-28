@@ -345,6 +345,17 @@ impl AngleWord {
     }
 }
 
+/// A caller's final backslash must not cancel this fragment's initial escape.
+pub(crate) fn guard_rendered_escape(before: &str, fragment: &str) -> bool {
+    before.ends_with('\\')
+        && (fragment.starts_with("&lt;")
+            || fragment.starts_with('\\')
+                && fragment
+                    .trim_start_matches('\\')
+                    .starts_with(|ch: char| ch.is_ascii_punctuation()))
+        && odd_backslashes(before)
+}
+
 pub(crate) fn odd_backslashes(text: &str) -> bool {
     text.bytes().rev().take_while(|&b| b == b'\\').count() % 2 != 0
 }
