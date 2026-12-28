@@ -617,6 +617,7 @@ impl ModuleCache {
         let source = read_walk_text(&*self.fs, overlay, &key)?;
         let entry = super::ModuleRef::keyed(&key).typed(path);
         is_page_target(&*self.fs, entry, &source, ImportForm::Entry)?;
+        self.fs.entry_uses_answers(&source);
 
         let runtime = super::runtime_layer(vars);
         let (_mark, ready) = self.begin_module(&key, &runtime, source.capacity());
