@@ -1,6 +1,7 @@
 use std::fmt;
 
 /// One day in the proleptic Gregorian calendar, from year 0001 to 9999.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Date {
     year: u16,

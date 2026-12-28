@@ -147,6 +147,7 @@ pub(crate) fn check_runtime(vars: &VarLayer) -> Result<(), MdsError> {
 pub(crate) type Answers = HashMap<String, String>;
 
 /// The values that a question accepts.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskChoices {
     /// One non-empty line of text.
@@ -158,12 +159,30 @@ pub enum AskChoices {
 }
 
 /// One question declared by the entry module.
+///
+/// Use `..` in a pattern to allow new fields.
+///
+/// ```compile_fail,E0638
+/// fn name(question: mds::AskQuestion) -> String {
+///     let mds::AskQuestion { name, choices: _ } = question;
+///     name
+/// }
+/// ```
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskQuestion {
     /// Name used in the answer map.
     pub name: String,
     /// Values that the question accepts.
     pub choices: AskChoices,
+}
+
+impl AskQuestion {
+    /// Create a question with its answer name and accepted choices.
+    #[must_use]
+    pub fn new(name: String, choices: AskChoices) -> Self {
+        Self { name, choices }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -419,6 +438,7 @@ pub(crate) fn answer_error(reason: &str, name: &str, questions: Vec<AskQuestion>
 }
 
 /// The action of the live engine when a value is not available.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnFault {
     /// Publish no answer.
@@ -428,6 +448,16 @@ pub enum OnFault {
 }
 
 /// The runtime keys in a source header.
+///
+/// Use `..` in a pattern to allow new fields.
+///
+/// ```compile_fail,E0638
+/// fn has_ask(header: mds::RuntimeHeader) -> bool {
+///     let mds::RuntimeHeader { has_ask, on_fault: _ } = header;
+///     has_ask
+/// }
+/// ```
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeHeader {
     /// The source declares `ask:`. Compile to get its available choices.

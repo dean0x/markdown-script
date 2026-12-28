@@ -64,7 +64,7 @@ use std::path::PathBuf;
 
 use mds::{json_type_name, parse_json_vars, AskChoices, Value, VarsError};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyType};
 use pythonize::{depythonize, pythonize};
@@ -181,6 +181,19 @@ impl Span {
 #[derive(PartialEq, Eq)]
 pub struct AskQuestion(mds::AskQuestion);
 
+type AskQuestionArgs<'a> = (&'a str, &'static str, &'a [String]);
+
+impl AskQuestion {
+    fn choice_parts(&self) -> PyResult<(&'static str, &[String])> {
+        match &self.0.choices {
+            AskChoices::FreeText => Ok(("text", &[])),
+            AskChoices::List(choices) => Ok(("list", choices)),
+            AskChoices::Pending => Ok(("pending", &[])),
+            _ => Err(PyRuntimeError::new_err("Unsupported question kind.")),
+        }
+    }
+}
+
 #[pymethods]
 impl AskQuestion {
     #[new]
@@ -194,7 +207,7 @@ impl AskQuestion {
             }
             _ => return Err(PyValueError::new_err("kind must be text, list, or pending")),
         };
-        Ok(Self(mds::AskQuestion { name, choices }))
+        Ok(Self(mds::AskQuestion::new(name, choices)))
     }
 
     #[getter]
@@ -203,37 +216,30 @@ impl AskQuestion {
     }
 
     #[getter]
-    fn kind(&self) -> &'static str {
-        match self.0.choices {
-            AskChoices::FreeText => "text",
-            AskChoices::List(_) => "list",
-            AskChoices::Pending => "pending",
-        }
+    fn kind(&self) -> PyResult<&'static str> {
+        self.choice_parts().map(|(kind, _)| kind)
     }
 
     #[getter]
-    fn choices(&self) -> &[String] {
-        match &self.0.choices {
-            AskChoices::List(choices) => choices,
-            AskChoices::FreeText | AskChoices::Pending => &[],
-        }
+    fn choices(&self) -> PyResult<&[String]> {
+        self.choice_parts().map(|(_, choices)| choices)
     }
 
-    fn __repr__(&self) -> String {
-        format!(
-            "AskQuestion(name={:?}, kind={:?}, choices={:?})",
+    fn __repr__(&self) -> PyResult<String> {
+        let (kind, choices) = self.choice_parts()?;
+        Ok(format!(
+            "AskQuestion(name={:?}, kind={kind:?}, choices={choices:?})",
             self.name(),
-            self.kind(),
-            self.choices(),
-        )
+        ))
     }
 
     /// Reconstruct on unpickle via `AskQuestion(name, kind, choices)`.
-    fn __reduce__<'py>(&self, py: Python<'py>) -> (Bound<'py, PyType>, (&str, &str, &[String])) {
-        (
-            py.get_type::<AskQuestion>(),
-            (self.name(), self.kind(), self.choices()),
-        )
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyType>, AskQuestionArgs<'_>)> {
+        let (kind, choices) = self.choice_parts()?;
+        Ok((py.get_type::<AskQuestion>(), (self.name(), kind, choices)))
     }
 }
 

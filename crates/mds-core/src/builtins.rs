@@ -38,7 +38,7 @@ pub(crate) struct BuiltinMeta {
     pub name: &'static str,
     pub min_args: usize,
     pub max_args: usize,
-    pub handler: Handler,
+    pub(crate) handler: Handler,
     pub bound: Bound,
 }
 

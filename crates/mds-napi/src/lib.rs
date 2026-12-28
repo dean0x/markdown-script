@@ -231,7 +231,7 @@ fn throw_mds_error(env: &Env, err: mds::MdsError) -> napi::Error {
     napi::Error::new(Status::PendingException, "")
 }
 
-/// Attach the full list from the core, not the short list in the message.
+/// Attach the full list for known kinds. Use only the error message for new kinds.
 fn attach_ask_questions(
     env: &Env,
     error: &mut Object<'_>,
@@ -244,6 +244,7 @@ fn attach_ask_questions(
             AskChoices::FreeText => ("text", &[]),
             AskChoices::List(choices) => ("list", choices),
             AskChoices::Pending => ("pending", &[]),
+            _ => return Ok(()),
         };
         let mut values = env.create_array(0)?;
         for choice in choices {
