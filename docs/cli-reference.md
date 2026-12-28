@@ -45,6 +45,20 @@ exit code 2 and tells you how to repair the install.
 
 `@mdscript/mds-wasm` and the bundler plugins do not carry the program by themselves.
 
+### With pip
+
+You need Python 3.11 or later. You do not need Rust or Node.js.
+
+```bash
+pip install markdown-script
+```
+
+The wheel of the Python package `markdown-script` gives the `mds` command. There are wheels for
+the same systems as for npm. On a different system, pip builds the package from the source
+package. The source package has no program, so use cargo for the command.
+
+The Linux program is static, so its name lookup reads `/etc/hosts` and `/etc/resolv.conf`, not `nsswitch.conf`.
+
 ### With cargo
 
 You need Rust 1.88 or later.
@@ -54,8 +68,6 @@ cargo install mds-cli
 ```
 
 The crate `mds-cli` gives the `mds` command.
-
-The Python package `markdown-script` is a library. It has no `mds` command.
 
 ## Create a starter template
 

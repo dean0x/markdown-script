@@ -16,6 +16,12 @@ npm install -g @mdscript/mds
 
 This gives you the `mds` command with Node.js 22.12+. You do not need Rust. The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
 
+With Python 3.11+, you can get the same command from pip:
+
+```bash
+pip install markdown-script
+```
+
 With [Rust](https://rustup.rs) 1.88+, you can also install it with cargo:
 
 ```bash

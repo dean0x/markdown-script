@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each install of `@mdscript/mds-napi` gets larger by one program, because its platform package carries it.
   On macOS arm64, the program is 6.0 MB. The download of the platform package goes from 1.9 MB to 4.9 MB,
   and its installed size goes from 3.7 MB to 9.8 MB. To keep the old size, stay on version 0.13.1.
+- The Python package `markdown-script` gives the `mds` command. `pip install markdown-script` needs no Rust
+  and no Node.js on macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+  The source package has no program. If pip builds the package from source, get the command with
+  `cargo install mds-cli`. If you also installed `mds` with npm or cargo, your `PATH` selects the one that runs.
+- Each wheel gets larger by one program. On macOS arm64, the download of the wheel goes from 1.9 MB to 5.0 MB,
+  and its installed size goes from 3.6 MB to 9.6 MB. To keep the old size, stay on version 0.13.1.
+- `NOTICE` has the license of the musl C library, which is a part of the Linux program.
 
 ## [0.13.1] — 2026-12-27
 
