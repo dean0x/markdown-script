@@ -1384,7 +1384,19 @@ It escapes marks that can start a Markdown block, affect a table or link, or int
 MDS uses the escape when it cannot rule out that effect. In a proved template code span, a data backtick becomes an apostrophe.
 
 The rule covers data entries, answers, and page fields. A runtime override of a `data:` entry still counts as data.
-An ordinary runtime variable without a data declaration does not get this rule.
+An ordinary variable from `--vars`, `--set`, `--set-string`, a variant or a binding does not get this rule. Its text prints as it is, so it can add Markdown.
+If you pass text from outside with `--set` or `--set-string`, declare its name as a `data:` entry. MDS then does not read the file of the entry:
+
+```mds
+---
+data: {title: ./title.json}
+---
+- {{ title }}
+```
+
+With the value `Check results`, a line break and `# Review`, this template prints `- Check results # Review`.
+If `title` is an ordinary variable, `# Review` becomes a heading on its own line.
+
 A direct local page `body` or `trim(page.body)` keeps its Markdown. This also applies to local page collections, but not to a replay or URL response.
 An object cannot print directly. Use `code(value, "json")` to show it.
 `join(list, "\n")` over data is one line. For lines, use a loop.
