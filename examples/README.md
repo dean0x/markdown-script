@@ -7,6 +7,16 @@ any `.mds` file with the CLI:
 mds build examples/ai-agent/system-prompt.mds -o -
 ```
 
+## A decision with a date and an answer
+
+Build the [decision example](decisions/) from the repository root:
+
+```bash
+mds build examples/decisions/decision.mds --today 2026-12-28 --ask team=Support -o -
+```
+
+Compare the result with the [recorded output](decisions/expected.md).
+
 ## Quick commands
 
 ```bash

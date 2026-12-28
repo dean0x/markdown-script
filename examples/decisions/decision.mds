@@ -1,0 +1,16 @@
+---
+ask:
+  team: [Support, Operations]
+---
+@import "./_rests-on.mds" as notes
+# Release decision
+
+@if today >= date("2026-12-28"):
+Open the release review.
+@else:
+Wait for the review date.
+@end
+
+Review team: {{ ask.team }}
+
+@include notes

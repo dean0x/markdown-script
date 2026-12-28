@@ -32,6 +32,26 @@ fn check(out: &Output, code: i32) -> String {
 }
 
 #[test]
+fn documented_decision_command_produces_recorded_markdown() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let readme = include_str!("../../../examples/README.md");
+    let command = readme
+        .lines()
+        .find(|line| line.starts_with("mds build examples/decisions/"))
+        .expect("documented decision command");
+    let out = mds_bin()
+        .current_dir(&root)
+        .args(command.split_ascii_whitespace().skip(1))
+        .output()
+        .unwrap();
+    check(&out, 0);
+    let expected = fs::read_to_string(root.join("examples/decisions/expected.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(out.stdout, expected.as_bytes());
+}
+
+#[test]
 fn build_and_diff_list_questions_and_accept_text_and_day() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("mds.json"), CONFIG).unwrap();
