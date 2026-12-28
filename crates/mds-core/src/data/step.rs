@@ -234,6 +234,18 @@ impl fmt::Debug for RemoteInput {
     }
 }
 
+/// A request whose response a step compile read, and what its entries declare with
+/// `cache`. A redirect hop is a request of its own.
+///
+/// This type is `#[non_exhaustive]`: obtain values from [`CompileResult::used_requests`].
+#[cfg(not(target_arch = "wasm32"))]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsedRequest {
+    pub id: RequestId,
+    pub cache: DeclaredCache,
+}
+
 /// The network grant of one run of step compiles: the policy and the per-run key.
 ///
 /// This type is `#[non_exhaustive]`: obtain values from [`FetchContext::new`].
@@ -396,16 +408,19 @@ pub(crate) struct StepCtx {
     /// With a closed list, what each URL entry sends, by the file and the entry.
     #[cfg(not(target_arch = "wasm32"))]
     listed: HashMap<(String, String), EntrySends>,
+    /// The used requests with their declared rules, in the order of their first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    used: IndexMap<RequestId, DeclaredCache>,
 }
 
 #[derive(Clone)]
 struct MemoValue {
     value: Arc<Value>,
     envelope_request_id: Option<RequestId>,
-    /// The origins of the requests of the chain that gave the value. An entry that
-    /// shares the value is held to its own record at each of them.
+    /// The requests of the chain that gave the value, each with its origin. An entry
+    /// that shares the value uses each of them, and is held to its own record at each.
     #[cfg(not(target_arch = "wasm32"))]
-    hops: Arc<[Origin]>,
+    hops: Arc<[(RequestId, Origin)]>,
 }
 
 /// The result of a step compile.
@@ -436,6 +451,8 @@ impl StepCtx {
             remote: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             listed: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            used: IndexMap::new(),
         }
     }
 
@@ -477,6 +494,39 @@ impl StepCtx {
             // Pending data with no request, or a request with no pending entry.
             _ => Err(MdsError::internal()),
         }
+    }
+
+    /// Record that an entry that declares `declared` used the response of `id`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_used(
+        &mut self,
+        id: RequestId,
+        declared: DeclaredCache,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        match self.used.entry(id) {
+            indexmap::map::Entry::Occupied(mut known) => {
+                let merged = known.get().merge(declared);
+                known.insert(merged);
+            }
+            indexmap::map::Entry::Vacant(slot) => {
+                mem.charge(
+                    Part::Buffers,
+                    Some(2 * size_of::<(RequestId, DeclaredCache, usize)>()),
+                )?;
+                slot.insert(declared);
+            }
+        }
+        Ok(())
+    }
+
+    /// The requests that the compile used so far.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn used_requests(&self) -> Vec<UsedRequest> {
+        self.used
+            .iter()
+            .map(|(&id, &cache)| UsedRequest { id, cache })
+            .collect()
     }
 
     /// Refuse the URL entry of `node` when the closed list does not permit what it
@@ -1010,7 +1060,7 @@ fn follow(
     let responses = Arc::clone(&ctx.responses);
     let mut chain = [None; MAX_REDIRECTS + 1];
     #[cfg(not(target_arch = "wasm32"))]
-    let mut origins = Vec::new();
+    let mut hops = Vec::new();
     for hop in 0..=MAX_REDIRECTS {
         let id = request.id();
         chain[hop] = Some(id);
@@ -1018,17 +1068,23 @@ fn follow(
         {
             let origin = request.url().origin();
             mem.charge(Part::Temp, Some(origin_text_bytes(&origin)))?;
-            origins.push(origin);
+            hops.push((id, origin));
         }
-        if let Some(value) = ctx.memo.get(&(id, shape.envelope)) {
+        if let Some(value) = ctx.memo.get(&(id, shape.envelope)).cloned() {
             #[cfg(not(target_arch = "wasm32"))]
-            for origin in value.hops.iter() {
+            for (used, origin) in value.hops.iter() {
                 ctx.check_listed_origin(node, origin).map_err(|refusal| {
                     label.origin = origin.to_string();
                     label.refused(refusal, None)
                 })?;
+                ctx.note_used(*used, request.declared_cache(), mem)?;
             }
-            return bind_value(value.clone(), &chain[..=hop], node, &label, ctx, mem);
+            // The requests of this entry that led to the shared one.
+            #[cfg(not(target_arch = "wasm32"))]
+            for &(used, _) in &hops {
+                ctx.note_used(used, request.declared_cache(), mem)?;
+            }
+            return bind_value(value, &chain[..=hop], node, &label, ctx, mem);
         }
         if let Some(needed) = ctx.needed.get_mut(&id) {
             needed.merge_cache(request.cache());
@@ -1047,6 +1103,8 @@ fn follow(
             mem.charge(Part::Buffers, Some(2 * size_of::<RequestId>()))?;
             ctx.consumed.insert(id);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        ctx.note_used(id, request.declared_cache(), mem)?;
         let (status, headers, body) = match response {
             Response::Failed(TransportFailure::AddressRefused) => {
                 return Err(label.refused(ADDRESS_REFUSED, None));
@@ -1117,15 +1175,16 @@ fn follow(
         #[cfg(not(target_arch = "wasm32"))]
         mem.charge(
             Part::Buffers,
-            origins.iter().try_fold(0usize, |sum, origin| {
-                sum.checked_add(origin_text_bytes(origin))
+            hops.iter().try_fold(0usize, |sum, (_, origin)| {
+                sum.checked_add(size_of::<(RequestId, Origin)>())?
+                    .checked_add(origin_text_bytes(origin))
             }),
         )?;
         let binding = MemoValue {
             value: Arc::new(value),
             envelope_request_id: shape.envelope.then_some(id),
             #[cfg(not(target_arch = "wasm32"))]
-            hops: origins.into(),
+            hops: hops.into(),
         };
         return bind_value(binding, &chain[..=hop], node, &label, ctx, mem);
     }

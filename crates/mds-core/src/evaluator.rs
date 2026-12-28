@@ -29,7 +29,7 @@ use crate::value::{check_number, Value, MAX_EXACT_INTEGER};
 const MAX_CALCULATION_INTEGER: u64 = MAX_EXACT_INTEGER - 1;
 
 /// Maximum call depth to prevent stack overflow from deeply nested calls.
-const MAX_CALL_DEPTH: usize = 128;
+pub(crate) const MAX_CALL_DEPTH: usize = 128;
 
 /// Maximum number of iterations allowed in a single @for loop.
 const MAX_LOOP_ITERATIONS: usize = 100_000;

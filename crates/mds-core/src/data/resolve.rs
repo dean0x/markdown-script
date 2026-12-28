@@ -31,6 +31,9 @@ pub(crate) struct State {
     /// What each URL entry sends. Only `ModuleCache::listing` sets it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) listed: Option<Vec<super::sends::EntrySends>>,
+    /// What the conditions of the parsed files read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) conditions: super::decides::Conditions,
 }
 
 impl State {

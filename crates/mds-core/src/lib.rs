@@ -87,6 +87,8 @@ pub use data::request::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use data::sends::{EntrySends, SentSource};
+#[cfg(not(target_arch = "wasm32"))]
+pub use data::step::UsedRequest;
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
 pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
@@ -268,6 +270,21 @@ pub struct CompileResult {
     /// The names of the entry's questions in header order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<String>,
+    /// The page decides: a condition of an `@if` or `@elseif` reads data, or the entry
+    /// has `ask:`. Data is a URL entry, a data file, a page collection, an answer, or a
+    /// runtime value that replaces one of these. The rule reads each parsed file, not
+    /// the branches that the output takes, so it can mark a page whose output does not
+    /// depend on the data. It does not miss one that has such a condition. Not
+    /// serialized.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    pub decides: bool,
+    /// The requests whose responses a step compile read, in the order of their first
+    /// use, also one whose value the output skips. Empty for a compile that is not a
+    /// step compile. Not serialized.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    pub used_requests: Vec<UsedRequest>,
     /// Absent bundle-root `index.md` probes, in the same path form as `dependencies`.
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
     #[serde(skip)]
@@ -286,7 +303,12 @@ impl CompileResult {
         entry: Option<&str>,
         path_form: fn(&str) -> String,
     ) -> Self {
+        let asked = cache.take_asked();
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            decides: !asked.is_empty() || cache.condition_reads_data(),
+            #[cfg(not(target_arch = "wasm32"))]
+            used_requests: Vec::new(),
             output,
             warnings,
             dependencies: cache
@@ -308,7 +330,7 @@ impl CompileResult {
                     )
                 })
                 .collect(),
-            asked: cache.take_asked(),
+            asked,
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
             dependency_dirs: cache.take_walked_directories(path_form),
         }
@@ -1985,10 +2007,14 @@ pub fn compile_step_native_fs(
 fn finish_step(cache: &mut ModuleCache, result: CompileResult) -> Result<Step, MdsError> {
     let pending = cache.has_pending_data();
     let step = cache.take_step().ok_or_else(MdsError::internal)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let used_requests = step.used_requests();
     Ok(match step.finish(pending)? {
         data::step::Outcome::Need(requests) => Step::Need(requests),
         data::step::Outcome::Done(remote_inputs) => Step::Done(Box::new(CompileResult {
             remote_inputs,
+            #[cfg(not(target_arch = "wasm32"))]
+            used_requests,
             ..result
         })),
     })

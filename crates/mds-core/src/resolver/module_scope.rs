@@ -440,6 +440,8 @@ impl ModuleCache {
                         name.len().checked_add(2 * size_of::<String>()),
                     )?;
                     bindings.names.insert(name.clone());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    data.conditions.data_name(name, mem)?;
                 }
                 // Before any read or send of the graph.
                 #[cfg(not(target_arch = "wasm32"))]

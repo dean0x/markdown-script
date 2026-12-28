@@ -158,7 +158,12 @@ impl ModuleCache {
         if keep {
             self.keep(tree);
         }
-        parse_with_ctx(&tokens, ctx.file_str, ctx.source)
+        let module = parse_with_ctx(&tokens, ctx.file_str, ctx.source)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.data
+            .conditions
+            .read_body(&module.body, &mut self.budget.mem)?;
+        Ok(module)
     }
 
     pub(super) fn charge_kept(&mut self, n: usize) -> Result<(), MdsError> {

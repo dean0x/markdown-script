@@ -1,6 +1,8 @@
 //! Data source input boundaries.
 
 mod convert;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod decides;
 pub(crate) mod decl;
 pub(crate) mod digest;
 pub(crate) mod encode;

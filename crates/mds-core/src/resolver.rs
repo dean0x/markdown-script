@@ -347,6 +347,12 @@ impl ModuleCache {
         self.data.listed.take().unwrap_or_default()
     }
 
+    /// A condition of a parsed file reads data.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn condition_reads_data(&self) -> bool {
+        self.data.conditions.read_data()
+    }
+
     /// Take the step context back after a step compile.
     pub(crate) fn take_step(&mut self) -> Option<crate::data::step::StepCtx> {
         self.data.net.take()
