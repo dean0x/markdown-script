@@ -29,6 +29,7 @@ impl Node<'_> {
 pub(crate) struct Graph<'a> {
     nodes: &'a [Node<'a>],
     replayed: NodeSet,
+    catalog: NodeSet,
     /// The level of each node: 1 for a node with no dependency, else one more than
     /// the highest level of its dependencies.
     levels: [u8; MAX_DATA_ENTRIES_PER_COMPILE],
@@ -54,17 +55,35 @@ impl<'a> Graph<'a> {
     /// The entries that a bind must satisfy, level by level and in declaration order
     /// inside a level, so each entry comes after every entry it references. Replayed
     /// entries are left out.
-    pub(crate) fn in_level_order(&self) -> impl Iterator<Item = Node<'a>> + '_ {
-        (1..=self.depth).flat_map(move |level| {
+    fn in_level_order(&self, catalog: bool) -> impl Iterator<Item = Node<'a>> + '_ {
+        let depth = if catalog && self.catalog.is_empty() {
+            0
+        } else {
+            self.depth
+        };
+        (1..=depth).flat_map(move |level| {
             self.nodes
                 .iter()
                 .copied()
                 .enumerate()
                 .filter(move |&(index, _)| {
-                    usize::from(self.levels[index]) == level && !self.replayed.contains(index)
+                    usize::from(self.levels[index]) == level
+                        && !self.replayed.contains(index)
+                        && self.catalog.contains(index) == catalog
                 })
                 .map(|(_, node)| node)
         })
+    }
+
+    /// Bind list sources and their prerequisites first. `None` is the answer check.
+    pub(crate) fn in_bind_order(
+        &self,
+        has_questions: bool,
+    ) -> impl Iterator<Item = Option<Node<'a>>> + '_ {
+        self.in_level_order(true)
+            .map(Some)
+            .chain(has_questions.then_some(None))
+            .chain(self.in_level_order(false).map(Some))
     }
 
     /// Append these pairs in module first-resolution order in the collect pass.
@@ -155,11 +174,41 @@ pub(crate) fn analyze<'a>(
         }
         waiting[index] = Some(deps);
     }
+    let mut catalog = NodeSet::default();
+    if let Some(questions) = questions {
+        for name in questions.sources() {
+            if let Ok(slot) = indices.binary_search_by_key(&name, |&i| name_at(i)) {
+                catalog.insert(indices[slot]);
+            }
+        }
+        for _ in 0..nodes.len() {
+            let before = catalog;
+            for (index, deps) in waiting.iter().enumerate() {
+                if let Some(deps) = deps.filter(|_| catalog.contains(index)) {
+                    catalog.add_all(&deps);
+                }
+            }
+            if before == catalog {
+                break;
+            }
+        }
+    }
     let mut levels = [0; MAX_DATA_ENTRIES_PER_COMPILE];
     let depth = check_levels(nodes, waiting, &mut levels[..nodes.len()], questions)?;
+    for (index, node) in nodes.iter().enumerate() {
+        if catalog.contains(index)
+            && !replayed.contains(index)
+            && matches!(&node.entry.source, Source::Url(template) if template.method.is_effect())
+        {
+            return Err(node
+                .label()
+                .error(None, "question lists need GET or HEAD requests"));
+        }
+    }
     Ok(Graph {
         nodes,
         replayed,
+        catalog,
         levels,
         depth,
     })
@@ -265,7 +314,7 @@ fn check_levels(
 // The graph uses fixed-size sets. Repeated references cost only one edge each.
 const WORDS: usize = MAX_DATA_ENTRIES_PER_COMPILE.div_ceil(u64::BITS as usize);
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NodeSet([u64; WORDS]);
 
 impl NodeSet {
@@ -279,6 +328,12 @@ impl NodeSet {
 
     fn is_empty(&self) -> bool {
         self.0.iter().all(|&word| word == 0)
+    }
+
+    fn add_all(&mut self, other: &Self) {
+        for (word, bits) in self.0.iter_mut().zip(other.0) {
+            *word |= bits;
+        }
     }
 
     fn remove_all(&mut self, other: &Self) {

@@ -392,7 +392,7 @@ impl ModuleCache {
                 // Replay does not lift the entry-module rules or the strict origin rule,
                 // so check every URL entry. Only a step compile has a policy; the lint
                 // rule `cross-origin-reference` covers the tooling roles.
-                let mut names = HashSet::new();
+                let mut bindings = DataBindings::default();
                 for node in graph.nodes() {
                     if let Source::Url(template) = &node.entry.source {
                         step::check_entry_module_rules(
@@ -426,10 +426,8 @@ impl ModuleCache {
                         Part::Buffers,
                         name.len().checked_add(2 * size_of::<String>()),
                     )?;
-                    names.insert(name.clone());
+                    bindings.names.insert(name.clone());
                 }
-                let mut pending = HashSet::new();
-                let mut collections = HashSet::new();
                 if !data.compile {
                     for node in graph.unreplayed() {
                         if !analyze_data {
@@ -442,17 +440,8 @@ impl ModuleCache {
                             (check.visit)(fs, &node, pages_registry, mem, &mut check.warnings)?;
                         }
                         let name = &node.entry.name;
-                        mem.charge(
-                            Part::Buffers,
-                            name.len().checked_add(2 * size_of::<String>()),
-                        )?;
-                        pending.insert(name.clone());
+                        mark_pending(&mut bindings.pending, name, mem)?;
                     }
-                    let mut bindings = DataBindings {
-                        names,
-                        pending,
-                        collections,
-                    };
                     if questions.is_some() {
                         finish_answers(None, runtime, vars, &mut bindings, &mut data.pending, mem)?;
                     }
@@ -462,7 +451,32 @@ impl ModuleCache {
                 if graph.frontier().next().is_some() && data.net.is_none() {
                     return Err(MdsError::internal());
                 }
-                for node in graph.in_level_order() {
+                let mut blocked = HashSet::new();
+                for node in graph.in_bind_order(answers.is_some()) {
+                    let Some(node) = node else {
+                        let resolution = answers.take().ok_or_else(MdsError::internal)?;
+                        let waiting = resolution.waits_for_choices(&bindings.pending);
+                        if waiting {
+                            // The remaining entries wait for the answers, not for their own requests.
+                            for name in &bindings.names {
+                                if !vars.contains_key(name) && !runtime.contains_key(name) {
+                                    mark_pending(&mut bindings.pending, name, mem)?;
+                                }
+                            }
+                        }
+                        finish_answers(
+                            (!waiting).then_some(resolution),
+                            runtime,
+                            vars,
+                            &mut bindings,
+                            &mut data.pending,
+                            mem,
+                        )?;
+                        if waiting {
+                            break;
+                        }
+                        continue;
+                    };
                     let written = match &node.entry.source {
                         Source::File(written) => written,
                         Source::Collection { pages, root } => {
@@ -492,20 +506,29 @@ impl ModuleCache {
                                 Part::Buffers,
                                 node.entry.name.len().checked_add(2 * size_of::<String>()),
                             )?;
-                            collections.insert(node.entry.name.clone());
+                            bindings.collections.insert(node.entry.name.clone());
                             data.bound_external |= has_pages;
                             continue;
                         }
                         Source::Url(template) => {
                             if let Some(answers) = &mut answers {
                                 answers.refresh(runtime, vars, mem)?;
+                                if template
+                                    .refs
+                                    .iter()
+                                    .any(|path| answers.blocks(path, &blocked))
+                                {
+                                    mem.charge(Part::Temp, Some(2 * size_of::<&str>()))?;
+                                    blocked.insert(node.entry.name.as_str());
+                                    continue;
+                                }
                             }
                             let ctx = data.net.as_mut().ok_or_else(MdsError::internal)?;
                             let scope = step::EntryScope {
                                 runtime,
                                 answers: answers.as_ref(),
                                 vars,
-                                pending: &pending,
+                                pending: &bindings.pending,
                                 entry_module: Some(node.position.0) == entry_key,
                             };
                             let bound =
@@ -519,11 +542,7 @@ impl ModuleCache {
                                     data.bound_external = true;
                                 }
                                 step::Bound::Pending => {
-                                    mem.charge(
-                                        Part::Buffers,
-                                        name.len().checked_add(2 * size_of::<String>()),
-                                    )?;
-                                    pending.insert(name.clone());
+                                    mark_pending(&mut bindings.pending, name, mem)?;
                                     data.pending = true;
                                 }
                             }
@@ -551,21 +570,6 @@ impl ModuleCache {
                     };
                     bind_entry(&node.entry.name, value, vars, mem)?;
                     data.bound_external = true;
-                }
-                let mut bindings = DataBindings {
-                    names,
-                    pending,
-                    collections,
-                };
-                if questions.is_some() {
-                    finish_answers(
-                        answers.take(),
-                        runtime,
-                        vars,
-                        &mut bindings,
-                        &mut data.pending,
-                        mem,
-                    )?;
                 }
                 Ok(bindings)
             },
@@ -600,9 +604,23 @@ fn finish_answers(
         mem.charge(Part::Buffers, value_bytes(&value))?;
         bind_entry(name, Arc::new(value), vars, mem)?;
     } else {
-        mem.charge(Part::Buffers, Some(2 * (size_of::<String>() + name.len())))?;
-        bindings.pending.insert(name.to_owned());
+        mark_pending(&mut bindings.pending, name, mem)?;
         *pending = true;
+    }
+    Ok(())
+}
+
+fn mark_pending(
+    pending: &mut HashSet<String>,
+    name: &str,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if !pending.contains(name) {
+        mem.charge(
+            Part::Buffers,
+            name.len().checked_add(2 * size_of::<String>()),
+        )?;
+        pending.insert(name.to_owned());
     }
     Ok(())
 }

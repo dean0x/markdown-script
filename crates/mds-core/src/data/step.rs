@@ -499,8 +499,8 @@ impl<'s> EntryScope<'s> {
     /// The value of a reference path: the root from the runtime layer, else from the
     /// module variables, then each field.
     fn value(&self, path: &str) -> Option<&'s Value> {
-        if let Some(name) = path.strip_prefix("ask.") {
-            return self.answers?.values.get(name);
+        if let Some((answers, name)) = self.answers.zip(path.strip_prefix("ask.")) {
+            return answers.values.get(name);
         }
         let mut segments = path.split('.');
         let root = segments.next()?;

@@ -1,6 +1,6 @@
 //! Entry-module questions and fault policy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use serde_yaml_ng::{Mapping, Value};
@@ -180,6 +180,10 @@ impl<'a> Questions<'a> {
         Some(source_path(self.rules.get(name)?).map(root))
     }
 
+    pub(crate) fn sources(self) -> impl Iterator<Item = &'a str> {
+        self.rules.values().filter_map(source_path).map(root)
+    }
+
     pub(crate) fn check_sources(self, has_data: &dyn Fn(&str) -> bool) -> Result<(), MdsError> {
         for (name, rule) in self.rules {
             if let Some(path) = source_path(rule) {
@@ -299,6 +303,29 @@ impl<'a> Resolution<'a> {
             self.choices.insert(name, choices);
         }
         Ok(())
+    }
+
+    /// Whether the list can advance with a response from the current round.
+    pub(crate) fn waits_for_choices(&self, pending: &HashSet<String>) -> bool {
+        self.questions.sources().any(|name| pending.contains(name))
+    }
+
+    /// A pending request can advance; an unusable answer cannot.
+    pub(crate) fn blocks(&self, path: &str, blocked: &HashSet<&str>) -> bool {
+        let Some(name) = path.strip_prefix("ask.") else {
+            return blocked.contains(root(path));
+        };
+        !self.values.contains_key(name)
+            && (self.choices.contains_key(name)
+                || self
+                    .answers
+                    .and_then(|answers| answers.get(name))
+                    .is_none_or(|text| !valid_text(text))
+                || self
+                    .questions
+                    .source(name)
+                    .flatten()
+                    .is_some_and(|source| blocked.contains(source)))
     }
 
     pub(crate) fn finish(mut self) -> Result<Option<RuntimeValue>, MdsError> {

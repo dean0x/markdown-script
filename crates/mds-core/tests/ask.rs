@@ -430,3 +430,113 @@ fn message_output_has_no_runtime_header() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].content.trim(), "answer");
 }
+
+const URL_QUESTIONS: &str = "---\nask: {service: [billing, search], team: {from: catalog.teams}}\ndata:\n  catalog: https://api.example/catalog\n  effect: {url: https://api.example/confirm, method: POST}\n  scoped: 'https://api.example/services/{{ask.service}}'\n---\nBody\n";
+
+fn need_catalog(result: Result<mds::Step, mds::MdsError>, path: &str) -> mds::RequestId {
+    let Ok(mds::Step::Need(requests)) = result else {
+        panic!("expected one request for {path}, got {result:?}");
+    };
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url().path(), path);
+    requests[0].id()
+}
+
+#[test]
+fn a_url_list_is_returned_on_missing_wrong_and_unknown_answers() {
+    let ctx = fetch_context(false);
+    for (input, reason) in [
+        (&[][..], "missing answer for service"),
+        (&[("service", "wrong")][..], "invalid answer for service"),
+        (
+            &[("other", "billing"), ("service", "billing")][..],
+            "unknown question",
+        ),
+    ] {
+        let state = mds::FetchState::new();
+        let request = need_catalog(step(URL_QUESTIONS, input, &ctx, &state), "/catalog");
+        let response = mds::Response::http(200, vec![], br#"{"teams":["Red","Blue"]}"#.to_vec());
+        let state = state.with_response(request, response).unwrap();
+        let error = step(URL_QUESTIONS, input, &ctx, &state).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        let mds::MdsError::Ask { questions, .. } = error else {
+            panic!("{error}")
+        };
+        let names = questions
+            .iter()
+            .map(|q| q.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["service", "team"]);
+        assert_eq!(
+            questions[0].choices,
+            mds::AskChoices::List(vec!["billing".into(), "search".into()])
+        );
+        assert_eq!(
+            questions[1].choices,
+            mds::AskChoices::List(vec!["Red".into(), "Blue".into()])
+        );
+    }
+}
+
+#[test]
+fn a_url_list_waits_through_two_request_rounds_without_an_effect() {
+    let source = URL_QUESTIONS.replace(
+        "catalog: https://api.example/catalog",
+        "catalog: 'https://api.example/catalog/{{index.id}}'\n  index: https://api.example/index",
+    );
+    let ctx = fetch_context(false);
+    let state = mds::FetchState::new();
+    let request = need_catalog(step(&source, &[], &ctx, &state), "/index");
+    let state = state
+        .with_response(
+            request,
+            mds::Response::http(200, vec![], br#"{"id":"v1"}"#.to_vec()),
+        )
+        .unwrap();
+    let request = need_catalog(step(&source, &[], &ctx, &state), "/catalog/v1");
+    let state = state
+        .with_response(
+            request,
+            mds::Response::http(200, vec![], br#"{"teams":["Red"]}"#.to_vec()),
+        )
+        .unwrap();
+    let error = step(&source, &[], &ctx, &state).unwrap_err();
+    let mds::MdsError::Ask { questions, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(
+        questions[1].choices,
+        mds::AskChoices::List(vec!["Red".into()])
+    );
+}
+
+#[test]
+fn an_answer_blocked_list_returns_pending_without_a_request() {
+    let ctx = fetch_context(false);
+    for catalog in ["catalog: 'https://api.example/catalog/{{ask.service}}'", "catalog: 'https://api.example/catalog/{{scoped.id}}/{{index.id}}'\n  index: https://api.example/index"] {
+        let source = URL_QUESTIONS.replace("catalog: https://api.example/catalog", catalog);
+        let error = step(&source, &[], &ctx, &mds::FetchState::new()).unwrap_err();
+        let mds::MdsError::Ask { questions, .. } = error else { panic!("{error}") };
+        assert_eq!(questions[1].choices, mds::AskChoices::Pending);
+    }
+}
+
+#[test]
+fn a_list_cannot_require_an_effect_request() {
+    let ctx = fetch_context(false);
+    let source = URL_QUESTIONS.replace(
+        "catalog: https://api.example/catalog",
+        "catalog: 'https://api.example/catalog/{{effect.id}}'",
+    );
+    let state = mds::FetchState::new();
+    let result = step(
+        &source,
+        &[("service", "billing"), ("team", "Red")],
+        &ctx,
+        &state,
+    );
+    assert!(
+        matches!(result, Err(ref error) if error.to_string().contains("GET or HEAD")),
+        "{result:?}"
+    );
+}
