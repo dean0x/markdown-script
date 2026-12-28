@@ -2323,23 +2323,27 @@ fn deep_merge_yaml_reserves_every_reserved_output_key() {
 
 #[test]
 fn deep_merge_yaml_reserved_keys_excluded() {
-    // imports, type, extends must be excluded from the merged output.
+    // Reserved keys do not reach the merged output.
     let base = mapping(&[
         ("imports", seq_val(&[])),
         ("type", str_val("mds")),
         ("extends", str_val("./parent.mds")),
+        ("ask", str_val("unused")),
         ("real_key", str_val("keep")),
     ]);
     let child = mapping(&[
         ("imports", seq_val(&[])),
         ("type", str_val("mds")),
         ("extends", str_val("./other.mds")),
+        ("on_fault", str_val("no_answer")),
         ("child_key", str_val("added")),
     ]);
     let result = deep_merge_yaml(&base, &child, 0).expect("merge ok");
     assert!(result.get("imports").is_none(), "imports must be excluded");
     assert!(result.get("type").is_none(), "type must be excluded");
     assert!(result.get("extends").is_none(), "extends must be excluded");
+    assert!(result.get("ask").is_none());
+    assert!(result.get("on_fault").is_none());
     assert_eq!(result.get("real_key"), Some(&str_val("keep")));
     assert_eq!(result.get("child_key"), Some(&str_val("added")));
 }

@@ -168,7 +168,10 @@ impl DataGraphWalk<'_> {
                 let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);
                 *labels = Some(Self::check_scope(
                     chain,
-                    *merged,
+                    FrontmatterNames::Preflight {
+                        merged: *merged,
+                        questions: None,
+                    },
                     self.runtime,
                     &mut self.entries,
                     &mut self.kept,
@@ -236,49 +239,43 @@ impl DataGraphWalk<'_> {
     /// Check one full scope and return its unreplayed winners in declaration order.
     fn check_scope(
         chain: &Chain,
-        merged: bool,
+        frontmatter: FrontmatterNames<'_>,
         runtime: &super::VarLayer,
         entries: &mut usize,
         kept: &mut usize,
         #[cfg(not(target_arch = "wasm32"))] mut listing: Option<super::walk::ListingPreflight<'_>>,
         mem: &mut MemBudget,
     ) -> Result<Vec<Unreplayed>, MdsError> {
-        Declarations::with_graph(
-            chain,
-            FrontmatterNames::Preflight { merged },
-            runtime,
-            mem,
-            |count, graph, mem| {
-                count_data_entries(entries, count)?;
-                let mut labels = Vec::new();
-                for node in graph.unreplayed() {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =
-                        (&mut listing, &node.entry.source)
-                    {
-                        let mark = mem.mark();
-                        let result = listing.collect(node.dir, pages, root.as_deref(), mem);
-                        mem.release_to(mark);
-                        result?;
-                    }
-                    let bytes = node
-                        .module
-                        .len()
-                        .checked_add(node.entry.name.len())
-                        .and_then(|n| n.checked_add(node.position.0.len()))
-                        .and_then(|n| n.checked_add(2 * size_of::<Unreplayed>()));
-                    *kept += mem.charge(Part::Buffers, bytes)?;
-                    labels.push(Unreplayed {
-                        module: node.module.to_owned(),
-                        entry: node.entry.name.clone(),
-                        url: matches!(node.entry.source, crate::data::decl::Source::Url(_)),
-                        key: node.position.0.to_owned(),
-                        ordinal: node.position.1,
-                    });
+        Declarations::with_graph(chain, frontmatter, runtime, mem, |count, graph, mem| {
+            count_data_entries(entries, count)?;
+            let mut labels = Vec::new();
+            for node in graph.unreplayed() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =
+                    (&mut listing, &node.entry.source)
+                {
+                    let mark = mem.mark();
+                    let result = listing.collect(node.dir, pages, root.as_deref(), mem);
+                    mem.release_to(mark);
+                    result?;
                 }
-                Ok(labels)
-            },
-        )
+                let bytes = node
+                    .module
+                    .len()
+                    .checked_add(node.entry.name.len())
+                    .and_then(|n| n.checked_add(node.position.0.len()))
+                    .and_then(|n| n.checked_add(2 * size_of::<Unreplayed>()));
+                *kept += mem.charge(Part::Buffers, bytes)?;
+                labels.push(Unreplayed {
+                    module: node.module.to_owned(),
+                    entry: node.entry.name.clone(),
+                    url: matches!(node.entry.source, crate::data::decl::Source::Url(_)),
+                    key: node.position.0.to_owned(),
+                    ordinal: node.position.1,
+                });
+            }
+            Ok(labels)
+        })
         .map(Option::unwrap_or_default)
     }
 
@@ -499,7 +496,10 @@ impl DataGraphWalk<'_> {
             let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);
             Some(Self::check_scope(
                 &chain,
-                merged,
+                FrontmatterNames::Preflight {
+                    merged,
+                    questions: crate::ask::Questions::new(mapping.as_ref(), key),
+                },
                 self.runtime,
                 &mut self.entries,
                 &mut self.kept,
@@ -798,6 +798,7 @@ impl ModuleCache {
         // MapBuilder is allocated for sub-modules (AC-PERF-01).
         self.source_map_mode = opts.source_map;
         self.budget.today = opts.today;
+        self.data.answers = opts.answers.clone();
 
         // The entry holds its tree charge as a temporary until the module closes.
         let module = self.parse_charged(ctx, false)?;
@@ -832,7 +833,7 @@ impl ModuleCache {
         )?;
 
         let mut scope = components.scope.clone();
-        Self::validate_extends_components(&components, &mut scope)?;
+        Self::validate_extends_components(&components, &mut scope, ctx.key)?;
         self.mark_today_pending(&scope);
 
         ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));

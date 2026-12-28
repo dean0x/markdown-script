@@ -559,6 +559,8 @@ pub struct CompileOptions {
     pub source_map_base: Option<std::path::PathBuf>,
     /// The UTC day available as `today` when the template has no such variable.
     pub today: Option<crate::Date>,
+    /// Answers to the entry module's questions. `None` and an empty map are equivalent.
+    pub answers: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
 }
 
 /// Error returned by [`CompileOptions::validate`] when the field combination is invalid.
@@ -570,6 +572,12 @@ pub struct CompileOptions {
 pub struct InvalidOptionsError;
 
 impl CompileOptions {
+    /// Set the answers to the entry module's questions.
+    pub fn with_answers(mut self, answers: std::collections::HashMap<String, String>) -> Self {
+        self.answers = (!answers.is_empty()).then(|| std::sync::Arc::new(answers));
+        self
+    }
+
     /// Set `today` from a UTC day in `YYYY-MM-DD` form.
     ///
     /// # Errors

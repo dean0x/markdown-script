@@ -16,6 +16,7 @@ use crate::{FileSystem, MdsError, Value};
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) compile: bool,
+    pub(crate) answers: Option<Arc<crate::ask::Answers>>,
     pub(crate) pending: bool,
     /// This compile read a page or bound a file or URL value.
     pub(crate) bound_external: bool,
@@ -42,9 +43,11 @@ pub(crate) enum FrontmatterNames<'a> {
     Parsed {
         mapping: Option<&'a Mapping>,
         is_md: bool,
+        questions: Option<crate::ask::Questions<'a>>,
     },
     Preflight {
         merged: bool,
+        questions: Option<crate::ask::Questions<'a>>,
     },
 }
 
@@ -57,6 +60,14 @@ pub(crate) struct Declarations {
     keys: Vec<String>,
     aliases: Vec<String>,
     has_data: bool,
+}
+
+impl<'a> FrontmatterNames<'a> {
+    pub(crate) fn questions(&self) -> Option<crate::ask::Questions<'a>> {
+        match self {
+            Self::Parsed { questions, .. } | Self::Preflight { questions, .. } => *questions,
+        }
+    }
 }
 
 impl Declarations {
@@ -177,6 +188,9 @@ impl Declarations {
         use_graph: &mut dyn FnMut(usize, &graph::Graph<'_>, &mut MemBudget) -> Result<(), MdsError>,
     ) -> Result<(), MdsError> {
         if !Self::contains_data(chain) {
+            if let Some(questions) = frontmatter.questions() {
+                questions.check_sources(&|_| false)?;
+            }
             return Ok(());
         }
         let mut sources = [None; crate::limits::MAX_MODULE_COUNT + 1];
@@ -218,11 +232,11 @@ impl Declarations {
                 }
             }
             let has_frontmatter = |name: &str| match frontmatter {
-                FrontmatterNames::Parsed { mapping, is_md } => {
+                FrontmatterNames::Parsed { mapping, is_md, .. } => {
                     is_scope_key(name, is_md)
                         && mapping.is_some_and(|mapping| mapping.contains_key(name))
                 }
-                FrontmatterNames::Preflight { merged } => {
+                FrontmatterNames::Preflight { merged, .. } => {
                     (!merged || !crate::resolver::RESERVED_MERGE_KEYS.contains(&name))
                         && sources
                             .iter()
@@ -242,7 +256,12 @@ impl Declarations {
                 entries.len().checked_mul(size_of::<graph::Node<'_>>()),
             )?;
             let nodes: Vec<_> = entries.into_values().collect();
-            let graph = graph::analyze(&nodes, has_frontmatter, |name| runtime.contains_key(name))?;
+            let graph = graph::analyze(
+                &nodes,
+                has_frontmatter,
+                |name| runtime.contains_key(name),
+                frontmatter.questions(),
+            )?;
             use_graph(nodes.len(), &graph, mem)
         })();
         mem.release_to(mark);

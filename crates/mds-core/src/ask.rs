@@ -1,9 +1,14 @@
 //! Entry-module questions and fault policy.
 
+use std::collections::HashMap;
+use std::fmt::Write;
+
 use serde_yaml_ng::{Mapping, Value};
 
+use crate::evaluator::budget::{MemBudget, Part};
 use crate::parser::is_valid_identifier;
-use crate::MdsError;
+use crate::scope::VarLayer;
+use crate::{MdsError, Value as RuntimeValue};
 
 pub(crate) const NAME: &str = "ask";
 pub(crate) const FAULT: &str = "on_fault";
@@ -120,10 +125,10 @@ fn valid_text(text: &str) -> bool {
         && text.chars().count() <= MAX_CHARS
         && !text
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            .any(|c| matches!(c, '\n' | '\t') || crate::escape_class::is_control_char(c))
 }
 
-pub(crate) fn check_runtime(vars: &crate::scope::VarLayer) -> Result<(), MdsError> {
+pub(crate) fn check_runtime(vars: &VarLayer) -> Result<(), MdsError> {
     if vars.contains_key(NAME) {
         return check_binding(NAME);
     }
@@ -133,4 +138,247 @@ pub(crate) fn check_runtime(vars: &crate::scope::VarLayer) -> Result<(), MdsErro
         ));
     }
     Ok(())
+}
+
+pub(crate) type Answers = HashMap<String, String>;
+
+/// The values that a question accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskChoices {
+    /// One non-empty line of text.
+    FreeText,
+    /// Select one value from this list.
+    List(Vec<String>),
+    /// The data entry needs an answer before it can supply its list.
+    Pending,
+}
+
+/// One question declared by the entry module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskQuestion {
+    /// Name used in the answer map.
+    pub name: String,
+    /// Values that the question accepts.
+    pub choices: AskChoices,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Questions<'a> {
+    rules: &'a Mapping,
+    pub(crate) entry: &'a str,
+}
+
+impl<'a> Questions<'a> {
+    pub(crate) fn new(mapping: Option<&'a Mapping>, entry: &'a str) -> Option<Self> {
+        Some(Self {
+            rules: mapping?.get(NAME)?.as_mapping()?,
+            entry,
+        })
+    }
+
+    pub(crate) fn source(self, name: &str) -> Option<Option<&'a str>> {
+        Some(source_path(self.rules.get(name)?).map(root))
+    }
+
+    pub(crate) fn check_sources(self, has_data: &dyn Fn(&str) -> bool) -> Result<(), MdsError> {
+        for (name, rule) in self.rules {
+            if let Some(path) = source_path(rule) {
+                if !has_data(root(path)) {
+                    return Err(MdsError::yaml_error(format!(
+                        "question `{}` uses unknown data entry `{}`",
+                        name.as_str().unwrap_or_default(),
+                        root(path)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn source_path(rule: &Value) -> Option<&str> {
+    rule.as_mapping()?.get("from")?.as_str()
+}
+
+pub(crate) fn root(path: &str) -> &str {
+    path.split_once('.').map_or(path, |(root, _)| root)
+}
+
+// Keep accepted answers separate until validation finishes. Request fields can read
+// only these values, never the host map.
+pub(crate) struct Resolution<'a> {
+    questions: Questions<'a>,
+    answers: Option<&'a Answers>,
+    choices: HashMap<&'a str, AskChoices>,
+    pub(crate) values: HashMap<String, RuntimeValue>,
+    fault: Option<(&'static str, &'a str)>,
+}
+
+impl<'a> Resolution<'a> {
+    pub(crate) fn new(questions: Questions<'a>, answers: Option<&'a Answers>) -> Self {
+        let fault = answers.filter(|a| !a.is_empty()).and_then(|a| {
+            let known = questions
+                .rules
+                .keys()
+                .filter_map(Value::as_str)
+                .filter(|name| a.contains_key(*name))
+                .count();
+            (known != a.len()).then_some(("an answer names an unknown question", ""))
+        });
+        Self {
+            questions,
+            answers,
+            choices: HashMap::new(),
+            values: HashMap::new(),
+            fault,
+        }
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        runtime: &VarLayer,
+        vars: &VarLayer,
+        mem: &mut MemBudget,
+    ) -> Result<(), MdsError> {
+        for (key, rule) in self.questions.rules {
+            let name = key.as_str().ok_or_else(MdsError::internal)?;
+            if self.choices.contains_key(name) {
+                continue;
+            }
+            let choices = if let Some(path) = source_path(rule) {
+                let mut parts = path.split('.');
+                let entry = parts.next().ok_or_else(MdsError::internal)?;
+                let Some(value) = runtime.value(entry).or_else(|| vars.value(entry)) else {
+                    continue;
+                };
+                let value = parts.try_fold(value, field).ok_or_else(bad_list)?;
+                let RuntimeValue::Array(items) = value else {
+                    return Err(bad_list());
+                };
+                let each = rule.get("each").and_then(Value::as_str);
+                AskChoices::List(choices_from(
+                    items.iter().map(|item| {
+                        match each.map_or(Some(item), |key| field(item, key)) {
+                            Some(RuntimeValue::String(text)) => Some(text.as_str()),
+                            _ => None,
+                        }
+                    }),
+                    items.len(),
+                    mem,
+                )?)
+            } else if let Some(items) = rule.as_sequence() {
+                AskChoices::List(choices_from(
+                    items.iter().map(Value::as_str),
+                    items.len(),
+                    mem,
+                )?)
+            } else {
+                AskChoices::FreeText
+            };
+            let answer = self.answers.and_then(|answers| answers.get(name));
+            match answer {
+                None => {
+                    self.fault.get_or_insert(("missing answer for", name));
+                }
+                Some(answer)
+                    if valid_text(answer)
+                        && match &choices {
+                            AskChoices::List(items) => items.contains(answer),
+                            AskChoices::FreeText => true,
+                            AskChoices::Pending => false,
+                        } =>
+                {
+                    mem.charge(Part::Temp, Some(name.len() + answer.len() + 128))?;
+                    self.values
+                        .insert(name.to_owned(), RuntimeValue::String(answer.clone()));
+                }
+                Some(_) => {
+                    self.fault.get_or_insert(("invalid answer for", name));
+                }
+            }
+            self.choices.insert(name, choices);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Option<RuntimeValue>, MdsError> {
+        if let Some((reason, name)) = self.fault {
+            let questions = self
+                .questions
+                .rules
+                .keys()
+                .filter_map(Value::as_str)
+                .map(|name| AskQuestion {
+                    name: name.to_owned(),
+                    choices: self.choices.remove(name).unwrap_or(AskChoices::Pending),
+                })
+                .collect();
+            return Err(answer_error(reason, name, questions));
+        }
+        Ok((self.values.len() == self.questions.rules.len())
+            .then_some(RuntimeValue::Object(self.values)))
+    }
+}
+
+pub(crate) fn field<'a>(value: &'a RuntimeValue, name: &str) -> Option<&'a RuntimeValue> {
+    match value {
+        RuntimeValue::Object(fields) => fields.get(name),
+        _ => None,
+    }
+}
+
+fn bad_list() -> MdsError {
+    MdsError::yaml_error("`from:` must give 1 to 200 distinct text choices; each choice needs 1 to 200 characters on one line without control characters")
+}
+
+fn choices_from<'a>(
+    texts: impl Iterator<Item = Option<&'a str>>,
+    count: usize,
+    mem: &mut MemBudget,
+) -> Result<Vec<String>, MdsError> {
+    if !(1..=MAX_CHOICES).contains(&count) {
+        return Err(bad_list());
+    }
+    mem.charge(Part::Temp, Some(count * size_of::<String>()))?;
+    let mut items = Vec::<String>::with_capacity(count);
+    for text in texts {
+        let text = text.filter(|text| valid_text(text)).ok_or_else(bad_list)?;
+        if items.iter().any(|item| item == text) {
+            return Err(bad_list());
+        }
+        mem.charge(Part::Temp, Some(text.len()))?;
+        items.push(text.to_owned());
+    }
+    Ok(items)
+}
+
+pub(crate) fn answer_error(reason: &str, name: &str, questions: Vec<AskQuestion>) -> MdsError {
+    let mut message = reason.to_owned();
+    if !name.is_empty() {
+        message.push(' ');
+        message.push_str(name);
+    }
+    for question in &questions {
+        message.push_str("; ");
+        message.push_str(&question.name);
+        message.push_str(": ");
+        match &question.choices {
+            AskChoices::FreeText => message.push_str("free text"),
+            AskChoices::Pending => message.push_str("choices need data"),
+            AskChoices::List(items) => {
+                const SHOW: usize = 20;
+                for (i, item) in items.iter().take(SHOW).enumerate() {
+                    if i != 0 {
+                        message.push_str(", ");
+                    }
+                    message.push_str(&crate::sanitize_control_chars_wire(item));
+                }
+                if items.len() > SHOW && write!(message, " ({} more)", items.len() - SHOW).is_err()
+                {
+                    return MdsError::internal();
+                }
+            }
+        }
+    }
+    MdsError::Ask { message, questions }
 }

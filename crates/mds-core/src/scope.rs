@@ -407,6 +407,7 @@ pub struct Scope {
     prompt_read: std::cell::Cell<bool>,
     /// A validation found a read of the host day.
     pub(crate) today_read: std::cell::Cell<bool>,
+    pub(crate) hide_ask: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -526,6 +527,7 @@ impl Scope {
             head: None,
             prompt_read: Default::default(),
             today_read: Default::default(),
+            hide_ask: false,
         }
     }
 

@@ -954,3 +954,22 @@ fn parse_json_refuses_bad_data_without_printing_its_value() {
         .serialize();
     assert_eq!(error.code, "mds::resource_limit");
 }
+
+#[test]
+fn answers_keep_data_provenance_when_printed_or_passed() {
+    let opts = || {
+        CompileOptions::default().with_answers(HashMap::from([("note".into(), "# Heading".into())]))
+    };
+    let source = "---\nask: {note: text}\n---\n@define show(note):\n{{note}}\n@end\n{{ask.note}}\n{{show(ask.note)}}\n@for key, value in ask:\n{{value}}\n@end\n{{quote(ask.note)}}\n{{code(ask.note)}}\n";
+    let output = mds::compile_str_with_deps_opts(source, None, None, opts())
+        .unwrap()
+        .into_markdown()
+        .unwrap();
+    assert_eq!(
+        output.trim(),
+        "\\# Heading\n\\# Heading\n\\# Heading\n> \\# Heading\n\n```\n# Heading\n```"
+    );
+    let source = "---\nask: {note: text}\n---\n@message {{ask.note}}:\nBody\n@end\n";
+    let error = mds::compile_str_with_deps_opts(source, None, None, opts()).unwrap_err();
+    assert_eq!(error.serialize().code, "mds::data");
+}

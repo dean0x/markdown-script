@@ -388,7 +388,9 @@ fn validate_var<'a>(
 ) -> Result<Option<&'a Value>, MdsError> {
     scope.note_read(name);
     let value = scope.get_var(name);
-    if value.is_some() || scope.is_pending_data(name) {
+    if (name != crate::ask::NAME || !scope.hide_ask)
+        && (value.is_some() || scope.is_pending_data(name))
+    {
         Ok(value)
     } else if scope.can_use_today(name) {
         scope.today_read.set(true);

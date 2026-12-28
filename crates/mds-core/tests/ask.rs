@@ -105,3 +105,313 @@ fn tools_reject_bad_question_forms_without_reading_data() {
         }
     }
 }
+
+#[test]
+fn missing_answers_report_every_question_in_order() {
+    let error = compile_str("---\nask: {service: [billing, search], note: text}\n---\nBody")
+        .unwrap_err()
+        .serialize();
+    assert_eq!(error.code, "mds::ask");
+    for text in ["service", "billing", "search", "note", "free text"] {
+        assert!(error.message.contains(text), "{error:?}");
+    }
+}
+
+#[test]
+fn tools_accept_pending_answers_and_keep_the_header() {
+    let source =
+        "---\nask: {service: [billing, search]}\non_fault: no_answer\n---\n{{ ask.service }}\n";
+    assert!(check_str(source).is_ok());
+    assert!(lint_str(source).unwrap().diagnostics.is_empty());
+    assert!(format_str(source)
+        .unwrap()
+        .contains("ask: {service: [billing, search]}\non_fault: no_answer"));
+}
+
+#[test]
+fn graph_names_the_answer_and_data_in_a_cycle() {
+    for catalog in [
+        "https://a.example/{{ask.service}}",
+        "https://a.example/{{other}}",
+    ] {
+        let source = format!("---\nask: {{service: {{from: catalog}}}}\ndata:\n  catalog: '{catalog}'\n  other: 'https://a.example/{{{{ask.service}}}}'\n---\nBody");
+        let error = check_str(&source).unwrap_err().serialize();
+        for text in ["cycle", "catalog", "ask.service"] {
+            assert!(error.message.contains(text), "{error:?}");
+        }
+    }
+}
+
+fn answers(pairs: &[(&str, &str)]) -> mds::CompileOptions {
+    mds::CompileOptions::default()
+        .with_answers(pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect())
+}
+
+fn render(source: &str, pairs: &[(&str, &str)]) -> Result<String, mds::MdsError> {
+    mds::compile_str_with_deps_opts(source, None, None, answers(pairs))?.into_markdown()
+}
+
+#[test]
+fn wrong_and_extra_answers_keep_a_typed_question_list() {
+    let choices: Vec<_> = (0..21).map(|i| format!("choice{i:02}")).collect();
+    let source = format!(
+        "---\nask: {{service: [{}], note: text}}\n---\nBody",
+        choices.join(", ")
+    );
+    for (input, reason) in [
+        (&[("service", "wrong")][..], "invalid answer for service"),
+        (&[("extra", "choice00")][..], "unknown question"),
+    ] {
+        let error = render(&source, input).unwrap_err();
+        let mds::MdsError::Ask { questions, .. } = &error else {
+            panic!("{error}")
+        };
+        assert_eq!(questions[0].name, "service");
+        assert_eq!(questions[0].choices, mds::AskChoices::List(choices.clone()));
+        assert_eq!(questions[1].choices, mds::AskChoices::FreeText);
+        let message = error.to_string();
+        assert!(
+            message.contains(reason)
+                && message.contains("(1 more)")
+                && !message.contains("choice20"),
+            "{message}"
+        );
+    }
+    assert_eq!(
+        render("Body", &[("extra", "value")])
+            .unwrap_err()
+            .serialize()
+            .code,
+        "mds::ask"
+    );
+    assert_eq!(render("Body", &[]).unwrap().trim(), "Body");
+}
+
+#[test]
+fn answer_leaves_same_named_data_in_the_page_and_in_a_component() {
+    let files = HashMap::from([
+        ("main.mds".into(), "---\nask: {service: [billing]}\ndata: {service: ./root.yml}\n---\n@import \"./lib.mds\" as lib\n{{ ask.service }} / {{ service }} / {{ lib.show(ask.service) }}\n".into()),
+        ("lib.mds".into(), "---\ndata: {service: ./lib.yml}\n---\n@define show(answer):\n{{ service }} {{ answer }}\n@end\n".into()),
+        ("root.yml".into(), "Root".into()),
+        ("lib.yml".into(), "Component".into()),
+    ]);
+    let result = mds::compile_virtual_with_deps_opts(
+        files,
+        "main.mds",
+        None,
+        answers(&[("service", "billing")]),
+    )
+    .unwrap();
+    assert_eq!(
+        result.into_markdown().unwrap().trim(),
+        "billing / Root / Component billing"
+    );
+}
+
+#[test]
+fn derived_lists_validate_replayed_data_after_binding() {
+    let source = "---\nask: {team: {from: catalog.teams, each: name}}\ndata: {catalog: ./absent.json}\n---\n{{ ask.team }}";
+    let compile = |data: &str, pairs: &[(&str, &str)]| {
+        mds::compile_str_with_deps_opts(
+            source,
+            None,
+            Some(mds::load_vars_str(data).unwrap()),
+            answers(pairs),
+        )
+    };
+    let data = r#"{"catalog":{"teams":[{"name":"Core"},{"name":"Build"}]}}"#;
+    assert_eq!(
+        compile(data, &[("team", "Build")])
+            .unwrap()
+            .into_markdown()
+            .unwrap()
+            .trim(),
+        "Build"
+    );
+    let error = compile(data, &[]).unwrap_err();
+    let mds::MdsError::Ask { questions, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(
+        questions[0].choices,
+        mds::AskChoices::List(vec!["Core".into(), "Build".into()])
+    );
+    for bad in [
+        r#"{"catalog":{"teams":[{"name":42}]}}"#,
+        r#"{"catalog":{"teams":[{"name":"Core"},{"name":"Core"}]}}"#,
+    ] {
+        assert!(compile(bad, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("distinct text"));
+    }
+    let error = check_str("---\nask: {team: {from: catalog.teams}}\n---\nBody").unwrap_err();
+    assert!(error.to_string().contains("unknown data entry `catalog`"));
+}
+
+#[test]
+fn an_answer_must_have_one_to_200_characters_on_one_line() {
+    let source = "---\nask: {note: text}\n---\n{{ ask.note }}";
+    for bad in [
+        "",
+        "one\ntwo",
+        "one\rtwo",
+        "one\ttwo",
+        "one\u{2028}two",
+        &"é".repeat(201),
+    ] {
+        assert_eq!(
+            render(source, &[("note", bad)])
+                .unwrap_err()
+                .serialize()
+                .code,
+            "mds::ask"
+        );
+    }
+    let full = "é".repeat(200);
+    assert_eq!(render(source, &[("note", &full)]).unwrap().trim(), full);
+}
+
+#[test]
+fn extends_base_cannot_read_the_answer_object_directly() {
+    let files = HashMap::from([
+        (
+            "main.mds".into(),
+            "---\nask: {note: text}\n---\n@extends \"./base.mds\"\n".into(),
+        ),
+        ("base.mds".into(), "{{ask.note}}\n".into()),
+    ]);
+    let error = mds::compile_virtual_with_deps_opts(
+        files,
+        "main.mds",
+        None,
+        answers(&[("note", "answer")]),
+    )
+    .unwrap_err();
+    assert_eq!(error.serialize().code, "mds::undefined_var");
+}
+
+#[test]
+fn extends_child_can_print_answers_without_emitting_runtime_headers() {
+    let files = HashMap::from([
+        ("main.mds".into(), "---\nask: {note: text}\non_fault: no_answer\n---\n@extends \"./base.mds\"\n@block content:\n{{ ask.note }}\n@end\n".into()),
+        ("base.mds".into(), "---\ntitle: Keep\n---\n@block content:\nBase\n@end\n".into()),
+    ]);
+    let result = mds::compile_virtual_with_deps_opts(
+        files,
+        "main.mds",
+        None,
+        answers(&[("note", "answer")]),
+    )
+    .unwrap();
+    assert_eq!(
+        result.into_markdown().unwrap().trim(),
+        "---\ntitle: Keep\n---\nanswer"
+    );
+}
+
+fn fetch_context(strict: bool) -> mds::FetchContext {
+    let policy = mds::NetworkPolicy::new(vec![mds::AllowItem::parse("api.example").unwrap()])
+        .unwrap()
+        .with_methods(vec![mds::Method::Post])
+        .unwrap()
+        .with_strict_origins(strict);
+    mds::FetchContext::new(policy, mds::RunKey::from_bytes([7; 32]))
+}
+
+fn step(
+    source: &str,
+    input: &[(&str, &str)],
+    ctx: &mds::FetchContext,
+    state: &mds::FetchState,
+) -> Result<mds::Step, mds::MdsError> {
+    let fs = mds::VirtualFs::new(HashMap::from([("main.mds".into(), source.into())]));
+    mds::compile_step_virtual_fs(fs, "main.mds", None, answers(input), ctx, state)
+}
+
+#[test]
+fn request_answer_uses_runtime_encoding_and_origin_checks() {
+    let source = "---\nask: {name: text}\ndata:\n  send: {url: 'https://api.example/v1/{{ask.name}}', method: POST, headers: {X-Name: '{{ask.name}}'}, body: {name: '{{ask.name}}'}}\n---\n{{send}}";
+    let ctx = fetch_context(false);
+    let state = mds::FetchState::new();
+    for (input, path) in [("a/b?c#d", "/v1/a%2Fb%3Fc%23d"), ("../", "/v1/..%2F")] {
+        let mds::Step::Need(requests) = step(source, &[("name", input)], &ctx, &state).unwrap()
+        else {
+            panic!("missing request")
+        };
+        let request = &requests[0];
+        assert_eq!(request.url().path(), path);
+        assert!(request
+            .headers()
+            .iter()
+            .any(|header| header.name() == "X-Name"
+                && header.value() == &mds::HeaderValue::Text(input.into())));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(request.body().unwrap()).unwrap(),
+            serde_json::json!({"name": input})
+        );
+    }
+    assert!(step(source, &[("name", "..")], &ctx, &state).is_err());
+    let err = step(source, &[("name", "yes")], &fetch_context(true), &state).unwrap_err();
+    assert_eq!(err.serialize().code, "mds::network_denied");
+    assert!(lint_str(source)
+        .unwrap()
+        .diagnostics
+        .iter()
+        .any(|d| d.rule == "cross-origin-reference"));
+}
+
+#[test]
+fn a_request_that_uses_a_derived_answer_waits_for_the_catalog() {
+    let source = "---\nask: {name: {from: catalog.items}}\ndata:\n  send: 'https://api.example/v1/{{ask.name}}'\n  catalog: https://api.example/catalog\n---\n{{send}}";
+    let ctx = fetch_context(false);
+    let empty = mds::FetchState::new();
+    let mds::Step::Need(requests) = step(source, &[("name", "first")], &ctx, &empty).unwrap()
+    else {
+        panic!("missing catalog")
+    };
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url().path(), "/catalog");
+    let response =
+        mds::Response::http(200, Vec::new(), br#"{"items":["first","second"]}"#.to_vec());
+    let state = empty.with_response(requests[0].id(), response).unwrap();
+    let mds::Step::Need(requests) = step(source, &[("name", "first")], &ctx, &state).unwrap()
+    else {
+        panic!("missing data request")
+    };
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url().path(), "/v1/first");
+    let err = step(source, &[("name", "wrong")], &ctx, &state).unwrap_err();
+    assert_eq!(err.serialize().code, "mds::ask");
+}
+
+#[test]
+fn imported_okf_page_cannot_declare_runtime_headers() {
+    for header in ["ask: {note: text}", "on_fault: no_answer"] {
+        let files = HashMap::from([
+            (
+                "main.mds".into(),
+                "@import \"./notes.md\" as notes\n{{notes.body}}\n".into(),
+            ),
+            (
+                "notes.md".into(),
+                format!("---\ntype: note\n{header}\n---\nBody\n"),
+            ),
+        ]);
+        let error = compile_virtual(files, "main.mds", None).unwrap_err();
+        assert!(error.to_string().contains("entry module"));
+    }
+}
+
+#[test]
+fn message_output_has_no_runtime_header() {
+    let source =
+        "---\nask: {note: text}\non_fault: no_answer\n---\n@message user:\n{{ask.note}}\n@end\n";
+    let messages =
+        mds::compile_str_with_deps_opts(source, None, None, answers(&[("note", "answer")]))
+            .unwrap()
+            .into_messages()
+            .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content.trim(), "answer");
+}

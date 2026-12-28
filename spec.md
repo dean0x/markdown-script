@@ -3008,6 +3008,7 @@ and I/O failures are described below the table.
 | `mds::builtin` | A built-in function rejected its arguments at runtime | evaluator | 1 / 2 | all |
 | `mds::type_error` | `@for` over a value that is not an array; or a data value in a request URL or header, or in a body leaf with other text, that is not a string, a boolean or an exact integer up to 2^53 (null, an array, an object or another number); or a value that is exactly one body leaf and is an array, an object or a number that is not finite (§4.12 "Requests", "Request bodies"). The data message names the project-relative module, the entry and the field, escaped, with no source span | evaluator, resolver | 1 / 2 | all |
 | `mds::type_mismatch` | Cross-type `==` / `!=` comparison | evaluator | 1 / 2 | all |
+| `mds::ask` | A question has no answer or an incorrect answer, or an answer names no question | resolver | 1 / 2 | all |
 | `mds::calculation` | Division by zero or a number that is not finite | evaluator | 1 / 2 | all |
 | `mds::circular_import` | Import graph contains a cycle | resolver | 1 / 2 | all |
 | `mds::file_not_found` | Entry file, import target or local data file (§4.12) does not exist, or a path component above it does not exist or is not a directory. `NativeFs` reports other lookup failures as `mds::io`. | `NativeFs`, CLI input check; `@mdscript/mds`'s WASM-backend file pre-scanner | 2 / 2 | CLI, Rust, napi, Python, `@mdscript/mds` |

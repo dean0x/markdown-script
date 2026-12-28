@@ -1,6 +1,6 @@
 //! Inheritance resolution, merged frontmatter, and skeleton modules.
 
-use crate::data::resolve::Chain;
+use crate::data::resolve::{self, Chain};
 
 use super::{
     apply_block_overrides, attach_import_span, build_cycle_string, build_scope_from_frontmatter,
@@ -144,8 +144,11 @@ impl ModuleCache {
         )?;
         let bindings = self.bind_data(
             &data_chain,
-            Some(&merged_mapping),
-            false,
+            resolve::FrontmatterNames::Parsed {
+                mapping: Some(&merged_mapping),
+                is_md: false,
+                questions: crate::ask::Questions::new(child_fm.as_ref(), ctx.key),
+            },
             ctx.runtime_vars,
             &mut vars,
         )?;
@@ -453,14 +456,17 @@ impl ModuleCache {
     pub(super) fn validate_extends_components(
         components: &ExtendsComponents,
         scope: &mut Scope,
+        entry: &str,
     ) -> Result<(), MdsError> {
         for (nodes, origin) in spliced_regions(
             &components.effective_skeleton,
             &components.effective_blocks,
             &components.skeleton_origin,
         ) {
+            scope.hide_ask = origin.file.as_ref() != entry;
             validator::validate(nodes, scope, &origin.display, &origin.source)?;
         }
+        scope.hide_ask = false;
         Ok(())
     }
 
@@ -497,7 +503,7 @@ impl ModuleCache {
         // against the merged leaf scope. (dynamically-assembled content is re-validated
         // even though each part was checked at parse time.)
         let mut scope = components.scope.clone();
-        Self::validate_extends_components(&components, &mut scope)?;
+        Self::validate_extends_components(&components, &mut scope, ctx.key)?;
         self.mark_today_pending(&scope);
 
         ctx.report_names(&scope, warnings, None);

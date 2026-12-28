@@ -225,6 +225,7 @@ fn decode_page(
             return Ok(Err("MDS module"));
         }
     }
+    crate::ask::check_entry(Some(map), false)?;
     if !matches!(map.get("type"), Some(Yaml::String(s)) if !s.is_empty()) {
         return Ok(Err("type must be a non-empty string"));
     }

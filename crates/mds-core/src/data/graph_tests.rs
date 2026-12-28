@@ -46,6 +46,7 @@ fn check<'a>(
         nodes,
         |name| frontmatter.contains(&name),
         |name| runtime.contains(&name),
+        None,
     )
 }
 

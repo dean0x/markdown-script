@@ -486,6 +486,7 @@ impl StepCtx {
 /// The scope that the references of one entry read, and the facts of its module.
 pub(crate) struct EntryScope<'s> {
     pub(crate) runtime: &'s VarLayer,
+    pub(crate) answers: Option<&'s crate::ask::Resolution<'s>>,
     /// The frontmatter variables and the entries that are already bound.
     pub(crate) vars: &'s VarLayer,
     /// The entries of this scope that are pending.
@@ -498,6 +499,9 @@ impl<'s> EntryScope<'s> {
     /// The value of a reference path: the root from the runtime layer, else from the
     /// module variables, then each field.
     fn value(&self, path: &str) -> Option<&'s Value> {
+        if let Some(name) = path.strip_prefix("ask.") {
+            return self.answers?.values.get(name);
+        }
         let mut segments = path.split('.');
         let root = segments.next()?;
         let mut value = self.runtime.value(root).or_else(|| self.vars.value(root))?;
@@ -685,7 +689,8 @@ fn reference_origins(
     let literal = literal_origin(&template.url, mem)?;
     for path in &template.refs {
         let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
-        let refused = runtime.value(root).is_some()
+        let refused = root == crate::ask::NAME
+            || runtime.value(root).is_some()
             || match graph.nodes().find(|other| other.entry.name == root) {
                 Some(other) => match &other.entry.source {
                     Source::Url(other) => literal_origin(&other.url, mem)? != literal,
@@ -738,7 +743,7 @@ fn derive(
         .map_err(|refusal| label.refused(refusal, None))?;
     let blocked = template.refs.iter().any(|path| {
         let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
-        scope.pending.contains(root)
+        scope.pending.contains(root) || root == crate::ask::NAME && scope.value(path).is_none()
     });
     if blocked {
         return Ok(Bound::Pending);

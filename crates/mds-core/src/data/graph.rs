@@ -82,6 +82,7 @@ pub(crate) fn analyze<'a>(
     nodes: &'a [Node<'a>],
     has_frontmatter: impl Fn(&str) -> bool,
     has_runtime: impl Fn(&str) -> bool,
+    questions: Option<crate::ask::Questions<'_>>,
 ) -> Result<Graph<'a>, MdsError> {
     if nodes.len() > MAX_DATA_ENTRIES_PER_COMPILE {
         return Err(entry_limit());
@@ -92,6 +93,11 @@ pub(crate) fn analyze<'a>(
     let indices = &mut indices[..nodes.len()];
     let name_at = |index: usize| nodes[index].entry.name.as_str();
     sort_entries_by_key(indices, |&index| name_at(index))?;
+
+    if let Some(questions) = questions {
+        questions
+            .check_sources(&|name| indices.binary_search_by_key(&name, |&i| name_at(i)).is_ok())?;
+    }
 
     let mut replayed = NodeSet::default();
     let mut waiting = [None; MAX_DATA_ENTRIES_PER_COMPILE];
@@ -104,7 +110,27 @@ pub(crate) fn analyze<'a>(
         }
         if let Source::Url(template) = &node.entry.source {
             for path in &template.refs {
-                let root = path.split_once('.').map_or(path.as_str(), |(root, _)| root);
+                let mut root = crate::ask::root(path);
+                if root == crate::ask::NAME {
+                    let source = path
+                        .strip_prefix("ask.")
+                        .and_then(|name| {
+                            questions
+                                .filter(|q| q.entry == node.position.0)?
+                                .source(name)
+                        })
+                        .ok_or_else(|| {
+                            node.label().error(
+                                None,
+                                "the reference must name a question of the entry module",
+                            )
+                        })?;
+                    if let Some(source) = source {
+                        root = source;
+                    } else {
+                        continue;
+                    }
+                }
                 if let Ok(slot) = indices.binary_search_by_key(&root, |&i| name_at(i)) {
                     let target = indices[slot];
                     // This source rule applies before replay or network policy.
@@ -130,7 +156,7 @@ pub(crate) fn analyze<'a>(
         waiting[index] = Some(deps);
     }
     let mut levels = [0; MAX_DATA_ENTRIES_PER_COMPILE];
-    let depth = check_levels(nodes, waiting, &mut levels[..nodes.len()])?;
+    let depth = check_levels(nodes, waiting, &mut levels[..nodes.len()], questions)?;
     Ok(Graph {
         nodes,
         replayed,
@@ -174,6 +200,7 @@ fn check_levels(
     nodes: &[Node<'_>],
     waiting: &mut [Option<NodeSet>],
     levels: &mut [u8],
+    questions: Option<crate::ask::Questions<'_>>,
 ) -> Result<usize, MdsError> {
     // Each pass removes one whole level. At most one pass per node is necessary.
     for level in 1..=nodes.len() {
@@ -195,6 +222,30 @@ fn check_levels(
             return Ok(level);
         };
         if ready.is_empty() {
+            if let Some(questions) = questions {
+                for (node, deps) in nodes.iter().zip(waiting.iter()) {
+                    let (Some(deps), Source::Url(template)) = (deps, &node.entry.source) else {
+                        continue;
+                    };
+                    for path in &template.refs {
+                        if let Some(Some(source)) = path
+                            .strip_prefix("ask.")
+                            .and_then(|name| questions.source(name))
+                        {
+                            if nodes.iter().enumerate().any(|(index, target)| {
+                                deps.contains(index) && target.entry.name == source
+                            }) {
+                                return Err(node.label().error(
+                                    None,
+                                    &format!(
+                                        "data dependency cycle through `{path}` and `{source}`"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             return Err(nodes[blocked]
                 .label()
                 .error(None, "blocked by a data dependency cycle"));

@@ -611,6 +611,16 @@ pub enum MdsError {
         src: Option<Arc<miette::NamedSource<String>>>,
     },
 
+    /// The supplied answers do not match the questions of the entry module.
+    #[error("{message}")]
+    #[diagnostic(code(mds::ask))]
+    #[non_exhaustive]
+    Ask {
+        message: String,
+        /// The questions in source order.
+        questions: Vec<crate::AskQuestion>,
+    },
+
     /// Data entries need network access but have no replay value, or a step compile
     /// refused a request of a URL entry.
     #[error("network access denied for data entries: {entries}")]
@@ -1616,6 +1626,7 @@ impl MdsError {
             | MdsError::NetworkDenied { .. }
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
+            | MdsError::Ask { .. }
             | MdsError::DataTypeError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }
@@ -1725,6 +1736,7 @@ impl MdsError {
             | MdsError::NetworkDenied { .. }
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
+            | MdsError::Ask { .. }
             | MdsError::DataTypeError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }

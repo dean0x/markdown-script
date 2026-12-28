@@ -279,7 +279,17 @@ impl ModuleCache {
         } else {
             None
         };
-        let bindings = self.bind_data(&data, mapping, is_md, ctx.runtime_vars, &mut vars)?;
+        let questions = crate::ask::Questions::new(mapping, ctx.key);
+        let bindings = self.bind_data(
+            &data,
+            resolve::FrontmatterNames::Parsed {
+                mapping,
+                is_md,
+                questions,
+            },
+            ctx.runtime_vars,
+            &mut vars,
+        )?;
         let mut scope = Scope::with_layers(Arc::clone(ctx.runtime_vars), Arc::new(vars));
         bindings.apply(&mut scope);
         Ok((scope, imports, data))
@@ -320,13 +330,41 @@ impl ModuleCache {
     pub(super) fn bind_data(
         &mut self,
         chain: &resolve::Chain,
-        mapping: Option<&serde_yaml_ng::Mapping>,
-        is_md: bool,
+        frontmatter: resolve::FrontmatterNames<'_>,
         runtime: &VarLayer,
         vars: &mut VarLayer,
     ) -> Result<DataBindings, MdsError> {
+        let questions = frontmatter.questions();
+        let host = self.data.answers.clone();
+        let host = host.as_deref();
+        if questions.is_none()
+            && self.resolving.len() == 1
+            && self.data.compile
+            && host.is_some_and(|answers| !answers.is_empty())
+        {
+            return Err(crate::ask::answer_error(
+                "an answer names an unknown question",
+                "",
+                Vec::new(),
+            ));
+        }
+        let mut answers = questions
+            .filter(|_| self.data.compile)
+            .map(|questions| crate::ask::Resolution::new(questions, host));
         if !resolve::Declarations::contains_data(chain) {
-            return Ok(Default::default());
+            let mut bindings = DataBindings::default();
+            if let Some(questions) = questions {
+                questions.check_sources(&|_| false)?;
+                finish_answers(
+                    answers,
+                    runtime,
+                    vars,
+                    &mut bindings,
+                    &mut self.data.pending,
+                    &mut self.budget.mem,
+                )?;
+            }
+            return Ok(bindings);
         }
         // No data is read unless the whole graph passed its check.
         if let Some(refusal) = &self.graph_refusal {
@@ -345,7 +383,7 @@ impl ModuleCache {
         let entry_key = self.resolving.first().map(String::as_str);
         let result = resolve::Declarations::with_graph(
             chain,
-            resolve::FrontmatterNames::Parsed { mapping, is_md },
+            frontmatter,
             runtime,
             &mut self.budget.mem,
             |count, graph, mem| {
@@ -397,7 +435,7 @@ impl ModuleCache {
                         if !analyze_data {
                             return Err(MdsError::undefined_var(&node.entry.name));
                         }
-                        if !data.pending {
+                        if !data.pending && questions.is_none() {
                             return Err(MdsError::internal());
                         }
                         if let Some(check) = check_pages {
@@ -410,11 +448,15 @@ impl ModuleCache {
                         )?;
                         pending.insert(name.clone());
                     }
-                    return Ok(DataBindings {
+                    let mut bindings = DataBindings {
                         names,
                         pending,
                         collections,
-                    });
+                    };
+                    if questions.is_some() {
+                        finish_answers(None, runtime, vars, &mut bindings, &mut data.pending, mem)?;
+                    }
+                    return Ok(bindings);
                 }
                 // Only a step compile has a context for its URL entries.
                 if graph.frontier().next().is_some() && data.net.is_none() {
@@ -455,9 +497,13 @@ impl ModuleCache {
                             continue;
                         }
                         Source::Url(template) => {
+                            if let Some(answers) = &mut answers {
+                                answers.refresh(runtime, vars, mem)?;
+                            }
                             let ctx = data.net.as_mut().ok_or_else(MdsError::internal)?;
                             let scope = step::EntryScope {
                                 runtime,
+                                answers: answers.as_ref(),
                                 vars,
                                 pending: &pending,
                                 entry_module: Some(node.position.0) == entry_key,
@@ -506,11 +552,22 @@ impl ModuleCache {
                     bind_entry(&node.entry.name, value, vars, mem)?;
                     data.bound_external = true;
                 }
-                Ok(DataBindings {
+                let mut bindings = DataBindings {
                     names,
                     pending,
                     collections,
-                })
+                };
+                if questions.is_some() {
+                    finish_answers(
+                        answers.take(),
+                        runtime,
+                        vars,
+                        &mut bindings,
+                        &mut data.pending,
+                        mem,
+                    )?;
+                }
+                Ok(bindings)
             },
         );
         // The page registry owns its charge. Do not move it into the module cache.
@@ -520,6 +577,34 @@ impl ModuleCache {
         self.commit_retained(kept);
         result.map(Option::unwrap_or_default)
     }
+}
+
+fn finish_answers(
+    answers: Option<crate::ask::Resolution<'_>>,
+    runtime: &VarLayer,
+    vars: &mut VarLayer,
+    bindings: &mut DataBindings,
+    pending: &mut bool,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    let value = if let Some(mut answers) = answers {
+        answers.refresh(runtime, vars, mem)?;
+        answers.finish()?
+    } else {
+        None
+    };
+    let name = crate::ask::NAME;
+    mem.charge(Part::Buffers, Some(2 * (size_of::<String>() + name.len())))?;
+    bindings.names.insert(name.to_owned());
+    if let Some(value) = value {
+        mem.charge(Part::Buffers, value_bytes(&value))?;
+        bind_entry(name, Arc::new(value), vars, mem)?;
+    } else {
+        mem.charge(Part::Buffers, Some(2 * (size_of::<String>() + name.len())))?;
+        bindings.pending.insert(name.to_owned());
+        *pending = true;
+    }
+    Ok(())
 }
 
 /// Bind the value of the entry `name` into the module variables.
@@ -612,6 +697,8 @@ mod tests {
                 "imports" => ("\n  - path: ./other.mds\n    as: other", false),
                 // The entries bind later as data, not as one variable.
                 "data" => ("\n  item: ./item.json", false),
+                crate::ask::NAME => ("{note: text}", false),
+                crate::ask::FAULT => ("no_answer", false),
                 // A lexer setting, never a variable.
                 crate::lexer::INDENTED_DIRECTIVES => ("true", false),
                 name => panic!("decide if `{name}` is a scope variable in an .mds module"),
