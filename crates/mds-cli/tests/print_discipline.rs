@@ -337,13 +337,11 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("lint.rs", 1),
     ("lint_sink.rs", 12),
     ("main.rs", 11),
-    // 4 since the write primitive and its tests moved to `write.rs` (#160).
+    // 4 since the write primitive and its tests moved out of `output.rs` (#160).
     ("output.rs", 4),
     // 16 since one function removes a deleted source's output, and reports it, for both
     // kinds of directory batch (#160).
     ("watch.rs", 16),
-    // The skip notices of the write primitive's tests, moved from `output.rs` (#160).
-    ("write.rs", 3),
 ];
 
 /// Files that print but have no [`SITE_FLOORS`] entry yet, each with the reason.
@@ -433,7 +431,7 @@ const SANITIZING_PRINT_HELPERS: &[&str] = &["eprint_warning"];
 /// which escapes *prose* — is an explicit allowlist entry below, so the exception is
 /// visible instead of blanket.
 const SANITIZERS: &[&str] = &[
-    // crates/mds-cli/src/output.rs — WIRE, for single-line values.
+    // crates/mds-runtime/src/text.rs — WIRE, for single-line values.
     "safe_path",
     "safe_file_display",
     "safe_inline",
@@ -706,7 +704,7 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
         "Converts only path components below the manifest base. The writer checks each relative key.",
     ),
     (
-        "output.rs",
+        "text.rs",
         "safe_path",
         1,
         "The escape helper every path in a message goes through: it strips a Windows \
@@ -891,7 +889,7 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
 ];
 
 /// The functions that turn an io, notify or tempfile error into the cause a message shows,
-/// with every path it carries dropped (`output.rs`, #390). An error reaches a message
+/// with every path it carries dropped (`output.rs`, and `text.rs` of mds-runtime, #390). An error reaches a message
 /// only as one of these, escaped: `safe_inline(io_cause(&e))`. Bare, it reaches only
 /// [`CAUSE_ESCAPING_CALLS`], which escape the cause themselves.
 const CAUSE_PRODUCERS: &[&str] = &["io_cause", "notify_cause", "private_cause", "folder_cause"];
@@ -1336,14 +1334,15 @@ fn the_raw_print_gate_rejects_a_print_in_a_new_child_module() {
     std::fs::create_dir(src.join("git")).unwrap();
     let child = src.join("git/reader.rs");
     std::fs::write(&child, "fn read() {}\n").unwrap();
-    assert!(check_raw_prints(&crate_sources_in(src, 3)).is_ok());
+    assert!(check_raw_prints(&crate_sources_in(src, "main.rs", 3)).is_ok());
 
     std::fs::write(
         &child,
         "fn read() {\n    eprintln!(\"planted print\");\n}\n",
     )
     .unwrap();
-    let error = check_raw_prints(&crate_sources_in(src, 3)).expect_err("reject the raw print");
+    let error =
+        check_raw_prints(&crate_sources_in(src, "main.rs", 3)).expect_err("reject the raw print");
     assert!(error.contains("print-discipline violation:"));
     assert!(error.lines().any(|line| line == "  reader.rs:2"));
 }
@@ -2267,7 +2266,7 @@ fn the_guard_rejects_a_dynamic_format_string() {
 /// with its `#[cfg(test)]` items left out.
 #[test]
 fn paths_become_text_only_in_the_listed_functions() {
-    let sources = crate_sources();
+    let sources = message_sources();
     let mut stray: Vec<String> = Vec::new();
     let mut found = 0usize;
     for (name, src) in &sources {
@@ -2332,7 +2331,7 @@ fn paths_become_text_only_in_the_listed_functions() {
 /// each with its exact site count and why it names no path.
 #[test]
 fn messages_interpolate_an_error_only_as_its_cause() {
-    let sources = crate_sources();
+    let sources = message_sources();
     let mut violations: Vec<String> = Vec::new();
     // `(file, expression, line)` of every value a PATH_FREE_ERRORS entry names.
     let mut exempt: Vec<(String, String, usize)> = Vec::new();
@@ -3314,10 +3313,31 @@ fn writer_macro_bodies(masked: &str) -> Vec<std::ops::RangeInclusive<usize>> {
 /// missing a file. A `#[path]` attribute, which that resolution does not model, fails it
 /// too.
 fn crate_sources() -> Vec<(String, String)> {
-    crate_sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), 7)
+    crate_sources_in(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        "main.rs",
+        7,
+    )
 }
 
-fn crate_sources_in(src_dir: &Path, min_declared: usize) -> Vec<(String, String)> {
+/// The sources whose messages the path and cause rules read: mds-cli's, and those of
+/// mds-runtime, the file writer, which words the write and removal failures the CLI shows.
+/// The writer's prints need no rule here: `crates/mds-runtime/tests/print_scan.rs` refuses
+/// each one.
+fn message_sources() -> Vec<(String, String)> {
+    let writer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mds-runtime/src");
+    let mut sources = crate_sources();
+    for (name, src) in crate_sources_in(&writer, "lib.rs", 3) {
+        assert!(
+            !sources.iter().any(|(cli, _)| *cli == name),
+            "a file of the writer has the name of a file of the CLI: {name}"
+        );
+        sources.push((name, src));
+    }
+    sources
+}
+
+fn crate_sources_in(src_dir: &Path, root: &str, min_declared: usize) -> Vec<(String, String)> {
     let files = rust_files(src_dir);
     let sources: Vec<(String, String)> = files
         .iter()
@@ -3327,7 +3347,7 @@ fn crate_sources_in(src_dir: &Path, min_declared: usize) -> Vec<(String, String)
         })
         .collect();
 
-    let declared = declared_module_files(&src_dir.join("main.rs"));
+    let declared = declared_module_files(&src_dir.join(root));
     let unread: Vec<&PathBuf> = declared.iter().filter(|f| !files.contains(f)).collect();
     assert!(
         declared.len() >= min_declared && unread.is_empty(),

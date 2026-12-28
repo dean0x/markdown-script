@@ -1,6 +1,6 @@
 //! The dependency gate of the core and the WASM build (#405, TP-98): no HTTP, TLS, URL,
-//! async runtime or sender crate is in the normal-dependency tree of `mds-core` or
-//! `mds-wasm` for any target, and no workspace crate depends on a logger crate.
+//! async runtime, sender or file writer crate is in the normal-dependency tree of
+//! `mds-core` or `mds-wasm` for any target, and no workspace crate depends on a logger crate.
 //!
 //! The gate reads two sources, and neither needs network access:
 //! - `cargo metadata --no-deps --offline --locked` for the dependency kinds of each
@@ -13,8 +13,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::process::Command;
 
 /// The crates that the core and the WASM build must never depend on: HTTP, TLS, URL,
-/// async runtimes, root lists and the native sender.
-const NETWORK_CRATES: [&str; 21] = [
+/// async runtimes, root lists, the native sender and the file writer of the command line.
+const BANNED_CRATES: [&str; 22] = [
     "ureq",
     "ureq-proto",
     "http",
@@ -36,6 +36,7 @@ const NETWORK_CRATES: [&str; 21] = [
     "native-tls",
     "openssl",
     "mds-fetch",
+    "mds-runtime",
 ];
 
 /// Logger crates. A logger would write the request text that ureq logs at the debug and
@@ -226,12 +227,12 @@ fn workspace_normal_deps() -> NormalDeps {
 /// lock lists a dev-dependency of the WASM crate that the tree leaves out. The same gate
 /// finds the network crates of the sender.
 #[test]
-fn the_core_and_wasm_trees_hold_no_network_crate() {
+fn the_core_and_wasm_trees_hold_no_banned_crate() {
     let lock = workspace_lock();
     let normal = workspace_normal_deps();
     let roots = ["mds-core", "mds-wasm"];
     assert_eq!(
-        banned_in(&lock, Some(&normal), &roots, &NETWORK_CRATES),
+        banned_in(&lock, Some(&normal), &roots, &BANNED_CRATES),
         Ok(Vec::new())
     );
     let packages = parse_lock(&lock);
@@ -248,13 +249,15 @@ fn the_core_and_wasm_trees_hold_no_network_crate() {
         .iter()
         .any(|(name, _)| name == "wasm-bindgen-test"));
     assert!(!names.contains("wasm-bindgen-test"));
-    let sender = banned_in(&lock, Some(&normal), &["mds-fetch"], &NETWORK_CRATES).unwrap();
+    let sender = banned_in(&lock, Some(&normal), &["mds-fetch"], &BANNED_CRATES).unwrap();
     for found in ["ureq", "rustls", "ring", "webpki-root-certs", "mds-fetch"] {
         assert!(
             sender.iter().any(|name| name == found),
             "{found}: {sender:?}"
         );
     }
+    let cli = banned_in(&lock, Some(&normal), &["mds-cli"], &BANNED_CRATES).unwrap();
+    assert!(cli.iter().any(|name| name == "mds-runtime"), "{cli:?}");
 }
 
 /// No workspace crate depends on a logger crate, for any kind of dependency. Control:
@@ -350,7 +353,7 @@ fn the_gate_finds_planted_crates() {
     let normal = planted_kinds(&["serde", "ureq"]);
     let expected = Ok(vec!["ureq".to_owned(), "rustls".to_owned()]);
     for root in ["mds-core", "mds-wasm"] {
-        let found = banned_in(PLANTED, Some(&normal), &[root], &NETWORK_CRATES);
+        let found = banned_in(PLANTED, Some(&normal), &[root], &BANNED_CRATES);
         assert_eq!(found, expected, "{root}");
     }
     assert_eq!(
@@ -359,7 +362,7 @@ fn the_gate_finds_planted_crates() {
     );
     let dev_only = planted_kinds(&["serde"]);
     assert_eq!(
-        banned_in(PLANTED, Some(&dev_only), &["mds-wasm"], &NETWORK_CRATES),
+        banned_in(PLANTED, Some(&dev_only), &["mds-wasm"], &BANNED_CRATES),
         Ok(Vec::new())
     );
 }
@@ -370,10 +373,10 @@ fn the_gate_finds_planted_crates() {
 fn the_gate_fails_closed_on_an_unknown_edge() {
     let normal = planted_kinds(&["serde", "ureq"]);
     let check = |lock: &str, normal: &NormalDeps| {
-        banned_in(lock, Some(normal), &["mds-core"], &NETWORK_CRATES)
+        banned_in(lock, Some(normal), &["mds-core"], &BANNED_CRATES)
     };
     assert!(check(PLANTED, &normal).is_ok());
-    assert!(banned_in(PLANTED, Some(&normal), &["mds-napi"], &NETWORK_CRATES).is_err());
+    assert!(banned_in(PLANTED, Some(&normal), &["mds-napi"], &BANNED_CRATES).is_err());
     let renamed = PLANTED.replace(" \"serde\",\n", " \"serde_json\",\n");
     assert!(check(&renamed, &planted_kinds(&["serde_json", "ureq"])).is_err());
     assert!(check(
