@@ -163,7 +163,9 @@ fn numeric_errors_do_not_repeat_answers() {
         ),
     ] {
         let source = format!("---\nask: {{note: text}}\n---\n{{{{{expr}}}}}");
-        let error = render(&source, &[("note", answer)]).unwrap_err().serialize();
+        let error = render(&source, &[("note", answer)])
+            .unwrap_err()
+            .serialize();
         assert_eq!(error.code, "mds::builtin");
         assert!(error.message.contains(reason));
         assert!(!error.message.contains(answer), "{expr}");

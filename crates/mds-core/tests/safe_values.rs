@@ -828,6 +828,18 @@ fn data_cannot_complete_a_link_or_definition_from_template_brackets() {
 }
 
 #[test]
+fn a_define_keeps_the_end_of_data_safe_after_it_trims_spaces() {
+    let body = "@define label(p):\n{{p}}\n@end\n{{label(x)}}(path)";
+    for value in ["[a] ", "[a]\n", "[a]\t"] {
+        check(body, json!(value), r"[a\](path)");
+    }
+    check(body, json!("a\\ "), r"a\\(path)");
+    check(body, json!("a `word` "), r"a \`word\`(path)");
+    check(&body.replace("(path)", "note>"), json!("< "), "&lt;note>");
+    check("{{x}} text", json!("[a] "), "[a]  text");
+}
+
+#[test]
 fn a_define_with_no_caller_boundary_proof_cannot_complete_a_link() {
     let defines = "@define inner(p, blank):\n{{blank}}{{p}}\n@end\n@define outer(p, blank):\n{{inner(p, blank)}}\n@end\n";
     for call in ["inner", "outer"] {
