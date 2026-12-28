@@ -1170,3 +1170,44 @@ fn safe_line_uses_bounded_context() {
         );
     }
 }
+
+#[test]
+fn normal_values_keep_their_text_across_fragment_boundaries() {
+    for raw in [
+        "Done!",
+        r#"{"a": 1}"#,
+        "Use {name} here",
+        ":rocket: Launch",
+        "[Bug] Login fails",
+        "Version 1",
+    ] {
+        check("- {{x}}\n", json!(raw), &format!("- {raw}"));
+        check("@define f(p):\n{{p}}\n@end\n{{f(x)}}", json!(raw), raw);
+        for (main, part, expected) in [
+            (
+                "@import \"./part.mds\" as part\n@include part",
+                format!("{HEAD}{{{{x}}}}"),
+                format!("{raw}\n"),
+            ),
+            (
+                "@import \"./part.mds\" as part\n@include part\n- {{x}}",
+                "Intro.\n\n".into(),
+                format!("Intro.\n\n- {raw}\n"),
+            ),
+        ] {
+            let files = HashMap::from([
+                ("main.mds".into(), format!("{HEAD}{main}")),
+                ("part.mds".into(), part),
+                ("value.json".into(), json!(raw).to_string()),
+            ]);
+            let result = mds::compile_virtual_fs(
+                VirtualFs::new(files),
+                "main.mds",
+                None,
+                CompileOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(result.into_markdown().unwrap(), expected, "{main}: {raw:?}");
+        }
+    }
+}

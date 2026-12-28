@@ -6,7 +6,7 @@ use serde_json::json;
 
 const HEAD: &str = "---\ndata: {x: ./x.json, y: ./y.json, items: ./items.json}\n---\n";
 const SEED: u64 = 0xd4b8_dc2a_7cfe_9f31;
-const RANDOM: usize = 128;
+const RANDOM: usize = 1_000;
 
 #[derive(Clone, Copy)]
 struct Position {
@@ -45,6 +45,10 @@ const fn modules(
 }
 
 impl Position {
+    fn prints_pair(self) -> bool {
+        self.body.contains("{{y}}") || self.extra.iter().any(|(_, text)| text.contains("{{y}}"))
+    }
+
     fn with(self, x: &str, y: &str) -> String {
         self.render(x, y)
             .unwrap_or_else(|error| panic!("{}: {x:?}: {error}", self.name))
@@ -204,6 +208,7 @@ const POSITIONS: &[Position] = &[
     file("line end", "Text {{x}}"),
     file("value alone", "{{x}}"),
     file("adjacent values", "{{x}}{{y}}"),
+    file("values around a space", "{{x}} {{y}}"),
     file("ordered list", "1. {{x}} tail"),
     file("heading", "# Text {{x}}"),
     file("existing table", "| A | B |\n|---|---|\n| {{x}} | B |"),
@@ -290,6 +295,7 @@ const VALUES: &[&str] = &[
     "<em>text</em>",
     "<1@example.org>",
     "<5",
+    "@example.org>",
     "(path)",
     ": text",
     "!",
@@ -318,29 +324,46 @@ const VALUES: &[&str] = &[
 ];
 
 // Return the shortest mismatch found by removing characters one at a time.
-fn shrink(at: Position, value: &str, expected: &Structure) -> String {
-    let mut value: Vec<char> = value.chars().collect();
-    for _ in 0..value.len() {
-        let next = (0..value.len()).find(|&i| {
-            let candidate: String = value[..i].iter().chain(&value[i + 1..]).collect();
-            let has_text = candidate.chars().any(|ch| !ch.is_whitespace());
-            has_text
-                && !refused_by_data_file(&candidate)
-                && structure(&at.with(&candidate, "x")) != *expected
+fn shrink(at: Position, x: &str, y: &str, expected: &Structure) -> (String, String) {
+    let mut values = [x.to_owned(), y.to_owned()];
+    for _ in 0..x.chars().count() + y.chars().count() {
+        let next = (0..if at.prints_pair() { 2 } else { 1 }).find_map(|i| {
+            let value = &values[i];
+            value.char_indices().find_map(|(start, ch)| {
+                let mut candidate = value.clone();
+                candidate.drain(start..start + ch.len_utf8());
+                if candidate.trim().is_empty() || refused_by_data_file(&candidate) {
+                    return None;
+                }
+                let (x, y) = if i == 0 {
+                    (&candidate, &values[1])
+                } else {
+                    (&values[0], &candidate)
+                };
+                (structure(&at.with(x, y)) != *expected).then_some((i, candidate))
+            })
         });
-        let Some(i) = next else { break };
-        value.remove(i);
+        let Some((i, candidate)) = next else { break };
+        values[i] = candidate;
     }
-    value.into_iter().collect()
+    let [x, y] = values;
+    (x, y)
 }
 
 fn assert_control(at: Position) {
+    let output = at.with("first word", "second word");
     assert!(
-        at.with("control word", "control word")
-            .contains("control word"),
-        "{}: input did not reach the output",
+        output.contains("first word"),
+        "{}: first input did not reach the output",
         at.name
     );
+    if at.prints_pair() {
+        assert!(
+            output.contains("second word"),
+            "{}: second input did not reach the output",
+            at.name
+        );
+    }
 }
 
 fn difference(want: &Structure, got: &Structure) -> String {
@@ -435,7 +458,7 @@ fn data_keeps_the_shape_of_named_boundaries() {
     assert_eq!(bad, 0, "named inputs changed the structure");
 }
 
-fn random_value(state: &mut u64) -> String {
+fn random_value(state: &mut u64, input: Input) -> String {
     fn next(state: &mut u64) -> usize {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -443,11 +466,16 @@ fn random_value(state: &mut u64) -> String {
         (*state >> 32) as usize
     }
     let alphabet: Vec<char> =
-        "!#-+*.):=_~|`<>&[](){}\\a0 \t\r\n\u{a0}\u{2003}\u{3000}\u{feff}\u{85}"
+        "!#-+*.):=_~|`<>&[](){}\\ax@0 \t\r\n\u{a0}\u{2003}\u{3000}\u{feff}\u{85}"
             .chars()
             .collect();
     let mut value: String = (0..1 + next(state) % 24)
         .map(|_| alphabet[next(state) % alphabet.len()])
+        .map(|ch| match ch {
+            '\t' | '\n' if matches!(input, Input::Answer | Input::Message) => 'x',
+            '\r' | '\u{feff}' | '\u{85}' => '\u{a0}',
+            _ => ch,
+        })
         .collect();
     if value.chars().all(char::is_whitespace) {
         value.push('a');
@@ -467,54 +495,55 @@ fn assert_data_refusal(at: Position, value: &str) {
     assert!(error.message.contains("forbidden character"));
 }
 
+fn refused(at: Position, value: &str) -> bool {
+    (matches!(at.input, Input::Answer | Input::Message) && value.contains(['\t', '\n']))
+        || refused_by_data_file(value)
+}
+
 #[test]
 fn data_keeps_the_shape_of_the_page() {
     let mut bad = 0;
-    let mut printed = 0;
     for &at in POSITIONS {
         assert_control(at);
+        let pair = at.prints_pair();
+        let ys = if pair { VALUES } else { &["x"] };
         let expected = structure(&at.with("x", "x"));
-        for &value in VALUES {
-            if matches!(at.input, Input::Answer | Input::Message)
-                && value
-                    .chars()
-                    .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{feff}'))
-            {
-                continue;
-            }
-            if refused_by_data_file(value) {
+        let mut printed = 0;
+        for &x in VALUES {
+            if refused(at, x) {
                 if matches!(at.input, Input::File) {
-                    assert_data_refusal(at, value);
+                    assert_data_refusal(at, x);
                 }
                 continue;
             }
-            if structure(&at.with(value, "x")) != expected {
-                if printed < 145 {
-                    check(at, &expected, value, "x", "corpus");
-                    printed += 1;
+            for &y in ys.iter().filter(|y| !refused(at, y)) {
+                if structure(&at.with(x, y)) != expected {
+                    if printed < 12 {
+                        check(at, &expected, x, y, "corpus");
+                        printed += 1;
+                    }
+                    bad += 1;
                 }
-                bad += 1;
             }
-        }
-        if !matches!(at.input, Input::File) {
-            continue;
         }
         let mut state = SEED;
+        let mut printed = 0;
         for _ in 0..RANDOM {
-            let value = random_value(&mut state);
-            if refused_by_data_file(&value) {
-                assert_data_refusal(at, &value);
-                continue;
-            }
-            if structure(&at.with(&value, "x")) != expected {
-                if printed < 145 {
-                    let small = shrink(at, &value, &expected);
+            let x = random_value(&mut state, at.input);
+            let y = if pair {
+                random_value(&mut state, at.input)
+            } else {
+                String::from("x")
+            };
+            if structure(&at.with(&x, &y)) != expected {
+                if printed < 6 {
+                    let (small_x, small_y) = shrink(at, &x, &y, &expected);
                     check(
                         at,
                         &expected,
-                        &small,
-                        "x",
-                        &format!("seed {SEED:#x}, original {value:?}"),
+                        &small_x,
+                        &small_y,
+                        &format!("seed {SEED:#x}, original ({x:?}, {y:?})"),
                     );
                     printed += 1;
                 }
@@ -523,4 +552,62 @@ fn data_keeps_the_shape_of_the_page() {
         }
     }
     assert_eq!(bad, 0, "corpus or random inputs changed the structure");
+}
+
+#[test]
+fn data_labels_can_refer_only_to_template_definitions() {
+    let at = file(
+        "template definitions",
+        "Read {{x}}\n\n[ref]: path\n\n[^note]: Note text.",
+    );
+    let plain = structure(&at.with("x", "x"));
+    assert_eq!(plain.definitions, [("ref".into(), "path".into(), None)]);
+    let link = structure(&at.with("[ref]", "x"));
+    assert!(link.events.iter().any(|event| matches!(event,
+        Event::Start(Tag::Link { dest_url, .. }) if dest_url.as_ref() == "path")));
+    let footnote = structure(&at.with("[^note]", "x"));
+    assert!(footnote.events.iter().any(|event| matches!(event,
+        Event::FootnoteReference(label) if label.as_ref() == "note")));
+    assert_eq!(link.definitions, plain.definitions);
+    assert_eq!(footnote.definitions, plain.definitions);
+    let at = file(
+        "data cannot supply a definition",
+        "{{x}}\n\nRead [ref].\n\n[ref]: path",
+    );
+    let plain = structure(&at.with("x", "x"));
+    let output = at.with("[ref]: other", "x");
+    assert!(output.contains("other"));
+    assert_eq!(structure(&output), plain);
+}
+
+#[test]
+fn the_heading_attribute_extension_can_read_a_define_return() {
+    let at = file(
+        "define in a heading",
+        "@define f(p):\n{{p}}\n@end\n# Text {{f(x)}}",
+    );
+    let plain = structure(&at.with("x", "x"));
+    assert!(matches!(
+        plain.events.first(),
+        Some(Event::Start(Tag::Heading { id: None, .. }))
+    ));
+    let data = structure(&at.with("{#name}", "x"));
+    assert!(
+        matches!(data.events.first(), Some(Event::Start(Tag::Heading { id: Some(id), .. })) if id.as_ref() == "name")
+    );
+}
+
+#[test]
+fn an_unknown_tail_can_leave_an_image_mark_before_a_template_link() {
+    let at = modules(
+        "include before link",
+        "@import \"./part.mds\" as part\n@include part\n[label](path)",
+        &[("part.mds", "{{x}}")],
+    );
+    let plain = structure(&at.with("x", "x"));
+    assert!(plain.events.iter().any(|event| matches!(event,
+        Event::Start(Tag::Link { dest_url, .. }) if dest_url.as_ref() == "path")));
+    let data = structure(&at.with("!", "x"));
+    assert!(data.events.iter().any(|event| matches!(event,
+        Event::Start(Tag::Image { dest_url, .. }) if dest_url.as_ref() == "path")));
 }
