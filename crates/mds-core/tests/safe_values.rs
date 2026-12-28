@@ -799,3 +799,50 @@ fn code_span_proof_requires_balanced_earlier_lines() {
     );
     check("a `b`\nc d `{{x}}`", data, "a `b`\nc d `<em>data</em>`");
 }
+#[test]
+fn parse_json_returns_data_with_its_shape_intact() {
+    let raw = json!({"items": [{"show": false,"name": "omit"}, {"show": true,"name":"<img src=q>\n# Title"}]}).to_string();
+    check("@define show(p):\n@for item in p.items:\n@if item.show:\n{{item.name}}\n@end\n@end\n@end\n{{show(parse_json(x))}}", json!(raw), "&lt;img src=q> # Title");
+    check(
+        "@for item in parse_json(\"[1,2]\"):\n{{item}}\n@end",
+        json!(null),
+        "1\n2",
+    );
+    check(
+        "@define parse_json(p):\n{{p}}\n@end\n{{parse_json(x)}}",
+        json!("not JSON"),
+        "not JSON",
+    );
+}
+
+#[test]
+fn parse_json_refuses_bad_data_without_printing_its_value() {
+    for (raw, hint) in [
+        ("not-json marker".to_owned(), "invalid JSON"),
+        (r#"{"item":"marker","item":1}"#.to_owned(), "duplicate"),
+        (format!("{}0{}", "[".repeat(65), "]".repeat(65)), "depth"),
+        (r#"{"items":["marker\u0000"]}"#.to_owned(), "items[0]"),
+        ("9007199254740993".to_owned(), "allowed range"),
+        (format!("[{}0]", "0,".repeat(200_000)), "node count"),
+    ] {
+        let error = compile_error("{{length(parse_json(x))}}", json!(raw));
+        let code = if hint == "node count" {
+            "mds::resource_limit"
+        } else {
+            "mds::data"
+        };
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(hint), "{hint}: {error:?}");
+        assert!(error.message.contains("parse_json()"));
+        assert!(!error.message.contains("marker"));
+    }
+    let fs = VirtualFs::new(HashMap::from([(
+        "main.mds".into(),
+        "{{parse_json(host)}}".into(),
+    )]));
+    let vars = HashMap::from([("host".into(), Value::from(" ".repeat(10 * 1024 * 1024 + 1)))]);
+    let error = mds::compile_virtual_fs(fs, "main.mds", Some(vars), CompileOptions::default())
+        .unwrap_err()
+        .serialize();
+    assert_eq!(error.code, "mds::resource_limit");
+}

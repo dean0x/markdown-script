@@ -11,9 +11,11 @@
 //! **Array:** `split`, `join`, `length`, `first`, `last`, `reverse`, `sort`,
 //! `unique`, `slice` (array variant)
 //!
-//! **Conversion:** `string`, `number`, `date`
+//! **Conversion:** `string`, `number`, `date`, `parse_json`
 //!
 //! **Date arithmetic:** `days_between`
+//!
+//! **Markdown blocks:** `quote`, `code`
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -250,7 +252,19 @@ static BUILTINS: &[BuiltinMeta] = &[
         handler: Handler::Managed(Output::Code, blocks::code),
         bound: Bound::Managed,
     },
+    BuiltinMeta {
+        name: "parse_json",
+        min_args: 1,
+        max_args: 1,
+        handler: Handler::Managed(Output::Plain, builtin_parse_json),
+        bound: Bound::Managed,
+    },
 ];
+
+fn builtin_parse_json(args: &[Value], _: bool, mem: &mut MemBudget) -> Result<Value, MdsError> {
+    let text = require_string(args, "parse_json")?;
+    crate::data::parse_json_expression(text, mem)
+}
 
 /// Look up a built-in function by name.
 ///

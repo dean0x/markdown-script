@@ -15,7 +15,7 @@ pub(crate) mod step;
 pub(crate) mod url;
 pub(crate) mod wire;
 
-pub(crate) use convert::{convert, Accept, DataInput, DataLabel};
+pub(crate) use convert::{convert, parse_json_expression, Accept, DataInput, DataLabel};
 
 #[cfg(test)]
 mod convert_tests;
