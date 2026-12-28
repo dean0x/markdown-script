@@ -10,6 +10,8 @@ Report vulnerabilities privately through GitHub's
 This routes the report to the maintainers privately and lets us collaborate on a
 fix and coordinated disclosure.
 
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+
 Please include, where possible:
 
 - A description of the issue and its impact
@@ -27,8 +29,7 @@ only; please upgrade to the newest release before reporting.
 
 ## Security model & built-in controls
 
-A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
-MDS treats templates, their imports, and outside values as input that needs checks.
+MDS treats template sources, imported modules, data files, OKF pages, answers and runtime variables as untrusted input.
 See [data files](spec.md#412-data-sources-data) and [OKF page imports](spec.md#okf-page-imports).
 The [safe line](spec.md#the-safe-line) covers data output in Markdown. It does not make the output safe for other uses.
 Do not pass interpolated values to a shell as command text.

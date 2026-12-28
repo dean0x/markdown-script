@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Before you upgrade
 
-- A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+
 - Rename old `ask` bindings and old `ask:` or `on_fault:` metadata. MDS reserves these names for [runtime inputs](spec.md#questions-and-the-utc-day).
 - Data prints on [one safe line](spec.md#the-safe-line). This includes answers, page fields, and data entry overrides from `vars`, `--vars`, `--set`, or `--set-string`.
   MDS writes a backslash before a mark, or `&lt;` for `<`, only where the mark can act. For example, `List<String>` becomes `List&lt;String>`.

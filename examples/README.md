@@ -1,7 +1,7 @@
 # MDS Examples
 
-Runnable examples demonstrating the MDS language and its integrations. Compile
-any `.mds` file with the CLI:
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+Build any `.mds` file with the CLI:
 
 ```bash
 mds build examples/ai-agent/system-prompt.mds -o -
