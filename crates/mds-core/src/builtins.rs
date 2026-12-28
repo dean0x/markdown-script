@@ -19,7 +19,11 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::error::MdsError;
-use crate::evaluator::budget::{display_len, format_exact, render_prefixed_value, render_value};
+use crate::evaluator::budget::{
+    display_len, format_exact, render_prefixed_value, render_value, MemBudget,
+};
+
+mod blocks;
 use crate::limits::{MAX_ARRAY_ELEMENTS, MAX_OUTPUT_SIZE};
 use crate::value::Value;
 
@@ -32,8 +36,31 @@ pub(crate) struct BuiltinMeta {
     pub name: &'static str,
     pub min_args: usize,
     pub max_args: usize,
-    pub handler: fn(&[Value]) -> Result<Value, MdsError>,
+    pub handler: Handler,
     pub bound: Bound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Plain,
+    Quote,
+    Code,
+}
+
+type ManagedBuiltin = fn(&[Value], bool, &mut MemBudget) -> Result<Value, MdsError>;
+
+pub(crate) enum Handler {
+    Plain(fn(&[Value]) -> Result<Value, MdsError>),
+    Managed(Output, ManagedBuiltin),
+}
+
+impl Handler {
+    pub(crate) fn output(&self) -> Output {
+        match self {
+            Self::Plain(_) => Output::Plain,
+            Self::Managed(output, _) => *output,
+        }
+    }
 }
 
 /// The memory a built-in call can make, which the compile budget charges before
@@ -52,6 +79,8 @@ pub(crate) enum Bound {
     Input,
     /// The parts of a split string and the array that holds them.
     Split,
+    /// The handler counts and charges its own temporary values and result.
+    Managed,
 }
 
 /// All built-in function definitions.
@@ -69,63 +98,63 @@ static BUILTINS: &[BuiltinMeta] = &[
         name: "upper",
         min_args: 1,
         max_args: 1,
-        handler: builtin_upper,
+        handler: Handler::Plain(builtin_upper),
         bound: Bound::Exact(upper_result_len),
     },
     BuiltinMeta {
         name: "lower",
         min_args: 1,
         max_args: 1,
-        handler: builtin_lower,
+        handler: Handler::Plain(builtin_lower),
         bound: Bound::Exact(lower_capacity),
     },
     BuiltinMeta {
         name: "trim",
         min_args: 1,
         max_args: 1,
-        handler: builtin_trim,
+        handler: Handler::Plain(builtin_trim),
         bound: Bound::Exact(trim_result_len),
     },
     BuiltinMeta {
         name: "replace",
         min_args: 3,
         max_args: 3,
-        handler: builtin_replace,
+        handler: Handler::Plain(builtin_replace),
         bound: Bound::Exact(replace_output_len),
     },
     BuiltinMeta {
         name: "split",
         min_args: 2,
         max_args: 2,
-        handler: builtin_split,
+        handler: Handler::Plain(builtin_split),
         bound: Bound::Split,
     },
     BuiltinMeta {
         name: "starts_with",
         min_args: 2,
         max_args: 2,
-        handler: builtin_starts_with,
+        handler: Handler::Plain(builtin_starts_with),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "ends_with",
         min_args: 2,
         max_args: 2,
-        handler: builtin_ends_with,
+        handler: Handler::Plain(builtin_ends_with),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "slice",
         min_args: 2,
         max_args: 3,
-        handler: builtin_slice,
+        handler: Handler::Plain(builtin_slice),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "contains",
         min_args: 2,
         max_args: 2,
-        handler: builtin_contains,
+        handler: Handler::Plain(builtin_contains),
         bound: Bound::Scalar,
     },
     // Array operations
@@ -133,49 +162,49 @@ static BUILTINS: &[BuiltinMeta] = &[
         name: "join",
         min_args: 2,
         max_args: 2,
-        handler: builtin_join,
+        handler: Handler::Plain(builtin_join),
         bound: Bound::Exact(join_result_len),
     },
     BuiltinMeta {
         name: "length",
         min_args: 1,
         max_args: 1,
-        handler: builtin_length,
+        handler: Handler::Plain(builtin_length),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "first",
         min_args: 1,
         max_args: 1,
-        handler: builtin_first,
+        handler: Handler::Plain(builtin_first),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "last",
         min_args: 1,
         max_args: 1,
-        handler: builtin_last,
+        handler: Handler::Plain(builtin_last),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "reverse",
         min_args: 1,
         max_args: 1,
-        handler: builtin_reverse,
+        handler: Handler::Plain(builtin_reverse),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "sort",
         min_args: 1,
         max_args: 1,
-        handler: builtin_sort,
+        handler: Handler::Plain(builtin_sort),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "unique",
         min_args: 1,
         max_args: 1,
-        handler: builtin_unique,
+        handler: Handler::Plain(builtin_unique),
         bound: Bound::Input,
     },
     // Type conversion
@@ -183,29 +212,43 @@ static BUILTINS: &[BuiltinMeta] = &[
         name: "string",
         min_args: 1,
         max_args: 1,
-        handler: builtin_string,
+        handler: Handler::Plain(builtin_string),
         bound: Bound::Exact(string_result_len),
     },
     BuiltinMeta {
         name: "number",
         min_args: 1,
         max_args: 1,
-        handler: builtin_number,
+        handler: Handler::Plain(builtin_number),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "date",
         min_args: 1,
         max_args: 1,
-        handler: builtin_date,
+        handler: Handler::Plain(builtin_date),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "days_between",
         min_args: 2,
         max_args: 2,
-        handler: builtin_days_between,
+        handler: Handler::Plain(builtin_days_between),
         bound: Bound::Scalar,
+    },
+    BuiltinMeta {
+        name: "quote",
+        min_args: 1,
+        max_args: 1,
+        handler: Handler::Managed(Output::Quote, blocks::quote),
+        bound: Bound::Managed,
+    },
+    BuiltinMeta {
+        name: "code",
+        min_args: 1,
+        max_args: 2,
+        handler: Handler::Managed(Output::Code, blocks::code),
+        bound: Bound::Managed,
     },
 ];
 
@@ -227,8 +270,9 @@ pub(crate) fn get_builtin(name: &str) -> Option<&'static BuiltinMeta> {
 /// `MdsError::arity` when the wrong number of arguments is passed.
 #[cfg(test)]
 pub(crate) fn call_builtin(name: &str, args: &[Value]) -> Result<Value, MdsError> {
-    match get_builtin(name) {
-        Some(def) => (def.handler)(args),
+    match get_builtin(name).map(|def| &def.handler) {
+        Some(Handler::Plain(handler)) => handler(args),
+        Some(Handler::Managed(_, handler)) => handler(args, false, &mut MemBudget::default()),
         None => Err(MdsError::undefined_fn(name)),
     }
 }

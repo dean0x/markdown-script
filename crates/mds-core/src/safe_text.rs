@@ -2,7 +2,7 @@
 
 use crate::MdsError;
 
-fn line_break(ch: char) -> bool {
+pub(crate) fn line_break(ch: char) -> bool {
     matches!(
         ch,
         '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'

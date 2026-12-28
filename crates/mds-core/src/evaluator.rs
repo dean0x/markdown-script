@@ -15,7 +15,7 @@ use crate::ast::{
     render_signature, required_param_count, Arg, BlockNode, CalcOp, Condition, Expr, ForBlock,
     IfBlock, IncludeDirective, MessageBlock, Node, OrderOp,
 };
-use crate::builtins::{Bound, BuiltinMeta};
+use crate::builtins::{get_builtin, Bound, BuiltinMeta, Handler, Output};
 use crate::error::MdsError;
 use crate::limits::{
     MAX_ARRAY_ELEMENTS, MAX_DOT_SEGMENTS, MAX_ELSEIF_BRANCHES, MAX_MESSAGES_TOTAL_SIZE,
@@ -117,6 +117,7 @@ pub(crate) struct EvalContext<'a> {
     /// Irrelevant (always `false`) when `map` is `None` — zero-cost path.
     fn_body_owned: bool,
     held_value: bool,
+    emitted_code: bool,
     span_edges: bool,
     /// Display path of the current module, used for `type_mismatch_at` spans.
     ///
@@ -197,6 +198,7 @@ pub(crate) fn evaluate_seeded(
         source,
         body_origin: None,
         held_value: false,
+        emitted_code: false,
         span_edges: true,
     };
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
@@ -285,6 +287,7 @@ pub(crate) fn evaluate_with_map_seeded(
         source: &origin.source,
         body_origin: None,
         held_value: false,
+        emitted_code: false,
         span_edges: true,
     };
     let result = evaluate_region(nodes, scope, &mut ctx, out, true);
@@ -396,7 +399,17 @@ fn evaluate_region(
                                 matches!(node, Node::Text(t) if !t.text.is_empty() && !t.text.starts_with('`'))
                             });
                     }
+                    let define = is_define_call(&interp.expr, scope);
+                    let output = match &interp.expr {
+                        Expr::Call { name, .. } if !define => get_builtin(name)
+                            .map(|meta| meta.handler.output())
+                            .unwrap_or(Output::Plain),
+                        _ => Output::Plain,
+                    };
+                    let prev_code = std::mem::take(&mut ctx.emitted_code);
                     let evaluated = evaluate_expr(&interp.expr, scope, ctx);
+                    let code = !ctx.held_value && (output == Output::Code || ctx.emitted_code);
+                    ctx.emitted_code = prev_code || code;
                     ctx.span_edges = edges;
                     slot = evaluated.map_err(|error| {
                         if matches!(interp.expr, Expr::Calc(..)) {
@@ -410,26 +423,34 @@ fn evaluate_region(
                         error
                     })?;
                     rendered = render_expr(&interp.expr, &slot, &mut ctx.budget.mem)?;
-                    // A define renders into a separate buffer. A slash at the
-                    // call site must not cancel a leading escape from that body.
-                    if reaches_data
-                        && out.ends_with('\\')
-                        && rendered.starts_with('\\')
-                        && rendered
-                            .trim_start_matches('\\')
-                            .starts_with(|ch: char| ch.is_ascii_punctuation())
-                        && is_define_call(&interp.expr, scope)
+                    // A define has its own buffer. Protect escapes at its start.
+                    let prefix = if code {
+                        code_prefix(out, &nodes[index + 1..], &rendered).map_err(|error| {
+                            locate_expression_error(error, ctx, interp.offset, Some(interp.len))
+                        })?
+                    } else if reaches_data
+                        && define
                         && crate::safe_text::odd_backslashes(out)
+                        && (rendered.starts_with('\\')
+                            && rendered
+                                .trim_start_matches('\\')
+                                .starts_with(|ch: char| ch.is_ascii_punctuation())
+                            || rendered.starts_with("&lt;"))
                     {
-                        push_capped(out, "\\", &mut ctx.budget.mem)?;
+                        "\\"
+                    } else {
+                        ""
+                    };
+                    if !prefix.is_empty() {
+                        push_capped(out, prefix, &mut ctx.budget.mem)?;
                         if let Some(map) = ctx
                             .map
                             .as_mut()
                             .filter(|m| m.suppress == 0 && ctx.fn_body_owned)
                         {
-                            let start = map.segments.partition_point(|s| s.out <= abs_out);
+                            let start = map.segments.partition_point(|s| s.out < abs_out);
                             for segment in &mut map.segments[start..] {
-                                segment.out += 1;
+                                segment.out += prefix.len() as u32;
                             }
                         }
                     }
@@ -441,7 +462,11 @@ fn evaluate_region(
                             map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
                         }
                     }
-                    if reaches_data && needs_safe_text(&interp.expr, &slot, scope)? {
+                    if !code
+                        && output != Output::Quote
+                        && reaches_data
+                        && needs_safe_text(&interp.expr, &slot, scope)?
+                    {
                         let code = edges && index.checked_sub(1).and_then(|i| nodes.get(i))
                             .is_some_and(|node| matches!(node, Node::Text(t) if t.text.ends_with('`')))
                             && nodes.get(index + 1).is_some_and(|node| {
@@ -528,6 +553,27 @@ fn evaluate_region(
     }
 
     Ok(())
+}
+
+fn code_prefix(before: &str, after: &[Node], rendered: &str) -> Result<&'static str, MdsError> {
+    let at_start = before.is_empty() || before.ends_with(['\n', '\r']);
+    let after_break = match after.first() {
+        None => true,
+        Some(Node::Text(text)) => text.text.starts_with(['\n', '\r']),
+        _ => false,
+    };
+    if !at_start || !after_break {
+        return Err(MdsError::builtin_error("code() must be alone on its line."));
+    }
+    let blank = before.is_empty()
+        || before.ends_with("\n\n")
+        || before.ends_with("\r\n\r\n")
+        || before.ends_with("\r\r");
+    Ok(if blank || rendered.starts_with(['\r', '\n']) {
+        ""
+    } else {
+        "\n"
+    })
 }
 
 fn safe_text_place<'a>(
@@ -813,18 +859,13 @@ fn render_expr<'a>(
     match value {
         Value::String(text) => Ok(Cow::Borrowed(text)),
         Value::Object(_) => {
-            // Build a descriptive error depending on the expression type
-            let hint = match expr {
-                Expr::Var(name) => format!(
-                    "cannot interpolate object '{name}' directly, access a specific field with dot notation (e.g. {{{{{name}.field}}}})"
-                ),
-                Expr::MemberAccess { object, fields } => format!(
-                    "cannot interpolate object directly, access a specific field with dot notation (e.g. {{{{{object}.{field}}}}})",
-                    field = fields.last().map_or("field", |f| f.as_str())
-                ),
-                _ => "cannot interpolate an object value directly".to_string(),
+            let name = match expr {
+                Expr::Var(name) => name.as_str(),
+                _ => "value",
             };
-            Err(MdsError::syntax(hint))
+            Err(MdsError::syntax(format!(
+                "cannot interpolate object directly. Read a field or use code({name}, \"json\")."
+            )))
         }
         _ => {
             let len = mem.charge(Part::Temp, display_len(value))?;
@@ -1270,15 +1311,26 @@ fn invoke_builtin(
             values.push(slot.into_value().ok_or_else(invalid_projection)?);
         }
         ctx.budget.charge_function_call()?;
-        let bound = builtin_bound(meta, &values, input_bytes);
-        if let Some(n) = bound {
-            ctx.budget.mem.charge(Part::Temp, n)?;
+        match meta.handler {
+            Handler::Plain(handler) => {
+                let bound = builtin_bound(meta, &values, input_bytes);
+                if let Some(n) = bound {
+                    ctx.budget.mem.charge(Part::Temp, n)?;
+                }
+                handler(&values).map(|value| (value, bound.flatten()))
+            }
+            Handler::Managed(output, handler) => {
+                let data = output == Output::Quote
+                    && !ctx.held_value
+                    && scope.reaches_data()
+                    && arg_reads_data(&args[0], scope, 0)?;
+                handler(&values, data, &mut ctx.budget.mem).map(|value| (value, None))
+            }
         }
-        (meta.handler)(&values).map(|value| (value, bound.flatten()))
     })();
     ctx.budget.mem.release_to(mark);
     let (value, bound) = result?;
-    let size = if matches!(meta.bound, Bound::Input) {
+    let size = if matches!(meta.bound, Bound::Input | Bound::Managed) {
         value_bytes(&value)
     } else {
         bound
@@ -1301,6 +1353,7 @@ fn builtin_bound(
         Bound::Exact(count) => count(values)?.checked_add(VALUE_ROOT),
         Bound::Input => input_builtin_bound(meta.name, values.first(), input_bytes),
         Bound::Split => split_bound(values),
+        Bound::Managed => return None,
     })
 }
 
@@ -1902,6 +1955,7 @@ pub(crate) fn evaluate_messages_seeded(
         source,
         body_origin: None,
         held_value: false,
+        emitted_code: false,
         span_edges: true,
     };
     let result = collect_messages_strict(nodes, scope, &mut ctx, out, file, source);
@@ -2135,7 +2189,9 @@ fn call_reads_data(
             "argument expression depth exceeds {MAX_CALL_DEPTH}"
         )));
     }
-    if scope.get_function(name).is_some() {
+    if scope.get_function(name).is_some()
+        || get_builtin(name).is_some_and(|meta| meta.handler.output() != Output::Plain)
+    {
         return Ok(true);
     }
     for arg in args {
@@ -2252,6 +2308,7 @@ mod tests {
             source: "",
             body_origin: None,
             held_value: false,
+            emitted_code: false,
             span_edges: true,
         }
     }

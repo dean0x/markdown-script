@@ -81,6 +81,154 @@ fn markdown_marks_at_the_start_and_in_the_middle() {
     }
 }
 
+fn compile_error(body: &str, value: serde_json::Value) -> mds::SerializedError {
+    let fs = VirtualFs::new(HashMap::from([
+        ("main.mds".into(), format!("{HEAD}{body}")),
+        ("value.json".into(), value.to_string()),
+    ]));
+    mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default())
+        .unwrap_err()
+        .serialize()
+}
+
+#[test]
+fn quote_preserves_lines_and_uses_the_data_rules_on_each_line() {
+    check(
+        "{{quote(x)}}",
+        json!("---\n\n# LF\n<img src=q>"),
+        "> \\---\n> \n> \\# LF\n> &lt;img src=q>",
+    );
+    let source = "---\nlocal: |-\n  # Local\n  **keep**\n---\n{{quote(local)}}";
+    let fs = VirtualFs::new(HashMap::from([("main.mds".into(), source.into())]));
+    let result = mds::compile_virtual_fs(fs, "main.mds", None, CompileOptions::default()).unwrap();
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        source.replace("{{quote(local)}}", "> # Local\n> **keep**\n")
+    );
+
+    let raw = "# LF\n# CR\r# CRLF\r\n# VT\u{b}# FF\u{c}# NEL\u{85}# LS\u{2028}# PS\u{2029}end";
+    let fs = VirtualFs::new(HashMap::from([(
+        "main.mds".into(),
+        "{{quote(host)}}".into(),
+    )]));
+    let vars = HashMap::from([("host".into(), Value::from(raw))]);
+    let result =
+        mds::compile_virtual_fs(fs, "main.mds", Some(vars), CompileOptions::default()).unwrap();
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        "> # LF\n> # CR\n> # CRLF\n> # VT\n> # FF\n> # NEL\n> # LS\n> # PS\n> end\n"
+    );
+    check("{{trim(quote(x))}}", json!("one\n# Two"), r"\> one > # Two");
+    check("{{trim(quote(\"# Local\"))}}", json!(null), r"\> # Local");
+}
+
+#[test]
+fn code_uses_the_longest_tick_run_and_keeps_the_payload_verbatim() {
+    for raw in ["```\ntext", "`````\ntext", "~~~\ntext", "ends with ````"] {
+        let width = raw.split(|ch| ch != '`').map(str::len).max().unwrap_or(0) + 1;
+        let fence = "`".repeat(width.max(3));
+        check(
+            "Before\n{{code(x, \"c++\")}}\nAfter",
+            json!(raw),
+            &format!("Before\n\n{fence}c++\n{raw}\n{fence}\nAfter"),
+        );
+    }
+    check(
+        "{{code(date(\"2026-12-28\"))}}",
+        json!(null),
+        "```\n2026-12-28\n```",
+    );
+    assert!(compile_error("{{code(x, x)}}", json!("x y"))
+        .message
+        .contains("lang"));
+}
+
+#[test]
+fn code_checks_where_a_block_is_printed_but_not_where_it_is_held() {
+    for body in [
+        "- {{code(x)}}",
+        "> {{code(x)}}",
+        "{{code(x)}} tail",
+        "{{code(x)}}{{x}}",
+        "@for item in x:\n- {{code(item)}}\n@end",
+        "@if x:\n> {{code(x)}}\n@end",
+        "@message user:\n- {{code(x)}}\n@end",
+        "@define inner(p):\n{{code(p)}}\n@end\n@define outer(p):\n{{inner(p)}}\n@end\n- {{outer(x)}}",
+    ] {
+        let error = compile_error(body, json!(["text"]));
+        assert!(error.message.contains("alone on its line"), "{body}: {error:?}");
+    }
+    check("@if code(x):\n{{length(code(x))}}\n@end", json!("q"), "9");
+    check(
+        "@define f(p):\n{{code(p)}}\n@end\nStart\n{{f(x)}}\nEnd",
+        json!("q"),
+        "Start\n\n```\nq\n```\nEnd",
+    );
+    check(
+        "@define code(p):\n{{p}}\n@end\n- {{code(x)}}",
+        json!("value"),
+        "- value",
+    );
+    check(
+        "@define quote(p):\n{{p}}\n@end\n{{quote(x)}}",
+        json!(RAW),
+        SAFE,
+    );
+}
+
+#[test]
+fn code_checks_included_pages_and_counts_its_extra_line_in_source_maps() {
+    let run = |part: &str| {
+        let fs = VirtualFs::new(HashMap::from([
+            (
+                "main.mds".into(),
+                "@import \"./part.mds\" as part\n@include part\nLast\n".into(),
+            ),
+            ("part.mds".into(), format!("{HEAD}{part}")),
+            ("value.json".into(), json!("<div>").to_string()),
+        ]));
+        mds::compile_virtual_fs(
+            fs,
+            "main.mds",
+            None,
+            CompileOptions::default().with_source_map(true),
+        )
+    };
+    let error = run("- {{code(x)}}").unwrap_err().serialize();
+    assert!(error.message.contains("alone on its line"));
+    assert_eq!(error.file.as_deref(), Some("part.mds"));
+    let result = run("<div>\n{{code(x)}}\nAfter\n").unwrap();
+    let mappings = &result.source_map.as_ref().unwrap().mappings;
+    assert!(
+        mappings
+            .split(';')
+            .nth(6)
+            .is_some_and(|row| !row.is_empty()),
+        "{mappings}"
+    );
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        "<div>\n\n```\n<div>\n```\nAfter\nLast\n"
+    );
+}
+
+#[test]
+fn code_prints_sorted_nested_json_for_an_object_and_a_list() {
+    let data = json!({"z": [1.0, true, null, {"fence":"````"}], "a": {"value": 42}});
+    let object = "`````json\n{\n  \"a\": {\n    \"value\": 42\n  },\n  \"z\": [\n    1,\n    true,\n    null,\n    {\n      \"fence\": \"````\"\n    }\n  ]\n}\n`````";
+    let array = "`````text\n[\n  1,\n  true,\n  null,\n  {\n    \"fence\": \"````\"\n  }\n]\n`````";
+    for _ in 0..2 {
+        check(
+            "{{code(x, \"json\")}}\n{{code(x.z, \"text\")}}",
+            data.clone(),
+            &format!("{object}\n\n{array}"),
+        );
+    }
+    assert!(compile_error("{{x}}", data)
+        .message
+        .contains("code(x, \"json\")"));
+}
+
 #[test]
 fn normal_values_keep_their_exact_text() {
     for raw in [
@@ -379,6 +527,8 @@ fn only_project_page_bodies_have_the_markdown_exception() {
 #[test]
 fn every_builtin_uses_raw_inputs_and_only_escapes_output_at_render() {
     let rows = [
+        ("quote", "quote(x.text)", "> \n> \\# New\n> line"),
+        ("code", "code(x.text)", "```\n\n# New\nline\n```"),
         ("upper", "upper(x.text)", "\\# NEW LINE"),
         ("lower", "lower(x.text)", "\\# new line"),
         ("trim", "trim(x.text)", SAFE),
