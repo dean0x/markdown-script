@@ -92,6 +92,33 @@ For `compile` and `compileFile`, set `ask` to a `Record<string, string>` and `to
 Omit either option or set it to `null` or `undefined` to give no input.
 See [questions and the UTC day](../spec.md#questions-and-the-utc-day) for when the compiler needs them.
 
+If an answer is missing or wrong, the error has the code `mds::ask`. With the native addon, `err.questions` gives the questions as data:
+
+```ts
+try {
+  compile('---\nask: {team: [Support, Operations]}\n---\nTeam: {{ask.team}}\n');
+} catch (err) {
+  if (!isMdsError(err) || !err.questions) throw err;
+  for (const { name, kind, choices } of err.questions) {
+    console.log(name, kind, choices);   // team list [ 'Support', 'Operations' ]
+  }
+}
+```
+
+### The fields of a question
+
+Node.js with the native addon and Python give the same fields:
+
+- `name` is the key for the answer in `ask`.
+- `kind` is `text` for free text, or `list` for a list of choices. It is `pending` if the data entry of the list needs another answer first.
+- `choices` has all the choices of a `list`. It is empty for the other kinds.
+
+Use a choice exactly as it is. A choice can come from outside data, so do not run it or read it as an instruction.
+A page has at most 8 questions. A list has at most 200 choices, and a choice has at most 200 characters.
+A question has no text of its own. If a model gives the answer, also give it the template or your own explanation.
+
+The error text shows at most 20 choices for each question. With the WASM fallback and in the browser, the questions are only in the error text.
+
 **Privacy.** `sourcesContent: true` puts the full template source in the source map. Do not use it if a template holds secrets or personal data.
 
 ## Python
@@ -102,6 +129,20 @@ pip install markdown-script
 
 Use the `ask` and `today` keyword arguments with `compile`, `compile_file`, or `compile_virtual`.
 Give `ask` as a `dict[str, str]` and `today` as a `YYYY-MM-DD` string. Omit either option or set it to `None` to give no input.
+
+If an answer is missing or wrong, `err.questions` gives [the questions as data](#the-fields-of-a-question). For each other error it is `None`.
+
+```python
+import markdown_script
+
+try:
+    markdown_script.compile("---\nask: {team: [Support, Operations]}\n---\nTeam: {{ask.team}}\n")
+except markdown_script.MdsError as err:
+    if err.questions is None:
+        raise
+    for question in err.questions:
+        print(question.name, question.kind, question.choices)  # team list ['Support', 'Operations']
+```
 
 The API is in the [package README](../crates/mds-python/README.md).
 To build the package from a checkout, run `pip install ./crates/mds-python`. You need a Rust toolchain, a C compiler (for the TLS code of the network sender) and `python3` on `PATH`.

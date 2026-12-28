@@ -138,6 +138,7 @@ except markdown_script.MdsError as e:
     if e.span:
         print(e.span.line, e.span.column)   # 1-indexed
     print(e.file)          # the file that the span points into, or None
+    print(e.questions)     # list of AskQuestion for "mds::ask", or None
 ```
 
 ## Concurrency

@@ -110,6 +110,7 @@ try {
     console.error(err.help);    // optional guidance string
     console.error(err.span);    // optional { offset, length, line, column }
     console.error(err.file);    // optional: the file that the span points into
+    console.error(err.questions); // only for "mds::ask" with the native addon: [{ name, kind, choices }]
   } else {
     throw err;
   }

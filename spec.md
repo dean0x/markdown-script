@@ -69,6 +69,7 @@ A question rule has one of these forms:
 
 A choice list has 1 to 200 distinct strings. Each choice and answer has 1 to 200 Unicode characters on one line, without tabs or control characters.
 An answer for a list must match a choice exactly. Missing, incorrect, or extra answers give `mds::ask` with the question list.
+The error text shows at most 20 choices for each question. Rust, Python, and Node.js with the native addon also [give all of them as data](docs/libraries.md#the-fields-of-a-question).
 Read a checked answer as `ask.name`. The name `ask` is reserved; do not assign it to a variable, alias, loop name, or function.
 A list of choices cannot depend on an effect request or form a data dependency cycle.
 Pass answers to a component as arguments. Do not declare `ask:` in an import, include, or base.
