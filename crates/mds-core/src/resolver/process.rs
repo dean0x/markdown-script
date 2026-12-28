@@ -7,8 +7,8 @@ use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
     spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions,
-    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Names,
-    Node, Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
+    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Node,
+    Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
 use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_import_path};
 use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
@@ -632,7 +632,7 @@ impl ModuleCache {
             base_dir: &self.fs.parent_dir(&key),
             runtime_vars: &runtime,
             origin: std::cell::OnceCell::new(),
-            names: Names::new(&source).into(),
+            names: super::Names::new(&source).into(),
         };
         self.collect_data_preflight(&root, Some(set), overlay, listing_memo)
             .map(drop)
