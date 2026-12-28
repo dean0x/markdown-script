@@ -236,13 +236,19 @@ fn json(
             let mark = mem.mark();
             let result = (|| {
                 if out.out.is_some() {
+                    // Keep the same charge as for a list of key-value pairs.
                     mem.charge(
                         Part::Temp,
                         values.len().checked_mul(size_of::<(&String, &Value)>()),
                     )?;
-                    let mut sorted: Vec<_> = values.iter().collect();
-                    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                    object_fields(out, sorted.into_iter(), depth, mem)?;
+                    let mut keys: Vec<_> = values.keys().collect();
+                    keys.sort_unstable();
+                    object_fields(
+                        out,
+                        keys.into_iter().map(|key| (key, &values[key])),
+                        depth,
+                        mem,
+                    )?;
                 } else {
                     object_fields(out, values.iter(), depth, mem)?;
                 }
