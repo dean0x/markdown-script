@@ -30,6 +30,7 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 ### Changed
 
 - Build manifests now record answer names and the supplied UTC day. The manifest version is unchanged. See the [lock rules](spec.md#712-build-manifest).
+- Errors from `number()` and errors for a `slice()` index that is too large no longer show the input.
 
 ## [0.13.1] — 2026-12-27
 
