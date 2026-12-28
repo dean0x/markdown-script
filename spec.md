@@ -1419,6 +1419,9 @@ A normal value looks untouched. These values print unchanged on an ordinary list
 - The rule does not protect a value inside a template tag or attribute, directly after a template `<`, or in a template link address.
 - A template code span after an HTML block that continues across a blank line, such as `<pre>`, can lack protection.
 - The rule does not see an open template backtick directly before an `@include` with no blank line between.
+- A data label such as `[ref]` or `[^note]` can refer to a definition that the template supplies. Data cannot add or change that definition.
+- If the end of a fragment is not known, a final `!` can turn a following template link into an image with the same address.
+- Some readers support heading attributes. A define result can supply an attribute to a heading in its caller. CommonMark and GitHub do not support this extension.
 - The rule permits italic, bold, struck text, and code spans inside a line.
 - The rule keeps bare web addresses, `@name`, and `#12`. A viewer can give these forms a special effect.
 
