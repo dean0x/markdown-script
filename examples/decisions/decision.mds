@@ -1,8 +1,10 @@
 ---
 ask:
   team: [Support, Operations]
+data:
+  review: ./review.json
 ---
-@import "./_rests-on.mds" as notes
+@import { rests_on } from "./_rests-on.mds"
 # Release decision
 
 @if today >= date("2026-12-28"):
@@ -13,4 +15,7 @@ Wait for the review date.
 
 Review team: {{ ask.team }}
 
-@include notes
+Review date: {{ today }}
+
+{{ rests_on("Keep the support queue open.", "Release team", "Queue status", review.queue.was, review.queue.now) }}
+{{ rests_on("Meet in the usual room.", "Release team", "Review room", review.room.was, review.room.now) }}

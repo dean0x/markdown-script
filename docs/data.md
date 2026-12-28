@@ -4,6 +4,7 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 A template can read values from files, URLs, and knowledge pages. See the [data rules](../spec.md#412-data-sources-data).
 
 - [Local data files](#local-data-files)
+- [Flag a change in a value](#flag-a-change-in-a-value)
 - [Read a JSON answer](#read-a-json-answer)
 - [OKF knowledge pages](#okf-knowledge-pages)
 - [Cache HTTP responses with `mds build`](#cache-http-responses-with-mds-build)
@@ -38,6 +39,12 @@ once. It is allowed in the entry module only. A build that compiles again (a dir
 bundler dev or watch build) also needs `--allow-repeated-methods` or `allowRepeatedMethods`. See
 [spec §4.12](../spec.md#412-data-sources-data) for the forms, the conversion rules, the network
 rules and the limits.
+
+## Flag a change in a value
+
+Use [`rests_on(sentence, who, name, was, now)`](../examples/decisions/_rests-on.mds) when a sentence depends on a value.
+If the value changes, the component marks the sentence for review. `rests_on` is an ordinary component, not a builtin.
+The [decision example](../examples/README.md#a-decision-with-a-date-and-an-answer) shows one value that changes and one that stays the same.
 
 ## Read a JSON answer
 

@@ -15,6 +15,8 @@ Build the [decision example](decisions/) from the repository root:
 mds build examples/decisions/decision.mds --today 2026-12-28 --ask team=Support -o -
 ```
 
+The `rests_on` component compares the old and current values from a [local file](decisions/review.json).
+It flags the sentence that needs a check. It is an ordinary component, not a builtin.
 Compare the result with the [recorded output](decisions/expected.md).
 
 ## Quick commands

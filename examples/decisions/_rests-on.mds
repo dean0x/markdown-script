@@ -1,1 +1,8 @@
-Review date: {{ today }}
+@define rests_on(sentence, who, name, was, now):
+@if was == now:
+- {{ sentence }} ({{ who }}. {{ name }}: {{ now }}. Unchanged.)
+@else:
+- **Needs a check.** {{ sentence }} ({{ who }}. {{ name }} changed from {{ was }} to {{ now }}.)
+@end
+@end
+@export rests_on
