@@ -791,15 +791,47 @@ def test_shared_safe_value_vector(row: dict[str, Any]) -> None:
         assert error.value.code == row["code"]
         if "message" in row:
             assert error.value.message == row["message"]
+        if "questions" in row:
+            assert error.value.questions is not None
+            assert [
+                {"name": q.name, "kind": q.kind, "choices": q.choices}
+                for q in error.value.questions
+            ] == row["questions"]
     else:
-        assert m.compile(row["source"], **opts).output == row["output"]
+        if "modules" in row:
+            files = {**row["modules"], "main.mds": row["source"]}
+            output = m.compile_virtual(files, "main.mds", **opts).output
+        else:
+            output = m.compile(row["source"], **opts).output
+        assert output == row["output"]
 
 
-@pytest.mark.parametrize("bad", [3, [], {}, None])
-def test_bad_answer_fails_before_file_read(tmp_path: pathlib.Path, bad: Any) -> None:
-    with pytest.raises(m.MdsError, match="service") as error:
-        m.compile_file(tmp_path / "missing.mds", ask={"service": bad})
+def test_shared_outside_data_output_matches_cli(mds_cli: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    row = next(row for row in SAFE_VALUE_VECTORS if row["name"] == "outside data and page fields")
+    files = {**row["modules"], "main.mds": row["source"]}
+    for name, content in row["modules"].items():
+        (tmp_path / name).write_bytes(content.encode("utf-8"))
+    cli = cli_build(mds_cli, row["source"], tmp_path)
+    python = m.compile_virtual(files, "main.mds").output
+    assert cli == python == row["output"]
+
+
+@pytest.mark.parametrize(
+    ("ask", "detail"),
+    [
+        *[({"service": bad}, "service") for bad in (3, [], {}, None)],
+        ([], "ask must be a dict"),
+        ("billing", "ask must be a dict"),
+    ],
+)
+def test_bad_answer_fails_before_file_read(tmp_path: pathlib.Path, ask: Any, detail: str) -> None:
+    path = tmp_path / "missing.mds"
+    with pytest.raises(m.MdsError, match=detail) as error:
+        m.compile_file(path, ask=ask)
     assert error.value.code == "mds::invalid_options"
+    with pytest.raises(m.MdsError) as control:
+        m.compile_file(path, ask={"service": "billing"})
+    assert control.value.code != error.value.code
 
 
 def test_compile_entry_points_take_runtime_options(tmp_path: pathlib.Path) -> None:

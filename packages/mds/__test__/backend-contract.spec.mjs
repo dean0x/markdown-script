@@ -1398,7 +1398,7 @@ describe('backend contract — parity: native backend exposes BASE_METHODS + NOD
   });
 });
 
-test('native and WASM share the runtime vectors and option errors', async () => {
+test('native and WASM share the runtime vectors and option errors', async (t) => {
   const { readFileSync } = await import('node:fs');
   const file = new URL('../../../crates/mds-core/tests/fixtures/safe-value-vectors.json', import.meta.url);
   const rows = JSON.parse(readFileSync(file, 'utf8'));
@@ -1406,19 +1406,29 @@ test('native and WASM share the runtime vectors and option errors', async () => 
   const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
   const wasm = await initWasmNode();
   const net = { allow: ['api.example'], runKey: '0'.repeat(64) };
-  for (const { name, source, ask, today, output, code, message } of rows) {
-    const results = [createNativeBackend(napi), createWasmBackend(wasm)].map((backend) => {
-      if (code === undefined) {
-        assert.equal(backend.compile(source, { ask, today }).output, output, name);
-        if (ask !== undefined || today !== undefined) {
-          assert.equal(backend.compileStep(source, { ask, today, network: net }).result.output, output, name);
-        }
-        return undefined;
+  const native = createNativeBackend(napi);
+  const browser = createWasmBackend(wasm);
+  for (const { name, source, ask, today, modules, output, code, message, questions } of rows) {
+    const options = { ask, today };
+    if (modules !== undefined) {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'mds-vectors-'));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      for (const [file, content] of Object.entries(modules)) await writeFile(path.join(root, file), content);
+      const nativeOutput = native.compile(source, { ...options, basePath: root }).output;
+      assert.deepEqual([nativeOutput, wasm.compile(source, { ...options, modules }).output], [output, nativeOutput], name);
+    } else if (code === undefined) {
+      const nativeOutput = native.compile(source, options).output;
+      assert.deepEqual([nativeOutput, browser.compile(source, options).output], [output, nativeOutput], name);
+      if (ask !== undefined || today !== undefined) {
+        const stepped = [native, browser].map((backend) =>
+          backend.compileStep(source, { ...options, network: net }).result.output);
+        assert.deepEqual(stepped, [nativeOutput, nativeOutput], name);
       }
-      return assertError(backend, source, { ask, today }, code, name);
-    });
-    assert.equal(results[0], results[1], name);
-    if (message !== undefined) assert.equal(results[0], message, name);
+    } else {
+      const nativeMsg = assertError(native, source, options, code, name, questions);
+      assert.equal(assertError(browser, source, options, code, name), nativeMsg, name);
+      if (message !== undefined) assert.equal(nativeMsg, message, name);
+    }
   }
   for (const backend of [napi, wasm]) {
     assert.equal(backend.compile('ok', { ask: null, today: undefined }).output, 'ok\n');
@@ -1429,18 +1439,45 @@ test('native and WASM share the runtime vectors and option errors', async () => 
       }
     }
   }
-  for (const opts of [{ today: new Date(0) }, ...[3, [], {}, null].map((service) => ({ ask: { service } }))]) {
-    const label = Object.hasOwn(opts, 'ask') ? 'service' : 'YYYY-MM-DD';
+  const inherited = Object.create({ service: 'billing' });
+  const shapes = [[], 'billing', new Map([['service', 'billing']]), new (class Answers {})(), inherited];
+  const cases = [
+    [{ today: new Date(0) }, 'YYYY-MM-DD'],
+    ...[3, [], {}, null].map((service) => [{ ask: { service } }, 'service']),
+    ...shapes.map((ask) => [{ ask }, 'plain object']),
+  ];
+  for (const [opts, label] of cases) {
     const nativeMsg = assertError(napi, 'ok', opts, 'mds::invalid_options', label);
     assert.ok(nativeMsg.includes(label), nativeMsg);
     assert.equal(assertError(wasm, 'ok', opts, 'mds::invalid_options', label), nativeMsg);
   }
+  const source = '---\nask: {service: text}\n---\n{{ask.service}}';
+  const ask = Object.assign(Object.create(null), { service: 'billing' });
+  assert.deepEqual([napi, wasm].map((backend) => backend.compile(source, { ask }).output), ['billing\n', 'billing\n']);
 });
 
-function assertError(backend, source, options, code, name) {
+test('native and WASM share the answer count limit', async () => {
+  const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
+  const wasm = await initWasmNode();
+  // A wrong first value shows that the count check let the map reach value validation.
+  const ask = { service: 3 };
+  for (let i = 1; i < 1_000_000; i += 1) ask[`q${i}`] = 'ok';
+  for (const [label, detail] of [['at the limit', 'service'], ['one past', 'too many answers']]) {
+    const errors = [napi, wasm].map((backend) => assertError(backend, 'ok', { ask }, 'mds::invalid_options', label));
+    assert.equal(errors[0], errors[1], label);
+    assert.ok(errors[0].includes(detail), label);
+    ask.extra = 'ok';
+  }
+});
+
+function assertError(backend, source, options, code, name, questions) {
   let message;
   assert.throws(() => backend.compile(source, options), (error) => {
     message = error.message;
+    if (questions !== undefined) {
+      const actual = error.questions.map(({ name, kind, choices }) => ({ name, kind, choices }));
+      assert.deepEqual(actual, questions, name);
+    }
     return error.code === code;
   }, name);
   return message;

@@ -51,6 +51,98 @@ fn documented_decision_command_produces_recorded_markdown() {
     assert_eq!(out.stdout, expected.as_bytes());
 }
 
+fn build_stdin(dir: &Path, args: &[&str], source: &str) -> Output {
+    let mut child = command(dir, "build", "-")
+        .args(["-o", "-"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Err(err) = child.stdin.take().unwrap().write_all(source.as_bytes()) {
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn documented_json_answer_filters_items_and_keeps_the_selected_text_on_one_line() {
+    let docs = include_str!("../../../docs/data.md").replace("\r\n", "\n");
+    let (_, example) = docs.split_once("## Read a JSON answer").unwrap();
+    let (_, command) = example.split_once("mds build - -o - --ask '").unwrap();
+    let (answer, body) = command.split_once("' <<'MDS'\n").unwrap();
+    let (source, _) = body.split_once("\nMDS\n").unwrap();
+    let control = answer.replace("\"show\":true", "\"show\":false");
+    assert_ne!(answer, control);
+    let dir = tempfile::tempdir().unwrap();
+    for (answer, expected) in [(answer, "- Check results # Review"), (&control, "")] {
+        let out = build_stdin(dir.path(), &["--ask", answer], source);
+        check(&out, 0);
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim_end(), expected);
+    }
+}
+
+#[test]
+fn stdin_build_matches_the_shared_safe_value_vectors() {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../mds-core/tests/fixtures/safe-value-vectors.json"
+    ))
+    .unwrap();
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".mdsroot"), "").unwrap();
+        if let Some(modules) = row["modules"].as_object() {
+            for (file, content) in modules {
+                fs::write(dir.path().join(file), content.as_str().unwrap()).unwrap();
+            }
+        }
+        let mut args = Vec::new();
+        if let Some(answers) = row["ask"].as_object() {
+            for (key, answer) in answers {
+                args.extend([
+                    "--ask".into(),
+                    format!("{key}={}", answer.as_str().unwrap()),
+                ]);
+            }
+        }
+        if let Some(day) = row["today"].as_str() {
+            args.extend(["--today".into(), day.into()]);
+        }
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let out = build_stdin(dir.path(), &args, row["source"].as_str().unwrap());
+        match row["code"].as_str() {
+            // The CLI validates the date flag before compile and emits a usage error.
+            Some("mds::invalid_options") => {
+                let stderr = check(&out, 2);
+                assert!(
+                    diagnostic_contains(&stderr, "YYYY-MM-DD"),
+                    "{name}: {stderr}"
+                );
+            }
+            Some(code) => {
+                let stderr = check(&out, 1);
+                assert!(
+                    out.stdout.is_empty() && stderr.contains(code),
+                    "{name}: {stderr}"
+                );
+                if let Some(message) = row["message"].as_str() {
+                    assert!(diagnostic_contains(&stderr, message), "{name}: {stderr}");
+                }
+            }
+            None => {
+                check(&out, 0);
+                assert_eq!(
+                    out.stdout,
+                    row["output"].as_str().unwrap().as_bytes(),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn build_and_diff_list_questions_and_accept_text_and_day() {
     let dir = tempfile::tempdir().unwrap();

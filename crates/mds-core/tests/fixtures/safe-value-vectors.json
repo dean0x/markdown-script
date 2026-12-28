@@ -22,8 +22,9 @@
   {"name":"quote","source":"---\nask: {x: text}\n---\n{{quote(parse_json(ask.x))}}","ask":{"x":"\"A\\nB\""},"output":"> A\n> B\n"},
   {"name":"code","source":"---\nask: {x: text}\n---\n{{code(ask.x, \"text\")}}","ask":{"x":"```"},"output":"````text\n```\n````\n"},
   {"name":"parse json","source":"---\nask: {x: text}\n---\n@for x in parse_json(ask.x):\n{{x}}\n@end","ask":{"x":"[\"one\",\"# two\"]"},"output":"one\n\\# two\n"},
-  {"name":"missing answer","source":"---\nask: {service: [billing, search]}\n---\n{{ask.service}}","code":"mds::ask","message":"missing answer for service; service: billing, search"},
-  {"name":"wrong answer","source":"---\nask: {service: [billing, search]}\n---\n{{ask.service}}","ask":{"service":"other"},"code":"mds::ask","message":"invalid answer for service; service: billing, search"},
+  {"name":"outside data and page fields","source":"---\ndata: {item: ./item.json}\n---\n@import \"./note.md\" as note\n{{item.title}}\n{{note.meta.title}}","modules":{"item.json":"{\"title\":\"# Data\\nline\"}","note.md":"---\ntype: Rule\ntitle: '# Page'\n---\nBody.\n"},"output":"\\# Data line\n\\# Page\n"},
+  {"name":"missing answer","source":"---\nask: {service: [billing, search]}\n---\n{{ask.service}}","code":"mds::ask","message":"missing answer for service; service: billing, search","questions":[{"name":"service","kind":"list","choices":["billing","search"]}]},
+  {"name":"wrong answer","source":"---\nask: {service: [billing, search]}\n---\n{{ask.service}}","ask":{"service":"other"},"code":"mds::ask","message":"invalid answer for service; service: billing, search","questions":[{"name":"service","kind":"list","choices":["billing","search"]}]},
   {"name":"text order error","source":"@if \"a\" < \"b\":\nyes\n@end","code":"mds::type_mismatch"},
   {"name":"invalid json","source":"{{parse_json(\"{\")}}","code":"mds::data"},
   {"name":"bad host day","source":"{{today}}","today":"2026-02-29","code":"mds::invalid_options"}

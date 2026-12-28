@@ -1192,6 +1192,41 @@ fn parse_json_returns_data_with_its_shape_intact() {
 }
 
 #[test]
+fn quote_recommends_json_code_for_an_object() {
+    let object = json!({"name": "Core"});
+    let error = compile_error("{{quote(x)}}", object.clone());
+    assert_eq!(error.code, "mds::builtin");
+    assert!(error.message.contains(r#"code(value, "json")"#));
+    let output = compile(r#"{{code(x, "json")}}"#, object)
+        .into_markdown()
+        .unwrap();
+    assert!(output.starts_with("```json\n"));
+    assert!(output.contains(r#""name": "Core""#));
+}
+
+#[test]
+fn parse_json_accepts_inputs_at_its_limits() {
+    let depth = format!("{}0{}", "[".repeat(64), "]".repeat(64));
+    check("{{length(parse_json(x))}}", json!(depth), "1");
+
+    // The outer array is also one node.
+    let nodes = format!("[{}0]", "0,".repeat(199_998));
+    check("{{length(parse_json(x))}}", json!(nodes), "199999");
+
+    let fs = VirtualFs::new(HashMap::from([(
+        "main.mds".into(),
+        "{{parse_json(host)}}".into(),
+    )]));
+    let text = " ".repeat(10 * 1024 * 1024 - 1) + "0";
+    let vars = HashMap::from([("host".into(), Value::from(text))]);
+    let output = mds::compile_virtual_fs(fs, "main.mds", Some(vars), CompileOptions::default())
+        .unwrap()
+        .into_markdown()
+        .unwrap();
+    assert_eq!(output.trim(), "0");
+}
+
+#[test]
 fn parse_json_range_error_does_not_name_the_input_key() {
     let error = compile_error(
         "{{length(parse_json(x))}}",
@@ -1213,7 +1248,7 @@ fn parse_json_refuses_bad_data_without_printing_its_value() {
             "forbidden character",
         ),
         ("9007199254740993".to_owned(), "allowed range"),
-        (format!("[{}0]", "0,".repeat(200_000)), "node count"),
+        (format!("[{}0]", "0,".repeat(199_999)), "node count"),
     ] {
         let error = compile_error("{{length(parse_json(x))}}", json!(raw));
         let code = if hint == "node count" {
@@ -1271,8 +1306,16 @@ fn shared_safe_value_vectors_match_the_core() {
             Some(day) => opts.with_today(day),
             None => Ok(opts),
         };
+        let source = row["source"].as_str().unwrap();
         let result = opts.and_then(|opts| {
-            mds::compile_str_with_deps_opts(row["source"].as_str().unwrap(), None, None, opts)
+            if let Some(modules) = row.get("modules") {
+                let mut files: HashMap<String, String> =
+                    serde_json::from_value(modules.clone()).unwrap();
+                files.insert("main.mds".into(), source.into());
+                mds::compile_virtual_fs(VirtualFs::new(files), "main.mds", None, opts)
+            } else {
+                mds::compile_str_with_deps_opts(source, None, None, opts)
+            }
         });
         if let Some(code) = row["code"].as_str() {
             let error = result.unwrap_err().serialize();
