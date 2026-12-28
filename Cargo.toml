@@ -123,6 +123,10 @@ panic = "unwind" # required by the native catch_unwind boundaries; see comment a
 # codegen-units here applies to the mds-wasm crate only. The WASM build commands add
 # `--config profile.release.codegen-units=1`, which gives mds-core and every
 # dependency one unit in that build only (#491; see the wasm job in ci.yml).
+# The `mds` program ships in the npm platform packages; strip it to keep them small.
+[profile.release.package.mds-cli]
+strip = true
+
 [profile.release.package.mds-wasm]
 opt-level = "z"
 strip = true
