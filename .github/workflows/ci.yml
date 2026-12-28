@@ -277,16 +277,16 @@ jobs:
           #   - toolchain or wasm-bindgen drift with no source change: +7,011 B
           #     (PR #401), and the 600K -> 650K raise (2026-06);
           #   - a new dependency path: serde_json's text parser was about 30 KB (#426).
-          # The limit uses the CI size of PR #597 (1,155,587 B raw) plus 10,000 B,
-          # rounded up to the next 1,000 B. On main, the size of 1,153,738 B leaves
-          # 12,262 B of headroom. With PR #597, 10,413 B stays. That is below
-          # the design margin of 18,851 B. That margin
+          # The founder set the limit for PR #612 (CI size 1,243,756 B raw): 19,244 B of
+          # headroom stays with that PR. That is above the design margin of 18,851 B.
+          # Until PR #612 merges, main (1,155,988 B) has 107,012 B of headroom, so the
+          # limit does not catch a lost codegen setting. The design margin
           # covers one large feature PR (+11,840 B, PR #294) plus one toolchain
           # update (+7,011 B, PR #401). It does not cover a lost codegen setting.
           # If a PR would leave less than the design margin, state its size cost
           # in the PR body. Raise the limit only in a separate PR with a ledger
           # entry. Keep the limit equal in release.yml; the WASM parity test checks it.
-          WASM_SIZE_LIMIT=1166000
+          WASM_SIZE_LIMIT=1263000
           for f in crates/mds-wasm/pkg/mds_wasm_bg.wasm crates/mds-wasm/pkg-web/mds_wasm_bg.wasm; do
             if [ ! -f "$f" ]; then
               echo "::error::WASM file missing: $f"
@@ -421,6 +421,14 @@ jobs:
             #   match cut the PR from 1,156,347 bytes. The founder approved the raise
             #   (2026-12-25). Guard RAISED 1,154,000 -> 1,166,000 (CI size +
             #   10,000 B): 10,413 bytes headroom with PR #597.
+            #   ci/wasm-limit-1263k (2026-12-28, for PR #612): no change to the WASM
+            #   source. CI baseline at 613dcb7: 1,155,988 bytes raw, 487,265 bytes
+            #   gzipped (run 52029143323). PRs #600-#611 logged no entry. PR #612 at
+            #   068cb7b: 1,243,756 bytes raw, 526,506 bytes gzipped (run 52298846655).
+            #   Delta: +87,768 bytes (+7.59%): comparisons, calculations, dates and
+            #   safe values in templates. The PR had 1,264,133 bytes before its size pass.
+            #   The founder set the limit (2026-12-28). Guard RAISED 1,166,000 ->
+            #   1,263,000: 19,244 bytes headroom with PR #612.
             if [ "$raw" -gt "$WASM_SIZE_LIMIT" ]; then
               echo "::error::WASM binary exceeds the ${WASM_SIZE_LIMIT}-byte limit: ${label} is ${raw} bytes"
               exit 1
