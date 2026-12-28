@@ -11,6 +11,20 @@ Your prompts run your agents and your product. They deserve better than copy and
 **One edit, ten prompts updated.** That's [Devflow](https://github.com/dean0x/devflow/tree/main/src/assets), with 25 prompts built by Markdown Script. All 25 compile in **0.2 seconds**.
 
 ```bash
+npm install -g @mdscript/mds
+```
+
+This gives you the `mds` command with Node.js 22.12+. You do not need Rust. The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+
+With Python 3.11+, you can get the same command from pip:
+
+```bash
+pip install markdown-script
+```
+
+With [Rust](https://rustup.rs) 1.88+, you can also install it with cargo:
+
+```bash
 cargo install mds-cli
 ```
 
@@ -88,7 +102,7 @@ Find the untested paths. Write a test for each one.
 
 Claude Code reads an agent as one finished file. Markdown Script (MDS) builds that file from shared parts, so your agents can share a rule that the rest of the session never sees.
 
-The install needs [Rust](https://rustup.rs) 1.88+. Save the three files above in `agents/`, and build your first two agents:
+Save the three files above in `agents/`, and build your first two agents:
 
 ```console
 $ mds build agents --out-dir .claude/agents

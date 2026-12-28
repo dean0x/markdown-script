@@ -32,6 +32,20 @@ A template is a Markdown file with places for values; MDS fills them in and writ
   The folder build rejects unused answer names. Bundlers report unused names after a successful build.
 - Read the questions of an `mds::ask` error as data from `err.questions` in Python and in Node.js with the native addon. See [the fields of a question](docs/libraries.md#the-fields-of-a-question).
 - Use `quote()`, `code()` and `parse_json()` to work with structured values and blocks. Try the [decision example](examples/README.md#a-decision-with-a-date-and-an-answer).
+- The npm package `@mdscript/mds` gives the `mds` command. `npx @mdscript/mds <command>` and
+  `npm install -g @mdscript/mds` need Node.js 22.12 or later. You do not need Rust.
+  The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+  `@mdscript/mds-wasm` and the bundler plugins do not carry the program by themselves.
+- Each install of `@mdscript/mds-napi` gets larger by one program, because its platform package carries it.
+  On macOS arm64, the program is 6.0 MB. The download of the platform package goes from 1.9 MB to 4.9 MB,
+  and its installed size goes from 3.7 MB to 9.8 MB. To keep the old size, stay on version 0.13.1.
+- The Python package `markdown-script` gives the `mds` command. `pip install markdown-script` needs no Rust
+  and no Node.js on macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+  The source package has no program. If pip builds the package from source, get the command with
+  `cargo install mds-cli`. If you also installed `mds` with npm or cargo, your `PATH` selects the one that runs.
+- Each wheel gets larger by one program. On macOS arm64, the download of the wheel goes from 1.9 MB to 5.0 MB,
+  and its installed size goes from 3.6 MB to 9.6 MB. To keep the old size, stay on version 0.13.1.
+- `NOTICE` has the license of the musl C library, which is a part of the Linux program.
 
 ### Changed
 

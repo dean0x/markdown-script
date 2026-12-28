@@ -8,6 +8,24 @@ JavaScript/TypeScript bindings for the [MDS](https://github.com/dean0x/markdown-
 npm install @mdscript/mds
 ```
 
+## The `mds` command
+
+This package also gives the `mds` command. You do not need Rust.
+
+```sh
+npx @mdscript/mds build page.mds
+```
+
+To have the command in each folder, install the package with `npm install -g @mdscript/mds`.
+
+The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+On a different system, use `cargo install mds-cli`.
+The program comes in an optional package of npm. Do not install with `--omit=optional`.
+Do not copy `node_modules` from a different system.
+With no program, the command stops with exit code 2 and tells you why.
+
+[The command line reference](https://github.com/dean0x/markdown-script/blob/main/docs/cli-reference.md) gives each command.
+
 ## Node.js usage
 
 Node.js selects the native addon. If the addon is not available, it uses WASM.

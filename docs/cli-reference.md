@@ -18,12 +18,57 @@ Other pages: [data files, URLs and the response cache](data.md), [manifests, bud
 
 ## Install the CLI
 
+### With npm
+
+You need Node.js 22.12 or later. You do not need Rust.
+
+```bash
+npm install -g @mdscript/mds
+```
+
+To run one command without this install, use `npx`:
+
+```bash
+npx @mdscript/mds build page.mds
+```
+
+The npm package has the program for these systems:
+
+- macOS: x64 and arm64
+- Linux: x64 and arm64, with glibc or musl
+- Windows: x64
+
+On a different system, use cargo.
+
+The program comes in an optional package of npm. If you install with `--omit=optional`, or copy
+`node_modules` from a different system, the command does not find the program. It then stops with
+exit code 2 and tells you how to repair the install.
+
+`@mdscript/mds-wasm` and the bundler plugins do not carry the program by themselves.
+
+### With pip
+
+You need Python 3.11 or later. You do not need Rust or Node.js.
+
+```bash
+pip install markdown-script
+```
+
+The wheel of the Python package `markdown-script` gives the `mds` command. There are wheels for
+the same systems as for npm. On a different system, pip builds the package from the source
+package. The source package has no program, so use cargo for the command.
+
+The Linux program is static, so its name lookup reads `/etc/hosts` and `/etc/resolv.conf`, not `nsswitch.conf`.
+
+### With cargo
+
+You need Rust 1.88 or later.
+
 ```bash
 cargo install mds-cli
 ```
 
-You need Rust 1.88 or later. The crate `mds-cli` gives the `mds` command.
-The npm package `@mdscript/mds` and the Python package `markdown-script` are libraries. They have no `mds` command.
+The crate `mds-cli` gives the `mds` command.
 
 ## Create a starter template
 
