@@ -229,7 +229,10 @@ fn decode_page(
         return Ok(Err("type must be a non-empty string"));
     }
     if let Some(key) = crate::ask::reserved_header_key(map) {
-        return Err(label.error(Some(key), "this header key is reserved; rename it"));
+        return Err(label.error(
+            Some(key),
+            "this header key is reserved for the entry module; rename it",
+        ));
     }
     let status = map.get("status");
     if status.is_some_and(|v| v.is_mapping() || v.is_sequence()) {
