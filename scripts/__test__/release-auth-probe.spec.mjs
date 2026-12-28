@@ -21,11 +21,12 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PKG_PATHS } from '../release-manifest.mjs';
+import { PROGRAM_PACKAGES, checkProgramTarballs } from '../verify-pack-contents.mjs';
 import {
   RELEASE_SURFACE,
   RELEASE_SURFACE_CONTEXTS,
@@ -3383,4 +3384,243 @@ describe('B3b: musl legs build with cargo-zigbuild (#339)', () => {
       'S22 non-vacuity: residue needle list must be non-empty');
   });
 
+});
+
+// ---------------------------------------------------------------------------
+// The mds program: one build for each system, carried by the platform packages
+// ---------------------------------------------------------------------------
+describe('the mds program in the release', () => {
+  const section = id => extractJobSection(yml, id);
+  const steps = id => jobSteps(section(id) ?? '');
+  const runOf = (job, name) => {
+    const step = namedStep(steps(job), name);
+    assert.ok(step, `${job} must have the step "${name}"`);
+    return stepRun(step.body);
+  };
+  const bash = (script, options) => {
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-c', script], {
+      encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', ...options,
+    });
+    assert.ifError(result.error);
+    return result;
+  };
+  const targets = [
+    'aarch64-apple-darwin', 'aarch64-unknown-linux-musl', 'x86_64-apple-darwin',
+    'x86_64-pc-windows-msvc', 'x86_64-unknown-linux-musl',
+  ];
+
+  test('build-program builds five targets with no publish permission and uploads each', () => {
+    const job = section('build-program');
+    assert.ok(job, 'release.yml must have the job build-program');
+    assert.deepEqual([...job.matchAll(/^ {12}target: (\S+)$/gm)].map(match => match[1]).sort(), targets);
+    assert.deepEqual(extractNeeds(job), ['version-gate']);
+    assert.doesNotMatch(extractJobIf(job), /refs\/tags|inputs\./, 'build-program must run on each PR and dry run');
+    assert.ok(!jobsWithOidcWrite(yml).includes('build-program'), 'build-program must not have OIDC write');
+    assert.match(job, /^ {4}permissions:\n {6}contents: read\n {4}steps:$/m);
+    const upload = stepMatching(steps('build-program'), /actions\/upload-artifact@/);
+    assert.match(upload.body, /^ {10}name: program-\$\{\{ matrix\.settings\.target \}\}$/m);
+    assert.match(upload.body, /^ {10}if-no-files-found: error$/m);
+  });
+
+  test('build-program builds with the lock file and with no feature', () => {
+    const check = job => {
+      const builds = stripCommentLines(job).split('\n').filter(line => /\bcargo (zig)?build\b/.test(line));
+      assert.equal(builds.length, 2, 'one build command with zig and one without');
+      for (const line of builds) {
+        assert.match(line, / --locked /);
+        assert.match(line, / --release -p mds-cli --bin mds /);
+        assert.doesNotMatch(line, /--features|--all-features| -F /, 'a test-only feature must not ship');
+      }
+    };
+    const job = section('build-program') ?? '';
+    check(job);
+    assert.throws(() => check(job.replace(' --locked', '')));
+    assert.throws(() => check(job.replace(' --bin mds', ' --bin mds --features debug-panics')));
+  });
+
+  test('build-program uses the pins of build-napi', () => {
+    const job = steps('build-program');
+    const napi = steps('build-napi');
+    for (const action of [/uses: (dtolnay\/rust-toolchain@\S+)/, /uses: (taiki-e\/install-action@\S+)/,
+      /uses: (Swatinem\/rust-cache@\S+)/, /uses: (mlugg\/setup-zig@\S+)/, /tool: (cargo-zigbuild@\S+)/,
+      /version: (0\.\d+\.\d+)$/m]) {
+      const used = list => action.exec(stepMatching(list, action)?.body ?? '')?.[1];
+      assert.ok(used(napi), `non-vacuity: build-napi must match ${action}`);
+      assert.equal(used(job), used(napi), `${action} must be the same in build-program`);
+    }
+    assert.ok(stepMatching(job, /taiki-e\/install-action@/).index < stepMatching(job, /Swatinem\/rust-cache@/).index);
+    assert.match(stepMatching(job, /Swatinem\/rust-cache@/).body, /key: \$\{\{ matrix\.settings\.target \}\}/);
+    for (const anchor of ['assert-zigbuild-pin', 'assert-no-musl-linker', 'assert-zigbuild-wrappers']) {
+      assert.ok(napi.some(step => step.body.includes(`run: &${anchor} |`)), `build-napi must define ${anchor}`);
+      assert.ok(job.some(step => step.body.includes(`run: *${anchor}`)), `build-program must run ${anchor}`);
+    }
+  });
+
+  test('a failed program build stops the release before crates.io', () => {
+    const check = source => {
+      const stage = extractJobSection(source, 'stage-and-verify-napi');
+      assert.ok(extractNeeds(stage).includes('build-program'), 'stage must need build-program');
+      assert.ok(extractJobIf(stage).includes("needs.build-program.result == 'success'"),
+        'the if of stage must check build-program');
+      assert.ok(transitivelyNeeds(buildNeedsGraph(source), 'publish-crates', 'build-program'));
+      assert.ok(extractJobIf(extractJobSection(source, 'publish-crates'))
+        .includes("needs.stage-and-verify-napi.result == 'success'"));
+    };
+    check(yml);
+    assert.throws(() => check(yml.replace('needs: [build-napi, build-program]', 'needs: [build-napi]')),
+      /stage must need build-program/);
+    assert.throws(() => check(yml.replace(" && needs.build-program.result == 'success'", '')),
+      /the if of stage must check build-program/);
+  });
+
+  describe('the run blocks that put the program into the packages', () => {
+    const stageStep = 'Add the mds program to each platform package';
+    const rightStep = 'Set the execute right on each program';
+    // The header of each program: see the check in verify-pack-contents.mjs.
+    const header = (bytes, at, value) => {
+      const data = Buffer.alloc(256);
+      data.set(bytes);
+      for (const [offset, number] of at.map((offset, i) => [offset, value[i]])) data.writeUInt32LE(number, offset);
+      return data;
+    };
+    const elfHeader = machine => header([0x7f, 0x45, 0x4c, 0x46, 2, 1], [18], [machine]);
+    const machoHeader = cpu => header([0xcf, 0xfa, 0xed, 0xfe], [4, 12], [cpu, 2]);
+    const peHeader = header([0x4d, 0x5a], [0x3c, 128, 132], [128, 0x4550, 0x8664]);
+    const artifacts = {
+      'aarch64-apple-darwin': ['mds', machoHeader(0x0100000c)],
+      'x86_64-apple-darwin': ['mds', machoHeader(0x01000007)],
+      'x86_64-unknown-linux-musl': ['mds', elfHeader(0x3e)],
+      'aarch64-unknown-linux-musl': ['mds', elfHeader(0xb7)],
+      'x86_64-pc-windows-msvc': ['mds.exe', peHeader],
+    };
+    const platforms = [...new Set(Object.keys(PROGRAM_PACKAGES).map(name => name.replace('@mdscript/mds-napi-', '')))];
+
+    // A scratch copy of the staged tree and of the downloaded artifacts. An
+    // artifact keeps no execute right.
+    function tree(t, { without } = {}) {
+      const dir = mkdtempSync(join(tmpdir(), 'napi-program-'));
+      t.after(() => rmSync(dir, { recursive: true }));
+      for (const platform of platforms) {
+        const pkg = join(dir, 'crates/mds-napi/npm', platform);
+        mkdirSync(pkg, { recursive: true });
+        writeFileSync(join(pkg, 'package.json'), JSON.stringify({
+          name: `@mdscript/mds-napi-${platform}`, version: '1.2.3', files: [`mds-napi.${platform}.node`],
+        }));
+      }
+      for (const [target, [file, data]] of Object.entries(artifacts)) {
+        if (target === without) continue;
+        mkdirSync(join(dir, 'programs', `program-${target}`), { recursive: true });
+        writeFileSync(join(dir, 'programs', `program-${target}`, file), data, { mode: 0o644 });
+      }
+      return dir;
+    }
+    const inTree = (dir, script) => bash(script, {
+      cwd: dir, env: { PATH: process.env.PATH, RUNNER_TEMP: dir, PROGRAMS: join(dir, 'programs') },
+    });
+    // What the artifact of the staged tree does between the two jobs.
+    const dropExecuteRight = dir => inTree(dir, 'chmod 644 crates/mds-napi/npm/*/mds*');
+    function packedProblems(dir) {
+      const out = join(dir, 'packed');
+      mkdirSync(out);
+      const pack = inTree(dir, 'npm pack --ignore-scripts --pack-destination packed ./crates/mds-napi/npm/*/');
+      assert.equal(pack.status, 0, pack.stderr);
+      return checkProgramTarballs(readdirSync(out).map(file => ({ file, data: readFileSync(join(out, file)) })));
+    }
+
+    test('each packed platform package has the program of its system', t => {
+      const dir = tree(t);
+      const staged = inTree(dir, runOf('stage-and-verify-napi', stageStep));
+      assert.equal(staged.status, 0, staged.stdout + staged.stderr);
+      const manifest = JSON.parse(readFileSync(join(dir, 'crates/mds-napi/npm/win32-x64-msvc/package.json'), 'utf8'));
+      assert.deepEqual(manifest.files, ['mds-napi.win32-x64-msvc.node', 'mds.exe']);
+      assert.equal(dropExecuteRight(dir).status, 0);
+      const restored = inTree(dir, runOf('build-npm', rightStep));
+      assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+      assert.deepEqual(packedProblems(dir), []);
+    });
+
+    test('control: without the step of build-npm, no program has the execute right', t => {
+      const dir = tree(t);
+      assert.equal(inTree(dir, runOf('stage-and-verify-napi', stageStep)).status, 0);
+      assert.equal(dropExecuteRight(dir).status, 0);
+      const problems = packedProblems(dir);
+      assert.equal(problems.length, 7);
+      assert.ok(problems.every(line => line.includes('no execute right')), problems.join('\n'));
+    });
+
+    test('the stage step fails when a program artifact is absent', t => {
+      const dir = tree(t, { without: 'aarch64-unknown-linux-musl' });
+      const { status, stdout } = inTree(dir, runOf('stage-and-verify-napi', stageStep));
+      assert.equal(status, 1, stdout);
+      assert.match(stdout, /::error::no program for linux-arm64-gnu/);
+    });
+
+    test('the step of build-npm fails when a package has no program', t => {
+      const dir = tree(t);
+      assert.equal(inTree(dir, runOf('stage-and-verify-napi', stageStep)).status, 0);
+      rmSync(join(dir, 'crates/mds-napi/npm/darwin-x64/mds'));
+      const { status, stdout } = inTree(dir, runOf('build-npm', rightStep));
+      assert.equal(status, 1, stdout);
+      assert.match(stdout, /::error::Expected seven programs; found 6/);
+    });
+
+    test('build-npm sets the right before the pack and checks the tarballs after it', () => {
+      const order = ['Restore the programs', rightStep, 'Pack npm packages',
+        'Assert the program in each platform tarball', 'Upload npm packages'];
+      const list = steps('build-npm');
+      const index = name => (name === order[0]
+        ? stepMatching(list, /name: napi-staged/)?.index
+        : namedStep(list, name)?.index);
+      const found = order.map(index);
+      assert.ok(found.every((at, i) => at !== undefined && (i === 0 || at > found[i - 1])), JSON.stringify(found));
+      const check = namedStep(list, order[3]).body;
+      assert.match(check, /^ {8}working-directory: \$\{\{ runner\.temp \}\}\/npm-packages$/m);
+      assert.match(check, /^ {8}run: node "\$GITHUB_WORKSPACE\/scripts\/verify-pack-contents\.mjs" --programs$/m);
+    });
+  });
+
+  describe('the check that the Linux program is static', () => {
+    const name = 'Assert the Linux program is static';
+    const loaded = '  INTERP         0x000318 0x0318\n  LOAD           0x000000 0x0000\n'
+      + ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]\n';
+    const staticOutput = machine => `  Machine:                           ${machine}\n`
+      + '  LOAD           0x000000 0x0000\nThere is no dynamic section in this file.\n';
+    const x64 = 'Advanced Micro Devices X86-64';
+    // The stub gives the control output for the shell of the runner.
+    const check = ({ program = staticOutput(x64), control = loaded, machine = x64 } = {}) => {
+      const run = runOf('build-program', name);
+      const dir = mkdtempSync(join(tmpdir(), 'readelf-'));
+      try {
+        return bash(`readelf() { case "\${*: -1}" in /bin/bash) printf '%s' "$CONTROL" ;; *) printf '%s' "$OUTPUT" ;; esac; }\n${run}`, {
+          cwd: dir,
+          env: {
+            PATH: process.env.PATH, RUNNER_TEMP: dir, TARGET: 'x86_64-unknown-linux-musl',
+            MACHINE: machine, OUTPUT: program, CONTROL: control,
+          },
+        });
+      } finally {
+        rmSync(dir, { recursive: true });
+      }
+    };
+
+    test('passes for a static program of the right processor', () => {
+      const { status, stdout, stderr } = check();
+      assert.equal(status, 0, stdout + stderr);
+    });
+
+    for (const [label, options, message] of [
+      ['a needed library', { program: `${staticOutput(x64)} 0x1 (NEEDED) Shared library: [libc.so]\n` }, /needs a shared library/],
+      ['a program interpreter', { program: `${staticOutput(x64)}  INTERP         0x000318\n` }, /program interpreter/],
+      ['the wrong processor', { program: staticOutput('AArch64') }, /is not for/],
+      ['no parsed program header', { program: `  Machine:  ${x64}\n` }, /no program header/],
+      ['a control that finds no library', { control: '  LOAD  0x0\n  INTERP  0x1\n' }, /control/],
+      ['a control that finds no interpreter', { control: ' 0x1 (NEEDED) Shared library: [libc.so.6]\n' }, /control/],
+    ]) {
+      test(`fails for ${label}`, () => {
+        const { status, stdout } = check(options);
+        assert.equal(status, 1, stdout);
+        assert.match(stdout, message);
+      });
+    }
+  });
 });

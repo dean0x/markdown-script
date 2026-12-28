@@ -274,8 +274,9 @@ function platformOrderIsValid(workflow) {
     return names.map(name => headers.indexOf(`      - name: ${name}`));
   };
   const inOrder = steps => steps.every((index, i) => index >= 0 && (i === 0 || index > steps[i - 1]));
-  return stage.includes('needs: [build-napi]')
+  return stage.includes('needs: [build-napi, build-program]')
     && stage.includes("needs.build-napi.result == 'success'")
+    && stage.includes("needs.build-program.result == 'success'")
     && inOrder(indexes(stage, 'Add LICENSE and NOTICE to each platform package', 'Assert platform packages contain NOTICE',
       'A3 — name <-> loader verification gate', 'Upload staged napi tree'))
     && inOrder(indexes(build, 'Assert restored platform packages contain NOTICE',
@@ -286,7 +287,10 @@ function platformOrderIsValid(workflow) {
 
 test('The platform list checks precede A3 and the npm pack step (#136)', () => {
   assert.equal(platformOrderIsValid(release), true);
-  assert.equal(platformOrderIsValid(release.replace('needs: [build-napi]', 'needs: [build-napi, build-python]')), false);
+  const needs = 'needs: [build-napi, build-program]';
+  assert.equal(platformOrderIsValid(release.replace(needs, 'needs: [build-napi, build-program, build-python]')), false);
+  assert.equal(platformOrderIsValid(release.replace(needs, 'needs: [build-napi]')), false);
+  assert.equal(platformOrderIsValid(release.replace(" && needs.build-program.result == 'success'", '')), false);
   assert.equal(platformOrderIsValid(release.replace('name: Assert restored platform packages contain NOTICE', 'name: Removed')), false);
   const pack = '      - name: Pack npm packages\n';
   const late = release.replace(pack, '      - name: Removed\n');
