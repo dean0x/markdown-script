@@ -605,7 +605,7 @@ pub enum MdsError {
         message: String,
         #[help]
         help: Option<String>,
-        #[label("imported here")]
+        #[label("here")]
         span: Option<SourceSpan>,
         #[source_code]
         src: Option<Arc<miette::NamedSource<String>>>,

@@ -279,6 +279,23 @@ fn replay_through_vars_file_set_and_set_string_reads_no_file() {
     );
 }
 
+/// The label of a data error fits an expression and an import. It does not name an import.
+#[test]
+fn parse_json_error_label_does_not_name_an_import() {
+    let dir = project(&[
+        ("calc.mds", "{{ 1 + length(parse_json(\"{\")) }}"),
+        ("missing.mds", "@import \"./none.mds\"\n"),
+    ]);
+    let calc = stderr_of(&run(dir.path(), &["build", "calc.mds", "-o", "-"]));
+    assert!(
+        calc.contains("mds::data") && calc.contains(" here\n"),
+        "{calc}"
+    );
+    assert!(!calc.contains("imported here"), "{calc}");
+    let missing = stderr_of(&run(dir.path(), &["build", "missing.mds", "-o", "-"]));
+    assert!(missing.contains("imported here"), "{missing}");
+}
+
 #[test]
 fn numeric_operators_reject_large_set_values() {
     let dir = project(&[
