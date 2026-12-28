@@ -22,7 +22,6 @@ use crate::limits::{
     MAX_ARRAY_ELEMENTS, MAX_DOT_SEGMENTS, MAX_ELSEIF_BRANCHES, MAX_MESSAGES_TOTAL_SIZE,
     MAX_MESSAGE_COUNT, MAX_OUTPUT_SIZE, MAX_TOTAL_FUNCTION_CALLS,
 };
-
 use crate::safe_text::{heading_before, HeadingTail};
 use crate::scope::{BindingOrigin, FunctionDef, PathStep, PromptBinding, Scope, Slot};
 use crate::value::Value;
