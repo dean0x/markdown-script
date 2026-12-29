@@ -759,7 +759,6 @@ dependencies = [
  "libc",
  "mds-core",
  "mds-fetch",
- "ring",
  "rustix",
  "serde",
  "serde_json",

@@ -73,6 +73,14 @@ pub(crate) mod vars_json;
 pub(crate) mod verbatim;
 
 pub use ask::{inspect_runtime_header, OnFault, RuntimeHeader};
+
+/// The SHA-256 of `parts`, as hex. The runtime names a folder with it, so it needs no hash
+/// crate of its own.
+#[doc(hidden)]
+#[must_use]
+pub fn sha256_hex(parts: &[&[u8]]) -> String {
+    data::digest::hex(&data::digest::sha256(parts))
+}
 pub use ask::{AskChoices, AskQuestion};
 pub use data::envelope::envelope_keeps_header;
 pub use data::policy::{

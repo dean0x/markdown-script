@@ -14,8 +14,7 @@ categories = ["filesystem", "template-engine"]
 # `crates/mds-core/tests/supply_chain.rs` fails if they do.
 [dependencies]
 mds = { package = "mds-core", path = "../mds-core", version = "0.13.1" }
-# The records of the state folder, and the hash that names the subfolder of a live folder.
-ring = { workspace = true }
+# The records of the state folder.
 serde = { workspace = true }
 serde_json = { workspace = true }
 

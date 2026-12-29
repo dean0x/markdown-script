@@ -14,7 +14,6 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -530,15 +529,7 @@ fn relation(held: &[String], new: &[String]) -> Option<Relation> {
 
 /// The name of the subfolder of the folder at the canonical path `path`.
 fn folder_name(path: &Path) -> String {
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-    context.update(NAME_DOMAIN);
-    context.update(path.as_os_str().as_encoded_bytes());
-    let mut name = String::new();
-    for byte in context.finish().as_ref() {
-        // A write to a String does not fail.
-        let _ = write!(name, "{byte:02x}");
-    }
-    name
+    mds::sha256_hex(&[NAME_DOMAIN, path.as_os_str().as_encoded_bytes()])
 }
 
 fn state_failure(failure: &PrivateIo) -> StateError {
