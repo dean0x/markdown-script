@@ -7,9 +7,11 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mds_runtime::publisher::{PageSpec, Permits, Publisher};
-use support::site::{pass, settle, Held, Site};
+use support::site::{pass, settle, Held, Site, LIMIT};
 use support::World;
 
 /// A page whose text is the value of `d.json`.
@@ -23,6 +25,15 @@ fn notes(world: &World) -> Vec<PathBuf> {
         .into_iter()
         .filter(|file| file.parent().and_then(Path::file_name) == Some("notes".as_ref()))
         .collect()
+}
+
+/// Wait until there are `number` notes: the publisher removes a note after the compile.
+fn wait_for_notes(world: &World, number: usize) {
+    let end = Instant::now() + LIMIT;
+    while notes(world).len() != number {
+        assert!(Instant::now() < end, "no {number} notes in time");
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// End `publisher` as a process that dies now does: its notes stay. Returns them.
@@ -249,6 +260,8 @@ fn a_program_that_dies_again_knows_the_page() {
     let again = site.after_a_crash();
     let (publisher, _second) = start_held(&again, &["a", "b", "c", "d"], &["b"]);
     assert_eq!(again.checks.began(), ["a", "b"]);
+    // The note of `a` goes; `b` has the one of its compile and the one of before, as `c`.
+    wait_for_notes(&world, 3);
     die(&world, publisher);
 
     let third = site.after_a_crash();
