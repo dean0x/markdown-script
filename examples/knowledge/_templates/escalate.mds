@@ -1,0 +1,13 @@
+---
+ask:
+  team: [support, operations]
+data:
+  rota: ./rota.yaml
+---
+# Escalation for {{ask.team}}
+
+@if ask.team == "support":
+Call {{rota.now.name}} on {{rota.now.phone}}.
+@else:
+Open an incident, then call {{rota.now.name}} on {{rota.now.phone}}.
+@end

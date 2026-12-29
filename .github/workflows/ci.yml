@@ -678,6 +678,9 @@ jobs:
           # vars are silently ignored by the other 30 templates.
           $MDS build examples/edge-cases --vars examples/edge-cases/vars.json
 
+          # knowledge: the templates of a live folder; one of them has a question.
+          $MDS build examples/knowledge --ask team=support
+
       - name: Assert all outputs are gitignored
         run: |
           UNTRACKED=$(git status --porcelain --untracked-files=all -- examples/)
