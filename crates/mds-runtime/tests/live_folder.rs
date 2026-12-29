@@ -535,11 +535,10 @@ fn a_page_that_is_gone_edited_or_of_another_kind_is_named() {
 // ── What Git says ───────────────────────────────────────────────────────────
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use mds_runtime::exclude;
-use mds_runtime::repo::{ask, in_repository, Answers, GitProcess, Question};
+use mds_runtime::repo::{ask, in_repository, Answers, Question};
 use support::git::{git, init, program, settings, status};
 
 /// A repository with the live folder `below` it.
@@ -924,7 +923,11 @@ fn folder_with_a_git_file(home: &Path, name: &str, gitdir: &str) -> PathBuf {
 fn a_git_folder_outside_the_project_is_accepted_once_it_names_the_work_tree() {
     let temp = tempfile::tempdir().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
-    let mut trees = vec!["separate"];
+    let trees: &[&str] = if cfg!(unix) {
+        &["separate", "linked"]
+    } else {
+        &["separate"]
+    };
     git(
         &home,
         &home,
@@ -941,7 +944,6 @@ fn a_git_folder_outside_the_project_is_accepted_once_it_names_the_work_tree() {
         let tree = init(&home, &home.join("linked"));
         fs::rename(tree.join(".git"), home.join("linked.git")).unwrap();
         std::os::unix::fs::symlink(home.join("linked.git"), tree.join(".git")).unwrap();
-        trees.push("linked");
     }
     for name in trees {
         let tree = home.join(name);
@@ -1098,6 +1100,9 @@ fn a_file_of_a_repository_over_its_size_limit_is_not_read() {
 #[test]
 fn each_command_of_git_gets_an_empty_list_of_protocols() {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::process::{Command, Stdio};
+
+    use mds_runtime::repo::GitProcess;
 
     let repo = Repo::with("notes");
     let (seen, shim) = (repo.home().join("seen"), repo.home().join("shim"));
