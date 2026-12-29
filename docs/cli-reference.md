@@ -436,6 +436,9 @@ This command runs in its window until you stop it. The page of `_templates/deplo
 `LIVE.md`, which says how to make a page. In a Git repository, Git does not report the pages as
 new files.
 
+The command sees a change of a file in about 2 seconds or less, also when the system gives no
+event for it.
+
 Use these commands in another window:
 
 ```bash

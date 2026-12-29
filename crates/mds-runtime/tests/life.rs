@@ -752,16 +752,45 @@ fn wait_watching(running: &Running, on: bool) {
     });
 }
 
+/// No watch and no look on demand, so only the regular look can find each change.
 #[test]
 fn a_change_with_no_word_of_the_watch_is_found_by_the_regular_look() {
+    let server = Server::start();
     let live = Folder::new();
-    live.template("node", "A\n");
+    live.put("shared.mds", "@define word():\none\n@end\n\n@export word\n");
+    live.put("data.json", r#"{"n": "two"}"#);
+    let template = "---\ndata:\n  d: ../data.json\n---\n@import \"../shared.mds\"\n\n\
+                    {{word()}} {{d.n}}\n";
+    live.template("node", template);
+    live.template("far", &remote(&server));
     let mut setup = still(&live);
     setup.look_every = Duration::from_millis(20);
     let _running = live.start_with(setup);
-    live.holds("node.md", "A\n");
+    live.holds("node.md", "one two");
+    live.holds("far.md", "waits for a yes");
+
+    // A file that a template imports, and a data file.
+    live.put(
+        "shared.mds",
+        "@define word():\nthree\n@end\n\n@export word\n",
+    );
+    live.holds("node.md", "three two");
+    live.put("data.json", r#"{"n": "four"}"#);
+    live.holds("node.md", "three four");
+    // The yes file.
+    allow(&live, "far");
+    live.holds("far.md", "id 1");
+    // A changed template, a new one and a deleted one.
     live.template("node", "B\n");
     live.holds("node.md", "B\n");
+    live.template("new", "new\n");
+    live.holds("new.md", "new\n");
+    fs::remove_file(live.path("_templates/new.mds")).unwrap();
+    // A deleted template is held for one second.
+    until("the page of the deleted template stays", || {
+        live.clock.pass(1);
+        (!live.path("new.md").exists()).then_some(())
+    });
 }
 
 #[test]
