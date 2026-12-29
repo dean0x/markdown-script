@@ -155,10 +155,12 @@ jobs:
           fi
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
-          # mds registers nothing below a folder that another user can write.
           mkdir -p "$HOME/.local/state"
-          stat -c '%A %U %n' /home "$HOME" "$HOME/.local" "$HOME/.local/state"
-          chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/state"
+          # mds permits a group of the user alone to write a folder above its copy. With
+          # group write here, the test with the real systemd proves it.
+          chmod g+w "$HOME/.local/state"
+          id
+          stat -c '%A %U %G %n' /home "$HOME" "$HOME/.local" "$HOME/.local/state"
       - name: Start by itself, with the real systemd
         timeout-minutes: 15
         run: cargo test -p mds-cli --test cli_service -- --ignored --test-threads=1
