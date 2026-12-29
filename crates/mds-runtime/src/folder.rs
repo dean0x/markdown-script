@@ -923,6 +923,18 @@ impl Running {
         held(&self.report.notes).pages.clone()
     }
 
+    /// Whether the last look found the live folder not there, or another folder.
+    #[must_use]
+    pub fn is_gone(&self) -> bool {
+        held(&self.report.notes).gone
+    }
+
+    /// Whether the stop wrote at least one page; `false` before a stop.
+    #[must_use]
+    pub fn told_a_page(&self) -> bool {
+        self.publisher.told_a_page()
+    }
+
     /// Write the stop texts, and remove `.ignore` if it is ours. Returns the pages that
     /// got no stop text. No compile and no question of Git is waited for without end. A
     /// second call changes nothing.

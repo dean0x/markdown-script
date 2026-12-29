@@ -4936,8 +4936,20 @@ forgets nothing. It tries again by itself
 no record is lost (`a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read`).
 
 **Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
-stop texts. A kill, a crash or a loss of power writes none. When no program keeps the folder any
-more, `mds stop` also takes out of the exclude file each name whose file is not a live page, also
+stop texts. A kill, a crash or a loss of power writes none. A stop names each page that got no stop
+text and whose file a reader can still take as current: a page that it can not write, and a file
+with the last line of a live page that `mds` has no record of
+(`a_stop_names_each_page_that_got_no_stop_text`,
+`a_stop_names_an_old_page_with_no_record_and_no_file_of_a_person`). It names no file of a person,
+no page with no file and no answer on demand
+(`a_stop_does_not_name_a_file_of_a_person_at_the_name_of_a_recorded_page`). A moved or removed
+folder gets no stop text, and the stop waits for none of its pages
+(`a_stop_of_a_moved_folder_names_the_pages_that_got_no_stop_text`,
+`a_stop_of_a_paused_folder_waits_for_no_page`). A window then says that in one sentence. When no
+page got the stop text, the window says so
+(`a_stop_of_a_moved_folder_says_in_one_sentence_that_no_page_got_the_stop_text`,
+`a_stop_that_wrote_no_page_says_that_no_page_got_the_stop_text`). When no program keeps the folder
+any more, `mds stop` also takes out of the exclude file each name whose file is not a live page, also
 when no program ran before it (`a_stop_frees_the_name_of_a_file_that_is_no_live_page`). A file that
 can not be read keeps its name (`a_stop_keeps_the_name_of_a_page_that_can_not_be_read`). An
 exclude file with no block is not written. A failure prints one sentence and keeps the exit code

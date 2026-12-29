@@ -128,6 +128,13 @@ pub trait PageWriter: Send + Sync + 'static {
     /// earlier run.
     fn holds(&self, page: &str) -> bool;
 
+    /// Whether a reader can take the file at the name of the page for a live page, also
+    /// one that this program has no record of: a stop that does not write it names it. A
+    /// file of a person never said that it is current.
+    fn shows_a_live_page(&self, page: &str) -> bool {
+        self.holds(page)
+    }
+
     /// Keep, for a later run, the text that the page shows when it has to wait for a
     /// yes, with the time of its values; `None` forgets it.
     fn set_last_text(&self, _page: &str, _text: Option<(&str, SystemTime)>) {}
@@ -199,7 +206,13 @@ enum Event {
     Ask(Box<Wanted>),
     /// A reader of an answer on demand left, at this moment of the monotonic clock.
     Released(String, Instant),
-    Stop(Sender<Vec<String>>),
+    Stop(Sender<Stopped>),
+}
+
+/// What a stop did: the pages that got no stop text, and whether one page got it.
+struct Stopped {
+    not_written: Vec<String>,
+    told: bool,
 }
 
 impl From<Finished> for Event {
@@ -532,9 +545,9 @@ impl Core {
             let more = events.try_iter().take(MAX_BATCH);
             for event in first.into_iter().chain(more) {
                 if let Event::Stop(reply) = event {
-                    let failed = self.stop();
+                    let stopped = self.stop();
                     // The caller of the stop waits for no drop of the values.
-                    let _ = reply.send(failed);
+                    let _ = reply.send(stopped);
                     return;
                 }
                 self.apply(event);
@@ -1758,8 +1771,8 @@ impl Core {
 
     /// Write the stop texts, those of the pages that decide first, and end. The pages
     /// that the writer takes later get a second try after one wait of at most
-    /// [`STOP_WAIT`]. Returns the pages that it did not take.
-    fn stop(&mut self) -> Vec<String> {
+    /// [`STOP_WAIT`]; a paused folder takes none, so it waits for none.
+    fn stop(&mut self) -> Stopped {
         self.jobs.stop();
         self.notes.end_all();
         self.host.permits.wake();
@@ -1774,6 +1787,7 @@ impl Core {
             .collect();
         order.sort();
         let mut refused = Vec::new();
+        let mut told = false;
         for (_, name) in order {
             self.save_newer_text(&name);
             let Some(page) = self.pages.get_mut(&name) else {
@@ -1782,8 +1796,14 @@ impl Core {
             // A page with no file of any run gets none now. An answer on demand has a
             // reader.
             if page.shown.is_none() && page.demand.is_none() && !self.host.writer.holds(&name) {
+                // A page of an earlier run with no record can still say that it is
+                // current.
+                if self.host.writer.shows_a_live_page(&name) {
+                    refused.push(name);
+                }
                 continue;
             }
+            let in_a_file = page.demand.is_none();
             // Of a file of an earlier run that was not checked, no text stays.
             let state = page
                 .state
@@ -1796,31 +1816,41 @@ impl Core {
             self.write(&name);
             if self.is_not_written(&name) {
                 refused.push(name);
+            } else {
+                told |= in_a_file;
             }
         }
         let waiting: Vec<String> = refused
             .iter()
-            .filter(|name| self.pages.get(*name).is_some_and(|page| page.later))
+            .filter(|name| !self.paused && self.pages.get(*name).is_some_and(|page| page.later))
             .cloned()
             .collect();
         if !waiting.is_empty() {
             self.host.writer.await_later(&waiting, STOP_WAIT);
             for name in &waiting {
                 self.write_again(name);
+                told |= !self.is_not_written(name);
             }
-            refused.retain(|name| self.is_not_written(name));
+            refused.retain(|name| !waiting.contains(name) || self.is_not_written(name));
         }
+        // A moved or removed folder took its files along, so no look says what they hold.
+        // Else a page with no file, and one with a file of a person, is not named.
+        refused.retain(|name| self.paused || self.host.writer.shows_a_live_page(name));
         self.relist.clear();
         self.show_held();
         self.published.end();
-        refused
+        Stopped {
+            not_written: refused,
+            told,
+        }
     }
 
-    /// Whether the writer did not take the last text of the page.
+    /// Whether the writer did not take the last text of the page. An answer on demand is
+    /// in no file.
     fn is_not_written(&self, name: &str) -> bool {
         self.pages
             .get(name)
-            .is_some_and(|page| page.retry.is_some())
+            .is_some_and(|page| page.demand.is_none() && (page.retry.is_some() || page.unwritten))
     }
 }
 
@@ -2006,7 +2036,7 @@ pub struct Publisher {
     watched: Arc<Watched>,
     too_many: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    stopped: OnceLock<Vec<String>>,
+    stopped: OnceLock<Stopped>,
 }
 
 impl fmt::Debug for Publisher {
@@ -2205,20 +2235,30 @@ impl Publisher {
         })
     }
 
+    /// Whether the stop wrote at least one page; `false` before a stop.
+    #[must_use]
+    pub fn told_a_page(&self) -> bool {
+        self.stopped.get().is_some_and(|stopped| stopped.told)
+    }
+
     /// End new work, write the stop texts and wake each waiter. Returns the pages that
-    /// could not be written. A compile that runs is not waited for. A second call
-    /// changes nothing.
+    /// got no stop text and can still be taken as current. A compile that runs is not
+    /// waited for. A second call changes nothing.
     pub fn stop(&self) -> Vec<String> {
         self.stopped
             .get_or_init(|| {
-                let (reply, failed) = channel();
+                let (reply, stopped) = channel();
                 self.post(Event::Stop(reply));
                 // A publisher that ended on its own wrote no stop text.
-                failed.recv().unwrap_or_else(|_| {
+                stopped.recv().unwrap_or_else(|_| {
                     let snapshot = self.published.snapshot();
-                    snapshot.pages().map(|page| page.name.clone()).collect()
+                    Stopped {
+                        not_written: snapshot.pages().map(|page| page.name.clone()).collect(),
+                        told: false,
+                    }
                 })
             })
+            .not_written
             .clone()
     }
 }

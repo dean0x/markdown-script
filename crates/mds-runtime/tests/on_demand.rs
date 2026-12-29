@@ -1181,3 +1181,18 @@ fn an_answer_that_ended_the_program_is_not_made_again_until_a_file_changes() {
     let (_, text, _) = one(&publisher, "deploy", "a");
     assert!(text.contains("freed a"), "{text}");
 }
+
+// Windows does not move a folder that a program watches.
+#[cfg(unix)]
+#[test]
+fn a_stop_of_a_moved_folder_names_no_answer_on_demand() {
+    let (live, running) = running(&[("deploy", FREE)]);
+    live.holds("deploy.md", "mds read");
+    let sent = text_of(&ask(&live, "deploy", &[("who", "Ana")]));
+    assert!(sent.text.contains("Hello Ana."), "{}", sent.text);
+    let old = live.folder.path().to_owned();
+    fs::rename(&old, old.with_file_name("moved")).unwrap();
+    looked(&running);
+
+    assert_eq!(running.stop(), ["deploy"]);
+}

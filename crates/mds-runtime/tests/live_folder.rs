@@ -1830,6 +1830,80 @@ fn a_stop_names_each_page_that_got_no_stop_text() {
     assert_eq!(running.stop(), ["b"]);
     assert!(live.read("a.md").unwrap().contains("NOT LIVE since"));
     assert_eq!(running.stop(), ["b"], "a second stop changes nothing");
+    assert!(running.told_a_page(), "a got its stop text");
+}
+
+// Windows does not move a folder that a program watches.
+#[cfg(unix)]
+#[test]
+fn a_stop_of_a_moved_folder_names_the_pages_that_got_no_stop_text() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    live.template("b", "two\n");
+    let running = live.start();
+    live.holds("a.md", "one");
+    live.holds("b.md", "two");
+    let old = live.folder.path().to_owned();
+    let moved = old.with_file_name("moved");
+    fs::rename(&old, &moved).unwrap();
+    assert!(running.look_now(LIMIT));
+
+    assert_eq!(running.stop(), ["a", "b"]);
+    assert!(!running.told_a_page());
+    assert!(!fs::read_to_string(moved.join("a.md"))
+        .unwrap()
+        .contains("NOT LIVE"));
+}
+
+#[test]
+fn a_stop_names_an_old_page_with_no_record_and_no_file_of_a_person() {
+    let live = Folder::new();
+    live.template("a", "page a\n");
+    live.template("team", "page team\n");
+    let running = live.start();
+    live.holds("a.md", "page a");
+    live.holds("team.md", "page team");
+    running.stop();
+    drop(running);
+    let Folder { world, folder, .. } = live;
+    let old = folder.path().to_owned();
+    drop(folder);
+    fs::rename(&old, old.with_file_name("moved")).unwrap();
+    let live = Folder::at(world, "moved");
+    // A page is read-only, so the person puts a new file in its place.
+    fs::remove_file(live.path("team.md")).unwrap();
+    live.put("team.md", "my own notes\n");
+
+    let running = live.start();
+    until("not each page is refused", || {
+        (running.status().refused.len() == 2).then_some(())
+    });
+
+    assert_eq!(running.stop(), ["a"]);
+    assert!(!running.told_a_page(), "no page got the stop text");
+}
+
+/// A record says that `mds` once wrote the page. The file of a person at its name never
+/// said that it is current.
+#[test]
+fn a_stop_does_not_name_a_file_of_a_person_at_the_name_of_a_recorded_page() {
+    let live = Folder::new();
+    live.template("team", "page team\n");
+    let running = live.start();
+    live.holds("team.md", "page team");
+    running.stop();
+    drop(running);
+    // A page is read-only, so the person puts a new file in its place.
+    fs::remove_file(live.path("team.md")).unwrap();
+    live.put("team.md", "my own notes\n");
+
+    let running = live.start();
+    until("the page is not refused", || {
+        (running.status().refused.len() == 1).then_some(())
+    });
+
+    assert_eq!(running.stop(), Vec::<String>::new());
+    assert!(!running.told_a_page());
 }
 
 #[test]

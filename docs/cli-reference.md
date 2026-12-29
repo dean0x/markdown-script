@@ -483,6 +483,9 @@ The stop:
 
 - Ctrl-C, terminate and a closed terminal or console window write the stop texts. Each page
   then says that it is not kept current.
+- The command names each page that did not get the stop text and can still look current. It does
+  not name a file of your own. If it saw that you moved or removed the folder, it says that in one
+  sentence. If no page got the stop text, it says so.
 - When you close a console window, Windows gives the command about 5 seconds. A page that the
   stop does not reach in this time keeps its end time or its day.
 - A sign-out or a shutdown of Windows is not covered: the stop texts can be missing.

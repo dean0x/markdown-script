@@ -581,7 +581,28 @@ fn a_stop_waits_one_time_for_the_later_pages() {
         let text = site.writer.file("a").unwrap();
         assert_eq!(text.contains("stopped"), admitted, "{text}");
         assert_eq!(failed.is_empty(), admitted, "{failed:?}");
+        assert_eq!(publisher.told_a_page(), admitted);
     }
+}
+
+#[test]
+fn a_stop_of_a_paused_folder_waits_for_no_page() {
+    let pages = Pages::new();
+    let site = plain(&pages);
+    let publisher = site.start(&["a"]);
+    shown(&publisher, "a", "one");
+    site.writer.later("a");
+    change(&site, &publisher, "two");
+
+    publisher.pause(true);
+
+    assert_eq!(publisher.stop(), ["a"]);
+    assert!(
+        site.writer.waited().is_empty(),
+        "{:?}",
+        site.writer.waited()
+    );
+    assert!(!publisher.told_a_page());
 }
 
 #[test]

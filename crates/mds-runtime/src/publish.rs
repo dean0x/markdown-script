@@ -468,12 +468,13 @@ impl Writer {
             let pages = state.listed.keys().chain(state.records.keys());
             pages.filter(|page| names_a_page(page)).cloned().collect()
         };
-        named.retain(|page| !self.has_a_file_of_a_person(page));
+        named.retain(|page| self.of_a_person(page) != Some(true));
         named
     }
 
-    /// Whether something that is not ours, and no live page, is at the name of the page.
-    fn has_a_file_of_a_person(&self, page: &str) -> bool {
+    /// Whether what is at the name of the page is not ours and no live page; `None`
+    /// when nothing is there.
+    fn of_a_person(&self, page: &str) -> Option<bool> {
         let (record, wrote) = {
             let state = self.state();
             (
@@ -482,13 +483,13 @@ impl Writer {
             )
         };
         match self.present(page) {
-            Ok(None) => false,
-            Ok(Some(bytes)) => {
+            Ok(None) => None,
+            Ok(Some(bytes)) => Some(
                 ownership(&bytes, record.as_ref(), wrote) == Ownership::Person
-                    && last_line_template(&bytes).is_none()
-            }
+                    && last_line_template(&bytes).is_none(),
+            ),
             // What can not be read is ours only with a record.
-            Err(_) => record.is_none(),
+            Err(_) => Some(record.is_none()),
         }
     }
 
@@ -1061,6 +1062,10 @@ impl PageWriter for Writer {
         names_a_page(page)
             && self.state().records.contains_key(page)
             && fs::symlink_metadata(self.root.join(format!("{page}.md"))).is_ok()
+    }
+
+    fn shows_a_live_page(&self, page: &str) -> bool {
+        self.of_a_person(page) == Some(false)
     }
 
     fn answers_of(&self, page: &str) -> Vec<String> {

@@ -475,6 +475,40 @@ mod signals {
     }
 
     #[test]
+    fn a_stop_of_a_moved_folder_says_in_one_sentence_that_no_page_got_the_stop_text() {
+        let home = plain();
+        home.template("second", "B\n");
+        let start = Run::start(home.mds(&["start", "notes"]));
+        start.wait(RUNS_MANY);
+        fs::rename(home.notes(), home.notes().with_file_name("moved")).unwrap();
+        start.wait("the live folder is another folder now");
+        start.signal(libc::SIGINT);
+        let (code, text) = start.finish();
+        assert_eq!(code, Some(0), "{text}");
+        let said = "Stopped. The folder is not at its path now, so its pages did not get the \
+                    stop text.\n";
+        assert!(text.ends_with(said), "{text}");
+        assert!(!text.contains("plain.md: did not get"), "{text}");
+        assert!(!text.contains("kept current"), "{text}");
+    }
+
+    #[test]
+    fn a_stop_that_wrote_no_page_says_that_no_page_got_the_stop_text() {
+        let home = plain();
+        home.put("plain.md", "my own notes\n");
+        let start = Run::start(home.mds(&["start", "notes"]));
+        start.wait("Ctrl-C stops it");
+        start.signal(libc::SIGINT);
+        let (code, text) = start.finish();
+        assert_eq!(code, Some(0), "{text}");
+        assert!(
+            text.ends_with("Stopped. No page got the stop text.\n"),
+            "{text}"
+        );
+        assert_eq!(home.page("plain"), "my own notes\n");
+    }
+
+    #[test]
     fn a_no_to_the_example_writes_nothing_and_exits_0() {
         for typed in ["n\n", "\n", "\u{4}"] {
             let home = ordinary();

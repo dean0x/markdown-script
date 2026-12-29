@@ -347,9 +347,18 @@ fn ended(running: &Running, lines: &Lines<'_>, stop: Stop) -> i32 {
         .into_iter()
         .map(|page| page.name)
         .collect();
+    // Read before the stop, which ends the looks.
+    let moved = running.is_gone();
     let failed = running.stop();
     if stop == Stop::Command && !lines.quiet {
         ewriteln!("Stopped by `mds stop`.");
+    }
+    // One sentence for the folder, and not a line for each of its pages.
+    if moved && !failed.is_empty() && !running.told_a_page() {
+        ewriteln!(
+            "Stopped. The folder is not at its path now, so its pages did not get the stop text."
+        );
+        return 0;
     }
     let (named, answers): (Vec<&String>, Vec<&String>) =
         failed.iter().partition(|name| pages.contains(*name));
@@ -365,7 +374,9 @@ fn ended(running: &Running, lines: &Lines<'_>, stop: Stop) -> i32 {
             safe_inline(answers.len())
         );
     }
-    if !lines.quiet {
+    if !lines.quiet && !running.told_a_page() {
+        ewriteln!("Stopped. No page got the stop text.");
+    } else if !lines.quiet {
         let which = if failed.is_empty() { "" } else { "other " };
         ewriteln!(
             "Stopped. The {}pages now say that they are not kept current.",
