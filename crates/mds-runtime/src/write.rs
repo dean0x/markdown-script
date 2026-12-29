@@ -472,7 +472,7 @@ pub fn write_proven_output(
     content: &str,
     inputs: &Inputs,
     cap: u64,
-    accepts: fn(&[u8]) -> bool,
+    accepts: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(), mds::MdsError> {
     let below = Below::of(target).map_err(|e| io_error(&target.shown, io_cause(&e)))?;
     imp::write_proven_output(
@@ -488,11 +488,119 @@ pub fn write_proven_output(
     .map(drop)
 }
 
+/// The steps of a caller around the look at the file of a live page.
+pub trait LiveSteps {
+    /// The new text is beside the file, which is not looked at yet.
+    ///
+    /// # Errors
+    ///
+    /// The reason; nothing is written then.
+    fn beside(&mut self) -> std::result::Result<(), String>;
+
+    /// Whether the file that is there, with the bytes `present`, can be written over.
+    fn accepts(&mut self, present: &[u8]) -> bool;
+
+    /// The look is done, and the rename comes next.
+    ///
+    /// # Errors
+    ///
+    /// The reason; nothing is written then.
+    fn looked(&mut self) -> std::result::Result<(), String>;
+}
+
+/// Why [`write_live_page`] did not write. No variant holds a path.
+#[derive(Debug)]
+pub enum LiveNotWritten {
+    /// A step of the caller said no.
+    Stopped(String),
+    /// A link is at the name, or on the way to it.
+    Link,
+    /// Something is at the name that is not a regular file.
+    NotAFile,
+    /// The steps did not accept the file that is there.
+    Refused,
+    /// The file that is there is too large to look at.
+    TooLarge,
+    /// The file changed, or one came, between the look and the rename.
+    Changed,
+    /// The live folder is not the folder that was checked.
+    FolderMoved,
+    /// The file system has no step that makes a new file at once, and never over another.
+    NoSafeStep,
+    /// The cause, with no path.
+    Failed(String),
+}
+
+/// Write `content` to the live page `target`, below its anchor and through no symlink
+/// there, in this order: write the new text to a temporary file beside the page,
+/// [`LiveSteps::beside`], look at the file that is there ([`LiveSteps::accepts`], only for
+/// a regular file of at most `cap` bytes), [`LiveSteps::looked`], rename. The rename goes
+/// over that file only while it is unchanged since the look, and a new page only takes a
+/// name that nothing has. A new page is never written in place: without a safe step the
+/// write fails. On unix the page has mode 0400 after each write. Directories below the
+/// anchor are made; the anchor is not.
+///
+/// The temporary file is not synced: a page can be made again.
+///
+/// # Errors
+///
+/// [`LiveNotWritten`]; the file that was there stays, and no temporary file is left.
+pub fn write_live_page(
+    target: &WriteTarget,
+    content: &[u8],
+    cap: u64,
+    steps: &mut dyn LiveSteps,
+) -> std::result::Result<(), LiveNotWritten> {
+    let below = Below::of(target).map_err(|e| LiveNotWritten::Failed(io_cause(&e)))?;
+    imp::write_live(&below, target.checked_anchor(), content, cap, steps)
+        .map_err(LiveNotWritten::from)
+}
+
+impl From<Failure> for LiveNotWritten {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Step(why) => Self::Stopped(why),
+            Failure::LinkAtTarget | Failure::LinkBelowAnchor { .. } => Self::Link,
+            Failure::NotARegularFile => Self::NotAFile,
+            Failure::UnprovenOutput => Self::Refused,
+            Failure::TooLarge => Self::TooLarge,
+            Failure::Changed | Failure::Exists => Self::Changed,
+            Failure::AnchorMoved => Self::FolderMoved,
+            Failure::NoSafeStep => Self::NoSafeStep,
+            Failure::Io(e) | Failure::Unreadable(e) | Failure::UnreadMarkdown(e) => {
+                Self::Failed(io_cause(&e))
+            }
+            // A live page reads no input and is no output of a build.
+            Failure::Input | Failure::Module => Self::Refused,
+        }
+    }
+}
+
+/// The bytes of the file at a live page's name, at most `cap` of them.
+fn look_at_live(
+    mut file: std::fs::File,
+    size: u64,
+    cap: u64,
+    steps: &mut dyn LiveSteps,
+) -> Result<(), Failure> {
+    if size > cap {
+        return Err(Failure::TooLarge);
+    }
+    let bytes = mds::read_at_most(&mut file, cap.saturating_add(1), size)?;
+    if bytes.len() as u64 > cap {
+        return Err(Failure::TooLarge);
+    }
+    if !steps.accepts(&bytes) {
+        return Err(Failure::UnprovenOutput);
+    }
+    Ok(())
+}
+
 fn prove_output(
     mut file: std::fs::File,
     size: u64,
     cap: u64,
-    accepts: fn(&[u8]) -> bool,
+    accepts: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(), Failure> {
     if size > cap {
         return Err(Failure::UnprovenOutput);
@@ -771,6 +879,8 @@ fn write_bytes(
 enum Access {
     Shared,
     Private,
+    /// A live page: read-only for its owner, and never written in place.
+    LivePage,
 }
 
 /// Why a private file operation failed. No variant holds a path.
@@ -794,9 +904,13 @@ impl From<Failure> for PrivateIo {
             Failure::LinkAtTarget | Failure::LinkBelowAnchor { .. } => Self::Link,
             Failure::NotARegularFile => Self::NotAFile,
             Failure::Io(e) | Failure::Unreadable(e) | Failure::UnreadMarkdown(e) => Self::Io(e),
-            Failure::Changed | Failure::Input | Failure::Module | Failure::UnprovenOutput => {
-                Self::Io(std::io::ErrorKind::Other.into())
-            }
+            Failure::Changed
+            | Failure::Input
+            | Failure::Module
+            | Failure::UnprovenOutput
+            | Failure::TooLarge
+            | Failure::NoSafeStep
+            | Failure::Step(_) => Self::Io(std::io::ErrorKind::Other.into()),
         }
     }
 }
@@ -1304,6 +1418,9 @@ fn not_removed(target: &WriteTarget, failure: Failure) -> NotRemoved {
         Failure::Input => NotRemoved::Failed(INPUT_REFUSAL.to_owned()),
         Failure::UnprovenOutput => NotRemoved::Failed(MANIFEST_REFUSAL.to_owned()),
         Failure::UnreadMarkdown(e) | Failure::Io(e) => NotRemoved::Failed(cause(&e)),
+        Failure::TooLarge | Failure::NoSafeStep | Failure::Step(_) => {
+            NotRemoved::Failed(cause(&std::io::ErrorKind::Other.into()))
+        }
     }
 }
 
@@ -1344,6 +1461,10 @@ fn worded(target: &WriteTarget, failure: Failure) -> mds::MdsError {
         Failure::NotARegularFile => io_error(&target.shown, NOT_A_REGULAR_FILE.to_owned()),
         // Only a removal's look at its file, or its proof's read, fails as unreadable.
         Failure::Unreadable(e) | Failure::Io(e) => io_error(&target.shown, io_cause(&e)),
+        // Only the write of a live page fails so, and it words its failures itself.
+        Failure::TooLarge | Failure::NoSafeStep | Failure::Step(_) => {
+            io_error(&target.shown, io_cause(&std::io::ErrorKind::Other.into()))
+        }
     }
 }
 
@@ -1468,6 +1589,12 @@ enum Failure {
     NotARegularFile,
     /// A file to be removed could not be looked at, or its proof could not read it.
     Unreadable(std::io::Error),
+    /// The file at a live page's name is over the limit of its look.
+    TooLarge,
+    /// A new live page, and no step that gives it its name without the write in place.
+    NoSafeStep,
+    /// A step of the caller of a live page's write said no.
+    Step(String),
     /// Anything else.
     Io(std::io::Error),
 }
@@ -1721,8 +1848,8 @@ mod unix {
 
     use super::{
         prove_output, read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity,
-        Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal, TryLock, TEMP_PREFIX,
-        TEMP_RANDOM_LEN, TEMP_SUFFIX,
+        Durability, Failure, Inputs, Landed, LiveSteps, Parents, PrivateIo, Removal, TryLock,
+        TEMP_PREFIX, TEMP_RANDOM_LEN, TEMP_SUFFIX,
     };
 
     /// How the walk opens a directory: for search alone (`O_PATH`) on Linux and Android, so
@@ -1783,6 +1910,9 @@ mod unix {
     /// never readable by anyone the file it replaces did not allow.
     const OWNER_ONLY: Mode = Mode::RUSR.union(Mode::WUSR);
 
+    /// The mode of a live page: most editors then warn before a change.
+    const LIVE_PAGE: Mode = Mode::RUSR;
+
     /// The bits of its mode a replaced file lends the file that replaces it: read, write
     /// and execute for its owner, its group and others — never setuid, setgid or sticky.
     const PERMISSION_BITS: fs::RawMode = 0o777;
@@ -1795,12 +1925,13 @@ mod unix {
             match self {
                 Self::Shared => NEW_FILE,
                 Self::Private => OWNER_ONLY,
+                Self::LivePage => LIVE_PAGE,
             }
         }
 
         fn directory_mode(self) -> Mode {
             match self {
-                Self::Shared => NEW_DIR,
+                Self::Shared | Self::LivePage => NEW_DIR,
                 Self::Private => Mode::from_raw_mode(0o700),
             }
         }
@@ -1835,7 +1966,7 @@ mod unix {
         content: &[u8],
         inputs: &Inputs,
         cap: u64,
-        accepts: fn(&[u8]) -> bool,
+        accepts: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Landed, Failure> {
         let dir = walk(below, anchor, Parents::Create, Access::Shared)?;
         let stamp = open_regular(dir.as_fd(), below.name)
@@ -1854,6 +1985,50 @@ mod unix {
             Commit::proven_output(inputs, stamp.as_ref()),
             Access::Shared,
         )
+    }
+
+    pub(super) fn write_live(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        content: &[u8],
+        cap: u64,
+        steps: &mut dyn LiveSteps,
+    ) -> Result<(), Failure> {
+        let dir = walk(below, anchor, Parents::Create, Access::Shared)?;
+        let name = below.name;
+        let (mut temp, file) = create_temp(dir.as_fd(), LIVE_PAGE, temp_names())?;
+        // The umask narrows the mode of a new file, and a page has one mode.
+        fs::fchmod(&file, LIVE_PAGE)?;
+        fill(file, content, Durability::RenameOnly)?;
+        steps.beside().map_err(Failure::Step)?;
+        let stamp = match open_regular(dir.as_fd(), name)? {
+            None => None,
+            Some((file, stat)) => {
+                let size = u64::try_from(stat.st_size).map_err(|_| Failure::TooLarge)?;
+                super::look_at_live(file, size, cap, steps)?;
+                Some(Stamp::of(&stat))
+            }
+        };
+        steps.looked().map_err(Failure::Step)?;
+        match stamp {
+            Some(stamp) if !stamp.holds(dir.as_fd(), name) => Err(Failure::Changed),
+            Some(_) => rename_over(&mut temp, name),
+            None => commit_new(
+                temp,
+                name,
+                content,
+                Durability::RenameOnly,
+                Access::LivePage,
+                &NO_CLOBBER,
+            ),
+        }
+    }
+
+    /// Rename the file of `temp` over `name` in its directory.
+    fn rename_over(temp: &mut Temp<'_>, name: &OsStr) -> Result<(), Failure> {
+        fs::renameat(temp.dir, &temp.name, temp.dir, name)?;
+        temp.renamed = true;
+        Ok(())
     }
 
     /// Whether anything has `name` in `dir`, looked at without following a symlink: only a
@@ -2360,8 +2535,7 @@ mod unix {
             Commit::Replace(_) | Commit::Output { .. } => {
                 // The temporary file is unlinked again as `temp` drops.
                 ready_to_replace(dir.as_fd(), name, commit)?;
-                fs::renameat(dir.as_fd(), &temp.name, dir.as_fd(), name)?;
-                temp.renamed = true;
+                rename_over(&mut temp, name)?;
                 drop(temp);
             }
             Commit::New => {
@@ -2579,9 +2753,13 @@ mod unix {
             }
             Err(errno) if no_such_rename(errno) => match (steps.link)(dir, &temp.name, name) {
                 Ok(()) => Ok(()),
-                Err(errno) if no_hard_links(errno) => {
-                    write_in_place(dir, name, content, durability, access, steps.fill)
-                }
+                Err(errno) if no_hard_links(errno) => match access {
+                    // A live page is complete or not there.
+                    Access::LivePage => Err(Failure::NoSafeStep),
+                    Access::Shared | Access::Private => {
+                        write_in_place(dir, name, content, durability, access, steps.fill)
+                    }
+                },
                 Err(errno) => Err(refused_if_there(errno)),
             },
             Err(errno) => Err(refused_if_there(errno)),
@@ -2809,8 +2987,8 @@ mod windows {
 
     use super::{
         create_temporary_file, prove_output, read_opened_capped, Access, Below, Beside, CappedRead,
-        Commit, DirIdentity, Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal,
-        TryLock,
+        Commit, DirIdentity, Durability, Failure, Inputs, Landed, LiveSteps, Parents, PrivateIo,
+        Removal, TryLock,
     };
 
     /// `ERROR_PATH_NOT_FOUND`: a directory that is not there, in the operating system's
@@ -2845,6 +3023,56 @@ mod windows {
         Ok(Landed {
             dir,
             not_synced: None,
+        })
+    }
+
+    /// The write of a live page. Windows gets no read-only attribute.
+    pub(super) fn write_live(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        content: &[u8],
+        cap: u64,
+        steps: &mut dyn LiveSteps,
+    ) -> Result<(), Failure> {
+        let dir = walk(below, anchor, Parents::Create)?;
+        let target = dir.join(below.name);
+        let mut temp = create_temporary_file(&dir)?;
+        temp.as_file_mut().write_all(content)?;
+        steps.beside().map_err(Failure::Step)?;
+        let stamp = match open_regular(&target)? {
+            None => None,
+            Some((file, meta)) => {
+                super::look_at_live(file, meta.len(), cap, steps)?;
+                Some(Stamp::of(&meta))
+            }
+        };
+        steps.looked().map_err(Failure::Step)?;
+        match stamp {
+            Some(stamp) if !stamp.holds(&target) => Err(Failure::Changed),
+            Some(_) => rename_over(temp, &target),
+            None => move_new(temp, &target),
+        }
+    }
+
+    /// Rename the file of `temp` over `target`.
+    fn rename_over(mut temp: tempfile::NamedTempFile, target: &Path) -> Result<(), Failure> {
+        std::fs::rename(temp.path(), target)?;
+        // Renamed: nothing is left at its temporary name to delete.
+        temp.disable_cleanup(true);
+        Ok(())
+    }
+
+    /// Move the file of `temp` to `target`, never over a file there.
+    fn move_new(temp: tempfile::NamedTempFile, target: &Path) -> Result<(), Failure> {
+        // A file that appears while the run pauses here is met by the move itself.
+        super::pause_before_replace();
+        // The temporary file is deleted again as the error drops.
+        temp.persist_noclobber(target).map(drop).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                Failure::Exists
+            } else {
+                Failure::from(e.error)
+            }
         })
     }
 
@@ -2984,7 +3212,7 @@ mod windows {
         content: &[u8],
         inputs: &Inputs,
         cap: u64,
-        accepts: fn(&[u8]) -> bool,
+        accepts: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Landed, Failure> {
         let dir = walk(below, anchor, Parents::Create)?;
         let target = dir.join(below.name);
@@ -3237,24 +3465,10 @@ mod windows {
             Commit::Replace(_) | Commit::Output { .. } => {
                 // The temporary file is deleted again as `temp` drops, until it is renamed.
                 ready_to_replace(target, commit)?;
-                std::fs::rename(temp.path(), target)?;
-                // Renamed: nothing is left at its temporary name to delete.
-                temp.disable_cleanup(true);
+                rename_over(temp, target)
             }
-            Commit::New => {
-                // A file that appears while the run pauses here is met by the move itself.
-                super::pause_before_replace();
-                // The temporary file is deleted again as the error drops.
-                temp.persist_noclobber(target).map_err(|e| {
-                    if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                        Failure::Exists
-                    } else {
-                        Failure::from(e.error)
-                    }
-                })?;
-            }
+            Commit::New => move_new(temp, target),
         }
-        Ok(())
     }
 
     /// Whether the move over `target` may go on, as `commit` says, looked at by path just
@@ -5764,6 +5978,8 @@ mod tests {
             names: Vec<String>,
         }
 
+        // Whose commit it is.
+        let access = std::cell::Cell::new(Access::Shared);
         // `rename` and `link`: the answer each step gives in place of its own, if any.
         let commit = |rename: Option<Errno>, link: Option<Errno>, taken: bool| {
             let dir = tempfile::tempdir().unwrap();
@@ -5801,7 +6017,7 @@ mod tests {
                 OsStr::new("a.mds"),
                 b"new",
                 Durability::RenameOnly,
-                Access::Shared,
+                access.get(),
                 &steps,
             )
             .map_err(|failure| match failure {
@@ -5883,6 +6099,24 @@ mod tests {
             commit(Some(Errno::INVAL), Some(Errno::IO), false),
             failed(&["rename", "link"]),
             "a failed link is no reason to write in place"
+        );
+
+        // A live page is complete or not there: it is never written in place.
+        access.set(Access::LivePage);
+        assert_eq!(
+            commit(Some(Errno::INVAL), Some(Errno::PERM), false),
+            Outcome {
+                result: Err("NoSafeStep".to_owned()),
+                steps: vec!["rename", "link"],
+                file: None,
+                names: Vec::new(),
+            },
+            "a live page"
+        );
+        assert_eq!(
+            commit(Some(Errno::INVAL), None, false),
+            landed(&["rename", "link"]),
+            "a live page takes a hard link"
         );
     }
 
