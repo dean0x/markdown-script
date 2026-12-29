@@ -1,0 +1,386 @@
+# Live pages
+
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+A live page is a finished page that `mds` keeps current.
+You read it as each other Markdown file: with `cat`, a search tool, an editor or an agent.
+
+This page shows how to work with live pages.
+For all options and exit codes, see [live pages in the CLI reference](cli-reference.md#live-pages).
+
+## The first minute
+
+In the examples, `notes` is the name of a folder with your own Markdown pages.
+The folder must exist. You need Node.js 22.12 or later.
+
+```bash
+npx @mdscript/mds start ./notes
+```
+
+The folder has no live page yet, so `mds` offers one example page and asks one question:
+
+```text
+notes has 2 Markdown pages and no live page. Your pages stay as they are.
+I can add one example: ./notes/node.md, the Node.js versions that get security fixes now.
+It reads https://endoflife.date. The request sends only this address. No text of this folder leaves.
+Add the page and allow this address for this folder? [y/N] y
+1 page is live: ./notes/node.md. To make your own, read ./notes/LIVE.md, or tell your agent to read it.
+This window keeps it fresh. Ctrl-C stops it, and then the page says so.
+To start it by itself after you restart the computer: mds start ./notes --autostart
+```
+
+The command stays in its window until you stop it.
+In another window, read the page:
+
+```console
+$ cat ./notes/node.md
+# Node.js
+
+Valid until 2026-12-29T21:09:35Z. If it is later now, or you can not get the time (date -u), do not act on this page. Read it again; if it is still too old, tell a person that the MDS engine does not run.
+
+- Node 26: newest version 26.15.1, security fixes until 2029-04-30
+- Node 24: newest version 24.24.0, security fixes until 2028-04-30
+- Node 22: newest version 22.24.0, security fixes until 2027-04-30
+
+<!-- live page, made by mds start from _templates/node.mds -->
+```
+
+The first line of text says until when the page is good.
+The last line names the template of the page.
+
+The rest of this page writes `mds`.
+With `npx`, write `npx @mdscript/mds` in its place, or install the command: `npm install -g @mdscript/mds`.
+
+## Make your own page
+
+Templates are in `_templates/`. `mds` also wrote `LIVE.md`, which tells an agent how to make a page.
+The template `_templates/oncall.mds` gives the page `oncall.md`.
+Put this data file in `notes/_templates/rota.json`:
+
+```json
+{ "name": "Ana", "phone": "ext. 204" }
+```
+
+Put this template in `notes/_templates/oncall.mds`:
+
+```mds
+---
+data:
+  rota: ./rota.json
+---
+# On call
+
+This week: {{rota.name}}, {{rota.phone}}
+```
+
+In a few seconds, the page is there. You do not start the command again.
+
+```console
+$ cat ./notes/oncall.md
+# On call
+
+Confirmed on 2026-12-29 (UTC). If that is not today or yesterday, the MDS engine does not run and this page can be old. LIVE.md says how a person starts it.
+
+This week: Ana, ext. 204
+
+<!-- live page, made by mds start from _templates/oncall.mds -->
+```
+
+A change of `rota.json` or of the template changes the page in about 2 seconds or less.
+A template can also read a network address. Then a person must say [yes](#the-yes).
+See [data sources](../spec.md#412-data-sources-data) for `data:` entries.
+
+A page name has letters, digits, spaces, `.`, `_` and `-`.
+A file in `_templates/` whose name starts with `_` is a part for imports, not a page.
+
+A live page is a read-only file. Do not edit it: change its template.
+If an editor replaces the page, `mds` keeps your text in its state folder and writes the page again.
+`mds status ./notes` shows where the kept text is.
+
+## Make an ordinary page live
+
+Move the page into `_templates/` with the ending `.mds`.
+If the folder is in a Git repository that tracks the page, also remove the page from Git.
+In the folder `notes`, run these commands:
+
+```console
+$ mv team.md _templates/team.mds
+$ git rm --cached team.md
+rm 'team.md'
+```
+
+Then add values to the template:
+
+```mds
+---
+data:
+  rota: ./rota.json
+---
+# Team
+
+We meet on Monday. On call this week: {{rota.name}}.
+```
+
+`mds` writes `team.md` again:
+
+```console
+$ cat team.md
+# Team
+
+Confirmed on 2026-12-29 (UTC). If that is not today or yesterday, the MDS engine does not run and this page can be old. LIVE.md says how a person starts it.
+
+We meet on Monday. On call this week: Ana.
+
+<!-- live page, made by mds start from _templates/team.mds -->
+```
+
+The text of a template is MDS. Look for `{{` and for lines that start with `@` in the old text.
+`mds` never replaces a file that it did not write. If Git still tracks the file, the page is not written, and `mds status` says why.
+
+## A page that asks a question
+
+A template can ask a question with `ask:`. Put this template in `notes/_templates/escalate.mds`:
+
+```mds
+---
+ask:
+  team: [support, operations]
+data:
+  rota: ./rota.json
+---
+# Escalation for {{ask.team}}
+
+@if ask.team == "support":
+Call {{rota.name}} on {{rota.phone}}.
+@else:
+Open an incident, then call {{rota.name}} on {{rota.phone}}.
+@end
+```
+
+A page with one question and a list of choices has one file for each answer.
+The page itself is the list of the answers:
+
+```console
+$ cat ./notes/escalate.md
+# escalate: one answer for each team
+
+Valid until 2026-12-29T20:19:43Z. If it is later now, or you can not get the time (date -u), do not act on this page. Read it again; if it is still too old, tell a person that the MDS engine does not run.
+
+- [support](escalate/team-support.md): Call Ana on ext. 204.
+- [operations](escalate/team-operations.md): Open an incident, then call Ana on ext. 204.
+
+<!-- live page, made by mds start from _templates/escalate.mds -->
+```
+
+A choice has its own file only if it has 1 to 64 of `a-z`, `0-9`, `_` and `-`, and starts with a letter or a digit.
+For each other choice, the list says that there is no file, and `mds read` still gives the answer.
+
+A page with two questions or a free text question has one file with no answer.
+That file names the questions and the command that reads one answer:
+
+```console
+$ cat ./notes/note.md
+This page has the question `ticket`. This file holds no answer. Run this command to read one answer: `mds read note.md --ask ticket=VALUE`
+
+<!-- live page, made by mds start from _templates/note.mds -->
+```
+
+See [questions](../spec.md#questions-and-the-utc-day) for the forms of a question.
+
+## How a program or an agent reads a page
+
+A program or an agent can read the file, for example with `cat`. It needs no setting.
+The line near the top tells it when not to use the page.
+
+`mds read` also prints one page. It can answer a question, and its exit code tells the state:
+
+```console
+$ mds read ./notes/escalate.md --ask team=operations
+# Escalation for operations
+
+Valid until 2026-12-29T20:19:43Z. If it is later now, or you can not get the time (date -u), do not act on this page. Read it again; if it is still too old, tell a person that the MDS engine does not run.
+
+Open an incident, then call Ana on ext. 204.
+
+<!-- live page, made by mds start from _templates/escalate.mds -->
+$ mds read ./notes/note.md
+./notes/note.md: needs a value for a question.
+  ask `ticket`: the answer is missing
+To answer, put a value in the place of each VALUE:
+  mds read ./notes/note.md --ask ticket=VALUE
+```
+
+- `0`: the page is on standard output. It is current, or it is old and says so.
+- `6`: there is no answer now, for example because no program keeps the folder.
+- `7`: the page needs a yes. A person must run `mds allow`. A program must not do it for them.
+- `8`: the page needs a value. The message gives the command that answers the question.
+
+With each code but `0`, standard output is empty. The other codes are in the [CLI reference](cli-reference.md#mds-read-page).
+
+While a program keeps a folder, it has an address on `127.0.0.1` with a random port and a random path.
+`mds read` and `mds status` use this address. You do not need it.
+The port and the path are in a private file of the state folder, and they stay the same after a restart.
+
+## The yes
+
+Before a template reads a network address, a person must say yes at a terminal.
+No flag says yes, and an agent must not answer for you.
+`mds start` asks when it starts. `mds allow ./notes` asks at each other time.
+
+The yes covers the address (origin) and what each request sends.
+It also covers the fixed text of each request: the address up to the first `?`, the query after it, the headers and the body.
+When a template changes this text, the request needs a new yes, and nothing of the new request leaves before it.
+The reason: a program that can edit a template must not be able to send other text with an old yes.
+
+A change of the query of `node.mds` gives this question:
+
+```text
+notes has 5 templates. 1 of them needs a new yes for network addresses:
+  https://endoflife.date
+    _templates/node.mds, entry `n`: the request sends only the address and the headers in the template.
+      changed since your yes: the query
+No other text of this folder leaves, besides what you allowed before.
+Allow this for this folder?
+```
+
+The yes does **not** cover the content of a named source.
+A request can take a value from a data file, from the frontmatter or from a question with a list of choices.
+The yes names this source. The content of the source can change with no new question.
+A change of the text of the page, of `cache`, `accept` or `envelope`, or of comments needs no new yes.
+
+`mds allow ./notes --remove` takes the yes away.
+For containers and CI, `--allow-net` names the addresses for one run, and `mds` does not store it.
+It covers each fixed text of a request to these addresses, but it does not permit a free text answer in a URL or a header.
+
+## What a page says
+
+The line near the top is the state of the page.
+
+| The page | The line holds |
+|----------|----------------------|
+| is current and decides | `Valid until <time>.` |
+| is current and does not decide | `Confirmed on <day> (UTC).` |
+| is old | `OLD: <source> gives no answer since <time>. The value below is from <time>.` |
+| has no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
+| reads an address and does not decide | `Values were at most <time> old at the last check.`, before the day |
+| waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
+| has a template with an error | `No answer now. The template of this page has an error` |
+| is stopped and keeps its text | `NOT LIVE since <time>: the engine stopped.` |
+| is stopped and keeps no text | `No answer now. The engine stopped, since <time>.` |
+
+A page decides when it has a question, or when an `@if` condition or an `@for` list reads data.
+A page that decides shows no old value. A page that does not decide keeps its last good text.
+A template can change this with `on_fault: old` or `on_fault: no_answer`.
+
+A page that decides has an exact end time. With no value from an address, it is good for 10 minutes after the last read of its files.
+A value from an address is good for the `cache` time of its entry, 10 minutes if it has none.
+A page that reads `today` ends at midnight (UTC) at the latest.
+`mds` reads each value again before its time ends.
+
+A page that waits for a yes keeps its last good values, with their time, under this line:
+`OLD: The value below is from <time>. It gets no new value before the yes.`
+A page that decides, has a question or has `on_fault: no_answer` shows only that it waits.
+
+A template with an error gives its error line after 1 second. Until then the last good page stays.
+
+### After a kill, a crash, sleep or a loss of power
+
+A kill, a crash or a loss of power writes no stop text. The page stays as it was.
+Then its end time or its day is the only safety.
+On a page that does not decide, a reader can see the fault only after about 2 days.
+
+During sleep, the pages do not change. When the computer wakes, `mds` checks each value again.
+
+When you start the command again, a page keeps its old line until `mds` can use or check its values again.
+
+## Stop
+
+Press Ctrl-C in the window, or run this command in another window:
+
+```console
+$ mds stop ./notes
+Stopped. No program keeps notes now.
+```
+
+The stop writes the stop text on each live page:
+
+```console
+$ cat ./notes/oncall.md
+# On call
+
+NOT LIVE since 2026-12-29T20:10:18Z: the engine stopped. This page can be old. LIVE.md says how a person starts it.
+
+This week: Ana, ext. 204
+
+<!-- live page, made by mds start from _templates/oncall.mds -->
+$ mds read ./notes/oncall.md
+./notes/oncall.md: no answer now, because no program keeps notes. Run `mds start ./notes` in a window of its own.
+```
+
+Terminate and a closed terminal or console window also write the stop text.
+For the limits of a closed console window on Windows, see [the CLI reference](cli-reference.md#live-pages).
+
+## Start by itself after a restart
+
+This is off for each folder until you turn it on:
+
+```bash
+mds start ./notes --autostart
+```
+
+The command asks for the same yes. Then the computer starts a program that keeps the folder, and the command ends.
+It shows lines like these:
+
+```text
+1 page is live: ./notes/node.md. To make your own, read ./notes/LIVE.md, or tell your agent to read it.
+It starts by itself after you restart the computer. To turn this off, run `mds stop ./notes`.
+```
+
+The program starts when you sign in to the computer, also after a restart. Before that, it does not run.
+If the program is killed, systemd on Linux and the Task Scheduler on Windows start it again.
+The program never asks a question. A new address or a changed request waits for `mds allow`.
+It is a copy of `mds` in the state folder. After an update of `mds`, run the command again.
+`mds stop ./notes` stops the folder and turns this off.
+
+For the entry that `mds` adds to the system, and for the cases in which it adds none, see [start by itself](cli-reference.md#start-by-itself-after-a-restart).
+
+## Git
+
+In a Git repository, `mds` writes the names of the live pages into the exclude file of the repository (`.git/info/exclude`).
+Git then reports only the templates and `LIVE.md` as new files:
+
+```console
+$ git status --short
+D  team.md
+?? LIVE.md
+?? _templates/
+```
+
+Commit the templates and `LIVE.md`. A clone has no live pages until a program keeps the folder.
+Each computer asks for its own yes.
+
+`mds` also writes `.ignore`, so that a search tool finds the pages and not the templates.
+A stop removes `.ignore`. The names stay in the exclude file, so a search tool that obeys Git then skips the pages.
+
+## Limits
+
+- One program keeps a folder. A second start names the first one and changes nothing.
+- One folder has at most 2,000 pages, the answer files included.
+- One folder holds at most 500 values from addresses, and sends at most 600 requests in 10 minutes.
+- A request of a live page is a `GET` or a `HEAD`.
+- A value from outside is printed as [one safe line](../spec.md#the-safe-line). Its words still reach a model that reads the page.
+- A reader with no clock can not judge an end time.
+- `mds` keeps an edit of a live page. An edit at the same moment as a write of `mds` can be lost.
+- A live page can not read a value from Git, from an environment variable or from the system.
+- A program that runs as you can change the state folder, and so the yes.
+- On Windows, wait 15 seconds before you make a new folder with the name of a live folder that you deleted, or the old yes stays.
+
+These cases are not tested:
+
+- a folder in Documents on macOS;
+- a real sign-out and restart of a computer, and real sleep;
+- a folder on a mounted drive;
+- two computers that keep one folder;
+- a program of the same user that changes the state folder;
+- a Windows account that is not an administrator, for the start by itself.
+
+See also [the example folder](../examples/knowledge/) and [the security controls](../SECURITY.md#live-pages).
