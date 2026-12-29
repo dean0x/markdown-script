@@ -518,6 +518,15 @@ impl Request {
         }
     }
 
+    /// Whether an entry that needs the request takes the body alone, with no envelope.
+    /// Such an entry can not read an error status, also when another entry of the request
+    /// can.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn reads_body_alone(&self) -> bool {
+        self.readers.bare
+    }
+
     /// Whether an entry that needs the request takes the body alone, and whether one
     /// takes the envelope.
     #[cfg(not(target_arch = "wasm32"))]

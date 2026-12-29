@@ -23,7 +23,7 @@ use crate::origin_queue::{
     backoff, retry_after, Health, OriginQueue, Taken, FIRST_WAIT, ORIGINS_AT_ONCE,
 };
 use crate::state::{LiveFolder, StateError};
-use crate::store::{self, Answer, CacheRefused, Full, Keep, Store, Trouble};
+use crate::store::{self, Answer, CacheRefused, Full, Keep, Store, Trouble, DEFAULT_LIFETIME};
 use crate::text::safe_inline;
 use crate::trust::{Grant, OnDisk};
 
@@ -170,9 +170,32 @@ impl fmt::Display for ValueError {
 
 impl std::error::Error for ValueError {}
 
+/// How the entries of a page read a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// Each entry takes the envelope: the status, the headers and the body.
+    Envelope,
+    /// An entry takes the body alone, which no error status has.
+    Body,
+}
+
+impl Form {
+    /// The form of the page whose compile named `request`.
+    #[must_use]
+    pub fn of(request: &Request) -> Self {
+        if request.reads_body_alone() {
+            Self::Body
+        } else {
+            Self::Envelope
+        }
+    }
+}
+
 /// A good answer of the store, as a page shows it. Its `Debug` shows no data.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Given {
+    /// The form of the page that it was given to.
+    pub form: Form,
     pub response: Response,
     pub fetched: SystemTime,
     pub checked: SystemTime,
@@ -421,7 +444,8 @@ impl Values {
 
     /// The values of `requests`, which a compile of the page `user` under `mark` needs,
     /// in the same order. A stored answer is given with no send, also past its end. The
-    /// others are sent, those of different origins at one time.
+    /// others are sent, those of different origins at one time. A page that takes the
+    /// body alone gets no answer of an error status, but [`ValueError::Fault`].
     pub fn give(
         &self,
         mark: Mark,
@@ -442,7 +466,7 @@ impl Values {
                 };
                 let outcome = pending.wait()?;
                 match (outcome.value, outcome.change) {
-                    (Some(given), _) => Ok(given),
+                    (Some(given), _) => self.for_page(request, given),
                     (None, Change::Faulted(fault)) => Err(ValueError::Fault {
                         origin: request.url().origin(),
                         fault,
@@ -451,6 +475,19 @@ impl Values {
                 }
             })
             .collect()
+    }
+
+    /// `given`, an answer of the folder, for the page of `request`.
+    fn for_page(&self, request: &Request, given: Given) -> Result<Given, ValueError> {
+        let form = Form::of(request);
+        let state = self.shared.held();
+        match state.refused(request.id(), form, &given.response) {
+            Some(fault) => Err(ValueError::Fault {
+                origin: request.url().origin(),
+                fault,
+            }),
+            None => Ok(Given { form, ..given }),
+        }
     }
 
     /// Name `request`, and give its stored answer or the send that gets one.
@@ -473,9 +510,17 @@ impl Values {
             .add_use(user, id, lifetime)
             .map_err(ValueError::Full)?;
         state.name(id, request);
-        match state.given(id, self.shared.clock.wall()) {
-            Some(given) => Ok(Ok(given)),
-            None => self.shared.send(&mut state, mark, id).map(Err),
+        let form = Form::of(request);
+        if form == Form::Envelope {
+            state.judge_again(id);
+        }
+        match state.given(id, form, self.shared.clock.wall()) {
+            Ok(Some(given)) => Ok(Ok(given)),
+            Ok(None) => self.shared.send(&mut state, mark, id).map(Err),
+            Err(fault) => Err(ValueError::Fault {
+                origin: request.url().origin(),
+                fault,
+            }),
         }
     }
 
@@ -506,15 +551,18 @@ impl Values {
         })
     }
 
-    /// The stored answer of `id`, with no send and no look at the disk.
+    /// The stored answer of `id` for a page that reads it in `form`, with no send and
+    /// no look at the disk.
     ///
     /// # Errors
     ///
     /// [`ValueError::Stale`].
-    pub fn peek(&self, mark: Mark, id: RequestId) -> Result<Option<Given>, ValueError> {
+    pub fn peek(&self, mark: Mark, id: RequestId, form: Form) -> Result<Option<Given>, ValueError> {
         let state = self.shared.held();
         state.marked(mark)?;
-        Ok(state.given(id, self.shared.clock.wall()))
+        state
+            .given(id, form, self.shared.clock.wall())
+            .map_err(|fault| state.no_answer(id, fault))
     }
 
     /// Whether the policy of `mark` still is the one of now, with no look at the disk.
@@ -646,7 +694,12 @@ impl Values {
             let timing = Timing {
                 id,
                 checked: state.usable(id).map(|answer| answer.checked),
-                lifetime: state.store.lifetime_of(id),
+                // An error status with no end is no value for a page that takes the body
+                // alone, so such a status gets an end.
+                lifetime: state
+                    .store
+                    .lifetime_of(id)
+                    .or_else(|| state.unread_status(id, request).then_some(DEFAULT_LIFETIME)),
                 used: state.store.used(id),
                 not_before: None,
             };
@@ -811,16 +864,77 @@ impl State {
         })
     }
 
-    fn given(&self, id: RequestId, now: SystemTime) -> Option<Given> {
-        let answer = self.usable(id)?;
-        Some(Given {
+    /// The stored answer of `id` for a page that reads it in `form`. `Err`: the page can
+    /// not read its status, which is then the fault of its source.
+    fn given(&self, id: RequestId, form: Form, now: SystemTime) -> Result<Option<Given>, Fault> {
+        let Some(answer) = self.usable(id) else {
+            return Ok(None);
+        };
+        if let Some(fault) = self.refused(id, form, &answer.response) {
+            return Err(fault);
+        }
+        Ok(Some(Given {
+            form,
             response: answer.response.clone(),
             fetched: answer.fetched,
             checked: answer.checked,
             end: self.store.end(id),
             past_end: self.store.past_end(id, now),
             fault: self.store.trouble(id).map(|trouble| trouble.fault),
-        })
+        }))
+    }
+
+    /// Why a page that reads the value `id` in `form` can not have `response`: a body
+    /// alone has no error status. A followed redirect is no error. When the folder did
+    /// not ask for a new answer, that stays the reason.
+    fn refused(&self, id: RequestId, form: Form, response: &Response) -> Option<Fault> {
+        let &Response::Http { status, .. } = response else {
+            return None;
+        };
+        let followed = || {
+            self.named
+                .get(&id)
+                .is_some_and(|request| request.redirect_target(response).is_some())
+        };
+        if form == Form::Envelope || (200..=299).contains(&status) || followed() {
+            return None;
+        }
+        let not_asked = self.store.trouble(id).map(|trouble| trouble.fault);
+        Some(
+            not_asked
+                .filter(|fault| fault.not_asked())
+                .unwrap_or(Fault::Answer(BadAnswer::Status(status))),
+        )
+    }
+
+    /// The error of a page that can not have the stored answer of `id`.
+    fn no_answer(&self, id: RequestId, fault: Fault) -> ValueError {
+        self.named
+            .get(&id)
+            .map_or(ValueError::NotNamed, |request| ValueError::Fault {
+                origin: request.url().origin(),
+                fault,
+            })
+    }
+
+    /// Whether a page that takes the body alone reads the value `id`, and its stored
+    /// answer is one that such a page can not read.
+    fn unread_status(&self, id: RequestId, request: &Request) -> bool {
+        request.reads_body_alone()
+            && self
+                .usable(id)
+                .is_some_and(|answer| self.refused(id, Form::Body, &answer.response).is_some())
+    }
+
+    /// An entry with the envelope reads the value `id` now. A status that was refused
+    /// with no such entry is no fault for it, so the value is asked for again.
+    fn judge_again(&mut self, id: RequestId) {
+        let refused = self.store.trouble(id).is_some_and(|trouble| {
+            matches!(trouble.fault, Fault::Answer(BadAnswer::Status(200..=599)))
+        });
+        if refused {
+            self.store.set_trouble(id, None);
+        }
     }
 
     /// The send of `job` is over.
@@ -1048,7 +1162,11 @@ impl Shared {
         let (health, result) = match self.current(&mut state, job.mark) {
             Ok(current) => {
                 let (health, change) = self.take_in(&mut state, &current, &job, sent, got);
-                let value = state.given(job.id, self.clock.wall());
+                // The answer of the folder: each page has its own form of it.
+                let value = state
+                    .given(job.id, Form::Envelope, self.clock.wall())
+                    .ok()
+                    .flatten();
                 (health, Ok(Outcome { change, value }))
             }
             Err(refused) => {
@@ -1079,6 +1197,14 @@ impl Shared {
         let id = job.id;
         // The named request holds what each page reads, also one that came meanwhile.
         let request = state.named.get(&id).unwrap_or(&job.request).clone();
+        let got = match got {
+            // A page with the envelope can have joined the send, and it reads each status.
+            Some(Got::Answer(response, Err(BadAnswer::Status(_)))) => {
+                let judged = current.context.check_answer(&request, &response);
+                Some(Got::Answer(response, judged))
+            }
+            got => got,
+        };
         let order = state.store.next_order();
         let before = state.store.answer(id).cloned();
         let judged = match got {
@@ -1101,7 +1227,7 @@ impl Shared {
                 Err((Fault::Answer(bad), of_fault(bad, &response, sent)))
             }
             Some(Got::Answer(response, Ok(()))) => {
-                let health = asked(&response, sent).map_or(Health::Good, Health::Asked);
+                let health = of_taken(&response, sent);
                 let (response, etag) = kept(response);
                 let turned = before.as_ref().map_or(0, |old| {
                     if target(&request, &old.response) == target(&request, &response) {
@@ -1152,7 +1278,7 @@ impl Shared {
                 let count = state.store.trouble(id).map_or(0, |t| t.count);
                 let count = count.saturating_add(1);
                 let asked = match health {
-                    Health::Fault(Some(asked)) | Health::Asked(asked) => asked,
+                    Health::Fault(Some(asked)) => asked,
                     _ => Duration::ZERO,
                 };
                 let now = self.clock.mono();
@@ -1185,6 +1311,18 @@ fn asked(response: &Response, now: SystemTime) -> Option<Duration> {
             ..
         } => retry_after(headers, now),
         _ => None,
+    }
+}
+
+/// What an answer that is taken says about its origin: a server that is busy or broken
+/// stops it, also when a page reads that status as a value.
+fn of_taken(response: &Response, now: SystemTime) -> Health {
+    match response {
+        Response::Http {
+            status: 408 | 429 | 500..=599,
+            ..
+        } => Health::Fault(asked(response, now)),
+        _ => Health::Good,
     }
 }
 

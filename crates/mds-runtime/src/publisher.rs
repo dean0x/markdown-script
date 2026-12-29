@@ -56,7 +56,9 @@ use crate::page::{
     State, CRASH_CODE,
 };
 use crate::policy::folder_policy;
-use crate::refresh::{same, Change, Clock, Given, Mark, Outcome, StartError, ValueError, Values};
+use crate::refresh::{
+    same, Change, Clock, Form, Given, Mark, Outcome, StartError, ValueError, Values,
+};
 use crate::snapshot::{Files, PageView, Published, Shown, Snapshot, Watched};
 use crate::state::LiveFolder;
 use crate::store::is_demand;
@@ -877,12 +879,18 @@ impl Core {
                     self.stale = true;
                     return;
                 }
-                Err(error) => absent.push(Absent {
-                    id,
-                    source,
-                    error,
-                    since: *page.missing.entry(id).or_insert(now),
-                }),
+                Err(error) => match kept_value(&self.values, self.rights.mark, &page.basis, id) {
+                    Some(given) => {
+                        page.missing.remove(&id);
+                        drive.values.insert(id, (source, given));
+                    }
+                    None => absent.push(Absent {
+                        id,
+                        source,
+                        error,
+                        since: *page.missing.entry(id).or_insert(now),
+                    }),
+                },
             }
         }
         if !drive.waiting.is_empty() {
@@ -1283,8 +1291,15 @@ impl Core {
     /// The value that the text of a page shows, with the end that its newest check
     /// gives it.
     fn shows(&self, used: &Used) -> Given {
-        match self.values.peek(self.rights.mark, used.id) {
+        let form = used.given.form;
+        match self.values.peek(self.rights.mark, used.id, form) {
             Ok(Some(given)) if same(&given.response, &used.given.response) => given,
+            // The page can not read the stored status: its text keeps its value, and
+            // says why it gets no new one.
+            Err(ValueError::Fault { fault, .. }) => Given {
+                fault: Some(fault),
+                ..used.given.clone()
+            },
             // Another value is not on the page yet, so the old end stays.
             _ => used.given.clone(),
         }
@@ -1844,10 +1859,26 @@ fn work_of(
     }
 }
 
+/// The value `id` that the text of the page shows, when the store now has a status that
+/// the page can not read: a new compile keeps that value, with the fault of its source.
+fn kept_value(values: &Values, mark: Mark, basis: &Basis, id: RequestId) -> Option<Given> {
+    let Basis::Compiled(kept) = basis else {
+        return None;
+    };
+    let shown = kept.used.iter().find(|used| used.id == id)?;
+    match values.peek(mark, id, Form::Body) {
+        Err(ValueError::Fault { fault, .. }) if shown.given.form == Form::Body => Some(Given {
+            fault: Some(fault),
+            ..shown.given.clone()
+        }),
+        _ => None,
+    }
+}
+
 /// The store has another answer of the value `id` than `given`.
 fn has_changed(values: &Values, mark: Mark, id: RequestId, given: &Given) -> bool {
     matches!(
-        values.peek(mark, id),
+        values.peek(mark, id, given.form),
         Ok(Some(now)) if !same(&now.response, &given.response)
     )
 }
@@ -1862,7 +1893,7 @@ fn check_others(
     now: SystemTime,
 ) {
     for value in used.iter().filter(|value| !changed.contains(&value.id)) {
-        let checked = match values.peek(mark, value.id) {
+        let checked = match values.peek(mark, value.id, value.given.form) {
             Ok(Some(given)) => given.checked,
             _ => value.given.checked,
         };

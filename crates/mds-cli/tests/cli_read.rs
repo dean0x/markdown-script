@@ -531,3 +531,98 @@ fn a_false_program_gets_no_line_of_its_own_and_no_old_values() {
     assert_eq!(code, Some(0), "{text}");
     start.finish();
 }
+
+/// Two pages read one address, one with the envelope. The status goes 200, 404, 200 and
+/// 404 again, and then the program starts again. The page with the envelope shows each
+/// status. The other one keeps its good value with the line `OLD:`, also in a new
+/// compile, and has no answer when it starts with the 404: exit 6.
+#[test]
+fn an_error_status_is_a_value_with_the_envelope_and_no_answer_without_it() {
+    let missing = Arc::new(AtomicBool::new(false));
+    let not_found = missing.clone();
+    let source = Server::plain(move |_| {
+        let status = if not_found.load(Ordering::SeqCst) {
+            "404 Not Found"
+        } else {
+            "200 OK"
+        };
+        Some(answer(
+            status,
+            "Content-Type: application/json\r\n",
+            r#"{"id":"seven"}"#,
+        ))
+    });
+    let home = Home::new();
+    let bare = remote(source.port).replace("cache: 1h", "cache: 5s");
+    home.template("bare", &bare);
+    let wrapped = bare
+        .replace("cache: 5s", "cache: 5s, envelope: true")
+        .replace("id {{g.id}}", "status {{g.status}}");
+    home.template("wrapped", &wrapped);
+    // A page that decides shows no old value, so it says why it has no answer.
+    let chooses = bare.replace("id {{g.id}}", "@if g.id == \"seven\":\nyes\n@end");
+    home.template("chooses", &chooses);
+    home.allow_all();
+    let shown = |page: &str| read(&home, &[page]).1;
+    let text = |page: &str| {
+        let (code, out, errors) = read(&home, &[page]);
+        assert_eq!((code, errors.as_str()), (Some(0), ""), "{page}: {out}");
+        out
+    };
+    let good = |status: &str| {
+        let bare = shown("notes/bare.md");
+        shown("notes/wrapped.md").contains(status)
+            && bare.contains("id seven")
+            && !bare.contains("OLD:")
+    };
+    let start = started(&home);
+    assert!(good("status 200"));
+
+    missing.store(true, Ordering::SeqCst);
+    until("the page without the envelope is not old", || {
+        shown("notes/bare.md").contains("OLD:")
+    });
+    let old = text("notes/bare.md");
+    assert!(old.contains("id seven"), "{old}");
+    until("the page that decides still has a text", || {
+        read(&home, &["notes/chooses.md"]).0 == Some(6)
+    });
+    let errors = refused(&home, &["notes/chooses.md"], 6);
+    assert!(errors.contains("HTTP status 404"), "{errors}");
+    let wrapped = text("notes/wrapped.md");
+    assert!(
+        wrapped.contains("status 404") && !wrapped.contains("OLD:"),
+        "{wrapped}"
+    );
+
+    home.template("bare", &bare.replace("id {{g.id}}", "now id {{g.id}}"));
+    until("the page was not made again", || {
+        shown("notes/bare.md").contains("now id seven")
+    });
+    let again = text("notes/bare.md");
+    assert!(again.contains("OLD:"), "{again}");
+
+    missing.store(false, Ordering::SeqCst);
+    until("the pages are not good again", || good("status 200"));
+
+    missing.store(true, Ordering::SeqCst);
+    until("the status is not shown", || {
+        shown("notes/wrapped.md").contains("status 404")
+    });
+    stopped(&home, start);
+    let start = started(&home);
+    let errors = refused(&home, &["notes/bare.md"], 6);
+    assert!(
+        errors.starts_with("notes/bare.md: No answer now. g (127.0.0.1:")
+            && errors.contains("HTTP status 404"),
+        "{errors}"
+    );
+    assert!(text("notes/wrapped.md").contains("status 404"));
+
+    // A page that loses the envelope has no value of its own to keep.
+    home.template("wrapped", &bare);
+    until("the page without the envelope still has a text", || {
+        read(&home, &["notes/wrapped.md"]).0 == Some(6)
+    });
+    stopped(&home, start);
+}

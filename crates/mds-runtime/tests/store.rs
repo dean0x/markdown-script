@@ -11,7 +11,7 @@ use mds::{
     AllowItem, BadAnswer, CacheRule, DeclaredCache, RequestId, Response, Secret, SecretValue,
 };
 use mds_fetch::{Fetcher, Lookup};
-use mds_runtime::refresh::{due, Change, Clock as _, Fault, Timing, ValueError};
+use mds_runtime::refresh::{due, Change, Clock as _, Fault, Form, Timing, ValueError};
 use mds_runtime::state::LiveFolder;
 use mds_runtime::store::{lifetime, Answer, CacheRefused, Keep, Store};
 use mds_runtime::trust;
@@ -787,7 +787,11 @@ fn a_yes_that_can_not_be_read_sends_nothing_and_forgets_nothing() {
 
     assert_eq!(server.count(), 1);
     assert_eq!(live.values.named_count(), 1);
-    let kept = live.values.peek(live.mark, id).unwrap().unwrap();
+    let kept = live
+        .values
+        .peek(live.mark, id, Form::Body)
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.fault, Some(Fault::Unread));
     // It is tried again by itself, after a wait.
     let due = live.values.due();
@@ -799,7 +803,11 @@ fn a_yes_that_can_not_be_read_sends_nothing_and_forgets_nothing() {
     assert_eq!(live.values.due().now, vec![id]);
     live.values.refresh(live.mark, id).unwrap();
     assert_eq!(server.count(), 2);
-    let fresh = live.values.peek(live.mark, id).unwrap().unwrap();
+    let fresh = live
+        .values
+        .peek(live.mark, id, Form::Body)
+        .unwrap()
+        .unwrap();
     assert_eq!(fresh.fault, None);
 }
 
@@ -918,7 +926,9 @@ fn the_turns_of_the_redirects_are_computed_only_when_a_target_changes() {
     for _ in 0..3 {
         clock.pass(1);
         let _ = live.values.due();
-        live.values.peek(live.mark, redirect.id()).unwrap();
+        live.values
+            .peek(live.mark, redirect.id(), Form::Body)
+            .unwrap();
     }
     assert_eq!(live.values.turns_computed(), 1, "one redirect turned");
 }
@@ -943,7 +953,12 @@ fn a_redirect_that_turns_to_a_value_of_another_page_makes_its_answer_old() {
     live.compile("a.mds", &pages[0]).unwrap();
     live.compile("h.mds", &pages[1]).unwrap();
     let [a, h2] = pages.each_ref().map(|page| live.requests(page)[0].id());
-    let shown = || live.values.peek(live.mark, h2).unwrap().is_some();
+    let shown = || {
+        live.values
+            .peek(live.mark, h2, Form::Body)
+            .unwrap()
+            .is_some()
+    };
     assert!(shown());
 
     *target.lock().unwrap() = "/h2";
@@ -1013,4 +1028,237 @@ fn a_damaged_value_is_asked_for_again_after_a_restart() {
     let live = Live::open(&world, "folder", &clock);
     assert_eq!(live.compile("p.mds", &text).unwrap(), "1");
     assert_eq!(server.count(), 2);
+}
+
+/// A page that shows the status of the value of `url`, which it reads with the envelope.
+fn enveloped(url: &str) -> String {
+    let entry = format!("u: {{url: '{url}', envelope: true, cache: 1m}}");
+    page(&[entry], "{{u.status}}")
+}
+
+/// A server that answers with the status that the test sets.
+fn with_status(first: &'static str) -> (Server, Arc<Mutex<&'static str>>) {
+    let status = Arc::new(Mutex::new(first));
+    let now = Arc::clone(&status);
+    let server = Server::scripted(move |_| {
+        let headers = [("content-type", "application/json")];
+        reply(*now.lock().unwrap(), &headers, r#"{"id":"1"}"#)
+    });
+    (server, status)
+}
+
+/// Why the values give a page without the envelope no answer. It is no compile error.
+const NOT_FOUND: &str = "the server answered with HTTP status 404";
+
+#[track_caller]
+fn no_answer_of_404(why: &str) {
+    assert!(why.starts_with("no value from "), "{why}");
+    assert!(why.ends_with(NOT_FOUND), "{why}");
+}
+
+/// One page reads an address with the envelope and another without. The status goes
+/// 200, 404, 200, and a restart is in between: neither page changes the other, in
+/// each order of the two.
+#[test]
+fn two_pages_read_one_address_with_and_without_the_envelope() {
+    for envelope_first in [true, false] {
+        let (world, clock) = (World::new(), Hands::new());
+        let (server, status) = with_status("200 OK");
+        let url = server.url("/a");
+        let (wrapped, bare) = (enveloped(&url), two(&url));
+        let mut live = Live::open(&world, "folder", &clock);
+        live.allow(&wrapped);
+        live.allow(&bare);
+        let both = |live: &Live| {
+            let order = if envelope_first {
+                [true, false]
+            } else {
+                [false, true]
+            };
+            let mut shown = order.map(|envelope| {
+                let (name, text) = if envelope {
+                    ("a.mds", &wrapped)
+                } else {
+                    ("b.mds", &bare)
+                };
+                (envelope, live.compile(name, text))
+            });
+            shown.sort_by_key(|(envelope, _)| !envelope);
+            shown.map(|(_, text)| text)
+        };
+        let id = live.requests(&bare)[0].id();
+        let fresh = |live: &Live| {
+            clock.pass(60);
+            live.values.refresh(live.mark, id).unwrap();
+        };
+        let shows = |texts: [Result<String, String>; 2], status: &str| {
+            let [wrapped, bare] = texts;
+            assert_eq!(wrapped.as_deref(), Ok(status), "{envelope_first}");
+            if status == "200" {
+                assert_eq!(bare.as_deref(), Ok("1"), "{envelope_first}");
+            } else {
+                no_answer_of_404(&bare.unwrap_err());
+            }
+        };
+
+        shows(both(&live), "200");
+        *status.lock().unwrap() = "404 Not Found";
+        fresh(&live);
+        shows(both(&live), "404");
+
+        drop(live);
+        let live = Live::open(&world, "folder", &clock);
+        shows(both(&live), "404");
+        assert_eq!(server.count(), 2, "one send for both forms");
+
+        *status.lock().unwrap() = "200 OK";
+        fresh(&live);
+        shows(both(&live), "200");
+    }
+}
+
+/// The first page to read an address takes no envelope, and its source answers 404. A
+/// page with the envelope that comes then gets the status at once, with no wait for the
+/// next try of the other page.
+#[test]
+fn a_page_with_the_envelope_gets_a_status_that_another_page_was_refused() {
+    let (world, clock) = (World::new(), Hands::new());
+    let (server, _status) = with_status("404 Not Found");
+    let url = server.url("/a");
+    let (wrapped, bare) = (enveloped(&url), two(&url));
+    let mut live = Live::open(&world, "folder", &clock);
+    live.allow(&wrapped);
+    live.allow(&bare);
+
+    assert!(live
+        .compile("b.mds", &bare)
+        .unwrap_err()
+        .ends_with(NOT_FOUND));
+    assert_eq!(live.compile("a.mds", &wrapped).unwrap(), "404");
+    assert!(live
+        .compile("b.mds", &bare)
+        .unwrap_err()
+        .ends_with(NOT_FOUND));
+    assert_eq!(server.count(), 2);
+}
+
+/// A page with the envelope joins the send of a page without it: the answer is judged
+/// for both.
+#[test]
+fn a_page_that_joins_a_send_is_judged_with_it() {
+    let (world, clock) = (World::new(), Hands::new());
+    let gate = Gate::default();
+    let held = gate.clone();
+    let server = Server::scripted(move |_| {
+        held.pass();
+        reply(
+            "404 Not Found",
+            &[("content-type", "application/json")],
+            "{}",
+        )
+    });
+    let url = server.url("/a");
+    let (wrapped, bare) = (enveloped(&url), two(&url));
+    let mut live = Live::open(&world, "folder", &clock);
+    live.allow(&wrapped);
+    live.allow(&bare);
+    let ask = |user: &str, text: &str| {
+        let request = live.requests(text).remove(0);
+        live.values
+            .ask(live.mark, user, &request)
+            .unwrap()
+            .err()
+            .unwrap()
+    };
+    let (first, second) = (ask("b.mds", &bare), ask("a.mds", &wrapped));
+    // The page without the envelope also waits for the same send in `give`.
+    let opener = gate.clone();
+    let opens = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        opener.open();
+    });
+    let why = live.first("b.mds", &bare).unwrap_err().to_string();
+    no_answer_of_404(&why);
+    opens.join().unwrap();
+    first.wait().unwrap();
+    second.wait().unwrap();
+    assert_eq!(live.compile("a.mds", &wrapped).unwrap(), "404");
+    assert_eq!(server.count(), 1);
+}
+
+/// A 429 or a 503 stops the origin, also when a page takes it as a value and the server
+/// asks for no time.
+#[test]
+fn a_busy_status_that_a_page_takes_as_a_value_stops_the_origin() {
+    for busy in ["429 Too Many Requests", "503 Busy"] {
+        let (world, clock) = (World::new(), Hands::new());
+        let (server, _status) = with_status(busy);
+        let wrapped = enveloped(&server.url("/a"));
+        let other = two(&server.url("/b"));
+        let mut live = Live::open(&world, "folder", &clock);
+        live.allow(&wrapped);
+        live.allow(&other);
+
+        assert_eq!(live.compile("a.mds", &wrapped).unwrap(), busy[..3]);
+        let refused = live.first("b.mds", &other).unwrap_err();
+        assert!(
+            matches!(refused, ValueError::Wait { free_in, .. } if free_in == Duration::from_secs(5)),
+            "{refused:?}"
+        );
+        assert_eq!(server.count(), 1);
+    }
+}
+
+/// With `cache: forever` a page with the envelope keeps the status for good. A page
+/// without it has no value, so the status is asked for again.
+#[test]
+fn a_status_that_a_page_can_not_read_is_asked_for_again_also_with_no_end() {
+    let forever = |url: &str, more: &str| {
+        let entry = format!("u: {{url: '{url}', {more}cache: forever}}");
+        page(&[entry], "text")
+    };
+    for (bare_reads, due_after) in [(false, 0), (true, 1)] {
+        let (world, clock) = (World::new(), Hands::new());
+        let (server, _status) = with_status("404 Not Found");
+        let url = server.url("/a");
+        let wrapped = forever(&url, "envelope: true, ");
+        let bare = forever(&url, "").replace("  u:", "  v:");
+        let mut live = Live::open(&world, "folder", &clock);
+        live.allow(&wrapped);
+        live.allow(&bare);
+        live.compile("a.mds", &wrapped).unwrap();
+        if bare_reads {
+            live.compile("b.mds", &bare).unwrap_err();
+        }
+        clock.pass(3600);
+        assert_eq!(live.values.due().now.len(), due_after, "{bare_reads}");
+    }
+}
+
+/// The stored status stays the answer of the source. When the folder can not ask for a
+/// new one, the page without the envelope says that, and not that the source is at fault.
+#[cfg(unix)]
+#[test]
+fn a_refused_status_keeps_the_reason_why_the_folder_did_not_ask() {
+    let (world, clock) = (World::new(), Hands::new());
+    let (server, _status) = with_status("404 Not Found");
+    let url = server.url("/a");
+    let (wrapped, bare) = (enveloped(&url), two(&url));
+    let mut live = Live::open(&world, "folder", &clock);
+    live.allow(&wrapped);
+    live.allow(&bare);
+    live.compile("a.mds", &wrapped).unwrap();
+    live.compile("b.mds", &bare).unwrap_err();
+    let id = live.requests(&bare)[0].id();
+    let why = |live: &Live| match live.values.peek(live.mark, id, Form::Body) {
+        Err(ValueError::Fault { fault, .. }) => fault,
+        other => panic!("expected a fault, got {other:?}"),
+    };
+    assert_eq!(why(&live), Fault::Answer(BadAnswer::Status(404)));
+
+    world.lock_yes(true);
+    clock.pass(60);
+    assert_eq!(live.values.refresh(live.mark, id), Err(ValueError::Unread));
+    assert_eq!(why(&live), Fault::Unread);
+    world.lock_yes(false);
 }

@@ -11,7 +11,7 @@ use mds_runtime::origin_queue::{
     retry_after, Health, OriginQueue, Taken, FIRST_WAIT, LONGEST_RETRY_AFTER, LONGEST_WAIT,
     ORIGINS_AT_ONCE,
 };
-use mds_runtime::refresh::{Change, Clock as _, Fault, ValueError, MAX_REQUESTS, WINDOW};
+use mds_runtime::refresh::{Change, Clock as _, Fault, Form, ValueError, MAX_REQUESTS, WINDOW};
 use mds_runtime::store::{Answer, Full, Keep, Store, MAX_VALUES, MAX_VALUE_BYTES};
 
 mod support;
@@ -227,33 +227,29 @@ fn the_wait_after_a_fault_doubles_up_to_15_minutes() {
 }
 
 /// The time that a server asks for stops its origin for that time. A fault with a time
-/// still counts, and the origin waits for the longer of the two waits. A good answer that
-/// asks for a wait is no fault. A fault of one value changes nothing.
+/// still counts, and the origin waits for the longer of the two waits. A fault of one
+/// value changes nothing.
 #[test]
 fn the_time_that_a_server_asks_for_stops_the_origin() {
     let a = origin("a.example");
     let now = Instant::now();
     let half = Duration::from_secs(30);
-    // The wait of a fault that follows: the second step after a fault, else the first.
-    for (health, after) in [
-        (Health::Fault(Some(half)), 2 * FIRST_WAIT),
-        (Health::Asked(half), FIRST_WAIT),
-    ] {
-        let mut queue = OriginQueue::<u32>::default();
-        queue.push(a.clone(), 0);
-        sent(queue.next_job(now));
-        queue.job_done(&a, health, now);
-        assert_eq!(queue.wait(&a, now), Some(half), "{health:?}");
-        assert_eq!(queue.wait(&a, now + half), None, "{health:?}");
-        queue.push(a.clone(), 1);
-        sent(queue.next_job(now + half));
-        queue.job_done(&a, Health::Neutral, now + half);
-        assert_eq!(queue.wait(&a, now + half), None, "{health:?}");
-        queue.push(a.clone(), 4);
-        sent(queue.next_job(now + half));
-        queue.job_done(&a, Health::Fault(None), now + half);
-        assert_eq!(queue.wait(&a, now + half), Some(after), "after {health:?}");
-    }
+    let mut queue = OriginQueue::<u32>::default();
+    queue.push(a.clone(), 0);
+    sent(queue.next_job(now));
+    queue.job_done(&a, Health::Fault(Some(half)), now);
+    assert_eq!(queue.wait(&a, now), Some(half));
+    assert_eq!(queue.wait(&a, now + half), None);
+    queue.push(a.clone(), 1);
+    sent(queue.next_job(now + half));
+    queue.job_done(&a, Health::Neutral, now + half);
+    assert_eq!(queue.wait(&a, now + half), None);
+    queue.push(a.clone(), 4);
+    sent(queue.next_job(now + half));
+    queue.job_done(&a, Health::Fault(None), now + half);
+    // The second step of the doubled wait: the fault with a time counted.
+    assert_eq!(queue.wait(&a, now + half), Some(2 * FIRST_WAIT));
+
     // A short time of a server does not make the doubled wait short.
     let mut queue = OriginQueue::<u32>::default();
     let mut at = now;
@@ -266,14 +262,6 @@ fn the_time_that_a_server_asks_for_stops_the_origin() {
         assert_eq!(queue.wait(&a, at), Some(wait), "{asked:?}");
         at += wait;
     }
-    let mut queue = OriginQueue::<u32>::default();
-    queue.push(a.clone(), 2);
-    sent(queue.next_job(now));
-    queue.job_done(&a, Health::Asked(half), now);
-    queue.push(a.clone(), 3);
-    sent(queue.next_job(now + half));
-    queue.job_done(&a, Health::Fault(None), now + half);
-    assert_eq!(queue.wait(&a, now + half), Some(Duration::from_secs(5)));
 
     // A fault of one value does not end the count of the faults of its origin.
     let mut queue = OriginQueue::<u32>::default();
@@ -575,7 +563,7 @@ fn a_broken_server_with_no_wait_leaves_requests_for_the_other_values() {
             // Refused in the queue, or a fault.
             let _ = send.wait();
         }
-        let kept = live.values.peek(live.mark, b).unwrap().unwrap();
+        let kept = live.values.peek(live.mark, b, Form::Body).unwrap().unwrap();
         assert!(!kept.past_end, "the other value ended at {second} s");
         clock.pass(2);
     }
@@ -663,7 +651,13 @@ fn a_value_that_comes_due_with_no_room_says_so() {
         live.values.refresh(live.mark, a).unwrap();
     }
     assert!(live.values.refresh(live.mark, a).is_err());
-    let fault = || live.values.peek(live.mark, b).unwrap().unwrap().fault;
+    let fault = || {
+        live.values
+            .peek(live.mark, b, Form::Body)
+            .unwrap()
+            .unwrap()
+            .fault
+    };
     assert_eq!(fault(), None);
 
     // Value `b` is due from 48 s on, and nobody asks for it.
@@ -748,7 +742,11 @@ fn a_send_that_waits_in_the_queue_holds_its_place_in_the_window() {
     let refused = live.values.start_refresh(live.mark, third).map(drop);
 
     assert_eq!(refused, Err(ValueError::Window { free_in: None }));
-    let kept = live.values.peek(live.mark, third).unwrap().unwrap();
+    let kept = live
+        .values
+        .peek(live.mark, third, Form::Body)
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.fault, Some(Fault::Window));
     gate.open();
     running.wait().unwrap();

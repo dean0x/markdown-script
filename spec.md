@@ -4880,9 +4880,21 @@ gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`)
 | `the yes of this folder can not be read now` | The system can not read the stored yes. |
 | `the folder sent too many requests` | The request window of the folder has no room. |
 
+**One address with and without the envelope.** Two pages of a folder can read one address, one
+with `envelope: true` and one without it. One request serves both. `mds` keeps an answer that one
+of the two forms can read (`an_answer_is_judged_for_each_form_that_an_entry_reads`). With the
+envelope, an error status is a value. The page without it gets no answer, with the reason `the
+server answered with HTTP status <n>`, and `mds read` gives exit code 6. When that page showed a
+good value, it keeps the value by the rules for a source that gives no answer
+(`an_error_status_is_a_value_with_the_envelope_and_no_answer_without_it`). With `cache: forever`,
+`mds` asks again for an error status that a page can not read, as for a `cache` of 10 minutes
+(`a_status_that_a_page_can_not_read_is_asked_for_again_also_with_no_end`).
+
 **Waits after a fault.** A server that gives no answer, or answers with status 408, 429 or 500 to
 599, gets no request for 5 seconds, then twice as long after each such fault in a row, at most 15
-minutes (`the_wait_after_a_fault_doubles_up_to_15_minutes`). A longer `Retry-After`, at most 24
+minutes (`the_wait_after_a_fault_doubles_up_to_15_minutes`). This is so also when a page with
+`envelope: true` reads that status as a value
+(`a_busy_status_that_a_page_takes_as_a_value_stops_the_origin`). A longer `Retry-After`, at most 24
 hours, is used instead. A shorter one does not make the wait shorter
 (`a_broken_server_with_no_wait_leaves_requests_for_the_other_values`). A value with any fault
 waits in the same steps before its own next request.

@@ -1327,10 +1327,13 @@ impl Request {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FetchContext {
-    /// Whether a step compile of this context reads `response` as the answer to
-    /// `request`: its caps, its status, its redirect, its body in the form of each
-    /// entry and the secrets of the host. A host that keeps answers asks this before it
-    /// replaces a good one. Give a request of a step compile of this context.
+    /// Whether a step compile of this context can read `response` as the answer to
+    /// `request`: its caps, its status, its redirect, its body and the secrets of the
+    /// host. The answer is judged for each form in which an entry of the request reads
+    /// it, with the envelope and the body alone, and one form that can read it is enough.
+    /// An entry of the other form then fails on it: see [`Request::reads_body_alone`].
+    /// A host that keeps answers asks this before it replaces a good one. Give a request
+    /// of a step compile of this context.
     ///
     /// The hop count of a redirect chain is not known here, and a value can be read and
     /// still not fit its page.
@@ -1353,8 +1356,30 @@ impl FetchContext {
         if follows(status, request.method()) {
             return self.check_redirect(request, response);
         }
+        let read = |envelope| self.check_form(request, envelope, status, headers, body);
         let (bare, wrapped) = request.shapes();
-        if !takes(status, !bare) {
+        if !wrapped {
+            // No entry takes the envelope. With no entry at all, the envelope counts.
+            return read(!bare);
+        }
+        let enveloped = read(true);
+        if enveloped.is_err() && bare && read(false).is_ok() {
+            return Ok(());
+        }
+        enveloped
+    }
+
+    /// Whether an entry reads an answer that is no followed redirect in one form: with
+    /// the envelope, or the body alone.
+    fn check_form(
+        &self,
+        request: &Request,
+        envelope: bool,
+        status: u16,
+        headers: &[(String, Vec<u8>)],
+        body: &[u8],
+    ) -> Result<(), BadAnswer> {
+        if !takes(status, envelope) {
             return Err(BadAnswer::Status(status));
         }
         let data = DataLabel {
@@ -1368,7 +1393,7 @@ impl FetchContext {
         } else {
             convert(body, request.accept_form(), data, mem).map_err(|_| BadAnswer::Body)?
         };
-        let value = if wrapped {
+        let value = if envelope {
             envelope::envelope(status, headers, value, data, mem).map_err(|_| BadAnswer::Body)?
         } else {
             value

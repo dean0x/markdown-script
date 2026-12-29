@@ -182,7 +182,7 @@ fn a_redirect_is_taken_only_where_the_compile_follows_it() {
 }
 
 /// A request holds what its entries read, also after two compiles are joined: the
-/// stricter status rule and the sends of each.
+/// forms in which each reads the answer and the sends of each.
 #[test]
 fn a_joined_request_holds_what_each_entry_reads() {
     let listed = context(Some(JSON));
@@ -194,9 +194,13 @@ fn a_joined_request_holds_what_each_entry_reads() {
     assert_eq!(open.check_answer(&joined, &http(404, &[], b"1")), Ok(()));
     let bare = first_request(JSON, &open);
     assert_eq!(joined.id(), bare.id(), "one request");
+    assert!(!joined.reads_body_alone() && bare.reads_body_alone());
     joined.join(&bare);
+    assert!(joined.reads_body_alone());
+    // One form can read an error status: the envelope.
+    assert_eq!(open.check_answer(&joined, &http(404, &[], b"1")), Ok(()));
     assert_eq!(
-        open.check_answer(&joined, &http(404, &[], b"1")),
+        open.check_answer(&bare, &http(404, &[], b"1")),
         Err(BadAnswer::Status(404))
     );
     // Another request changes nothing.
@@ -216,4 +220,33 @@ fn a_context_with_another_policy_keeps_the_ids() {
     assert_eq!(id(&first), id(&again));
     let other = FetchContext::new(first.policy().clone(), RunKey::from_bytes([2; 32]));
     assert_ne!(id(&first), id(&other), "control: the ID does hold the key");
+}
+
+/// With entries of both forms, an answer is kept when one form can read it. It is
+/// refused, for the reason of the envelope, only when neither can.
+#[test]
+fn an_answer_is_judged_for_each_form_that_an_entry_reads() {
+    let open = context(None);
+    let mut joined = first_request(ENVELOPE, &open);
+    joined.join(&first_request(JSON, &open));
+    let check = |response: Response| open.check_answer(&joined, &response);
+
+    // Two names with one envelope key: only the body alone can be read.
+    let twice = [("x-a", "1"), ("x_a", "2")];
+    assert_eq!(check(http(200, &twice, b"1")), Ok(()));
+    assert_eq!(
+        checked(ENVELOPE, &open, http(200, &twice, b"1")),
+        Err(BadAnswer::Body)
+    );
+    // An error status with those headers, and a body that is not JSON: neither can.
+    assert_eq!(check(http(404, &twice, b"1")), Err(BadAnswer::Body));
+    assert_eq!(check(http(200, &[], b"{")), Err(BadAnswer::Body));
+    // A secret in a header is in the envelope and not in the body.
+    let echoed = [("x-a", "s3cr3t-value")];
+    assert_eq!(check(http(200, &echoed, b"1")), Ok(()));
+    assert_eq!(check(http(404, &echoed, b"1")), Err(BadAnswer::Secret));
+    assert_eq!(
+        check(http(200, &[], b"\"s3cr3t-value\"")),
+        Err(BadAnswer::Secret)
+    );
 }

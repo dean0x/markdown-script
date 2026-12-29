@@ -97,8 +97,6 @@ pub enum Health {
     /// A fault, with the time of `Retry-After` when the server gave one. That time never
     /// makes the wait after the faults shorter.
     Fault(Option<Duration>),
-    /// A good answer that asks for a wait.
-    Asked(Duration),
     /// Nothing about the origin: a fault of one value, or no send.
     Neutral,
 }
@@ -180,7 +178,6 @@ impl<J> OriginQueue<J> {
                 return;
             }
             Health::Neutral => return,
-            Health::Asked(time) => time,
             Health::Fault(asked) => {
                 let state = self.origins.entry(origin.clone()).or_default();
                 state.faults = state.faults.saturating_add(1);
