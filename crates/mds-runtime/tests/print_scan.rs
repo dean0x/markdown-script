@@ -26,7 +26,7 @@ const NAMES: &[&str] = &["stdout", "stderr", "Stdout", "Stderr"];
 const PROCESS_ENDS: &[&str] = &["exit", "abort", "{", "*"];
 
 /// The files that the walk of `src/` must read.
-const KNOWN_FILES: &[&str] = &["lib.rs", "text.rs", "write.rs"];
+const KNOWN_FILES: &[&str] = &["base.rs", "lib.rs", "state.rs", "text.rs", "write.rs"];
 
 /// The deepest directory level that the walk reads.
 const MAX_DIRS: usize = 64;

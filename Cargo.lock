@@ -758,7 +758,10 @@ version = "0.13.1"
 dependencies = [
  "libc",
  "mds-core",
+ "ring",
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

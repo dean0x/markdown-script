@@ -364,6 +364,25 @@ impl DirIdentity {
         Some(Self::of_metadata(&meta))
     }
 
+    /// The identity as text, for a record: two directories that are not equal give two
+    /// texts. `None` when the system gave nothing that tells a directory from another.
+    pub fn record_text(&self) -> Option<String> {
+        let created = self
+            .created
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|at| format!("{}.{:09}", at.as_secs(), at.subsec_nanos()));
+        #[cfg(unix)]
+        let text = Some(format!(
+            "{}:{}:{}",
+            self.dev,
+            self.ino,
+            created.as_deref().unwrap_or("-")
+        ));
+        #[cfg(not(unix))]
+        let text = created;
+        text
+    }
+
     /// The directory `meta` describes.
     fn of_metadata(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
@@ -804,6 +823,23 @@ pub fn create_new_private(target: &WriteTarget, content: &[u8]) -> Result<(), Pr
         Durability::Fsync,
         Parents::Existing,
         Commit::New,
+        Access::Private,
+    )?;
+    match landed.not_synced {
+        Some(error) => Err(PrivateIo::NotSynced(error)),
+        None => Ok(()),
+    }
+}
+
+/// Replace a record in a folder that is there, and sync the record and its folder.
+/// Request owner-only access.
+pub fn replace_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    let landed = write_bytes(
+        target,
+        content,
+        Durability::Fsync,
+        Parents::Existing,
+        Commit::Replace(None),
         Access::Private,
     )?;
     match landed.not_synced {
@@ -3405,6 +3441,22 @@ mod tests {
 
     fn private_target(anchor: &Path, name: &str) -> WriteTarget {
         WriteTarget::below(anchor, anchor, Path::new(name))
+    }
+
+    /// A record is synced with its folder. An entry that can be made again is not.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_record_write_is_synced() {
+        use super::sync_probe::directory_syncs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = private_target(dir.path(), "record");
+        let before = directory_syncs();
+        write_private(&target, b"old").unwrap();
+        assert_eq!(directory_syncs() - before, 0);
+        replace_private(&target, b"new").unwrap();
+        assert_eq!(directory_syncs() - before, 1);
+        assert_eq!(std::fs::read(&target.path).unwrap(), b"new");
     }
 
     #[test]
