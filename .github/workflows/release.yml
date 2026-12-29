@@ -666,7 +666,7 @@ jobs:
       # Before rust-cache, which deletes older binaries from ~/.cargo/bin when it saves (#339).
       - name: Install cargo-zigbuild (pinned)
         if: matrix.settings.use-zig
-        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532  # v2.86.3
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39  # v2.90.3
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
