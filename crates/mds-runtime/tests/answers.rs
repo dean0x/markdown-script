@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mds_runtime::answers::{
     answer_page, answer_text, command, line, link, list_text, no_page, parts_of, summary, BadName,
@@ -1033,6 +1033,97 @@ fn another_template_of_a_page_makes_its_answer_pages_again() {
     site.writer.wait_for(&answer_name("a"), "Second answer.");
     site.writer
         .wait_for("deploy", "](deploy/service-a.md): Second answer.");
+}
+
+#[test]
+fn an_answer_that_ended_is_not_in_the_list_also_when_its_page_was_not_written() {
+    let world = World::new();
+    let ops = Ops::new(&[]);
+    let (site, publisher) = started(&world, &ops.written("billing", "1m"));
+    site.writer.wait_for("deploy", &present("billing", 1));
+    settle(&publisher);
+
+    // The file of the answer page stays as it is, with its old text.
+    site.writer.refuse(&answer_name("billing"));
+    let door = Gate::default();
+    *ops.hangs.lock().unwrap() = Some(door.clone());
+    pass(&site, &publisher, 61);
+
+    let list = site.writer.wait_for(
+        "deploy",
+        "- [billing](deploy/service-billing.md): No answer",
+    );
+    assert!(list.contains("The answer ended at "), "{list}");
+    assert!(!list.contains("open billing"), "{list}");
+    door.open();
+}
+
+#[test]
+fn an_answer_page_whose_name_left_is_never_broken_while_the_list_is_slow() {
+    let world = World::new();
+    let ops = Ops::new(&["billing", "search"]);
+    let (site, publisher) = started(&world, &ops.template("1m", "1h"));
+    site.writer.wait_for("deploy", &present("billing", 1));
+    site.writer.wait_for("deploy", &present("search", 1));
+    settle(&publisher);
+    let billing = answer_name("billing");
+    let compiled = site.checks.of(&billing);
+    let held = site.checks.hold("deploy");
+
+    ops.list(&["search"]);
+    site.clock.pass(49);
+    publisher.wake();
+    held.entered();
+    let end = Instant::now() + LIMIT;
+    while site.checks.of(&billing) == compiled {
+        assert!(Instant::now() < end, "no compile of {billing}");
+        publisher.wake();
+    }
+    held.open();
+
+    site.writer.wait_for(&billing, LEFT);
+    for text in site.writer.calls(&billing) {
+        assert!(!text.contains("has an error"), "{text}");
+    }
+}
+
+#[test]
+fn a_list_with_no_good_name_is_still_read_again() {
+    let world = World::new();
+    let ops = Ops::new(&["Big"]);
+    let (site, publisher) = started(&world, &ops.template("1m", "1h"));
+    site.writer.wait_for("deploy", "- Big: No page.");
+    settle(&publisher);
+
+    ops.list(&["good"]);
+    pass(&site, &publisher, 49);
+
+    site.writer.wait_for("deploy", &present("good", 1));
+}
+
+#[test]
+fn a_page_whose_name_left_is_not_made_again() {
+    let world = World::new();
+    let ops = Ops::new(&["billing", "search"]);
+    let (site, publisher) = started(&world, &ops.template("1m", "1h"));
+    site.writer.wait_for("deploy", &present("billing", 1));
+    ops.list(&["search"]);
+    pass(&site, &publisher, 49);
+    let billing = answer_name("billing");
+    site.writer.wait_for(&billing, LEFT);
+    settle(&publisher);
+    let compiled = site.checks.of(&billing);
+
+    publisher.files_changed(vec![site.path("_templates/deploy.mds")]);
+    settle(&publisher);
+    trust::remove(&site.folder).unwrap();
+    publisher.grant(Grant::stored(&site.folder));
+    site.writer
+        .wait_for(&answer_name("search"), "waits for a yes");
+    settle(&publisher);
+
+    assert_eq!(site.checks.of(&billing), compiled);
+    assert!(site.writer.file(&billing).unwrap().contains(LEFT));
 }
 
 /// End `publisher` as a process that dies now does: its notes stay.
