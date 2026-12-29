@@ -268,8 +268,7 @@ fn a_for_list_that_reads_data_marks_the_page() {
 #[test]
 fn a_for_list_in_an_import_or_a_base_marks_the_page() {
     let param = "@define f(x):\n@for item in x:\ny\n@end\n@end\n";
-    let import =
-        |call: &str| page(&format!("@import \"./lib.mds\" as lib\n{call}"));
+    let import = |call: &str| page(&format!("@import \"./lib.mds\" as lib\n{call}"));
     assert!(compile(&import("{{lib.f(cfg.items)}}"), param, &[]).decides);
     assert!(!compile(&import("{{lib.f(list)}}{{cfg.name}}"), param, &[]).decides);
 
