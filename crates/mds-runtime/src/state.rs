@@ -202,6 +202,10 @@ impl Dir {
         Ok(names)
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The entry `below` this folder, used only while the folder is the one that was
     /// checked, and through no symlink below it.
     pub(crate) fn file(&self, below: impl AsRef<Path>) -> WriteTarget {
@@ -309,6 +313,16 @@ impl LiveFolder {
     /// The folder of the notes about compiles, made when it is missing.
     pub(crate) fn notes_folder(&self) -> Result<Dir, StateError> {
         self.state.child("notes")
+    }
+
+    /// The folder of the records of the pages, made when it is missing.
+    pub(crate) fn pages_folder(&self) -> Result<Dir, StateError> {
+        self.state.child("pages")
+    }
+
+    /// The folder of the kept edits, made when it is missing.
+    pub(crate) fn edits_folder(&self) -> Result<Dir, StateError> {
+        self.state.child("edits")
     }
 
     /// Become the one owner of the folder, until the lock is dropped or the process

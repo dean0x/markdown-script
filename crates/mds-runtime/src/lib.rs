@@ -21,6 +21,8 @@ pub mod page;
 #[doc(hidden)]
 pub mod policy;
 #[doc(hidden)]
+pub mod publish;
+#[doc(hidden)]
 pub mod publisher;
 #[doc(hidden)]
 pub mod refresh;

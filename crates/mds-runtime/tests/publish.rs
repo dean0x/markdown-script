@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mds_runtime::write::{write_live_page, DirIdentity, LiveNotWritten, LiveSteps, WriteTarget};
 
@@ -238,4 +239,207 @@ fn a_live_folder_replaced_by_another_one_takes_no_write() {
         "{refused:?}"
     );
     assert_eq!(root.names(""), [""; 0]);
+}
+
+// ── The record and the order of a publish ───────────────────────────────────
+
+mod support;
+use support::pages::{node, put, why, Pages};
+use support::site::{pass, shown, Site};
+use support::Server;
+
+use mds_runtime::publish::{text_hash, Fault, Point};
+use mds_runtime::publisher::PageWriter as _;
+
+const POINTS: [Point; 5] = [
+    Point::Beside,
+    Point::Intent,
+    Point::Looked,
+    Point::Renamed,
+    Point::Recorded,
+];
+
+fn hash(text: &str) -> String {
+    text_hash(text.as_bytes())
+}
+
+#[test]
+fn each_page_has_one_private_record_with_its_template_and_hash() {
+    let pages = Pages::new();
+    put(&pages.writer(), "node", &node("0"));
+    let records = pages.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["page"], "node");
+    assert_eq!(records[0]["template"], "_templates/node.mds");
+    assert_eq!(records[0]["text"], hash(&node("0")));
+    assert!(records[0]["intent"].is_null() && records[0]["list"].is_null());
+    #[cfg(unix)]
+    assert_eq!(mode(&pages.state_files("pages")[0]), 0o600);
+}
+
+#[test]
+fn after_a_stop_at_each_point_the_next_start_repairs() {
+    for point in POINTS {
+        for had_a_page in [false, true] {
+            let pages = Pages::new();
+            if had_a_page {
+                put(&pages.writer(), "node", &node("0"));
+            }
+            pages.faults.plant(point, "node", Fault::Stop);
+            assert!(
+                pages.writer().write("node", &node("1")).is_err(),
+                "{point:?}"
+            );
+            assert_eq!(pages.faults.left(), 0, "{point:?}: the stop happened");
+
+            let writer = pages.writer();
+            put(&writer, "node", &node("2"));
+            assert_eq!(pages.file("node.md"), node("2"), "{point:?} {had_a_page}");
+            assert!(
+                pages.kept().is_empty(),
+                "{point:?} {had_a_page}: our text is ours"
+            );
+            assert_eq!(pages.records()[0]["text"], hash(&node("2")));
+        }
+    }
+}
+
+#[test]
+fn a_start_after_a_stop_sets_the_record_right() {
+    for (point, on_disk) in [(Point::Renamed, "1"), (Point::Recorded, "1")] {
+        let pages = Pages::new();
+        put(&pages.writer(), "node", &node("0"));
+        pages.faults.plant(point, "node", Fault::Stop);
+        assert!(pages.writer().write("node", &node("1")).is_err());
+        let _writer = pages.writer();
+        assert_eq!(pages.file("node.md"), node(on_disk));
+        assert_eq!(
+            pages.records()[0]["text"],
+            hash(&node(on_disk)),
+            "{point:?}"
+        );
+        assert!(pages.records()[0]["intent"].is_null(), "{point:?}");
+    }
+}
+
+#[test]
+fn two_stops_in_a_row_do_not_lose_track_of_the_file() {
+    let pages = Pages::new();
+    put(&pages.writer(), "node", &node("0"));
+    let writer = pages.writer();
+    pages.faults.plant(Point::Renamed, "node", Fault::Stop);
+    assert!(writer.write("node", &node("1")).is_err());
+    // The same run writes again, and stops before the rename.
+    pages.faults.plant(Point::Intent, "node", Fault::Stop);
+    assert!(writer.write("node", &node("2")).is_err());
+    put(&pages.writer(), "node", &node("3"));
+    assert_eq!(pages.file("node.md"), node("3"));
+    assert!(
+        pages.kept().is_empty(),
+        "no text of ours is taken for an edit"
+    );
+}
+
+#[test]
+fn after_a_stop_a_file_with_a_third_hash_is_kept() {
+    for point in [Point::Renamed, Point::Recorded] {
+        let pages = Pages::new();
+        put(&pages.writer(), "node", &node("0"));
+        pages.faults.plant(point, "node", Fault::Stop);
+        assert!(pages.writer().write("node", &node("1")).is_err());
+        // A change of the page is kept, and then the page is made again.
+        pages.edit("node.md", &node("third"));
+        put(&pages.writer(), "node", &node("2"));
+        assert_eq!(pages.kept(), [node("third")], "{point:?}");
+
+        // Each other file stays.
+        pages.faults.plant(point, "node", Fault::Stop);
+        assert!(pages.writer().write("node", &node("3")).is_err());
+        pages.edit("node.md", "mine\n");
+        assert!(pages.writer().write("node", &node("4")).is_err());
+        assert_eq!(pages.file("node.md"), "mine\n", "{point:?}");
+    }
+}
+
+#[test]
+fn a_failed_rename_is_no_success_and_a_later_try_completes_both_pages() {
+    let full = Fault::Io(std::io::ErrorKind::StorageFull);
+    // The rename of the page, and then the rename of the record after it.
+    for point in [Point::Looked, Point::Renamed] {
+        let pages = Pages::new();
+        let writer = pages.writer();
+        put(&writer, "one", &node("0"));
+        put(&writer, "two", &node("0"));
+        pages.faults.plant(point, "two", full);
+        put(&writer, "one", &node("1"));
+        let why = why(writer.write("two", &node("1")));
+        assert!(why.starts_with("two: "), "{why}");
+        assert_eq!(pages.file("one.md"), node("1"));
+        put(&writer, "two", &node("1"));
+        assert_eq!(pages.file("two.md"), node("1"), "{point:?}");
+        assert!(pages
+            .records()
+            .iter()
+            .all(|r| r["text"] == hash(&node("1"))));
+        assert!(pages.kept().is_empty());
+    }
+}
+
+#[test]
+fn a_write_that_fails_for_a_new_page_leaves_no_record() {
+    let pages = Pages::new();
+    let writer = pages.writer();
+    pages.faults.plant(
+        Point::Looked,
+        "node",
+        Fault::Io(std::io::ErrorKind::StorageFull),
+    );
+    assert!(writer.write("node", &node("0")).is_err());
+    assert!(pages.records().is_empty());
+    // So an empty file that a person makes then is theirs.
+    pages.edit("node.md", "");
+    assert!(writer.write("node", &node("0")).is_err());
+    assert!(pages.writer().write("node", &node("0")).is_err());
+    assert_eq!(pages.file("node.md"), "");
+}
+
+#[test]
+fn a_full_disk_leaves_the_old_page_and_the_old_end_time_and_status_says_it() {
+    let pages = Pages::new();
+    let site = Site::of(&pages);
+    let server = Server::start();
+    let data = format!("data:\n  v: {{url: '{}', cache: 1m}}", server.url("/v"));
+    site.template(
+        "node",
+        &format!("---\n{data}\n---\nValue: {{{{v.id}}}}\n@if v.id == \"1\":\nopen\n@end\n"),
+    );
+    site.allow(&["node"]);
+    let writer = Arc::new(pages.writer());
+    let publisher = site.start_writing(writer.clone(), &["node"]);
+    let first = shown(&publisher, "node", "Value: 1");
+    let end = first.end.expect("the page has an end time");
+    let old = pages.file("node.md");
+
+    let full = Fault::Io(std::io::ErrorKind::StorageFull);
+    pages.faults.plant(Point::Beside, "node", full);
+    pass(&site, &publisher, 120);
+    assert_eq!(pages.faults.left(), 0, "a write was tried");
+    assert_eq!(pages.file("node.md"), old);
+    let view = publisher
+        .published()
+        .snapshot()
+        .page("node")
+        .unwrap()
+        .clone();
+    assert_eq!(view.shown.as_ref().unwrap().end, Some(end));
+    assert_eq!(&*view.shown.as_ref().unwrap().text, old.as_str());
+    let error = view.error.clone().expect("status has the fault");
+    assert!(
+        error.starts_with("the page was not written: node: "),
+        "{error}"
+    );
+    assert_eq!(writer.report().unwrap().refused[0].0, "node");
+
+    pass(&site, &publisher, 10);
+    assert_ne!(pages.file("node.md"), old, "the next try writes it");
 }

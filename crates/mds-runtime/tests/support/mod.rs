@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod live;
+pub mod pages;
 pub mod site;
 
 use std::ffi::OsString;

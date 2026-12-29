@@ -12,11 +12,12 @@ use mds::list_sends_virtual_fs;
 use mds_fetch::Fetcher;
 use mds_runtime::publisher::{Guard, Host, PageSpec, PageWriter, Permits, Publisher, WriteRefused};
 use mds_runtime::refresh::Values;
-use mds_runtime::snapshot::Files;
+use mds_runtime::snapshot::{Files, Shown, Waited};
 use mds_runtime::state::LiveFolder;
 use mds_runtime::trust::{give, Grant, PersonAtTerminal};
 
 use super::live::Hands;
+use super::pages::Pages;
 use super::World;
 
 /// Each wait of a test ends here.
@@ -323,6 +324,17 @@ impl Site {
         }
     }
 
+    /// The folder of `pages`, with its templates.
+    pub fn of(pages: &Pages) -> Self {
+        fs::create_dir_all(pages.folder.path().join("_templates")).unwrap();
+        Self {
+            folder: Arc::clone(&pages.folder),
+            clock: Hands::new(),
+            writer: Arc::default(),
+            checks: Arc::default(),
+        }
+    }
+
     pub fn path(&self, file: &str) -> std::path::PathBuf {
         self.folder.path().join(file)
     }
@@ -368,13 +380,27 @@ impl Site {
     }
 
     pub fn start_with(&self, permits: &Arc<Permits>, pages: &[&str]) -> Publisher {
+        self.launch(permits, self.writer.clone(), pages)
+    }
+
+    /// Start with `writer` in place of the writer that records.
+    pub fn start_writing(&self, writer: Arc<dyn PageWriter>, pages: &[&str]) -> Publisher {
+        self.launch(&Permits::new(), writer, pages)
+    }
+
+    fn launch(
+        &self,
+        permits: &Arc<Permits>,
+        writer: Arc<dyn PageWriter>,
+        pages: &[&str],
+    ) -> Publisher {
         let values = Values::open(Arc::clone(&self.folder), self.clock.clone(), |policy| {
             Fetcher::new(policy, &[])
         })
         .unwrap();
         let host = Host {
             clock: self.clock.clone(),
-            writer: self.writer.clone(),
+            writer,
             guard: self.checks.clone(),
             permits: Arc::clone(permits),
             own_port: 1,
@@ -407,6 +433,30 @@ pub fn pass(site: &Site, publisher: &Publisher, seconds: u64) {
     site.clock.pass(seconds);
     publisher.wake();
     assert!(publisher.settle(LIMIT), "the publisher does not settle");
+}
+
+/// Wait until the shown text of `page` holds `part`, and give what is shown.
+#[track_caller]
+pub fn shown(publisher: &Publisher, page: &str, part: &str) -> Shown {
+    let published = publisher.published();
+    let end = Instant::now() + LIMIT;
+    let mut seen: Option<String> = None;
+    loop {
+        match published.wait(page, seen.as_deref(), end) {
+            Waited::Changed(view) => {
+                if let Some(shown) = view.shown.as_ref().filter(|s| s.text.contains(part)) {
+                    return shown.clone();
+                }
+                seen = view.version().map(str::to_owned);
+            }
+            // The page is not listed yet.
+            Waited::Gone => {
+                assert!(publisher.settle(LIMIT), "the publisher does not settle");
+                assert!(Instant::now() < end, "no page {page} in time");
+            }
+            waited => panic!("page {page} never held {part:?}: {waited:?}"),
+        }
+    }
 }
 
 #[track_caller]

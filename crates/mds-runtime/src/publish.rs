@@ -1,0 +1,833 @@
+//! The files of the live pages: the record of each page, whose file it is, the order of
+//! one publish, and the edits that are kept.
+//!
+//! A page `name` is the file `<name>.md` below the live folder. Each page has one private
+//! record in the state folder: the page, its template, the name of its list page if it is
+//! a page of one answer, the hash of the last text and the hash of the intent.
+//!
+//! The order of a publish: write the new text beside the page, save the intent, look at
+//! the file, rename, save the record. After a stop at any point, a file whose hash is one
+//! of the two is ours, and the next start sets the record right.
+//!
+//! A text that a person wrote is never lost: a changed page is kept before it is written
+//! again, and each other file stays.
+//!
+//! No lock is held during a read or a write. No error and no `Debug` shows the text of a
+//! page or a value.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::answers::parts_of;
+use crate::notice::{last_line_template, template_in_last_line};
+use crate::publisher::{PageSpec, PageWriter, WriteRefused};
+use crate::state::{read_private, Dir, LiveFolder, StateError};
+use crate::text::{io_cause, safe_inline};
+use crate::write::{
+    read_capped, remove_proven, write_live_page, write_private, CappedRead, DirIdentity,
+    LiveNotWritten, LiveSteps, NotRemoved, PrivateIo, Removal, WriteTarget,
+};
+
+mod kept;
+
+use self::kept::Kept;
+
+pub use self::kept::{kept_edits, KeptEdit, MAX_KEPT, MAX_KEPT_BYTES};
+
+/// The most bytes of a page file that are looked at: above the largest output.
+const MAX_LOOK_BYTES: u64 = 64 * 1024 * 1024;
+const RECORD_VERSION: u32 = 1;
+const MAX_RECORD_BYTES: u64 = 16 * 1024;
+/// The most records that a start reads.
+const MAX_RECORDS: usize = 8192;
+/// The most bytes of the name of a page.
+const MAX_NAME_BYTES: usize = 1024;
+/// Keeps the hash of a page text, and of a page name, apart from each other hash.
+const TEXT_DOMAIN: &[u8] = b"mds-live-text-1\0";
+const PAGE_DOMAIN: &[u8] = b"mds-live-page-1\0";
+
+const NOT_OURS: &str = "a file that mds did not write is at the name of the page; it stays";
+const BUSY: &str = "the page is written or removed now";
+const TOO_LARGE: &str = "the file of the page is too large to look at";
+const A_LINK: &str = "a link is at the name of the page, or on the way to it";
+const NOT_A_FILE: &str = "something that is not a regular file is at the name of the page";
+const MOVED: &str = "the live folder is another folder now";
+const CHANGED: &str = "the file changed while the page was written";
+const NO_SAFE_STEP: &str = "the file system cannot make a new file in one safe step";
+const BAD_NAME: &str = "the name of the page is not a file name below the folder";
+
+/// Whose text the file of a page holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    /// A text that this program wrote: it is written over.
+    Ours,
+    /// A change of a person to a page: it is kept, and then written over.
+    Edit,
+    /// A file of a person: it stays, and the page is refused.
+    Person,
+}
+
+/// The hashes in the record of a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hashes {
+    /// Of the last text that was written.
+    pub text: Option<String>,
+    /// Of the text that was about to be written.
+    pub intent: Option<String>,
+}
+
+/// The hash of a page text, as a record holds it.
+#[must_use]
+pub fn text_hash(text: &[u8]) -> String {
+    mds::sha256_hex(&[TEXT_DOMAIN, text])
+}
+
+/// Whose file it is, from its bytes, the record of the page and whether this run wrote
+/// the page.
+#[must_use]
+pub fn ownership(present: &[u8], record: Option<&Hashes>, wrote: bool) -> Ownership {
+    if let Some(record) = record {
+        let hash = Some(text_hash(present));
+        if present.is_empty() || record.text == hash || record.intent == hash {
+            return Ownership::Ours;
+        }
+        if last_line_template(present).is_some() {
+            return Ownership::Edit;
+        }
+    }
+    if wrote {
+        Ownership::Edit
+    } else {
+        Ownership::Person
+    }
+}
+
+/// A point of a publish where a test can plant a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// The new text is beside the page, and nothing is recorded.
+    Beside,
+    /// The intent is saved.
+    Intent,
+    /// The file is looked at, and the rename comes next.
+    Looked,
+    /// The page has its new text, and the record does not say so.
+    Renamed,
+    /// The record is saved.
+    Recorded,
+    /// An edit is about to be kept.
+    Keep,
+}
+
+/// What a test plants at a [`Point`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The step fails.
+    Io(ErrorKind),
+    /// The program stops here: no later step, and nothing is set back.
+    Stop,
+}
+
+/// The faults of a test. The program has none.
+pub trait Faults: Send + Sync + 'static {
+    fn at(&self, point: Point, page: &str) -> Option<Fault>;
+}
+
+struct NoFaults;
+
+impl Faults for NoFaults {
+    fn at(&self, _: Point, _: &str) -> Option<Fault> {
+        None
+    }
+}
+
+/// What a [`Writer`] takes from its host.
+pub struct Options {
+    pub faults: Arc<dyn Faults>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            faults: Arc::new(NoFaults),
+        }
+    }
+}
+
+/// How the file of a page that this run wrote differs from that text now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnDisk {
+    Gone,
+    Edited,
+    Link,
+    /// Not a regular file, or one that can not be read.
+    Other,
+}
+
+/// The data of `mds status`: the edits that are kept, and the pages that were refused,
+/// with the reason.
+pub struct Report {
+    pub kept: Vec<KeptEdit>,
+    pub refused: Vec<(String, String)>,
+}
+
+/// The record of a page.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    version: u32,
+    page: String,
+    /// The template as the last line of the page names it.
+    template: String,
+    /// The list page of a page of one answer.
+    list: Option<String>,
+    text: Option<String>,
+    intent: Option<String>,
+}
+
+impl Record {
+    fn hashes(&self) -> Hashes {
+        Hashes {
+            text: self.text.clone(),
+            intent: self.intent.clone(),
+        }
+    }
+}
+
+/// The name of the files of the page `page` in the state folder.
+fn page_key(page: &str) -> String {
+    mds::sha256_hex(&[PAGE_DOMAIN, page.as_bytes()])
+}
+
+fn record_name(page: &str) -> String {
+    format!("{}.json", page_key(page))
+}
+
+/// Whether `page` names a file below the folder: names with `/` between them, none of
+/// them empty or hidden, of letters, digits, spaces, `.`, `_` and `-`.
+fn names_a_page(page: &str) -> bool {
+    page.len() <= MAX_NAME_BYTES
+        && page.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+        })
+}
+
+/// A file as it was when this run last saw its text: size, time and identity.
+#[derive(Clone, PartialEq, Eq)]
+struct Stamp {
+    bytes: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            bytes: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// A page that this run wrote.
+#[derive(Clone)]
+struct Seen {
+    stamp: Option<Stamp>,
+    hash: String,
+}
+
+#[derive(Default)]
+struct State {
+    /// Each listed page, and its template as the last line of a page names it.
+    listed: HashMap<String, String>,
+    records: HashMap<String, Record>,
+    seen: BTreeMap<String, Seen>,
+    /// The pages that are written or removed now.
+    busy: HashSet<String>,
+    /// The removals that failed.
+    removals: BTreeSet<String>,
+    refused: BTreeMap<String, String>,
+}
+
+fn guard(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One page for one writer or remover at a time, with no lock held during the work.
+struct Claim<'a> {
+    state: &'a Mutex<State>,
+    page: &'a str,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        guard(self.state).busy.remove(self.page);
+    }
+}
+
+/// Why a step of a publish or a removal did not happen.
+struct Failed {
+    why: String,
+    /// The program stops here: nothing is set back.
+    stop: bool,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self { why, stop: false }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(why: &str) -> Self {
+        Self::from(why.to_owned())
+    }
+}
+
+/// The writer of the pages of one live folder.
+pub struct Writer {
+    /// The live folder, and the identity of it when it was opened.
+    root: PathBuf,
+    identity: DirIdentity,
+    records: Dir,
+    kept: Kept,
+    faults: Arc<dyn Faults>,
+    state: Mutex<State>,
+}
+
+impl fmt::Debug for Writer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Writer").finish_non_exhaustive()
+    }
+}
+
+impl Writer {
+    /// The writer of `folder`, with the records of earlier runs. A record of a publish
+    /// that did not end is set right when the file has the text of its intent.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError`].
+    pub fn open(folder: Arc<LiveFolder>, options: Options) -> Result<Self, StateError> {
+        let root = folder.path().to_owned();
+        let identity = DirIdentity::of(&root)
+            .filter(|now| now.record_text().as_deref() == Some(folder.identity()))
+            .ok_or_else(|| StateError::Folder(MOVED.to_owned()))?;
+        let writer = Self {
+            root,
+            identity,
+            records: folder.pages_folder()?,
+            kept: Kept::of(&folder)?,
+            faults: options.faults,
+            state: Mutex::default(),
+        };
+        writer.load()?;
+        Ok(writer)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        guard(&self.state)
+    }
+
+    fn load(&self) -> Result<(), StateError> {
+        let mut unfinished = Vec::new();
+        for name in self.records.names(MAX_RECORDS)? {
+            // A record that can not be read counts as none.
+            let Some(record) = read_private(&self.records.file(&name), MAX_RECORD_BYTES)
+                .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+                .filter(|record| {
+                    record.version == RECORD_VERSION
+                        && names_a_page(&record.page)
+                        && record_name(&record.page) == name
+                })
+            else {
+                continue;
+            };
+            if record.intent.is_some() {
+                unfinished.push(record.clone());
+            }
+            self.state().records.insert(record.page.clone(), record);
+        }
+        for mut record in unfinished {
+            let present = self.present(&record.page).ok().flatten();
+            if present.map(|bytes| text_hash(&bytes)) == record.intent {
+                record.text = record.intent.take();
+                // The next publish of the page sets it right, if this write fails.
+                let _ = self.save(&record);
+            }
+        }
+        Ok(())
+    }
+
+    /// The pages that the folder lists now. Without them no page is taken for the page of
+    /// an answer.
+    pub fn set_pages(&self, pages: &[PageSpec]) {
+        self.state().listed = pages
+            .iter()
+            .map(|page| (page.name.clone(), template_in_last_line(&page.template)))
+            .collect();
+    }
+
+    /// Each page that has a record, with the list page of a page of one answer.
+    #[must_use]
+    pub fn recorded(&self) -> Vec<(String, Option<String>)> {
+        let state = self.state();
+        let mut recorded: Vec<(String, Option<String>)> = state
+            .records
+            .values()
+            .map(|record| (record.page.clone(), record.list.clone()))
+            .collect();
+        recorded.sort();
+        recorded
+    }
+
+    /// The file of the page `page`, written and removed only in the folder that was
+    /// checked.
+    fn target(&self, page: &str) -> Result<WriteTarget, Failed> {
+        if !names_a_page(page) {
+            return Err(BAD_NAME.into());
+        }
+        let file = format!("{page}.md");
+        Ok(
+            WriteTarget::below(&self.root, Path::new(""), Path::new(&file)).below_checked_anchor(
+                &self.root,
+                0,
+                self.identity,
+            ),
+        )
+    }
+
+    fn claim<'a>(&'a self, page: &'a str) -> Result<Claim<'a>, Failed> {
+        if !self.state().busy.insert(page.to_owned()) {
+            return Err(BUSY.into());
+        }
+        Ok(Claim {
+            state: &self.state,
+            page,
+        })
+    }
+
+    /// The bytes of the file of the page; `None` when there is none.
+    fn present(&self, page: &str) -> Result<Option<Vec<u8>>, Failed> {
+        match read_capped(&self.target(page)?, MAX_LOOK_BYTES) {
+            Ok(None) => Ok(None),
+            Ok(Some(CappedRead::Bytes { bytes, .. })) => Ok(Some(bytes)),
+            Ok(Some(CappedRead::TooLarge)) => Err(TOO_LARGE.into()),
+            Err(PrivateIo::Link) => Err(A_LINK.into()),
+            Err(PrivateIo::NotAFile) => Err(NOT_A_FILE.into()),
+            Err(PrivateIo::AnchorMoved) => Err(MOVED.into()),
+            Err(PrivateIo::Io(e)) => Err(safe_inline(io_cause(&e)).into()),
+            Err(_) => Err("the file of the page can not be read".into()),
+        }
+    }
+
+    fn fault(&self, point: Point, page: &str) -> Result<(), Failed> {
+        match self.faults.at(point, page) {
+            None => Ok(()),
+            Some(Fault::Io(kind)) => Err(safe_inline(io_cause(&kind.into())).into()),
+            Some(Fault::Stop) => Err(Failed {
+                why: "the program stopped here".to_owned(),
+                stop: true,
+            }),
+        }
+    }
+
+    fn save(&self, record: &Record) -> Result<(), Failed> {
+        let failed = || Failed::from("the record of the page can not be saved");
+        let bytes = serde_json::to_vec(record).map_err(|_| failed())?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(failed());
+        }
+        write_private(&self.records.file(record_name(&record.page)), &bytes)
+            .map_err(|_| failed())?;
+        self.state()
+            .records
+            .insert(record.page.clone(), record.clone());
+        Ok(())
+    }
+
+    fn forget(&self, page: &str) -> Result<(), Failed> {
+        let _ = remove_proven(&self.records.file(record_name(page)), |_| Ok(true))
+            .map_err(|_| "the record of the page can not be removed")?;
+        let mut state = self.state();
+        state.records.remove(page);
+        state.seen.remove(page);
+        Ok(())
+    }
+
+    /// The template that the last line of `text` names, and the list page when the page
+    /// is one of its answers.
+    fn described(&self, page: &str, text: &str) -> (String, Option<String>) {
+        let template = last_line_template(text.as_bytes())
+            .map(|template| String::from_utf8_lossy(template).into_owned())
+            .unwrap_or_default();
+        let state = self.state();
+        let list = page
+            .rsplit_once('/')
+            .filter(|(list, _)| {
+                !state.listed.contains_key(page)
+                    && parts_of(list, page).is_some()
+                    && state.listed.get(*list) == Some(&template)
+            })
+            .map(|(list, _)| list.to_owned());
+        (template, list)
+    }
+
+    fn keep(&self, page: &str, edit: &[u8]) -> Result<(), Failed> {
+        self.fault(Point::Keep, page)
+            .and_then(|()| Ok(self.kept.keep(page, edit)?))
+            .map_err(|failed| Failed {
+                why: format!("the edited text is not kept: {}", failed.why),
+                ..failed
+            })
+    }
+
+    /// One publish of the page, in the order that the module names.
+    fn publish(&self, page: &str, text: &str) -> Result<(), Failed> {
+        let target = self.target(page)?;
+        let _claim = self.claim(page)?;
+        let (before, wrote) = {
+            let mut state = self.state();
+            state.removals.remove(page);
+            (
+                state.records.get(page).cloned(),
+                state.seen.contains_key(page),
+            )
+        };
+        let present = self.present(page)?;
+        let hashes = before.as_ref().map(Record::hashes);
+        let owner = present
+            .as_deref()
+            .map(|bytes| ownership(bytes, hashes.as_ref(), wrote));
+        // A file of a person gets no intent: an intent would make a record for it.
+        if owner == Some(Ownership::Person) {
+            return Err(NOT_OURS.into());
+        }
+        let new = text_hash(text.as_bytes());
+        let current = match (&present, owner) {
+            (Some(bytes), Some(Ownership::Ours)) => Some(text_hash(bytes)),
+            _ => before.as_ref().and_then(|record| record.text.clone()),
+        };
+        let (template, list) = self.described(page, text);
+        let next = Record {
+            version: RECORD_VERSION,
+            page: page.to_owned(),
+            template,
+            list,
+            text: current,
+            intent: Some(new.clone()),
+        };
+        let mut steps = Steps {
+            writer: self,
+            next: &next,
+            hashes,
+            wrote,
+            saved: false,
+            failed: None,
+        };
+        let written = write_live_page(&target, text.as_bytes(), MAX_LOOK_BYTES, &mut steps);
+        let (saved, failed) = (steps.saved, steps.failed.take());
+        if let Err(error) = written {
+            let failed = failed.unwrap_or_else(|| not_written(error));
+            // A record of a page that has no file of ours makes no file of a person ours.
+            if saved && before.is_none() && !failed.stop {
+                self.forget(page)?;
+            }
+            return Err(failed);
+        }
+        let stamp = fs::symlink_metadata(&target.path)
+            .ok()
+            .filter(|meta| meta.len() == text.len() as u64)
+            .map(|meta| Stamp::of(&meta));
+        self.state().seen.insert(
+            page.to_owned(),
+            Seen {
+                stamp,
+                hash: new.clone(),
+            },
+        );
+        self.fault(Point::Renamed, page)?;
+        self.save(&Record {
+            text: Some(new),
+            intent: None,
+            ..next
+        })?;
+        self.fault(Point::Recorded, page)
+    }
+
+    /// Remove the file of the page while it is ours, and then its record.
+    fn take_away(&self, page: &str) -> Result<(), Failed> {
+        let target = self.target(page)?;
+        let _claim = self.claim(page)?;
+        let (record, wrote) = {
+            let state = self.state();
+            (
+                state.records.get(page).cloned(),
+                state.seen.contains_key(page),
+            )
+        };
+        // With no record, no file of the page is ours.
+        let Some(record) = record else { return Ok(()) };
+        let hashes = record.hashes();
+        let (mut person, mut failed) = (false, None);
+        let removed = remove_proven(&target, |file| {
+            let size = file.metadata()?.len();
+            let bytes = mds::read_at_most(file, MAX_LOOK_BYTES, size)?;
+            if bytes.len() as u64 != size {
+                failed = Some(Failed::from(TOO_LARGE));
+                return Ok(false);
+            }
+            Ok(match ownership(&bytes, Some(&hashes), wrote) {
+                Ownership::Ours => true,
+                Ownership::Edit => self
+                    .keep(page, &bytes)
+                    .map_err(|e| failed = Some(e))
+                    .is_ok(),
+                Ownership::Person => {
+                    person = true;
+                    false
+                }
+            })
+        });
+        match removed {
+            Ok(Removal::Removed | Removal::Missing) => self.forget(page),
+            Ok(Removal::Kept) if person => self.forget(page),
+            Ok(Removal::Kept) => Err(failed.unwrap_or_else(|| TOO_LARGE.into())),
+            // A link or a folder that a person put at the name stays.
+            Err(NotRemoved::Link | NotRemoved::NotAFile) => self.forget(page),
+            Err(error) => Err(safe_inline(error.cause()).into()),
+        }
+    }
+
+    /// Try each removal that failed one more time.
+    pub fn retry_removals(&self) {
+        let pending: Vec<String> = self.state().removals.iter().cloned().collect();
+        for page in pending {
+            // One that fails again stays in the list.
+            let _ = self.remove(&page);
+        }
+    }
+
+    /// The pages of this run whose file does not have the text that was written, in name
+    /// order. A file is read only when its size, time or identity changed.
+    #[must_use]
+    pub fn not_on_disk(&self) -> Vec<(String, OnDisk)> {
+        let seen: Vec<(String, Seen)> = {
+            let state = self.state();
+            state
+                .seen
+                .iter()
+                .map(|(page, seen)| (page.clone(), seen.clone()))
+                .collect()
+        };
+        let mut folders = HashMap::new();
+        seen.iter()
+            .filter_map(|(page, seen)| {
+                self.on_disk(page, seen, &mut folders)
+                    .map(|differs| (page.clone(), differs))
+            })
+            .collect()
+    }
+
+    fn on_disk<'a>(
+        &self,
+        page: &'a str,
+        seen: &Seen,
+        folders: &mut HashMap<&'a str, Option<OnDisk>>,
+    ) -> Option<OnDisk> {
+        // Each folder on the way is looked at one time.
+        for (end, _) in page.match_indices('/') {
+            let folder = &page[..end];
+            let differs = *folders.entry(folder).or_insert_with(|| {
+                match fs::symlink_metadata(self.root.join(folder)) {
+                    Ok(meta) if meta.is_dir() => None,
+                    Ok(meta) if meta.is_symlink() => Some(OnDisk::Link),
+                    _ => Some(OnDisk::Gone),
+                }
+            });
+            if differs.is_some() {
+                return differs;
+            }
+        }
+        let meta = match fs::symlink_metadata(self.root.join(format!("{page}.md"))) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some(OnDisk::Gone),
+            Err(_) => return Some(OnDisk::Other),
+        };
+        if meta.is_symlink() {
+            return Some(OnDisk::Link);
+        }
+        if !meta.is_file() {
+            return Some(OnDisk::Other);
+        }
+        let stamp = Stamp::of(&meta);
+        if seen.stamp.as_ref() == Some(&stamp) {
+            return None;
+        }
+        match self.present(page) {
+            Ok(Some(bytes)) if text_hash(&bytes) == seen.hash => {
+                if let Some(seen) = self.state().seen.get_mut(page) {
+                    seen.stamp = Some(stamp);
+                }
+                None
+            }
+            Ok(Some(_)) => Some(OnDisk::Edited),
+            Ok(None) => Some(OnDisk::Gone),
+            Err(_) => Some(OnDisk::Other),
+        }
+    }
+
+    /// The kept edits and the refused pages.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError`].
+    pub fn report(&self) -> Result<Report, StateError> {
+        let kept = self.kept.list()?;
+        let refused = self
+            .state()
+            .refused
+            .iter()
+            .map(|(page, why)| (page.clone(), why.clone()))
+            .collect();
+        Ok(Report { kept, refused })
+    }
+
+    /// Keep the reason for status, and give it with the name of the page.
+    fn refuse(&self, page: &str, failed: Failed) -> WriteRefused {
+        let line = format!("{}: {}", safe_inline(page), failed.why);
+        self.state().refused.insert(page.to_owned(), failed.why);
+        WriteRefused(line)
+    }
+}
+
+/// The steps of one publish around the look at the file.
+struct Steps<'a> {
+    writer: &'a Writer,
+    next: &'a Record,
+    /// The hashes of the record before the intent.
+    hashes: Option<Hashes>,
+    wrote: bool,
+    saved: bool,
+    failed: Option<Failed>,
+}
+
+impl Steps<'_> {
+    fn say(&mut self, step: Result<(), Failed>) -> Result<(), String> {
+        step.map_err(|failed| {
+            let why = failed.why.clone();
+            self.failed = Some(failed);
+            why
+        })
+    }
+}
+
+impl LiveSteps for Steps<'_> {
+    fn beside(&mut self) -> Result<(), String> {
+        let page = &self.next.page;
+        let step = self
+            .writer
+            .fault(Point::Beside, page)
+            .and_then(|()| self.writer.save(self.next))
+            .and_then(|()| {
+                self.saved = true;
+                self.writer.fault(Point::Intent, page)
+            });
+        self.say(step)
+    }
+
+    fn accepts(&mut self, present: &[u8]) -> bool {
+        match ownership(present, self.hashes.as_ref(), self.wrote) {
+            Ownership::Ours => true,
+            Ownership::Edit => {
+                let kept = self.writer.keep(&self.next.page, present);
+                self.say(kept).is_ok()
+            }
+            Ownership::Person => {
+                self.failed = Some(NOT_OURS.into());
+                false
+            }
+        }
+    }
+
+    fn looked(&mut self) -> Result<(), String> {
+        let step = self.writer.fault(Point::Looked, &self.next.page);
+        self.say(step)
+    }
+}
+
+fn not_written(error: LiveNotWritten) -> Failed {
+    Failed::from(match error {
+        LiveNotWritten::Stopped(why) => why,
+        LiveNotWritten::Link => A_LINK.to_owned(),
+        LiveNotWritten::NotAFile => NOT_A_FILE.to_owned(),
+        LiveNotWritten::Refused => NOT_OURS.to_owned(),
+        LiveNotWritten::TooLarge => TOO_LARGE.to_owned(),
+        LiveNotWritten::Changed => CHANGED.to_owned(),
+        LiveNotWritten::FolderMoved => MOVED.to_owned(),
+        LiveNotWritten::NoSafeStep => NO_SAFE_STEP.to_owned(),
+        LiveNotWritten::Failed(cause) => safe_inline(cause),
+    })
+}
+
+impl PageWriter for Writer {
+    fn write(&self, page: &str, text: &str) -> Result<(), WriteRefused> {
+        match self.publish(page, text) {
+            Ok(()) => {
+                self.state().refused.remove(page);
+                Ok(())
+            }
+            Err(failed) => Err(self.refuse(page, failed)),
+        }
+    }
+
+    fn holds(&self, page: &str) -> bool {
+        names_a_page(page)
+            && self.state().records.contains_key(page)
+            && fs::symlink_metadata(self.root.join(format!("{page}.md"))).is_ok()
+    }
+
+    fn answers_of(&self, page: &str) -> Vec<String> {
+        let state = self.state();
+        state
+            .records
+            .values()
+            .filter(|record| record.list.as_deref() == Some(page))
+            .map(|record| record.page.clone())
+            .collect()
+    }
+
+    fn remove(&self, page: &str) -> Result<(), WriteRefused> {
+        let removed = self.take_away(page);
+        let mut state = self.state();
+        match removed {
+            Ok(()) => {
+                state.removals.remove(page);
+                state.refused.remove(page);
+                Ok(())
+            }
+            Err(failed) => {
+                state.removals.insert(page.to_owned());
+                drop(state);
+                Err(self.refuse(page, failed))
+            }
+        }
+    }
+}

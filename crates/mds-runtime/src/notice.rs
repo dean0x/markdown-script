@@ -330,11 +330,28 @@ fn assemble(notice: &str, body: &str, template: &str) -> String {
     if !page.ends_with("\n\n") && !page.ends_with("\n\r\n") {
         page.push_str(line_end);
     }
-    // A `>` in the path would let it close the comment.
-    let template = safe_inline(template).replace('>', "%3E");
-    page.push_str("<!-- live page, made by mds start from ");
-    page.push_str(&template);
-    page.push_str(" -->");
+    page.push_str(LAST_LINE_START);
+    page.push_str(&template_in_last_line(template));
+    page.push_str(LAST_LINE_END);
     page.push_str(line_end);
     page
+}
+
+/// The last line of a live page is this, the template and [`LAST_LINE_END`].
+const LAST_LINE_START: &str = "<!-- live page, made by mds start from ";
+const LAST_LINE_END: &str = " -->";
+
+/// The template `template` as the last line of a page names it.
+pub(crate) fn template_in_last_line(template: &str) -> String {
+    // A `>` in the path would let it close the comment.
+    safe_inline(template).replace('>', "%3E")
+}
+
+/// The template that the last line of `text` names; `None` when its last line, without
+/// the empty space after it, is not that of a live page.
+pub(crate) fn last_line_template(text: &[u8]) -> Option<&[u8]> {
+    let text = text.trim_ascii_end();
+    let line = text.rsplit(|byte| *byte == b'\n').next()?;
+    line.strip_prefix(LAST_LINE_START.as_bytes())?
+        .strip_suffix(LAST_LINE_END.as_bytes())
 }
