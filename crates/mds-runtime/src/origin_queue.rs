@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use mds::{Date, Origin};
 
@@ -72,32 +72,21 @@ fn http_date(text: &str) -> Option<SystemTime> {
     // The core knows the days of each month.
     let year: u64 = number(year, 4)?;
     let day = number(day, 2)?;
-    Date::parse(&format!("{year:04}-{month:02}-{day:02}"))?;
+    let midnight = Date::parse(&format!("{year:04}-{month:02}-{day:02}"))?.start()?;
     let mut fields = clock.split(':');
     let hour = number(fields.next()?, 2).filter(|&hour| hour < 24)?;
     let minute = number(fields.next()?, 2).filter(|&minute| minute < 60)?;
     let second = number(fields.next()?, 2).filter(|&second| second <= 60)?;
-    if fields.next().is_some() || year < 1970 {
+    if fields.next().is_some() {
         return None;
     }
-    let seconds = days_since_1970(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
-    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+    midnight.checked_add(Duration::from_secs(hour * 3600 + minute * 60 + second))
 }
 
 /// The number of exactly `digits` digits.
 fn number(text: &str, digits: usize) -> Option<u64> {
     let valid = text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit());
     valid.then(|| text.parse().ok()).flatten()
-}
-
-/// The days from 1970-01-01 to a valid date of the year 1970 or later.
-fn days_since_1970(year: u64, month: u64, day: u64) -> u64 {
-    // A year that starts in March has its leap day at its end.
-    let year = if month <= 2 { year - 1 } else { year };
-    let (era, of_era) = (year / 400, year % 400);
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 /// What the answer of a request says about its origin.
