@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mds::{
     AllowItem, BadAnswer, FetchContext, HeaderValue, NetworkPolicy, Origin, PolicyError, Request,
-    RequestId, Response, UsedRequest,
+    RequestId, Response, TransportFailure, UsedRequest,
 };
 use mds_fetch::{run_key, Conditional, Driver, Fetcher, SetupError};
 
@@ -878,11 +878,18 @@ fn asked(response: &Response, now: SystemTime) -> Option<Duration> {
     }
 }
 
-/// What a bad answer says about its origin: a 4xx other than 408 and 429 is the fault
-/// of one value, and each other one stops the origin for a while.
+/// What a bad answer says about its origin. An answer that comes whole but can not be
+/// used, and a 4xx other than 408 and 429, is the fault of one value. No answer, and a
+/// status of a server that is busy or broken, stops the origin for a while.
 fn of_fault(bad: BadAnswer, response: &Response, now: SystemTime) -> Health {
     match bad {
         BadAnswer::Status(status @ 400..=499) if status != 408 && status != 429 => Health::Neutral,
+        BadAnswer::Body
+        | BadAnswer::Redirect
+        | BadAnswer::Secret
+        | BadAnswer::Transport(
+            TransportFailure::BodyTooLarge | TransportFailure::HeadersTooLarge,
+        ) => Health::Neutral,
         _ => Health::Fault(asked(response, now)),
     }
 }

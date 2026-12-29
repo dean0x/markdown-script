@@ -472,3 +472,42 @@ fn a_429_stops_the_origin_and_later_faults_double_the_wait() {
     waits(b, 5);
     assert_eq!(server.count(), sent + 4);
 }
+
+/// An answer that comes whole but can not be used is the fault of its value alone: the
+/// other values of the origin still get their requests.
+#[test]
+fn an_answer_that_can_not_be_read_does_not_stop_its_origin() {
+    let json = [("content-type", "application/json")];
+    let cut = reply("200 OK", &json, r#"{"id":"#);
+    let away = reply("302 Found", &[("location", "http://other.example/")], "");
+    let large = reply("200 OK", &[("x-large", "x".repeat(20 * 1024).as_str())], "");
+    for bad in [cut, away, large] {
+        let (world, clock) = (World::new(), Hands::new());
+        let answer = Arc::new(Mutex::new(unkept()));
+        let now = Arc::clone(&answer);
+        let server = Server::scripted(move |head| {
+            if head.starts_with("get /a") {
+                now.lock().unwrap().clone()
+            } else {
+                unkept()
+            }
+        });
+        let (first, second) = (one(&server.url("/a")), two(&server.url("/b")));
+        let mut live = Live::open(&world, "folder", &clock);
+        live.allow(&first);
+        live.allow(&second);
+        live.compile("a.mds", &first).unwrap();
+        live.compile("b.mds", &second).unwrap();
+        let a = live.requests(&first)[0].id();
+        let b = live.requests(&second)[0].id();
+
+        *answer.lock().unwrap() = bad;
+        let outcome = live.values.refresh(live.mark, a).unwrap();
+        assert!(matches!(outcome.change, Change::Faulted(_)), "{outcome:?}");
+        let other = live.values.refresh(live.mark, b).unwrap();
+        assert_eq!(other.change, Change::Unchanged);
+        // Control: the value with the fault has its own wait.
+        let again = live.values.refresh(live.mark, a);
+        assert!(matches!(again, Err(ValueError::Wait { .. })), "{again:?}");
+    }
+}
