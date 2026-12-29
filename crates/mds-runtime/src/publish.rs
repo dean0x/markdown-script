@@ -50,7 +50,7 @@ pub use self::kept::{kept_edits, KeptEdit, MAX_KEPT, MAX_KEPT_BYTES};
 /// How long a write waits for one `index.lock` of Git, unless the host says else.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The most bytes of a page file that are looked at: above the largest output.
-const MAX_LOOK_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_LOOK_BYTES: u64 = 64 * 1024 * 1024;
 const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
 /// The most records that a start reads.
@@ -419,24 +419,33 @@ impl Writer {
         self.gate.set_block(self.named_in_the_block());
     }
 
-    /// The pages that Git is not to report: each with a record, and each listed one that
-    /// has no file yet. A file of a person is never one.
+    /// The pages that Git is not to report: each listed one and each with a record, but
+    /// never one whose file is a file of a person.
     fn named_in_the_block(&self) -> BTreeSet<String> {
-        let (listed, mut named): (Vec<String>, BTreeSet<String>) = {
+        let mut named: BTreeSet<String> = {
+            let state = self.state();
+            let pages = state.listed.keys().chain(state.records.keys());
+            pages.filter(|page| names_a_page(page)).cloned().collect()
+        };
+        named.retain(|page| !self.has_a_file_of_a_person(page));
+        named
+    }
+
+    /// Whether something that is not ours is at the name of the page.
+    fn has_a_file_of_a_person(&self, page: &str) -> bool {
+        let (record, wrote) = {
             let state = self.state();
             (
-                state.listed.keys().cloned().collect(),
-                state.records.keys().cloned().collect(),
+                state.records.get(page).map(Record::hashes),
+                state.seen.contains_key(page),
             )
         };
-        named.extend(listed.into_iter().filter(|page| {
-            names_a_page(page)
-                && matches!(
-                    fs::symlink_metadata(self.root.join(format!("{page}.md"))),
-                    Err(e) if e.kind() == ErrorKind::NotFound
-                )
-        }));
-        named
+        match self.present(page) {
+            Ok(None) => false,
+            Ok(Some(bytes)) => ownership(&bytes, record.as_ref(), wrote) == Ownership::Person,
+            // What can not be read is ours only with a record.
+            Err(_) => record.is_none(),
+        }
     }
 
     /// Whether Git lets the page be written or removed now.
@@ -707,6 +716,13 @@ impl Writer {
         }
     }
 
+    /// The pages that Git refused, and whose answer of Git no longer holds: the host lets
+    /// the publisher write them again.
+    #[must_use]
+    pub fn to_try_again(&self) -> Vec<String> {
+        self.gate.changed_answers()
+    }
+
     /// The pages of this run whose file does not have the text that was written, in name
     /// order. A file is read only when its size, time or identity changed.
     #[must_use]
@@ -910,6 +926,9 @@ impl PageWriter for Writer {
 
     fn remove(&self, page: &str) -> Result<(), WriteRefused> {
         let removed = self.take_away(page);
+        if removed.is_ok() {
+            self.gate.leave(page);
+        }
         let mut state = self.state();
         match removed {
             Ok(()) => {

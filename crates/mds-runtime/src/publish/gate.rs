@@ -50,6 +50,10 @@ struct Inner {
     queue: BTreeSet<String>,
     /// The waiting pages of the question that runs.
     asking: BTreeSet<String>,
+    /// The exclude file still names a page that left the block.
+    outdated: bool,
+    /// A question runs.
+    busy: bool,
     verdicts: HashMap<String, Verdict>,
     /// The index of the repository, once Git told where it is.
     index: Option<PathBuf>,
@@ -188,12 +192,13 @@ impl Shared {
             let waiting = {
                 let mut inner = self.inner();
                 // Each pass waits for a page or the end.
-                while inner.queue.is_empty() && !inner.stopped {
+                while inner.queue.is_empty() && !inner.outdated && !inner.stopped {
                     inner = self.pause(inner, IDLE);
                 }
                 if inner.stopped {
                     return;
                 }
+                (inner.outdated, inner.busy) = (false, true);
                 inner.asking = std::mem::take(&mut inner.queue);
                 inner.asking.clone()
             };
@@ -216,8 +221,10 @@ impl Shared {
             let ready = {
                 let mut inner = self.inner();
                 inner.asking.clear();
+                inner.busy = false;
                 self.changed.notify_all();
-                inner.ready.clone().filter(|_| !inner.stopped)
+                let tell = !inner.stopped && !asked.is_empty();
+                inner.ready.clone().filter(|_| tell)
             };
             if let Some(ready) = ready {
                 (*ready)(asked);
@@ -250,12 +257,22 @@ impl Gate {
         self.shared.inner().block = pages;
     }
 
-    /// The page is a file of a person: the block does not name it from now on.
+    /// The folder has no file of ours for the page: the block does not name it from now
+    /// on, so that Git reports a file of a person there.
     pub(super) fn leave(&self, page: &str) {
-        let mut inner = self.shared.inner();
-        inner.block.remove(page);
-        inner.queue.remove(page);
-        inner.verdicts.remove(page);
+        {
+            let mut inner = self.shared.inner();
+            inner.queue.remove(page);
+            inner.verdicts.remove(page);
+            if !inner.block.remove(page) || !in_repository(&self.shared.folder) {
+                return;
+            }
+            inner.outdated = true;
+        }
+        // With no thread the next start brings the block up to date.
+        if self.start_thread() {
+            self.shared.changed.notify_all();
+        }
     }
 
     /// Whether the page can be written or removed now.
@@ -290,6 +307,20 @@ impl Gate {
         }
         self.shared.changed.notify_all();
         Admit::Later
+    }
+
+    /// The refused pages whose answer of Git no longer holds, in name order.
+    pub(super) fn changed_answers(&self) -> Vec<String> {
+        let inner = self.shared.inner();
+        let mut changed: Vec<String> = inner
+            .verdicts
+            .iter()
+            .filter(|(_, old)| old.told && old.admission.answer.is_err())
+            .filter(|(_, old)| !old.admission.holds())
+            .map(|(page, _)| page.clone())
+            .collect();
+        changed.sort();
+        changed
     }
 
     fn start_thread(&self) -> bool {
@@ -345,7 +376,7 @@ impl Drop for Gate {
             let mut inner = self.shared.inner();
             inner.stopped = true;
             inner.ready = None;
-            inner.asking.is_empty()
+            !inner.busy
         };
         self.shared.changed.notify_all();
         let thread = self

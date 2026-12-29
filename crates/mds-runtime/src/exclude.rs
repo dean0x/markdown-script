@@ -2,7 +2,7 @@
 //!
 //! The block is between two marker lines that hold the ID of the folder. It names each
 //! page from the top of the work tree, `.ignore` of the live folder and the temporary
-//! files of the writer. A name stays in the block while its file is there. All text
+//! files of the writer. A name stays in the block while its file is a live page. All text
 //! outside the block stays byte for byte, so two live folders, or a person, can share
 //! the file. The file is replaced only while it is unchanged since it was read.
 
@@ -21,7 +21,7 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Write the block of the folder `id` into the exclude file `file`: the pages `pages` of
 /// the folder `prefix`, which is empty at the top of the work tree and else ends with
-/// `/`. `exists` says whether a path from the top is there. `between` runs after each
+/// `/`. `is_live` says whether a path from the top is a live page. `between` runs after each
 /// read, for a test.
 ///
 /// # Errors
@@ -32,7 +32,7 @@ pub fn write_block(
     id: &str,
     prefix: &str,
     pages: &BTreeSet<String>,
-    exists: &dyn Fn(&str) -> bool,
+    is_live: &dyn Fn(&str) -> bool,
     between: &mut dyn FnMut(),
 ) -> Result<(), String> {
     let target = WriteTarget::as_typed(file.to_owned());
@@ -48,7 +48,7 @@ pub fn write_block(
             id,
             prefix,
             pages,
-            exists,
+            is_live,
         );
         if old.as_ref() == Some(&new)
             || replace_shared(&target, old.as_deref(), &new).map_err(failed)?
@@ -108,7 +108,7 @@ fn rewrite(
     id: &str,
     prefix: &str,
     pages: &BTreeSet<String>,
-    exists: &dyn Fn(&str) -> bool,
+    is_live: &dyn Fn(&str) -> bool,
 ) -> Vec<u8> {
     let start = format!("# >>> mds live folder {id} >>>");
     let end = format!("# <<< mds live folder {id} <<<");
@@ -135,7 +135,7 @@ fn rewrite(
         let before = lines[open + 1..close]
             .iter()
             .filter_map(|line| named(content(line)));
-        names.extend(before.filter(|name| *name != own_ignore && exists(name)));
+        names.extend(before.filter(|name| *name != own_ignore && is_live(name)));
     }
     // A temporary file is beside its page.
     let mut folders: BTreeSet<&str> = names

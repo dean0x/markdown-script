@@ -27,6 +27,9 @@ use std::time::{Duration, Instant, SystemTime};
 use mds::MdsError;
 
 use crate::exclude;
+use crate::notice::last_line_template;
+use crate::publish::MAX_LOOK_BYTES;
+use crate::write::{read_capped, CappedRead, WriteTarget};
 
 /// The longest time of one run of Git commands.
 pub const GIT_PHASE_BOUND: Duration = Duration::from_secs(30);
@@ -504,18 +507,26 @@ pub fn ask(git: &GitProgram, question: &Question<'_>) -> Answers {
     }
 }
 
+/// Whether the file `path` ends with the last line of a live page.
+fn holds_a_live_page(path: &Path) -> bool {
+    matches!(
+        read_capped(&WriteTarget::as_typed(path.to_owned()), MAX_LOOK_BYTES),
+        Ok(Some(CappedRead::Bytes { bytes, .. })) if last_line_template(&bytes).is_some()
+    )
+}
+
 fn ask_at(
     process: &GitProcess,
     place: &Place,
     question: &Question<'_>,
 ) -> Result<HashMap<String, Admission>, String> {
-    let exists = |name: &str| fs::symlink_metadata(place.top.join(name)).is_ok();
+    let is_live = |name: &str| holds_a_live_page(&place.top.join(name));
     exclude::write_block(
         &place.exclude,
         question.id,
         &place.prefix,
         question.block,
-        &exists,
+        &is_live,
         &mut || {},
     )?;
     let names: Vec<(&String, String)> = question

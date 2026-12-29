@@ -748,7 +748,7 @@ fn all_text_outside_the_block_stays_byte_for_byte() {
 fn a_name_leaves_the_block_only_after_its_file_is_gone() {
     let repo = Repo::with("notes");
     repo.ask(&["kept", "gone", "node"]);
-    repo.write("notes/kept.md", "a page");
+    repo.write("notes/kept.md", &node("a page"));
     repo.ask(&["node"]);
     let block = repo.block();
     assert!(block.contains("/notes/kept.md\n"), "{block}");
@@ -1012,6 +1012,16 @@ impl InGit {
         status(self.home.path(), self.pages.folder.path())
     }
 
+    /// Wait until Git reports exactly `lines`.
+    #[track_caller]
+    fn until_status(&self, lines: &[&str]) {
+        let end = Instant::now() + LIMIT;
+        while self.status() != lines {
+            assert!(Instant::now() < end, "{:?}", self.status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn asking(&self) -> Asking {
         self.asking_with(program(self.home.path()), LIMIT)
     }
@@ -1200,6 +1210,56 @@ fn a_file_of_a_person_stays_in_what_git_reports() {
     assert_eq!(live.status(), ["?? more.md", "?? node.md"]);
 }
 
+#[test]
+fn a_file_of_a_person_at_the_name_of_an_old_page_is_reported_by_git_again() {
+    let live = InGit::new();
+    let pages = &live.pages;
+    let asking = live.asking();
+    asking.put("node", &node("one")).unwrap();
+    asking.until_asked(|| asking.writer.remove("node")).unwrap();
+    // The page is an ordinary one now, and its text belongs into Git.
+    fs::write(pages.path("node.md"), "a text of a person\n").unwrap();
+    live.until_status(&["?? node.md"]);
+    drop(asking);
+    // Also with a block of an earlier run that names the page.
+    let exclude = pages.path(".git/info/exclude");
+    let block = fs::read_to_string(&exclude).unwrap();
+    let named = block.replace("# <<< mds", "/node.md\n# <<< mds");
+    assert_ne!(named, block);
+    fs::write(&exclude, named).unwrap();
+    assert_eq!(live.status(), [""; 0]);
+    live.asking().writer.prepare().unwrap();
+    assert_eq!(live.status(), ["?? node.md"]);
+}
+
+#[test]
+fn a_record_of_a_page_that_a_person_replaced_does_not_hide_the_file() {
+    let live = InGit::new();
+    let asking = live.asking();
+    asking.put("node", &node("one")).unwrap();
+    asking.put("other", &node("two")).unwrap();
+    drop(asking);
+    live.pages.edit("node.md", "a text of a person\n");
+    let writer = live.asking().writer;
+    writer.prepare().unwrap();
+    // The other page is ours, with no template now, and stays hidden.
+    assert_eq!(live.status(), ["?? node.md"]);
+}
+
+#[test]
+fn a_page_that_git_refused_is_named_when_the_files_of_git_changed() {
+    let live = InGit::new();
+    let asking = live.asking();
+    fs::write(live.pages.path(".gitignore"), "!node.md\n").unwrap();
+    asking.put("other", &node("one")).unwrap();
+    assert!(asking.put("node", &node("one")).is_err());
+    assert_eq!(asking.writer.to_try_again(), [""; 0]);
+    fs::write(live.pages.path(".gitignore"), "# no rule\n").unwrap();
+    assert_eq!(asking.writer.to_try_again(), ["node"]);
+    asking.put("node", &node("one")).unwrap();
+    assert_eq!(asking.writer.to_try_again(), [""; 0]);
+}
+
 /// A person writes `text` at `path` when a publish reaches the point `at`.
 struct Meddling {
     at: Point,
@@ -1361,4 +1421,23 @@ fn a_publisher_writes_the_page_of_a_repository_when_git_said_yes() {
     assert_eq!(live.status(), ["?? _templates/a.mds"]);
     assert!(publisher.stop().is_empty());
     assert!(live.pages.file("a.md").contains("stopped"));
+}
+
+#[test]
+fn a_page_whose_file_a_person_deleted_leaves_no_record_when_its_template_goes() {
+    let pages = Pages::new();
+    let site = Site::of(&pages);
+    site.template("a", "one\n");
+    let writer = Arc::new(pages.writer());
+    let publisher = site.start_writing(writer.clone(), &["a"]);
+    shown(&publisher, "a", "one");
+    assert_eq!(writer.recorded().len(), 1);
+    fs::remove_file(pages.path("a.md")).unwrap();
+    publisher.set_pages(Vec::new());
+    let end = Instant::now() + LIMIT;
+    while !writer.recorded().is_empty() {
+        assert!(Instant::now() < end, "the record stays");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    publisher.stop();
 }

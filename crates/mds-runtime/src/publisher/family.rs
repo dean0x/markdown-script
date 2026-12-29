@@ -133,10 +133,9 @@ impl Core {
         if self.jobs.remove(name) {
             self.outstanding -= 1;
         }
-        // A file that can not be removed is the work of the writer.
-        if self.host.writer.holds(name) {
-            let _ = self.host.writer.remove(name);
-        }
+        // Also with no file: the writer still has its record. A file that can not be
+        // removed is the work of the writer.
+        let _ = self.host.writer.remove(name);
         let Some(answer) = page.answer else {
             self.views.remove(name);
             return;
