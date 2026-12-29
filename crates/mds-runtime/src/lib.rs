@@ -8,6 +8,8 @@
 #[doc(hidden)]
 pub mod base;
 #[doc(hidden)]
+pub mod origin_queue;
+#[doc(hidden)]
 pub mod policy;
 #[doc(hidden)]
 pub mod state;
