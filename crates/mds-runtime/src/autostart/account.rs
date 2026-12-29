@@ -113,11 +113,10 @@ pub(super) fn task_tool() -> Result<PathBuf, AutostartError> {
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn only_the_folder_of_the_account_lets_the_system_change() {
         let own = account_folder().expect("this account has a home folder");

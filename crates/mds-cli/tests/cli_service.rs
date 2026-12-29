@@ -346,9 +346,17 @@ fn no_entry_holds_a_line_break() {
 
 // ── The calls ───────────────────────────────────────────────────────────────
 
+/// The systems that take a path of this computer. A systemd unit refuses a backslash, which
+/// each path of Windows has.
+fn systems() -> impl Iterator<Item = Os> {
+    [Os::Macos, Os::Linux, Os::Windows]
+        .into_iter()
+        .filter(|os| !cfg!(windows) || *os != Os::Linux)
+}
+
 #[test]
 fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
-    for os in [Os::Macos, Os::Linux, Os::Windows] {
+    for os in systems() {
         let home = home();
         let state = state(&home);
         let fake = Fake::default();
@@ -385,7 +393,11 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
             ],
         };
         assert_eq!(first, expected, "{os:?}");
-        assert_eq!(on.program, root(&home).join("bin").join(copy_name(VERSION)));
+        // The entry names the copy with no verbatim prefix of Windows.
+        assert_eq!(
+            fs::canonicalize(&on.program).unwrap(),
+            root(&home).join("bin").join(copy_name(VERSION))
+        );
         let written = match system.entry_file() {
             Some(file) => fs::read_to_string(file).unwrap(),
             None => {
@@ -463,11 +475,12 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
 
 #[test]
 fn a_start_that_the_system_refuses_leaves_no_folder_entry_or_copy() {
-    for (os, failing) in [
-        (Os::Macos, "bootstrap"),
-        (Os::Linux, "restart"),
-        (Os::Windows, "/Create"),
-    ] {
+    for os in systems() {
+        let failing = match os {
+            Os::Macos => "bootstrap",
+            Os::Linux => "restart",
+            Os::Windows => "/Create",
+        };
         let home = home();
         let state = state(&home);
         let fake = Fake {
