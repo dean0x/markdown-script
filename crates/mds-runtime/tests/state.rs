@@ -691,3 +691,77 @@ fn a_request_to_stop_names_one_run() {
     assert!(!file.exists(), "a new run keeps an old request");
     drop(again);
 }
+
+/// The folders that a start recorded, by path: one that is gone says so, and a damaged
+/// record makes one entry and no error. The look makes nothing.
+#[test]
+fn the_known_folders_are_listed_by_path_with_the_damaged_ones_apart() {
+    let world = World::new();
+    let state = world.state();
+    let none = state.known().unwrap();
+    assert!(none.folders.is_empty() && none.damaged.is_empty() && !none.more);
+    for name in ["zeta", "gone", "alpha"] {
+        state.live(&world.folder(name)).unwrap();
+    }
+    let before = world.subfolders();
+    state.live(&world.folder("broken")).unwrap();
+    let damaged: Vec<PathBuf> = world
+        .subfolders()
+        .into_iter()
+        .filter(|sub| !before.contains(sub))
+        .collect();
+    fs::write(damaged[0].join("record.json"), "x").unwrap();
+    fs::remove_dir(world.temp.path().join("gone")).unwrap();
+    let subfolders = world.subfolders();
+
+    let known = state.known().unwrap();
+
+    let top = world.temp.path().canonicalize().unwrap();
+    let listed: Vec<(PathBuf, bool)> = known
+        .folders
+        .iter()
+        .map(|known| (known.folder.path().to_owned(), known.gone))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (top.join("alpha"), false),
+            (top.join("gone"), true),
+            (top.join("zeta"), false),
+        ]
+    );
+    assert_eq!(known.damaged.len(), 1);
+    assert_eq!(known.damaged[0].file_name(), damaged[0].file_name());
+    assert!(!known.more);
+    assert!(known.folders[1].folder.owner_now().unwrap().is_none());
+    assert_eq!(world.subfolders(), subfolders);
+}
+
+/// A record that names a path of another folder is not taken for it.
+#[test]
+fn a_record_with_the_path_of_another_folder_is_damaged() {
+    let world = World::new();
+    let state = world.state();
+    state.live(&world.folder("notes")).unwrap();
+    let record = only_subfolder(&world).join("record.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    value["path"] = "/elsewhere".into();
+    fs::write(&record, value.to_string()).unwrap();
+
+    let known = state.known().unwrap();
+
+    assert!(known.folders.is_empty(), "{}", known.folders.len());
+    assert_eq!(known.damaged.len(), 1);
+}
+
+/// A reader of the kept edits makes no folder for them.
+#[test]
+fn a_look_for_kept_edits_makes_nothing() {
+    let world = World::new();
+    let live = world.state().live(&world.folder("notes")).unwrap();
+    let sub = only_subfolder(&world);
+
+    assert!(mds_runtime::publish::kept_edits(&live).unwrap().is_empty());
+
+    assert!(!sub.join("edits").exists());
+}

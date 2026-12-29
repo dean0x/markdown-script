@@ -323,6 +323,63 @@ impl StateFolder {
         refuse_a_held_folder_that_meets(&self.live, OsStr::new(&name), &chain)
     }
 
+    /// Each live folder that a start recorded here, in the order of the paths, at most
+    /// [`MAX_FOLDERS`] of them. A folder whose record can not be used is in
+    /// [`Known::damaged`], and does not stop the others. Nothing is made.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::State`].
+    pub fn known(&self) -> Result<Known, StateError> {
+        let failed = |e: std::io::Error| StateError::State(safe_inline(io_cause(&e)));
+        let mut names = Vec::new();
+        let mut more = false;
+        // One entry more than the folders: the file of the starts lock.
+        for (index, entry) in fs::read_dir(&self.live.path).map_err(failed)?.enumerate() {
+            if index > MAX_FOLDERS {
+                more = true;
+                break;
+            }
+            let entry = entry.map_err(failed)?;
+            if entry.file_type().map_err(failed)?.is_dir() {
+                names.push(entry.file_name());
+            }
+        }
+        names.sort();
+        let mut folders = Vec::new();
+        let mut damaged = Vec::new();
+        for name in names {
+            match self.known_folder(&name) {
+                Some(folder) => {
+                    let gone = folder.identity_now().as_deref() != Some(folder.identity());
+                    folders.push(KnownFolder { folder, gone });
+                }
+                None => damaged.push(self.live.path.join(name)),
+            }
+        }
+        folders.sort_by(|a, b| a.folder.path.cmp(&b.folder.path));
+        Ok(Known {
+            folders,
+            damaged,
+            more,
+        })
+    }
+
+    /// The folder of the subfolder `name`, when its record can be read and names the path
+    /// that the subfolder is named after.
+    fn known_folder(&self, name: &OsStr) -> Option<LiveFolder> {
+        let name = name.to_str()?;
+        let state = Dir::found(&self.live.file(name), self.live.path.join(name)).ok()??;
+        let record = read_record(&state.file("record.json"))?;
+        let path = PathBuf::from(record.path?);
+        (folder_name(&path) == name).then(|| LiveFolder {
+            path,
+            identity: identity_of(&record.identity).to_owned(),
+            state,
+            all: self.live.clone(),
+        })
+    }
+
     /// The live folder `folder` with its subfolder here, whose record says which folder
     /// it is.
     ///
@@ -337,7 +394,7 @@ impl StateFolder {
             return Err(StateError::Overlap);
         }
         let state = self.live.child(&folder_name(&path))?;
-        write_record(&state, &chain)?;
+        write_record(&state, &path, &chain)?;
         let mark = chain.first().ok_or_else(unidentified)?;
         let identity = identity_of(mark).to_owned();
         Ok(LiveFolder {
@@ -347,6 +404,25 @@ impl StateFolder {
             all: self.live.clone(),
         })
     }
+}
+
+/// The live folders that a state folder knows.
+#[derive(Debug)]
+pub struct Known {
+    /// In the order of their paths.
+    pub folders: Vec<KnownFolder>,
+    /// The subfolders of the state folder whose record can not be used.
+    pub damaged: Vec<PathBuf>,
+    /// There are more subfolders than were looked at.
+    pub more: bool,
+}
+
+/// One folder of [`Known`].
+#[derive(Debug)]
+pub struct KnownFolder {
+    pub folder: LiveFolder,
+    /// Nothing is at its path now, or another folder is.
+    pub gone: bool,
 }
 
 /// A live folder and its private subfolder of the state folder.
@@ -408,6 +484,11 @@ impl LiveFolder {
     /// The folder of the kept edits, made when it is missing.
     pub(crate) fn edits_folder(&self) -> Result<Dir, StateError> {
         self.state.child("edits")
+    }
+
+    /// The folder of the kept edits when it is there; for a reader, so nothing is made.
+    pub(crate) fn found_edits_folder(&self) -> Result<Option<Dir>, StateError> {
+        Dir::found(&self.state.file("edits"), self.state.path.join("edits"))
     }
 
     /// The run that wrote the owner file of the folder last, held or not.
@@ -489,7 +570,7 @@ impl LiveFolder {
         };
         let name = self.id();
         refuse_a_held_folder_that_meets(&self.all, OsStr::new(&name), &chain)?;
-        write_record(&self.state, &chain)?;
+        write_record(&self.state, &self.path, &chain)?;
         let owner = OwnerFile {
             version: OWNER_VERSION,
             starter,
@@ -665,6 +746,9 @@ struct Record {
     identity: String,
     /// The same of each folder around it, the nearest first.
     parents: Vec<String>,
+    /// The path of the live folder; `None` for a path that is not text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 fn read_record(target: &WriteTarget) -> Option<Record> {
@@ -674,14 +758,15 @@ fn read_record(target: &WriteTarget) -> Option<Record> {
         .filter(|record| record.version == RECORD_VERSION)
 }
 
-/// Write the record of the folder whose identity and parents `chain` holds, unless it is
-/// there already.
-fn write_record(state: &Dir, chain: &[String]) -> Result<(), StateError> {
+/// Write the record of the folder at `path`, whose identity and parents `chain` holds,
+/// unless it is there already.
+fn write_record(state: &Dir, path: &Path, chain: &[String]) -> Result<(), StateError> {
     let (identity, parents) = chain.split_first().ok_or_else(unidentified)?;
     let record = Record {
         version: RECORD_VERSION,
         identity: identity.clone(),
         parents: parents.to_vec(),
+        path: path.to_str().map(str::to_owned),
     };
     if read_record(&state.file("record.json")).as_ref() == Some(&record) {
         return Ok(());

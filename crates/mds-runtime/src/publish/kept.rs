@@ -58,13 +58,16 @@ impl Entry {
     }
 }
 
-/// The kept edits of `folder`, in the order of their pages and times.
+/// The kept edits of `folder`, in the order of their pages and times. Nothing is made.
 ///
 /// # Errors
 ///
 /// [`StateError`].
 pub fn kept_edits(folder: &LiveFolder) -> Result<Vec<KeptEdit>, StateError> {
-    Kept::in_state(folder)?.list()
+    match folder.found_edits_folder()? {
+        Some(folder) => Kept { folder }.list(),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The folder of the kept edits.

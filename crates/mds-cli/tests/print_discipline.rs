@@ -691,6 +691,18 @@ const PATH_TEXT_METHODS: &[&str] = &["display", "to_string_lossy", "to_str"];
 /// the carve-outs, each saying why it shows or keeps a path some other way.
 const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
     (
+        "state.rs",
+        "known_folder",
+        1,
+        "The name of a subfolder of the state folder must be text to be a hash; not shown.",
+    ),
+    (
+        "state.rs",
+        "write_record",
+        1,
+        "The record keeps the path of the live folder as text; safe_path shows it later.",
+    ),
+    (
         "read.rs",
         "page_name",
         1,
