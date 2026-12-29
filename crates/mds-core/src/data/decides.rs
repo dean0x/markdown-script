@@ -1,4 +1,4 @@
-//! Whether a page decides: a condition of it reads data.
+//! Whether a page decides: a condition or a `@for` list of it reads data.
 //!
 //! The rule reads the text of each file that the compile parses, not the branches that
 //! an evaluation takes. So a short circuit, a branch that is not taken and an empty
@@ -44,12 +44,13 @@ impl Slot {
     }
 }
 
-/// What the conditions of the parsed files read, and how values move between names.
+/// What the conditions and the `@for` lists of the parsed files read, and how values
+/// move between names.
 #[derive(Default)]
 pub(crate) struct Conditions {
     /// From a place to each place that takes its value.
     flows: HashMap<Slot, HashSet<Slot>>,
-    /// The places that a condition reads.
+    /// The places that a condition or a `@for` list reads.
     read: HashSet<Slot>,
     /// The names of the data entries, replaced ones too.
     data: HashSet<Box<str>>,
@@ -87,6 +88,8 @@ impl Conditions {
                     }
                     Node::For(block) => {
                         for source in self.sources(&block.iterable, mem)? {
+                            // An empty list hides the text of the loop.
+                            self.mark(source.clone(), mem)?;
                             if let Some(key) = &block.key_var {
                                 self.flow(source.clone(), Slot::name(key), mem)?;
                             }
@@ -119,7 +122,7 @@ impl Conditions {
         Ok(())
     }
 
-    /// Whether a condition reads a place that holds data.
+    /// Whether a condition or a `@for` list reads a place that holds data.
     pub(crate) fn read_data(&self) -> bool {
         if self.data.is_empty() {
             return false;
@@ -170,12 +173,18 @@ impl Conditions {
             };
             for expr in operands.into_iter().flatten() {
                 for source in self.sources(expr, mem)? {
-                    let bytes = 2 * source.bytes();
-                    if self.read.insert(source) {
-                        mem.charge(Part::Buffers, Some(bytes))?;
-                    }
+                    self.mark(source, mem)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Record that a condition or a `@for` list reads `source`.
+    fn mark(&mut self, source: Slot, mem: &mut MemBudget) -> Result<(), MdsError> {
+        let bytes = 2 * source.bytes();
+        if self.read.insert(source) {
+            mem.charge(Part::Buffers, Some(bytes))?;
         }
         Ok(())
     }

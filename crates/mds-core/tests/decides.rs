@@ -233,3 +233,55 @@ fn a_shared_chain_joins_the_rules_of_each_entry() {
     let used: Vec<DeclaredCache> = result.used_requests.iter().map(|used| used.cache).collect();
     assert_eq!(used, [minutes, minutes]);
 }
+
+/// The list of a `@for` decides what the page shows: an empty list hides the text of the
+/// loop. So a list that reads data marks the page, as a condition does.
+#[test]
+fn a_for_list_that_reads_data_marks_the_page() {
+    for body in [
+        // An empty list hides the text.
+        "@for item in cfg.items:\nx\n@end",
+        "@for item in cfg.full:\nx\n@end",
+        "@for key, value in cfg:\nx\n@end",
+        // A call in the list can read data.
+        "@for item in slice(cfg.full, 0, 0):\nx\n@end",
+        // A parameter gets data.
+        "@define f(x):\n@for item in x:\ny\n@end\n@end\n{{f(cfg.items)}}",
+        // A branch that is not taken holds the loop.
+        "@if no:\n@for item in cfg.items:\nx\n@end\n@end",
+        // A define that no call renders, with a loop over a data name.
+        "@define unused():\n@for item in cfg.items:\ny\n@end\n@end\nz",
+    ] {
+        assert!(decides(body), "{body}");
+    }
+    for body in [
+        "@for item in list:\n{{item}}\n@end\n{{cfg.name}}",
+        "@define f(x):\n@for item in x:\ny\n@end\n@end\n{{f(list)}}{{cfg.name}}",
+        // No call gives the parameter a value.
+        "@define unused(x):\n@for item in x:\ny\n@end\n@end\n{{cfg.name}}",
+    ] {
+        assert!(!decides(body), "{body}");
+    }
+}
+
+/// A `@for` list that reads data in an imported file or in a base file marks the page.
+#[test]
+fn a_for_list_in_an_import_or_a_base_marks_the_page() {
+    let param = "@define f(x):\n@for item in x:\ny\n@end\n@end\n";
+    let import =
+        |call: &str| page(&format!("@import \"./lib.mds\" as lib\n{call}"));
+    assert!(compile(&import("{{lib.f(cfg.items)}}"), param, &[]).decides);
+    assert!(!compile(&import("{{lib.f(list)}}{{cfg.name}}"), param, &[]).decides);
+
+    let own = "---\ntype: mds\ndata:\n  own: ./cfg.json\n---\n@define f():\n@for item in own.items:\ny\n@end\n@end\n";
+    let main = "@import \"./lib.mds\" as lib\n{{lib.f()}}\n";
+    assert!(compile(main, own, &[]).decides);
+
+    let base =
+        "---\ndata:\n  cfg: ./cfg.json\n---\n@block body:\n@for item in cfg.items:\ny\n@end\n@end\n";
+    assert!(compile("@extends \"./lib.mds\"\n", base, &[]).decides);
+
+    let base = "---\ndata:\n  cfg: ./cfg.json\n---\n@block body:\nz\n@end\n";
+    let child = "@extends \"./lib.mds\"\n@block body:\n@for item in cfg.items:\ny\n@end\n@end\n";
+    assert!(compile(child, base, &[]).decides);
+}

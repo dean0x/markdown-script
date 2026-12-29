@@ -349,7 +349,7 @@ impl ModuleCache {
 
     /// A condition of a parsed file reads data.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn condition_reads_data(&self) -> bool {
+    pub(crate) fn data_decides(&self) -> bool {
         self.data.conditions.read_data()
     }
 

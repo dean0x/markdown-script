@@ -270,12 +270,12 @@ pub struct CompileResult {
     /// The names of the entry's questions in header order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<String>,
-    /// The page decides: a condition of an `@if` or `@elseif` reads data, or the entry
-    /// has `ask:`. Data is a URL entry, a data file, a page collection, an answer, or a
-    /// runtime value that replaces one of these. The rule reads each parsed file, not
-    /// the branches that the output takes, so it can mark a page whose output does not
-    /// depend on the data. It does not miss one that has such a condition. Not
-    /// serialized.
+    /// The page decides: a condition of an `@if` or `@elseif`, or the list of a `@for`,
+    /// reads data, or the entry has `ask:`. Data is a URL entry, a data file, a page
+    /// collection, an answer, or a runtime value that replaces one of these. The rule
+    /// reads each parsed file, not the branches that the output takes, so it can mark a
+    /// page whose output does not depend on the data. It does not miss one that has such
+    /// a condition or list. Not serialized.
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
     pub decides: bool,
@@ -306,7 +306,7 @@ impl CompileResult {
         let asked = cache.take_asked();
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            decides: !asked.is_empty() || cache.condition_reads_data(),
+            decides: !asked.is_empty() || cache.data_decides(),
             #[cfg(not(target_arch = "wasm32"))]
             used_requests: Vec::new(),
             output,
