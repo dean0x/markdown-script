@@ -832,14 +832,10 @@ impl Drop for Place<'_> {
 }
 
 fn place(shared: &Shared) -> Option<Place<'_>> {
-    let most = shared.limits.waiters;
-    shared
-        .waiting
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |taken| {
-            (taken < most).then_some(taken + 1)
-        })
-        .ok()?;
-    Some(Place(&shared.waiting))
+    let taken = shared.waiting.fetch_add(1, Ordering::SeqCst);
+    // Made before the check: a request with no place gives its count back.
+    let place = Place(&shared.waiting);
+    (taken < shared.limits.waiters).then_some(place)
 }
 
 /// The answer for the page `name`, after at most `wait` for another version than `seen`.
