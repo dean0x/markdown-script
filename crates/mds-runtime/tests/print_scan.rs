@@ -25,6 +25,29 @@ const NAMES: &[&str] = &["stdout", "stderr", "Stdout", "Stderr"];
 /// could bring one in under its bare name.
 const PROCESS_ENDS: &[&str] = &["exit", "abort", "{", "*"];
 
+/// The pipes of a child program, as `(file, form, count)`: the streams of another
+/// program, not of this one. The count is exact, so a form that goes leaves no licence.
+const CHILD_PIPES: &[(&str, &str, usize)] = &[
+    ("repo.rs", "child.stdout.take()", 1),
+    ("repo.rs", ".stdout(Stdio::piped())", 1),
+    ("repo.rs", ".stderr(Stdio::null())", 1),
+];
+
+/// `code` of the file `name` without its [`CHILD_PIPES`], and each count that differs.
+fn without_child_pipes(name: &str, mut code: String, found: &mut Vec<String>) -> String {
+    for (file, form, count) in CHILD_PIPES {
+        if *file != name {
+            continue;
+        }
+        let seen = code.matches(form).count();
+        if seen != *count {
+            found.push(format!("{name}: {seen} of `{form}`, not {count}"));
+        }
+        code = code.replace(form, "");
+    }
+    code
+}
+
 /// The files that the walk of `src/` must read.
 const KNOWN_FILES: &[&str] = &[
     "base.rs",
@@ -260,7 +283,7 @@ fn item_end(code: &str) -> Option<usize> {
 fn print_findings(files: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
     for (name, src) in files {
-        let code = blank_test_items(&mask(src));
+        let code = without_child_pipes(name, blank_test_items(&mask(src)), &mut found);
         for (at, ident, rest) in idents(&code) {
             let after_path = |end: &&str| {
                 rest.strip_prefix("::")
@@ -365,6 +388,20 @@ fn source_findings(root: &Path) -> Vec<String> {
     found.extend(module_findings(&files).1);
     found.extend(print_findings(&files));
     found
+}
+
+/// Controls: the pipes of a child program are let through in their file alone, and any
+/// other stream there, or one more pipe, is found.
+#[test]
+fn a_stream_beside_the_pipes_of_a_child_is_found() {
+    let pipes = "fn f() { child.stdout.take(); c.stdout(Stdio::piped()).stderr(Stdio::null()); }";
+    let found = |name: &str, more: &str| {
+        print_findings(&[(name.to_owned(), format!("{pipes}\n{more}"))]).len()
+    };
+    assert_eq!(found("repo.rs", ""), 0);
+    assert_eq!(found("repo.rs", "fn g() { std::io::stderr(); }"), 1);
+    assert!(found("repo.rs", "fn g() { child.stdout.take(); }") > 0);
+    assert!(found("other.rs", "") > 0);
 }
 
 /// The sources of the library hold no refused form, the walk reads each known file, and

@@ -27,6 +27,8 @@ pub mod publisher;
 #[doc(hidden)]
 pub mod refresh;
 #[doc(hidden)]
+pub mod repo;
+#[doc(hidden)]
 pub mod snapshot;
 #[doc(hidden)]
 pub mod state;
