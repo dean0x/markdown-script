@@ -133,7 +133,7 @@ impl GitProcess {
         if let Some(setup) = &self.setup {
             setup(&mut cmd);
         }
-        // A question about names reads no object, and an older Git has no switch.
+        // An older Git has no switch. A question about names rarely needs an object.
         if self.purpose == Use::Revisions {
             cmd.arg("--no-lazy-fetch");
         }
@@ -147,6 +147,8 @@ impl GitProcess {
                 ("GIT_OPTIONAL_LOCKS", "0"),
                 ("GIT_NO_REPLACE_OBJECTS", "1"),
                 ("GIT_NO_LAZY_FETCH", "1"),
+                // The empty list permits no protocol: each command only reads what is here.
+                ("GIT_ALLOW_PROTOCOL", ""),
                 ("GIT_TRACE", "0"),
                 ("GIT_TRACE2", "0"),
                 ("GIT_TRACE2_EVENT", "0"),

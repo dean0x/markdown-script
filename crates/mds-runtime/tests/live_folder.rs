@@ -506,10 +506,11 @@ fn a_page_that_is_gone_edited_or_of_another_kind_is_named() {
 // ── What Git says ───────────────────────────────────────────────────────────
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use mds_runtime::exclude;
-use mds_runtime::repo::{ask, in_repository, Answers, Question};
+use mds_runtime::repo::{ask, in_repository, Answers, GitProcess, Question};
 use support::git::{git, init, program, settings, status};
 
 /// A repository with the live folder `below` it.
@@ -1025,6 +1026,54 @@ fn a_file_of_a_repository_over_its_size_limit_is_not_read() {
         let why = answers.pages["node"].answer.clone().unwrap_err();
         assert!(why.starts_with(NO_EXCLUDE), "{why}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn each_command_of_git_gets_an_empty_list_of_protocols() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let repo = Repo::with("notes");
+    let (seen, shim) = (repo.home().join("seen"), repo.home().join("shim"));
+    // One line for each command, `[]` only for a variable that is set and empty. A read
+    // of revision trees ends here, so that the age of the Git of this computer is free.
+    let script = format!(
+        "#!/bin/sh\necho \"[${{GIT_ALLOW_PROTOCOL-unset}}]\" >>'{}'\n\
+         [ \"$1\" = --no-lazy-fetch ] && exit 0\nexec git \"$@\"\n",
+        seen.display()
+    );
+    fs::write(&shim, script).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let home = repo.home().to_path_buf();
+    // The list that a host names is replaced.
+    let setup = move |command: &mut Command| {
+        settings(command, &home);
+        command.env("GIT_ALLOW_PROTOCOL", "file");
+    };
+    let lines = || fs::read_to_string(&seen).unwrap();
+
+    let pages: BTreeSet<String> = ["node".to_owned()].into();
+    let answers = ask(
+        &GitProgram::new(&shim).set_up(setup.clone()),
+        &Question {
+            folder: &repo.folder,
+            id: "a1",
+            pages: &pages,
+            block: &pages,
+            during: &|| {},
+        },
+    );
+    assert_eq!(answers.pages["node"].answer, Ok(()));
+    let of_a_folder = lines().lines().count();
+    assert!(of_a_folder >= 3, "{}", lines());
+
+    let mut revisions = GitProcess::new(&shim, LIMIT);
+    revisions.set_up(setup);
+    revisions
+        .run_git(None, &["version"], Stdio::null(), "failed", |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(lines().lines().count(), of_a_folder + 1);
+    assert!(lines().lines().all(|line| line == "[]"), "{}", lines());
 }
 
 #[test]
