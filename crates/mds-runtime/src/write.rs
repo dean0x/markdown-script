@@ -1776,6 +1776,16 @@ fn as_windows_opens<T: Copy + Into<u32>>(name: &[T]) -> &[T] {
     }
 }
 
+/// Whether Windows can refuse a new file of `name` units in a folder of `dir` units when
+/// it gets the paths as they are: that of the file, or of the temporary file beside it.
+/// Windows refuses 260 units, and std adds its `\\?\` prefix from 248.
+#[cfg(any(windows, test))]
+fn too_long_as_typed(dir: usize, name: usize) -> bool {
+    const LIMIT: usize = 248;
+    const TEMPORARY: usize = TEMP_PREFIX.len() + TEMP_RANDOM_LEN + TEMP_SUFFIX.len();
+    dir + 1 + name.max(TEMPORARY) >= LIMIT
+}
+
 /// Whether `file`, opened at a `.md` file's name ([`names_markdown`]), is an MDS module an
 /// output must never replace (#425): its frontmatter declares `type: mds`, as mds-core's
 /// own check takes a module ([`mds::check_module_type`]). That check looks no further
@@ -3067,8 +3077,7 @@ mod windows {
         commit: Commit<'_>,
         _access: Access,
     ) -> Result<Landed, Failure> {
-        let dir = walk(below, anchor, parents)?;
-        let target = dir.join(below.name);
+        let (dir, target) = movable(walk(below, anchor, parents)?, below.name)?;
         match (std::fs::symlink_metadata(&target), commit) {
             (Ok(meta), _) if meta.file_type().is_symlink() => return Err(Failure::LinkAtTarget),
             // A new file is never put where anything is.
@@ -3091,8 +3100,7 @@ mod windows {
         cap: u64,
         steps: &mut dyn LiveSteps,
     ) -> Result<(), Failure> {
-        let dir = walk(below, anchor, Parents::Create)?;
-        let target = dir.join(below.name);
+        let (dir, target) = movable(walk(below, anchor, Parents::Create)?, below.name)?;
         let mut temp = create_temporary_file(&dir)?;
         temp.as_file_mut().write_all(content)?;
         steps.beside().map_err(Failure::Step)?;
@@ -3627,6 +3635,22 @@ mod windows {
         judge().map_err(Failure::UnreadMarkdown)
     }
 
+    /// The folder in which the file `name` is made, and the path of that file.
+    /// [`move_new`] moves with tempfile, which gives its paths to `MoveFileExW` as they
+    /// are, so Windows refuses a long one with "path not found". std adds the `\\?\`
+    /// prefix in its own calls only. The canonical form of the folder has it.
+    fn movable(dir: PathBuf, name: &OsStr) -> std::io::Result<(PathBuf, PathBuf)> {
+        let folder = std::path::absolute(&dir)?.as_os_str().encode_wide().count();
+        if !super::too_long_as_typed(folder, name.encode_wide().count()) {
+            let target = dir.join(name);
+            return Ok((dir, target));
+        }
+        let dir = std::fs::canonicalize(dir)?;
+        // Windows takes a name in this form as it is, so drop what it drops elsewhere.
+        let target = dir.join(opened_name(Path::new(name)).unwrap_or_else(|| name.into()));
+        Ok((dir, target))
+    }
+
     /// The directory `below.name` is in: the anchor, created first when `parents` says
     /// so — refused when `anchor` names another directory than the one there, or one
     /// gone, which is never made again — then each directory below it, refused when it is
@@ -3849,6 +3873,37 @@ mod tests {
         replace_private(&target, b"new").unwrap();
         assert_eq!(directory_syncs() - before, 1);
         assert_eq!(std::fs::read(&target.path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn only_a_long_path_is_given_to_the_move_in_long_form() {
+        // Control: a short path stays as it is.
+        assert!(!too_long_as_typed(100, 40));
+        // A kept edit below the state folder of a user.
+        assert!(too_long_as_typed(133, 143));
+        // A short name, where the temporary file beside it passes the limit.
+        assert!(too_long_as_typed(240, 1));
+    }
+
+    /// Windows refuses a path of 260 characters in a call that gets it with no `\\?\`
+    /// prefix, and the name of a kept edit alone has more than 140. Only Windows can
+    /// show a fault here.
+    #[test]
+    fn a_new_file_is_made_also_where_its_path_passes_260_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        // A long name in a short folder, as a kept edit has.
+        let long_name = private_target(dir.path(), &"e".repeat(240));
+        // A short name in a long folder, where the temporary file is long too.
+        let deep = dir.path().join("d".repeat(120)).join("d".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        for target in [long_name, private_target(&deep, "entry")] {
+            create_new_private(&target, b"text").unwrap();
+            assert!(matches!(
+                create_new_private(&target, b"other"),
+                Err(PrivateIo::Exists)
+            ));
+            assert_eq!(std::fs::read(&target.path).unwrap(), b"text");
+        }
     }
 
     #[test]
