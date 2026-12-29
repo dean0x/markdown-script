@@ -211,6 +211,8 @@ fn a_live_folder_that_meets_the_state_folder_is_refused() {
     let state = world.state();
     let inside = world.root().join("live").join("inside");
     fs::create_dir(&inside).unwrap();
+    // Only the unix block below adds to the list.
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut refused = vec![
         world.root(),
         inside,
@@ -341,6 +343,8 @@ fn a_folder_that_meets_a_held_folder_is_refused() {
     let (p, q) = (world.folder("p"), world.folder("p/q"));
     let (r, beside) = (world.folder("p/q/r"), world.folder("p/s"));
     let held_q = lock(&world, &q, Starter::Window).unwrap();
+    // Only the unix block below adds to the list.
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut cases = vec![(r.clone(), Relation::Inside), (p.clone(), Relation::Around)];
     #[cfg(unix)]
     for (name, target, relation) in [

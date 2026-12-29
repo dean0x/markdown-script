@@ -444,6 +444,8 @@ fn a_folder_that_meets_a_live_folder_is_refused() {
         world.folder("p/q/r"),
     );
     let _held = live.claim(Starter::Window).unwrap();
+    // Only the unix block below adds to the list.
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut others = vec![(outer, Relation::Around), (inner, Relation::Inside)];
     #[cfg(unix)]
     {
