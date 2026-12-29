@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -20,7 +20,7 @@ use mds_fetch::{Driven, Driver};
 use crate::notes::Notes;
 use crate::page::Source;
 use crate::refresh::{Given, Mark};
-use crate::snapshot::{Files, Noted};
+use crate::snapshot::{Files, Noted, PageFiles};
 use crate::trust::{self, Check, Grant};
 
 /// The most compiles of the program at one time.
@@ -368,11 +368,29 @@ fn run(work: Work, guard: &dyn Guard) -> Finished {
     finished
 }
 
+/// The file of the template `template`, a path below `root` with `/`.
+pub(crate) fn entry_of(root: &Path, template: &str) -> PathBuf {
+    template
+        .split('/')
+        .fold(root.to_owned(), |path, part| path.join(part))
+}
+
+/// The path of a template as the core takes it.
+pub(crate) fn entry_text(entry: &Path) -> Result<&str, MdsError> {
+    entry.to_str().ok_or_else(|| MdsError::Io {
+        message: "the path of the template is not text".to_owned(),
+    })
+}
+
+/// What the page of the template `entry` sends, read through `files`: the one call of a
+/// round and of the list before a start.
+pub(crate) fn listed_sends(files: PageFiles, entry: &str) -> Result<Vec<EntrySends>, MdsError> {
+    list_sends_virtual_fs(files, entry, None)
+}
+
 /// Ask what the page sends, check the yes, and only then compile it.
 fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round, MdsError> {
-    let entry = work.entry.to_str().ok_or_else(|| MdsError::Io {
-        message: "the path of the template is not text".to_owned(),
-    })?;
+    let entry = entry_text(&work.entry)?;
     let files = work.files.page_noting(&work.entry, noted)?;
     finished.template = files.resolve_entry(entry)?;
     let template = files.read(&finished.template)?;
@@ -381,7 +399,7 @@ fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round,
         finished.list_entry = mds::ask_list_entry(&template)?;
     }
 
-    let sends = list_sends_virtual_fs(work.files.page_noting(&work.entry, noted)?, entry, None)?;
+    let sends = listed_sends(work.files.page_noting(&work.entry, noted)?, entry)?;
     finished.sends = Some(sends.clone());
     match work.grant.check(&sends, work.own_port) {
         Check::Allowed => {}

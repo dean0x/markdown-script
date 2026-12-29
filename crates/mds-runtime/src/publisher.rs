@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -45,7 +45,7 @@ use mds::{
 };
 use mds_fetch::Driver;
 
-use crate::jobs::{Finished, Jobs, Round, Work};
+use crate::jobs::{entry_of, Finished, Jobs, Round, Work};
 use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
 use crate::page::{
@@ -1689,12 +1689,7 @@ fn work_of(
         mark: rights.mark,
         read,
         alone: page.suspect,
-        entry: page
-            .template
-            .split('/')
-            .fold(folder.path().to_owned(), |path: PathBuf, part| {
-                path.join(Path::new(part))
-            }),
+        entry: entry_of(folder.path(), &page.template),
         files: drive.files.clone(),
         driver: Arc::clone(&rights.driver),
         grant: Arc::clone(&rights.grant),

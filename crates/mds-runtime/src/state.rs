@@ -12,7 +12,7 @@
 //!
 //! No error and no `Debug` shows a path or the content of a file.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::base::absolute_base;
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
-    private_folder, read_capped, replace_private, try_lock_private, CappedRead, DirIdentity,
-    Locked, PrivateIo, TryLock, WriteTarget,
+    private_folder, read_capped, remove_proven, replace_private, try_lock_private, CappedRead,
+    DirIdentity, Locked, PrivateIo, TryLock, WriteTarget,
 };
 
 /// The format of the record of a live folder.
@@ -37,6 +37,12 @@ const MAX_DEPTH: usize = 512;
 const OWNER_VERSION: u32 = 1;
 /// The largest owner file that is read.
 const MAX_OWNER_BYTES: u64 = 1024;
+/// The private file of a request to stop.
+const STOP_FILE: &str = "stop.json";
+/// Its format.
+const STOP_VERSION: u32 = 1;
+/// The largest request that is read.
+const MAX_STOP_BYTES: u64 = 1024;
 /// The most subfolders of live folders that a start reads.
 const MAX_FOLDERS: usize = 4096;
 /// The tries for a short lock, and the pause between two: 5 seconds in all.
@@ -291,6 +297,32 @@ impl StateFolder {
         )
     }
 
+    /// What a claim of `folder` would say about other runs. Nothing is made, so a command
+    /// can ask before it asks a person.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::Held`] when this folder, a folder inside it or a folder around it has
+    /// an owner; [`StateError::Busy`], [`StateError::Full`], [`StateError::Folder`] and
+    /// [`StateError::State`].
+    pub fn held_against(&self, folder: &Path) -> Result<(), StateError> {
+        let (path, chain) = chain(folder)?;
+        // With no lock of the starts no program ever held a folder.
+        let Some(_starts) = waited_lock(&self.live.file("starts"), false)? else {
+            return Ok(());
+        };
+        let name = folder_name(&path);
+        if let Some(own) = Dir::found(&self.live.file(&name), self.live.path.join(&name))? {
+            if matches!(try_lock(&own.file("lock"), false)?, TryLock::Held) {
+                return Err(StateError::Held {
+                    relation: Relation::Same,
+                    owner: read_owner(&own.file("owner.json")),
+                });
+            }
+        }
+        refuse_a_held_folder_that_meets(&self.live, OsStr::new(&name), &chain)
+    }
+
     /// The live folder `folder` with its subfolder here, whose record says which folder
     /// it is.
     ///
@@ -407,6 +439,31 @@ impl LiveFolder {
         self.recorded_owner().map(Some).ok_or_else(unknown)
     }
 
+    /// Ask the run `owner` of this folder to stop. A run takes no other request.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::State`].
+    pub fn ask_to_stop(&self, owner: &Owner) -> Result<(), StateError> {
+        let request = StopFile {
+            version: STOP_VERSION,
+            pid: owner.pid,
+            started: owner.started,
+        };
+        write_json(&self.state.file(STOP_FILE), &request, MAX_STOP_BYTES)
+    }
+
+    /// Whether a request to stop names the run `owner`. A cheap look: one small file.
+    #[must_use]
+    pub fn stop_asked(&self, owner: &Owner) -> bool {
+        read_private(&self.state.file(STOP_FILE), MAX_STOP_BYTES)
+            .and_then(|bytes| serde_json::from_slice::<StopFile>(&bytes).ok())
+            .is_some_and(|request| {
+                (request.version, request.pid, request.started)
+                    == (STOP_VERSION, owner.pid, owner.started)
+            })
+    }
+
     /// Become the one owner of the folder, until the lock is dropped or the process
     /// ends.
     ///
@@ -429,7 +486,8 @@ impl LiveFolder {
             }
             TryLock::Missing => return Err(missing()),
         };
-        self.refuse_a_held_folder_that_meets(&chain)?;
+        let name = self.id();
+        refuse_a_held_folder_that_meets(&self.all, OsStr::new(&name), &chain)?;
         write_record(&self.state, &chain)?;
         let owner = OwnerFile {
             version: OWNER_VERSION,
@@ -440,65 +498,110 @@ impl LiveFolder {
                 .map_or(0, |since| since.as_secs()),
         };
         write_json(&self.state.file("owner.json"), &owner, MAX_OWNER_BYTES)?;
-        Ok(FolderLock { _file: own })
+        let lock = FolderLock {
+            stop: self.state.file(STOP_FILE),
+            owner: Owner {
+                starter,
+                pid: owner.pid,
+                started: owner.started,
+            },
+            _file: own,
+        };
+        lock.drop_stop_request();
+        Ok(lock)
     }
+}
 
-    /// Refuse when another subfolder is held and its folder meets the folder of `chain`.
-    fn refuse_a_held_folder_that_meets(&self, chain: &[String]) -> Result<(), StateError> {
-        for name in self.other_subfolders()? {
-            let entry = |file: &str| self.all.file(Path::new(&name).join(file));
-            // A lock that is free is taken here and freed at once.
-            if !matches!(try_lock(&entry("lock"), false)?, TryLock::Held) {
-                continue;
-            }
-            let relation = match read_record(&entry("record.json")) {
-                None => Relation::Unknown,
-                Some(record) => {
-                    let mut held = vec![record.identity];
-                    held.extend(record.parents);
-                    match relation(&held, chain) {
-                        Some(relation) => relation,
-                        None => continue,
-                    }
+/// Refuse when another subfolder is held and its folder meets the folder of `chain`.
+fn refuse_a_held_folder_that_meets(
+    all: &Dir,
+    own: &OsStr,
+    chain: &[String],
+) -> Result<(), StateError> {
+    for name in other_subfolders(all, own)? {
+        let entry = |file: &str| all.file(Path::new(&name).join(file));
+        // A lock that is free is taken here and freed at once.
+        if !matches!(try_lock(&entry("lock"), false)?, TryLock::Held) {
+            continue;
+        }
+        let relation = match read_record(&entry("record.json")) {
+            None => Relation::Unknown,
+            Some(record) => {
+                let mut held = vec![record.identity];
+                held.extend(record.parents);
+                match relation(&held, chain) {
+                    Some(relation) => relation,
+                    None => continue,
                 }
-            };
-            return Err(StateError::Held {
-                relation,
-                owner: read_owner(&entry("owner.json")),
-            });
-        }
-        Ok(())
+            }
+        };
+        return Err(StateError::Held {
+            relation,
+            owner: read_owner(&entry("owner.json")),
+        });
     }
+    Ok(())
+}
 
-    /// The names of the subfolders of the other live folders, at most [`MAX_FOLDERS`].
-    fn other_subfolders(&self) -> Result<Vec<OsString>, StateError> {
-        let failed = |e: std::io::Error| StateError::State(safe_inline(io_cause(&e)));
-        let own = self.state.path.file_name();
-        let mut names = Vec::new();
-        // One entry more than the folders: the file of the starts lock.
-        for (index, entry) in fs::read_dir(&self.all.path).map_err(failed)?.enumerate() {
-            if index > MAX_FOLDERS {
-                return Err(StateError::Full);
-            }
-            let entry = entry.map_err(failed)?;
-            let name = entry.file_name();
-            if Some(name.as_os_str()) != own && entry.file_type().map_err(failed)?.is_dir() {
-                names.push(name);
-            }
+/// The names of the subfolders of the other live folders, at most [`MAX_FOLDERS`].
+fn other_subfolders(all: &Dir, own: &OsStr) -> Result<Vec<OsString>, StateError> {
+    let failed = |e: std::io::Error| StateError::State(safe_inline(io_cause(&e)));
+    let mut names = Vec::new();
+    // One entry more than the folders: the file of the starts lock.
+    for (index, entry) in fs::read_dir(&all.path).map_err(failed)?.enumerate() {
+        if index > MAX_FOLDERS {
+            return Err(StateError::Full);
         }
-        Ok(names)
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        if name.as_os_str() != own && entry.file_type().map_err(failed)?.is_dir() {
+            names.push(name);
+        }
     }
+    Ok(names)
 }
 
 /// The one ownership of a live folder. A drop frees it.
 pub struct FolderLock {
+    owner: Owner,
+    /// The request to stop, which goes with the run that it names.
+    stop: WriteTarget,
     _file: Locked,
+}
+
+impl Drop for FolderLock {
+    // The lock is still held here: the file field is dropped after this.
+    fn drop(&mut self) {
+        self.drop_stop_request();
+    }
+}
+
+impl FolderLock {
+    /// This run, as the owner file says it.
+    #[must_use]
+    pub fn owner(&self) -> Owner {
+        self.owner
+    }
+
+    fn drop_stop_request(&self) {
+        // One that stays names a run that is gone, and no run takes it.
+        let _ = remove_proven(&self.stop, |_| Ok(true));
+    }
 }
 
 impl fmt::Debug for FolderLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FolderLock").finish_non_exhaustive()
     }
+}
+
+/// A request to stop.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopFile {
+    version: u32,
+    pid: u32,
+    started: u64,
 }
 
 /// The owner file of a subfolder.

@@ -13,7 +13,7 @@ use std::time::Duration;
 use mds::{
     compile_step_virtual_fs, list_sends_virtual_fs, AllowItem, CompileOptions, CompileResult,
     EntrySends, FetchContext, MdsError, NetworkPolicy, Origin, Response, RunKey, Secret,
-    SecretValue, VirtualFs,
+    SecretValue, SentSource, VirtualFs,
 };
 use mds_fetch::{Driven, Driver, Fetcher};
 use mds_runtime::policy::{folder_policy, PolicyRefused};
@@ -878,4 +878,85 @@ fn a_damaged_yes_file_is_no_yes() {
     assert_eq!(check(&folder, &records), Check::Allowed, "control");
     remove(&folder).unwrap();
     assert_eq!(needs(check(&folder, &records)), records);
+}
+
+/// With no state folder there is no yes: it covers nothing. The origins of a stored yes
+/// are given one time each.
+#[test]
+fn a_yes_gives_its_origins_and_no_yes_covers_nothing() {
+    let records = list(&one("https://a.test/x", ""));
+    assert_eq!(
+        Grant::nothing().check(&records, 0),
+        Check::Needs(records.clone())
+    );
+    assert!(Grant::nothing().origins().is_empty());
+
+    let world = World::new();
+    let folder = world.folder("notes");
+    let second = EntrySends::new("main.mds", "b", records[0].origin.clone(), mds::Method::Get);
+    give(
+        &folder,
+        PersonAtTerminal::stated_by_the_caller(),
+        &[records[0].clone(), second],
+    )
+    .unwrap();
+    let origins: Vec<String> = Grant::stored(&folder)
+        .origins()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(origins, [records[0].origin.to_string()]);
+}
+
+/// A secret that an entry had in the stored yes keeps a free answer of that entry out. A
+/// page alone does not show it, so a command asks this before it asks a person.
+#[test]
+fn a_secret_of_an_old_yes_is_told_before_the_question() {
+    let origin = origin("https://a.test");
+    let record = |secrets: &[&str], sources: Vec<SentSource>| {
+        EntrySends::new("main.mds", "a", origin.clone(), mds::Method::Get)
+            .with_secrets(secrets.iter().map(|name| (*name).to_owned()).collect())
+            .with_sources(sources)
+    };
+    let free = SentSource::Question {
+        name: "q".to_owned(),
+        free: true,
+    };
+    let of_entry = SentSource::UrlEntry {
+        module: "main.mds".to_owned(),
+        entry: "k".to_owned(),
+        origin: origin.clone(),
+    };
+    let keyed = EntrySends::new("main.mds", "k", origin.clone(), mds::Method::Get);
+    let page = [
+        record(&[], vec![free.clone(), of_entry.clone()]),
+        keyed.clone(),
+    ];
+
+    let world = World::new();
+    let folder = world.folder("notes");
+    let person = PersonAtTerminal::stated_by_the_caller();
+    give(
+        &folder,
+        person,
+        &[keyed.clone().with_secrets(vec!["S".to_owned()])],
+    )
+    .unwrap();
+    assert_eq!(
+        Grant::nothing().old_secret(&page),
+        None,
+        "control: no old yes"
+    );
+    let stored = Grant::stored(&folder);
+    assert!(
+        matches!(
+            stored.old_secret(&page),
+            Some(Refused::FreeAnswer { secret: true, .. })
+        ),
+        "{:?}",
+        stored.old_secret(&page)
+    );
+    // A page that is refused by itself is not the work of the old yes.
+    let own = [record(&["S"], vec![free])];
+    assert_eq!(stored.old_secret(&own), None);
 }

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use mds::list_sends_virtual_fs;
 use mds_runtime::changes::{Heard, Watch, Watchers, Watching};
-use mds_runtime::folder::{Running, Setup};
+use mds_runtime::folder::{list_pages, scan, NotListed, Running, Setup};
 use mds_runtime::publish::{Fault, Point};
 use mds_runtime::repo::GitProgram;
 use mds_runtime::snapshot::Files;
@@ -24,7 +24,7 @@ use mds_runtime::trust::{give, PersonAtTerminal};
 
 use support::live::page;
 use support::running::{until, Folder};
-use support::site::LIMIT;
+use support::site::{Checks, LIMIT};
 use support::{git, Gate, Server};
 
 // ── What the tests share ────────────────────────────────────────────────────
@@ -984,4 +984,71 @@ fn a_page_that_used_a_live_page_is_made_when_that_one_is_an_ordinary_file() {
     live.put("data.md", "---\ntype: rule\n---\nof a person\n");
     looked(&running);
     live.holds("node.md", "of a person");
+}
+
+// ── What the commands need ──────────────────────────────────────────────────
+
+/// Before a start, each template gives what it sends, with the module names that a
+/// compile checks: a yes for these records is enough. A template with an error or with a
+/// panic does not stop the others.
+#[test]
+fn the_list_before_a_start_is_what_a_compile_checks() {
+    let server = Server::start();
+    let live = Folder::new();
+    live.put(
+        "_templates/_lib.mds",
+        &format!(
+            "---\ntype: mds\ndata:\n  k: {{url: '{}', cache: 1h}}\n---\n@define f():\nk {{{{k.id}}}}\n@end\n",
+            server.url("/k")
+        ),
+    );
+    live.template("own", &remote(&server));
+    live.template("uses", "@import \"./_lib.mds\" as lib\n{{lib.f()}}\n");
+    live.template("broken", "@if\n");
+    live.template("boom", "B\n");
+    let found = scan(live.folder.path(), &Default::default());
+    let guard = Checks::default();
+    guard.panic_on("boom");
+
+    let listed = list_pages(live.folder.path(), &found.pages, &guard);
+    let names: Vec<&str> = listed.iter().map(|page| page.page.as_str()).collect();
+    assert_eq!(names, ["boom", "broken", "own", "uses"]);
+    assert!(matches!(listed[0].sends, Err(NotListed::Panicked)));
+    assert!(matches!(listed[1].sends, Err(NotListed::Error(_))));
+    let own = listed[2].sends.as_ref().unwrap();
+    assert_eq!(listed[2].template, "_templates/own.mds");
+    assert_eq!(own.records.len(), 1);
+    assert_eq!(own.records[0].module, own.module, "its own entry");
+    let uses = listed[3].sends.as_ref().unwrap();
+    assert_eq!(uses.records.len(), 1);
+    assert_ne!(uses.records[0].module, uses.module, "an imported entry");
+    assert_eq!(server.count(), 0, "a list sends nothing");
+
+    let seen = [own.records.clone(), uses.records.clone()].concat();
+    let person = PersonAtTerminal::stated_by_the_caller();
+    give(&live.folder, person, &seen).unwrap();
+    let _running = live.start_with(still(&live));
+    live.holds("own.md", "id 1");
+    live.holds("uses.md", "k 1");
+}
+
+/// A running folder sees a request to stop that names its own run, and gives the pages
+/// of its templates.
+#[test]
+fn a_running_folder_sees_its_own_request_to_stop() {
+    let (live, running) = one_page();
+    let templates: Vec<String> = running
+        .template_pages()
+        .into_iter()
+        .map(|page| page.name)
+        .collect();
+    assert_eq!(templates, ["node"]);
+    let owner = live.folder.owner_now().unwrap().unwrap();
+    assert!(!running.stop_asked());
+    let mut other = owner;
+    other.pid += 1;
+    live.folder.ask_to_stop(&other).unwrap();
+    assert!(!running.stop_asked(), "another run");
+    live.folder.ask_to_stop(&owner).unwrap();
+    assert!(running.stop_asked());
 }

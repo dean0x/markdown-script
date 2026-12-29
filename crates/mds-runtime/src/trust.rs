@@ -169,6 +169,38 @@ impl Grant {
         }
     }
 
+    /// No yes: that of a folder that has no state yet.
+    #[must_use]
+    pub fn nothing() -> Self {
+        Self {
+            records: Vec::new(),
+            run: None,
+        }
+    }
+
+    /// Each origin of the grant, one time, in the order of its records.
+    #[must_use]
+    pub fn origins(&self) -> Vec<Origin> {
+        let mut origins: Vec<Origin> = Vec::new();
+        for record in &self.records {
+            if !origins.contains(&record.origin) {
+                origins.push(record.origin.clone());
+            }
+        }
+        origins
+    }
+
+    /// Why no yes can be given for the records `page` of one page only because of a
+    /// secret that the stored yes has: the page alone shows no secret, and [`give`] would
+    /// refuse it. The way out is to remove the old yes.
+    #[must_use]
+    pub fn old_secret(&self, page: &[EntrySends]) -> Option<Refused> {
+        let both = [page, &self.records].concat();
+        page.iter()
+            .filter(|record| never(record, page).is_none())
+            .find_map(|record| never(record, &both))
+    }
+
     /// The yes of one run with `--allow-net`: the records of the start list `start`
     /// whose origin is in `items`, with no free answer. The stored yes is not read.
     ///

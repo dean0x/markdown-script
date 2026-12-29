@@ -576,3 +576,78 @@ fn too_many_subfolders_are_refused() {
     let error = live.claim(Starter::Window).unwrap_err();
     assert!(matches!(error, StateError::Full), "{error:?}");
 }
+
+/// The look before a start says what a start would say, and makes nothing on disk.
+#[test]
+fn a_look_for_a_held_folder_makes_nothing() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    let (p, q) = (world.folder("p"), world.folder("p/q"));
+    let (r, beside) = (world.folder("p/q/r"), world.folder("p/s"));
+    let state = world.state();
+    state.held_against(&q).unwrap();
+    let held_q = lock(&world, &q, Starter::Window).unwrap();
+    let before = world.subfolders();
+
+    for (folder, expected) in [
+        (&q, Relation::Same),
+        (&r, Relation::Inside),
+        (&p, Relation::Around),
+    ] {
+        let error = state.held_against(folder).unwrap_err();
+        let StateError::Held { relation, owner } = error else {
+            panic!("{}: {error:?}", folder.display());
+        };
+        assert_eq!(relation, expected, "{}", folder.display());
+        assert_eq!(owner.unwrap().pid, std::process::id());
+    }
+    state.held_against(&beside).unwrap();
+    assert_eq!(world.subfolders(), before, "a look made a subfolder");
+
+    drop(held_q);
+    for folder in [&p, &q, &r] {
+        state.held_against(folder).unwrap();
+    }
+}
+
+/// A request to stop names one run: its process and the second in which it took the
+/// folder. It goes when that run ends, and a new run removes an old one.
+#[test]
+fn a_request_to_stop_names_one_run() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    let notes = world.folder("notes");
+    let live = world.state().live(&notes).unwrap();
+    let held = live.claim(Starter::Window).unwrap();
+    let owner = held.owner();
+    assert_eq!(Some(owner), live.owner_now().unwrap());
+    assert!(!live.stop_asked(&owner), "no request yet");
+
+    let other_process = Owner {
+        pid: owner.pid + 1,
+        ..owner
+    };
+    let other_second = Owner {
+        started: owner.started - 1,
+        ..owner
+    };
+    for other in [other_process, other_second] {
+        live.ask_to_stop(&other).unwrap();
+        assert!(!live.stop_asked(&owner), "{other:?}");
+        assert!(live.stop_asked(&other), "control: {other:?}");
+    }
+    live.ask_to_stop(&owner).unwrap();
+    assert!(live.stop_asked(&owner));
+
+    let file = only_subfolder(&world).join("stop.json");
+    assert!(file.is_file());
+    #[cfg(unix)]
+    assert_eq!(mode(&file), 0o600);
+    drop(held);
+    assert!(!file.exists(), "the request stays after its run");
+
+    live.ask_to_stop(&owner).unwrap();
+    let again = live.claim(Starter::Window).unwrap();
+    assert!(!file.exists(), "a new run keeps an old request");
+    drop(again);
+}

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use mds::NetworkPolicy;
+use mds::{EntrySends, FileSystem as _, MdsError, NetworkPolicy};
 use mds_fetch::{Fetcher, SetupError};
 use serde::{Deserialize, Serialize};
 
@@ -34,11 +34,12 @@ use crate::answers::{is_device, MAX_PAGES};
 use crate::changes::{
     yes_stamp, Changes, Counts, Looker, SystemWatchers, Watchers, Watching, LOOK_EVERY,
 };
+use crate::jobs::{entry_of, entry_text, listed_sends};
 use crate::publish::{KeptEdit, Options, Writer};
 use crate::publisher::{Guard, Host, PageSpec, PageWriter, Permits, Publisher};
 use crate::refresh::{Clock, StartError, SystemClock, Values};
 use crate::repo::FileStamp;
-use crate::snapshot::Published;
+use crate::snapshot::{Files, Published};
 use crate::state::{read_private, write_json, FolderLock, LiveFolder, Starter, StateError};
 use crate::text::safe_inline;
 use crate::trust::Grant;
@@ -307,6 +308,76 @@ pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
         files: walk.files,
         links: walk.links,
     }
+}
+
+// ── Before a start ──────────────────────────────────────────────────────────
+
+/// What the template of one page sends, asked before the folder starts.
+pub struct PageSends {
+    pub page: String,
+    /// The path of the template below the live folder, with `/`.
+    pub template: String,
+    pub sends: Result<Sends, NotListed>,
+}
+
+/// The records of one page, as a compile of it asks them.
+pub struct Sends {
+    /// The name of the template in the records; a record of an imported file has another.
+    pub module: String,
+    pub records: Vec<EntrySends>,
+}
+
+/// Why a page has no list.
+#[derive(Debug)]
+pub enum NotListed {
+    /// The error of the template.
+    Error(MdsError),
+    /// The guard of the host caught a panic.
+    Panicked,
+}
+
+/// What each page of `pages`, those of [`scan`] of the live folder `root`, sends. No
+/// request is sent and nothing is written. An error or a panic of one page does not stop
+/// the others.
+#[must_use]
+pub fn list_pages(root: &Path, pages: &[PageSpec], guard: &dyn Guard) -> Vec<PageSends> {
+    let files = Files::new(root, Arc::new(SystemClock));
+    // As in a running folder: no template reads the file of a page.
+    files.set_live(pages.iter().map(|page| &page.name));
+    let list = |page: &PageSpec| {
+        let entry = entry_of(root, &page.template);
+        let mut listed = None;
+        let panicked = guard.run(&page.name, &mut || listed = Some(sends_of(&files, &entry)));
+        PageSends {
+            page: page.name.clone(),
+            template: page.template.clone(),
+            sends: match listed.filter(|_| !panicked) {
+                Some(listed) => listed.map_err(NotListed::Error),
+                None => Err(NotListed::Panicked),
+            },
+        }
+    };
+    pages.iter().map(list).collect()
+}
+
+fn sends_of(files: &Files, entry: &Path) -> Result<Sends, MdsError> {
+    let text = entry_text(entry)?;
+    let page = files.page(entry)?;
+    let key = page.resolve_entry(text)?;
+    let module = label(&key, page.source_root());
+    let records = listed_sends(page, text)?;
+    Ok(Sends { module, records })
+}
+
+/// The name of the file `key` in the records: its path below the root of its project,
+/// with `/`.
+fn label(key: &str, root: Option<String>) -> String {
+    let below = root.and_then(|root| Path::new(key).strip_prefix(root).ok());
+    let Some(below) = below else {
+        return key.to_owned();
+    };
+    let parts: Vec<_> = below.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
 }
 
 // ── The two files beside the pages ──────────────────────────────────────────
@@ -639,7 +710,7 @@ pub struct Running {
     server: Server,
     stopped: OnceLock<Vec<String>>,
     /// Freed last: no other program owns the folder while this one can write.
-    _lock: FolderLock,
+    lock: FolderLock,
 }
 
 impl fmt::Debug for Running {
@@ -766,7 +837,7 @@ impl Running {
             report,
             server,
             stopped: OnceLock::new(),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -803,6 +874,19 @@ impl Running {
     #[must_use]
     pub fn look_now(&self, limit: Duration) -> bool {
         self.changes.look_now(limit)
+    }
+
+    /// Whether a request to stop names this run.
+    #[must_use]
+    pub fn stop_asked(&self) -> bool {
+        self.folder.stop_asked(&self.lock.owner())
+    }
+
+    /// The pages of the templates now, without the pages of answers. Cheaper than a
+    /// status.
+    #[must_use]
+    pub fn template_pages(&self) -> Vec<PageSpec> {
+        held(&self.report.notes).pages.clone()
     }
 
     /// Write the stop texts, and remove `.ignore` if it is ours. Returns the pages that
