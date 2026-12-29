@@ -674,8 +674,9 @@ impl Changes {
         })
     }
 
-    pub(crate) fn watching(&self) -> Watching {
-        held(&self.watching).clone()
+    /// Where the state of the watch is, for the status of the address.
+    pub(crate) fn watching_now(&self) -> Arc<Mutex<Watching>> {
+        Arc::clone(&self.watching)
     }
 
     pub(crate) fn counts(&self) -> Counts {

@@ -1,8 +1,10 @@
 //! A running live folder: its start, the scan of its templates, and its stop.
 //!
-//! The order of a start: own the folder, look at it, write the block of the exclude file
+//! The order of a start: own the folder, open its address, look at it, write the block of
+//! the exclude file
 //! and ask Git, write `.ignore`, write `LIVE.md`, and only then make the pages. So no page
-//! exists where Git could report it.
+//! is made with no address, and none
+//! exists where Git could report it. The address takes connections at the end.
 //!
 //! A template is a `.mds` file below `_templates`; `ops/deploy.mds` gives the page
 //! `ops/deploy`. A file whose name begins with `_` is a part for imports, as in
@@ -27,6 +29,7 @@ use mds::NetworkPolicy;
 use mds_fetch::{Fetcher, SetupError};
 use serde::{Deserialize, Serialize};
 
+use crate::address::{Address, AddressError, Limits, Load, Server, Sources};
 use crate::answers::{is_device, MAX_PAGES};
 use crate::changes::{
     yes_stamp, Changes, Counts, Looker, SystemWatchers, Watchers, Watching, LOOK_EVERY,
@@ -461,8 +464,8 @@ pub struct Setup {
     pub clock: Arc<dyn Clock>,
     pub guard: Arc<dyn Guard>,
     pub permits: Arc<Permits>,
-    /// The port of this program, which is never a source.
-    pub own_port: u16,
+    /// The limits of the address of the folder.
+    pub address: Limits,
     /// The yes of a run with a list of addresses; `None` for the stored yes.
     pub grant: Option<Grant>,
     pub fetcher: Fetchers,
@@ -486,7 +489,7 @@ impl Setup {
             clock: Arc::new(SystemClock),
             guard,
             permits,
-            own_port: 0,
+            address: Limits::default(),
             grant: None,
             fetcher,
             writer: Options::default(),
@@ -497,11 +500,16 @@ impl Setup {
 }
 
 /// Why a live folder does not start. No page was made.
+///
+/// The last step, the start of the threads of the address, can fail after the pages: they
+/// then get their stop texts.
 #[derive(Debug)]
 pub enum FolderError {
     /// The folder or its state can not be used; another program may own it.
     State(StateError),
     Values(StartError),
+    /// No address can be opened.
+    Address(AddressError),
     /// The exclude file of Git can not be written, or Git can not answer.
     Git(String),
 }
@@ -511,6 +519,7 @@ impl fmt::Display for FolderError {
         match self {
             Self::State(error) => error.fmt(f),
             Self::Values(error) => error.fmt(f),
+            Self::Address(error) => error.fmt(f),
             Self::Git(why) => f.write_str(why),
         }
     }
@@ -569,14 +578,65 @@ impl Notes {
     }
 }
 
+/// What the status of a folder is made from.
+#[derive(Clone)]
+struct Report {
+    writer: Arc<Writer>,
+    notes: Arc<Mutex<Notes>>,
+    watching: Arc<Mutex<Watching>>,
+}
+
+impl Report {
+    fn status(&self) -> Status {
+        let notes = held(&self.notes);
+        let (kept, not_written) = match self.writer.report() {
+            Ok(report) => (report.kept, report.refused),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        let mut refused: Vec<(String, String)> =
+            notes.refused.iter().cloned().chain(not_written).collect();
+        let over = refused.len().saturating_sub(MAX_REFUSED);
+        refused.truncate(MAX_REFUSED);
+        if over > 0 {
+            refused.push((String::new(), format!("and {over} more")));
+        }
+        Status {
+            pages: notes.pages.clone(),
+            refused,
+            limit: notes.limit.clone(),
+            kept,
+            add_to_ignore: notes.add_to_ignore.clone(),
+            faults: faults(&notes),
+            watching: held(&self.watching).clone(),
+            gone: notes.gone,
+        }
+    }
+}
+
+/// The faults of the folder itself.
+fn faults(notes: &Notes) -> Vec<String> {
+    let mut faults: Vec<String> = [&notes.ignore_fault, &notes.guide_fault]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    if notes.gone {
+        faults.push(MOVED.to_owned());
+    }
+    if notes.full {
+        faults.push(NOT_ALL_WATCHED.to_owned());
+    }
+    faults
+}
+
 /// One live folder that is made current, until [`Running::stop`].
 pub struct Running {
     folder: Arc<LiveFolder>,
     root: Root,
-    writer: Arc<Writer>,
     publisher: Arc<Publisher>,
-    notes: Arc<Mutex<Notes>>,
     changes: Changes,
+    report: Report,
+    server: Server,
     stopped: OnceLock<Vec<String>>,
     /// Freed last: no other program owns the folder while this one can write.
     _lock: FolderLock,
@@ -623,6 +683,8 @@ impl Running {
     /// [`FolderError`]; then no page was made.
     pub fn start_folder(folder: Arc<LiveFolder>, setup: Setup) -> Result<Self, FolderError> {
         let lock = folder.claim(setup.starter)?;
+        // Before the policy, which refuses the port of this program.
+        let address = Address::open(&folder, &lock).map_err(FolderError::Address)?;
         let root = Root::of(&folder)?;
         let writer = Arc::new(Writer::open(Arc::clone(&folder), setup.writer)?);
         let known = writer
@@ -651,9 +713,9 @@ impl Running {
         let host = Host {
             clock: Arc::clone(&setup.clock),
             writer: writer.clone(),
-            guard: setup.guard,
+            guard: Arc::clone(&setup.guard),
             permits: setup.permits,
-            own_port: setup.own_port,
+            own_port: address.port(),
         };
         let grant = setup.grant.unwrap_or_else(|| Grant::stored(&folder));
         let publisher = Publisher::launch(Arc::clone(&folder), values, grant, host)
@@ -679,13 +741,28 @@ impl Running {
         };
         let changes = Changes::begin_looks(looker, setup.look_every, setup.watchers)
             .map_err(|error| FolderError::Values(StartError::Thread(error)))?;
+        let report = Report {
+            writer,
+            notes,
+            watching: changes.watching_now(),
+        };
+        let status = report.clone();
+        // The publisher is there, so the address takes connections from now on.
+        let sources = Sources {
+            published: publisher.published(),
+            status: Box::new(move || status.status()),
+            guard: setup.guard,
+        };
+        let server = address
+            .serve(sources, setup.address)
+            .map_err(FolderError::Address)?;
         Ok(Self {
             folder,
             root,
-            writer,
             publisher,
-            notes,
             changes,
+            report,
+            server,
             stopped: OnceLock::new(),
             _lock: lock,
         })
@@ -705,43 +782,13 @@ impl Running {
 
     #[must_use]
     pub fn status(&self) -> Status {
-        let notes = held(&self.notes);
-        let (kept, not_written) = match self.writer.report() {
-            Ok(report) => (report.kept, report.refused),
-            Err(_) => (Vec::new(), Vec::new()),
-        };
-        let mut refused: Vec<(String, String)> =
-            notes.refused.iter().cloned().chain(not_written).collect();
-        let over = refused.len().saturating_sub(MAX_REFUSED);
-        refused.truncate(MAX_REFUSED);
-        if over > 0 {
-            refused.push((String::new(), format!("and {over} more")));
-        }
-        Status {
-            pages: notes.pages.clone(),
-            refused,
-            limit: notes.limit.clone(),
-            kept,
-            add_to_ignore: notes.add_to_ignore.clone(),
-            faults: self.faults(&notes),
-            watching: self.changes.watching(),
-            gone: notes.gone,
-        }
+        self.report.status()
     }
 
-    fn faults(&self, notes: &Notes) -> Vec<String> {
-        let mut faults: Vec<String> = [&notes.ignore_fault, &notes.guide_fault]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
-        if notes.gone {
-            faults.push(MOVED.to_owned());
-        }
-        if notes.full {
-            faults.push(NOT_ALL_WATCHED.to_owned());
-        }
-        faults
+    /// The connections of the address now, and those that wait for a change.
+    #[must_use]
+    pub fn address_load(&self) -> Load {
+        self.server.load()
     }
 
     /// What the looks of the folder did so far.
@@ -764,6 +811,8 @@ impl Running {
             .get_or_init(|| {
                 self.changes.stop();
                 let failed = self.publisher.stop();
+                // After the stop texts, so that a reader that waits reads one.
+                self.server.stop();
                 remove_ignore(&self.root, &self.folder);
                 failed
             })

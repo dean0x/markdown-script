@@ -713,6 +713,21 @@ impl Published {
         self.switched.notify_all();
     }
 
+    /// Wait until the first list of pages is shown, at most until `deadline`. `false`:
+    /// it did not come.
+    #[must_use]
+    pub fn wait_listed(&self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let switch = self
+            .switched
+            .wait_timeout_while(held(&self.switch), left, |switch| {
+                switch.snapshot.revision == 0 && !switch.ended
+            })
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        switch.snapshot.revision > 0
+    }
+
     /// Wait until the version of the page `page` is not `seen`, at most until
     /// `deadline`. `seen` is `None` for a reader that saw no text. The check and the
     /// start of the wait are under the lock of the switch, so no wake is lost.

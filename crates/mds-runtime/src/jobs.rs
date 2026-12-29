@@ -90,9 +90,10 @@ impl Drop for Permit<'_> {
     }
 }
 
-/// The catch of the host around one compile.
+/// The catch of the host around one compile, or around one connection of the address.
 pub trait Guard: Send + Sync + 'static {
-    /// Run `compile`, which makes the page `page`. `true`: it panicked.
+    /// Run `compile`, which makes the page `page`; the page `` is a connection of the
+    /// address. `true`: it panicked.
     fn run(&self, page: &str, compile: &mut dyn FnMut()) -> bool;
 }
 

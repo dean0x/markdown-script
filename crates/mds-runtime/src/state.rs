@@ -330,6 +330,11 @@ impl LiveFolder {
         self.state.child("edits")
     }
 
+    /// The run that wrote the owner file of the folder last, held or not.
+    pub(crate) fn recorded_owner(&self) -> Option<Owner> {
+        read_owner(&self.state.file("owner.json"))
+    }
+
     /// Become the one owner of the folder, until the lock is dropped or the process
     /// ends.
     ///

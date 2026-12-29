@@ -96,7 +96,6 @@ impl Folder {
             Box::new(|policy| Fetcher::new(policy, &[])),
         );
         setup.clock = self.clock.clone();
-        setup.own_port = 1;
         setup.writer = self.options();
         setup
     }

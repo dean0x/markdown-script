@@ -256,7 +256,7 @@ fn span(lifetime: Duration) -> String {
 
 /// `time` as `2026-12-28T12:05:00Z`, rounded down to its second. A time that can not be
 /// written reads as one that is long past.
-fn utc(time: SystemTime) -> String {
+pub(crate) fn utc(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).ok();
     match since.zip(Date::of_time(time)) {
         Some((since, day)) => {

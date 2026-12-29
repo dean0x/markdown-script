@@ -7,6 +7,8 @@
 //! stream.
 
 #[doc(hidden)]
+pub mod address;
+#[doc(hidden)]
 pub mod answers;
 #[doc(hidden)]
 pub mod base;
@@ -46,5 +48,6 @@ pub mod store;
 pub mod text;
 #[doc(hidden)]
 pub mod trust;
+mod wire;
 #[doc(hidden)]
 pub mod write;

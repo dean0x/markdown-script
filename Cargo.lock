@@ -750,6 +750,7 @@ dependencies = [
  "mds-fetch",
  "notify",
  "rcgen",
+ "ring",
  "rustix",
  "rustls",
  "serde",
