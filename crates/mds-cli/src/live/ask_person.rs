@@ -322,13 +322,15 @@ fn tell_secret(template: &str, names: &[String]) {
     );
 }
 
-/// All that the request of a record sends, besides its address.
+/// All that the request of a record sends. The records name no fixed text of the template,
+/// and a template can hold any text in an address, so the line says that it leaves.
 fn sent(record: &EntrySends) -> String {
+    let fixed = "the address and the headers in the template";
     if record.sources.is_empty() {
-        return "only this address".to_owned();
+        return format!("only {fixed}");
     }
     let sources: Vec<String> = record.sources.iter().map(source).collect();
-    sources.join(", ")
+    format!("{fixed}, with {}", sources.join(", "))
 }
 
 fn source(source: &SentSource) -> String {
@@ -428,7 +430,10 @@ mod tests {
     fn each_kind_of_source_has_its_words() {
         let origin = AllowItem::parse("a.test").unwrap().origin();
         let record = EntrySends::new("_templates/t.mds", "e", origin.clone(), mds::Method::Get);
-        assert_eq!(sent(&record), "only this address");
+        assert_eq!(
+            sent(&record),
+            "only the address and the headers in the template"
+        );
         let sources = vec![
             SentSource::DataFile {
                 path: "d.json".to_owned(),
@@ -460,7 +465,8 @@ mod tests {
         ];
         assert_eq!(
             sent(&record.with_sources(sources)),
-            "the data file `d.json`, data of the pages `p/*.md` (from `m.mds`), a value from \
+            "the address and the headers in the template, with the data file `d.json`, data \
+             of the pages `p/*.md` (from `m.mds`), a value from \
              the entry `o` of `m.mds` (https://a.test), the answer to the question `q` (a \
              reader can type any text), the answer to the question `c`, the value `r` of this \
              run, the value `v` in the header of `m.mds`"

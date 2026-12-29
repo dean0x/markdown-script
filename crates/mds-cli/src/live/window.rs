@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use mds::MdsError;
 use mds_fetch::Fetcher;
-use mds_runtime::folder::{Running, Setup};
+use mds_runtime::folder::{Running, Setup, Status};
 use mds_runtime::page::State;
 use mds_runtime::publisher::Permits;
 use mds_runtime::snapshot::PageView;
@@ -118,9 +118,9 @@ fn standing(view: Option<&PageView>, not_written: Option<&String>) -> Standing {
 
 /// How each page of a template stands. An answer page is not in the list: its name holds
 /// a value.
-fn standings(running: &Running) -> BTreeMap<String, Standing> {
+fn standings(running: &Running, status: Status) -> BTreeMap<String, Standing> {
     let snapshot = running.published().snapshot();
-    let not_written: BTreeMap<String, String> = running.status().refused.into_iter().collect();
+    let not_written: BTreeMap<String, String> = status.refused.into_iter().collect();
     running
         .template_pages()
         .into_iter()
@@ -272,7 +272,7 @@ pub(super) fn keep_current(
             return Ok(ended(&running, &lines, stop));
         }
         let settled = running.settle(FIRST_STEP);
-        let pages = standings(&running);
+        let pages = standings(&running, running.status());
         let made = pages
             .values()
             .all(|standing| !matches!(standing, Standing::Pending));
@@ -303,7 +303,9 @@ pub(super) fn keep_current(
         if let Some(stop) = stop_within(&signals, LOOK, &running) {
             break stop;
         }
-        let pages = standings(&running);
+        let mut status = running.status();
+        tell_faults(std::mem::take(&mut status.faults), &mut faults);
+        let pages = standings(&running, status);
         before.retain(|name, _| pages.contains_key(name));
         for (name, standing) in pages {
             if matches!(standing, Standing::Pending) {
@@ -317,7 +319,6 @@ pub(super) fn keep_current(
             }
             before.insert(name, standing);
         }
-        tell_faults(running.status().faults, &mut faults);
     };
     Ok(ended(&running, &lines, stop))
 }

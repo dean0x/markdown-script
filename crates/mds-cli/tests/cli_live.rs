@@ -43,10 +43,7 @@ fn started(home: &Home) -> Run {
 fn stopped(home: &Home, start: Run) -> String {
     let (code, text) = run(home.mds(&["stop", "notes"]));
     assert_eq!(code, Some(0), "{text}");
-    assert_eq!(
-        text,
-        "Stopped. The pages of notes now say that they are not kept current.\n"
-    );
+    assert_eq!(text, "Stopped. No program keeps notes now.\n");
     let (code, text) = start.finish();
     assert_eq!(code, Some(0), "{text}");
     text

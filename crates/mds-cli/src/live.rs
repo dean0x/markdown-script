@@ -315,7 +315,7 @@ pub(crate) fn run_stop(folder: Option<PathBuf>, quiet: bool) -> Result<i32, MdsE
         if live.owner_now().is_ok_and(|now| now != Some(owner)) {
             if !quiet {
                 ewriteln!(
-                    "Stopped. The pages of {} now say that they are not kept current.",
+                    "Stopped. No program keeps {} now.",
                     safe_inline(folder.name())
                 );
             }

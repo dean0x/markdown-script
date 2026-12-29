@@ -33,7 +33,8 @@ fn with_no_terminal_start_and_allow_print_the_question_and_change_nothing() {
         let question = format!(
             "notes has 1 template. It reads a network address:\n  \
              http://127.0.0.1:{port} (a program on this computer)\n    \
-             _templates/node.mds, entry `g`: the request sends only this address.\n\
+             _templates/node.mds, entry `g`: the request sends only the address and the \
+             headers in the template.\n\
              No other text of this folder leaves.\n{ALLOW}\n{NOT_A_TERMINAL}\n"
         );
         assert_eq!(text, question, "{command}");
@@ -65,7 +66,7 @@ fn the_question_names_each_file_value_and_question_that_a_request_sends() {
         "notes has 2 templates. 1 of them reads network addresses:\n",
         "\n  https://status.example\n",
         "\n    _templates/deploy.mds, entry `lib` from `_templates/_lib.mds`: the request sends \
-         only this address.\n",
+         only the address and the headers in the template.\n",
     ] {
         assert!(text.contains(line), "{line:?} is not in:\n{text}");
     }
@@ -81,7 +82,7 @@ fn the_question_names_each_file_value_and_question_that_a_request_sends() {
     ] {
         assert!(sends.contains(part), "{part:?} is not in: {sends}");
     }
-    assert!(!sends.contains("only this address"), "{sends}");
+    assert!(!sends.contains("sends only"), "{sends}");
 }
 
 /// A name of a file can hold a line break or an escape sign. No such name draws a line of
