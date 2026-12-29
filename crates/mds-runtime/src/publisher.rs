@@ -137,7 +137,8 @@ pub trait PageWriter: Send + Sync + 'static {
     }
 
     /// Keep, for a later run, the text that the page shows when it has to wait for a
-    /// yes, with the time of its values; `None` forgets it.
+    /// yes, with the time of its values; `None` forgets it. It needs no sync: a crash or
+    /// a kill can lose it, and it must never give a part of it.
     fn set_last_text(&self, _page: &str, _text: Option<(&str, SystemTime)>) {}
 
     /// The text that an earlier run kept for the page.
@@ -364,6 +365,8 @@ struct Page {
     last: Option<(Body, SystemTime)>,
     /// The time of that text as the writer has it for a later run.
     saved: Option<SystemTime>,
+    /// The writer can have a text of the page on the disk, also one of an earlier run.
+    may_be_kept: bool,
     /// Since when each value was not there.
     missing: HashMap<RequestId, SystemTime>,
     /// The values that the last compile got when it ended with an error: a new answer
@@ -406,6 +409,7 @@ impl Page {
             sends: Vec::new(),
             last: None,
             saved: None,
+            may_be_kept: true,
             missing: HashMap::new(),
             failed_with: HashSet::new(),
             checked: HashSet::new(),
@@ -1492,14 +1496,26 @@ impl Core {
         Some((text.body, from))
     }
 
+    /// Take the text that the page keeps. Only a page that sends something can come to
+    /// wait for a yes with no change of its template, so only its text goes to the writer
+    /// at each change. The text of another page goes there when the page starts to wait,
+    /// or at a stop; the writer forgets an older one now, so that it can not come back.
     fn set_text(&mut self, name: &str, text: Option<(Body, SystemTime)>) {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
         let other = page.last.as_ref().map(|(body, _)| body) != text.as_ref().map(|(body, _)| body);
         page.last = text;
-        // A new time of the same text is saved only when the page waits or stops.
-        if other {
+        if page.sends.is_empty() {
+            if other {
+                page.saved = None;
+                if std::mem::take(&mut page.may_be_kept) {
+                    self.host.writer.set_last_text(name, None);
+                }
+            }
+        // A new time of the same text is saved only when the page waits or stops. A text
+        // that did not change can be new to the writer: the page had no address before.
+        } else if other || page.saved.is_none() && page.last.is_some() {
             self.save_text(name);
         }
     }
@@ -1510,6 +1526,7 @@ impl Core {
             return;
         };
         page.saved = page.last.as_ref().map(|(_, from)| *from);
+        page.may_be_kept = page.last.is_some();
         let text = page.last.as_ref().map(|(body, from)| (body.text(), *from));
         self.host.writer.set_last_text(name, text);
     }

@@ -34,7 +34,7 @@ use crate::answers::parts_of;
 use crate::notice::{last_line_template, template_in_last_line};
 use crate::publisher::{PageSpec, PageWriter, Ready, WriteRefused};
 use crate::repo::{FileStamp, GitProgram};
-use crate::state::{read_private, write_json, Dir, LiveFolder, StateError};
+use crate::state::{read_private, write_json_unsynced, Dir, LiveFolder, StateError};
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
     read_capped, remove_proven, write_live_page, write_private, CappedRead, DirIdentity,
@@ -1028,7 +1028,7 @@ impl PageWriter for Writer {
                     .map_or(0, |since| since.as_secs()),
                 text: text.to_owned(),
             };
-            write_json(&target, &kept, MAX_LOOK_BYTES).is_ok()
+            write_json_unsynced(&target, &kept, MAX_LOOK_BYTES).is_ok()
         });
         // A text that is not the one of now must not come back.
         if !saved {
@@ -1111,5 +1111,34 @@ impl PageWriter for Writer {
                 Err(self.refuse(page, failed))
             }
         }
+    }
+}
+
+#[cfg(all(test, unix, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::state::StateFolder;
+    use crate::write::sync_probe::directory_syncs;
+
+    /// A page can write its kept text at each change, and a text that a crash takes is
+    /// only lost until the next one. So it has no sync, unlike a record.
+    #[test]
+    fn a_kept_text_is_written_with_no_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, notes) = (temp.path().join("base"), temp.path().join("notes"));
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&notes).unwrap();
+        let state = StateFolder::open(|name| {
+            matches!(name, "HOME" | "XDG_STATE_HOME").then(|| base.clone().into())
+        })
+        .unwrap();
+        let folder = Arc::new(state.live(&notes).unwrap());
+        let writer = Writer::open(folder, Options::default()).unwrap();
+
+        let before = directory_syncs();
+        writer.set_last_text("node", Some(("text", UNIX_EPOCH)));
+        assert_eq!(directory_syncs() - before, 0);
+        let kept = writer.texts.file(record_name("node"));
+        assert!(read_private(&kept, MAX_LOOK_BYTES).is_some(), "control");
     }
 }

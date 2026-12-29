@@ -320,6 +320,10 @@ A kill, a crash or a loss of power writes no stop text. The page stays as it was
 Then its end time or its day is the only safety.
 On a page that does not decide, a reader can see the fault only after about 2 days.
 
+A kill, a crash or a loss of power can also lose the text that a page keeps for a new yes.
+This occurs for a page that had no address: `mds` saves its text only when the page starts to wait for a yes, and at a stop.
+Such a page then shows only that it waits for a yes, until you give the yes.
+
 During sleep, the pages do not change. When the computer wakes, `mds` makes each page again from its files.
 It reads again only the values whose time to be read came during the sleep.
 After a clock that was set back, it checks each value again.

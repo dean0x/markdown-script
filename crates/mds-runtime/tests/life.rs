@@ -483,80 +483,200 @@ fn queried(server: &Server, query: &str, header: &str) -> String {
     format!("---\n{header}data:\n  g: {{url: '{url}', cache: 1h}}\n---\nid {{{{g.id}}}}\n")
 }
 
+/// The first template of a page: one that sends the query `x=one`, or one with no address
+/// that gives the same text. The count of requests that it makes comes with it.
+fn first_template(server: &Server, address: bool) -> (String, usize) {
+    if address {
+        (queried(server, "one", ""), 1)
+    } else {
+        ("id kept\n".to_owned(), 0)
+    }
+}
+
 /// The template changes while the page runs: it waits for a yes and keeps its last good
 /// text with the time of its value, also after a stop and a restart. The changed request
-/// does not leave. The new yes gives the new value.
+/// does not leave. The new yes gives the new value. So also a page that had no address
+/// before.
 #[test]
 fn a_page_that_waits_for_a_new_yes_keeps_its_last_text() {
-    let server = by_query();
-    let live = Folder::new();
-    live.template("node", &queried(&server, "one", ""));
-    allow(&live, "node");
-    let running = live.start_with(still(&live));
-    live.holds("node.md", "id kept");
-    looked(&running);
-    live.clock.pass(60);
-    live.template("node", &queried(&server, "other", ""));
-    looked(&running);
-    let waits = live.holds("node.md", "waits for a yes");
-    assert!(waits.contains(KEPT_FROM), "{waits}");
-    assert!(waits.contains("\nid kept\n"), "{waits}");
-    drop(running);
-    let stopped = whole(&live, "node.md");
-    assert!(stopped.starts_with("NOT LIVE since "), "{stopped}");
-    assert!(
-        stopped.contains("\nOLD: The value below is from 2030-03-17T17:46:40Z.\n"),
-        "{stopped}"
-    );
-    assert!(stopped.contains("\nid kept\n"), "{stopped}");
+    for address in [true, false] {
+        let server = by_query();
+        let live = Folder::new();
+        let (first, sent) = first_template(&server, address);
+        live.template("node", &first);
+        if address {
+            allow(&live, "node");
+        }
+        let running = live.start_with(still(&live));
+        live.holds("node.md", "id kept");
+        looked(&running);
+        live.clock.pass(60);
+        live.template("node", &queried(&server, "other", ""));
+        looked(&running);
+        let waits = live.holds("node.md", "waits for a yes");
+        assert!(waits.contains(KEPT_FROM), "{waits}");
+        assert!(waits.contains("\nid kept\n"), "{waits}");
+        drop(running);
+        let stopped = whole(&live, "node.md");
+        assert!(stopped.starts_with("NOT LIVE since "), "{stopped}");
+        assert!(
+            stopped.contains("\nOLD: The value below is from 2030-03-17T17:46:40Z.\n"),
+            "{stopped}"
+        );
+        assert!(stopped.contains("\nid kept\n"), "{stopped}");
 
-    let running = live.start_with(still(&live));
-    looked(&running);
-    let again = live.holds("node.md", "waits for a yes");
-    assert!(again.contains(KEPT_FROM), "{again}");
-    assert!(again.contains("\nid kept\n"), "{again}");
-    assert_eq!(server.count(), 1, "{:?}", server.heads());
+        let running = live.start_with(still(&live));
+        looked(&running);
+        let again = live.holds("node.md", "waits for a yes");
+        assert!(again.contains(KEPT_FROM), "{again}");
+        assert!(again.contains("\nid kept\n"), "{again}");
+        assert_eq!(server.count(), sent, "{:?}", server.heads());
 
-    allow(&live, "node");
-    looked(&running);
-    let fresh = live.holds("node.md", "id fresh");
-    assert!(!fresh.contains("waits for a yes"), "{fresh}");
-    assert!(!fresh.contains("OLD"), "{fresh}");
-    assert_eq!(server.count(), 2);
+        allow(&live, "node");
+        looked(&running);
+        let fresh = live.holds("node.md", "id fresh");
+        assert!(!fresh.contains("waits for a yes"), "{fresh}");
+        assert!(!fresh.contains("OLD"), "{fresh}");
+        assert_eq!(server.count(), sent + 1);
+    }
 }
 
 /// The template changes while no program runs: the page that starts waits for a yes and
-/// keeps the text of the run before. A page that is removed leaves no copy of it.
+/// keeps the text of the run before, also when it had no address in that run. A page that
+/// is removed leaves no copy of it.
 #[test]
 fn a_change_while_nothing_runs_keeps_the_last_text() {
+    for address in [true, false] {
+        let server = by_query();
+        let live = Folder::new();
+        let (first, sent) = first_template(&server, address);
+        live.template("node", &first);
+        if address {
+            allow(&live, "node");
+        }
+        let running = live.start_with(still(&live));
+        live.holds("node.md", "id kept");
+        looked(&running);
+        drop(running);
+        live.template("node", &queried(&server, "other", ""));
+        let running = live.start_with(still(&live));
+        looked(&running);
+        let waits = live.holds("node.md", "waits for a yes");
+        assert!(waits.contains(KEPT_FROM), "{waits}");
+        assert!(waits.contains("\nid kept\n"), "{waits}");
+        assert_eq!(server.count(), sent, "{:?}", server.heads());
+
+        let copies = || {
+            let files = live.world.state_files().into_iter();
+            let texts = files.filter_map(|file| fs::read_to_string(file).ok());
+            texts.filter(|text| text.contains("id kept")).count()
+        };
+        assert_eq!(copies(), 1, "control");
+        fs::remove_file(live.path("_templates/node.mds")).unwrap();
+        looked(&running);
+        live.clock.pass(1);
+        looked(&running);
+        live.gone("node.md");
+        assert_eq!(copies(), 0);
+    }
+}
+
+/// The files of the kept texts of `live`.
+fn kept_texts(live: &Folder) -> Vec<PathBuf> {
+    let files = live.world.state_files().into_iter();
+    files
+        .filter(|file| {
+            file.parent()
+                .is_some_and(|folder| folder.ends_with("texts"))
+        })
+        .collect()
+}
+
+/// A page with no address can not wait for a yes with no change of its template, so a
+/// change of a file that 50 such pages read writes no kept text. The stop writes them.
+#[cfg(unix)]
+#[test]
+fn a_change_of_a_shared_file_writes_no_kept_text_of_a_page_with_no_address() {
+    let live = Folder::new();
+    live.put("data.json", r#"{"n": "one"}"#);
+    let names: Vec<String> = (0..50).map(|number| format!("p{number:02}")).collect();
+    for name in &names {
+        live.template(name, "---\ndata:\n  d: ../data.json\n---\nn {{d.n}}\n");
+    }
+    let running = live.start_with(still(&live));
+    for name in &names {
+        live.holds(&format!("{name}.md"), "n one");
+    }
+    looked(&running);
+    assert_eq!(kept_texts(&live), Vec::<PathBuf>::new());
+    let record = live.world.state_files().into_iter();
+    let texts = record
+        .filter(|file| file.ends_with("record.json"))
+        .find_map(|file| Some(file.parent()?.join("texts")))
+        .unwrap();
+    // A file that is made, replaced or removed in the folder sets this time again. It is
+    // a time to come: a time before the folder was made is one more change on macOS.
+    let before = std::time::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+    fs::File::open(&texts)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+
+    live.put("data.json", r#"{"n": "two"}"#);
+    looked(&running);
+    for name in &names {
+        live.holds(&format!("{name}.md"), "n two");
+    }
+    assert_eq!(fs::metadata(&texts).unwrap().modified().unwrap(), before);
+    drop(running);
+    assert_eq!(kept_texts(&live).len(), 50);
+}
+
+/// A text of an earlier run goes when the page shows another one: a program that is killed
+/// then leaves no old text that could come back.
+#[test]
+fn an_old_kept_text_of_a_page_with_no_address_goes_when_the_text_changes() {
+    let live = Folder::new();
+    live.template("node", "old\n");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "old\n");
+    looked(&running);
+    drop(running);
+    assert_eq!(kept_texts(&live).len(), 1, "control");
+
+    live.template("node", "new\n");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "new\n");
+    looked(&running);
+    assert_eq!(kept_texts(&live), Vec::<PathBuf>::new());
+    running.stop();
+}
+
+/// A page that gets an address and shows the same text as before has its kept text on the
+/// disk at once, as each page with an address has.
+#[test]
+fn a_page_that_gets_an_address_keeps_the_text_that_did_not_change() {
     let server = by_query();
     let live = Folder::new();
-    live.template("node", &queried(&server, "one", ""));
-    allow(&live, "node");
+    live.template("node", "id kept\n");
     let running = live.start_with(still(&live));
     live.holds("node.md", "id kept");
     looked(&running);
-    drop(running);
-    live.template("node", &queried(&server, "other", ""));
-    let running = live.start_with(still(&live));
+    assert_eq!(kept_texts(&live), Vec::<PathBuf>::new());
+    live.template("node", &queried(&server, "one", ""));
+    allow(&live, "node");
     looked(&running);
-    let waits = live.holds("node.md", "waits for a yes");
-    assert!(waits.contains(KEPT_FROM), "{waits}");
-    assert!(waits.contains("\nid kept\n"), "{waits}");
-    assert_eq!(server.count(), 1, "{:?}", server.heads());
-
-    let copies = || {
-        let files = live.world.state_files().into_iter();
-        let texts = files.filter_map(|file| fs::read_to_string(file).ok());
-        texts.filter(|text| text.contains("id kept")).count()
-    };
-    assert_eq!(copies(), 1, "control");
-    fs::remove_file(live.path("_templates/node.mds")).unwrap();
-    looked(&running);
-    live.clock.pass(1);
-    looked(&running);
-    live.gone("node.md");
-    assert_eq!(copies(), 0);
+    until("the value is asked for", || {
+        (server.count() == 1).then_some(())
+    });
+    until("the text is kept", || {
+        looked(&running);
+        let kept = kept_texts(&live);
+        kept.iter()
+            .any(|file| fs::read_to_string(file).is_ok_and(|text| text.contains("id kept")))
+            .then_some(())
+    });
+    running.stop();
 }
 
 /// A page that decides, and a template that asks for no answer, show only that they wait.

@@ -629,3 +629,36 @@ fn a_list_page_and_its_answer_pages_appear_when_they_are_let_in() {
         assert!(site.writer.file(name).is_some(), "{name}");
     }
 }
+
+// ── The kept text ───────────────────────────────────────────────────────────
+
+/// A kept text has no sync, so a crash can leave it cut, empty or with zeros where its
+/// bytes were. Such a file is no kept text, and never a part of one.
+#[test]
+fn a_cut_or_zeroed_kept_text_is_no_text() {
+    let pages = Pages::new();
+    let writer = pages.writer();
+    put(&writer, "node", &node("0"));
+    let from = std::time::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+    let text = "first line\nlast \u{e9} line\n";
+    writer.set_last_text("node", Some((text, from)));
+    let files = pages.state_files("texts");
+    let [file] = files.as_slice() else {
+        panic!("one kept text, not {files:?}");
+    };
+    let whole = fs::read(file).unwrap();
+    let read = |bytes: &[u8]| {
+        fs::write(file, bytes).unwrap();
+        writer.last_text("node")
+    };
+    assert_eq!(read(&whole), Some((text.to_owned(), from)), "control");
+    for length in 0..whole.len() {
+        assert_eq!(read(&whole[..length]), None, "cut at {length}");
+    }
+    for at in 0..whole.len() {
+        let mut zeroed = whole.clone();
+        zeroed[at] = 0;
+        assert_eq!(read(&zeroed), None, "a zero at {at}");
+    }
+    assert_eq!(read(&vec![0; whole.len()]), None, "only zeros");
+}

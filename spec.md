@@ -4957,6 +4957,17 @@ it is ours, no thread of the folder runs on, and the folder is free for a new st
 (`a_start_that_fails_at_its_last_step_leaves_what_a_stop_leaves`). A stop and the end of the run
 do this work one time (`a_drop_after_a_stop_writes_nothing_again`).
 
+**The kept text.** A page that waits for a yes can show its last good text, also in a later run.
+`mds` keeps that text in its state folder, with no sync. For a page with an address it saves the
+text after each change. For a page with no address it saves the text only when the page starts to
+wait for a yes, and at a stop
+(`a_change_of_a_shared_file_writes_no_kept_text_of_a_page_with_no_address`,
+`a_change_while_nothing_runs_keeps_the_last_text`). When the text of such a page changes, `mds`
+removes an older one, so it does not come back
+(`an_old_kept_text_of_a_page_with_no_address_goes_when_the_text_changes`). A kill can thus lose the
+kept text of a page with no address, and a crash or a loss of power can lose each one. A file that is
+cut, empty or holds zeros is no kept text (`a_cut_or_zeroed_kept_text_is_no_text`).
+
 **Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
 stop texts. A kill, a crash or a loss of power writes none. A stop names each page that got no stop
 text and whose file a reader can still take as current: a page that it can not write, and a file
