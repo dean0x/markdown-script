@@ -2,7 +2,7 @@
 //! a value is good.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -207,7 +207,7 @@ fn the_files_of_the_values_are_private() {
     let mut store = reopen(&folder);
     put(&mut store, 1, Some(HOUR), Keep::Disk, "private");
     let file = entry_file(&world, 1);
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&file), 0o600);
     assert_eq!(mode(file.parent().unwrap()), 0o700);
 }

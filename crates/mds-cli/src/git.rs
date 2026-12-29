@@ -412,7 +412,6 @@ mod tests {
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Instant;
 
     use mds_runtime::repo::{PROCESS_ERROR, READER_GRACE, TIME_LIMIT};
 
@@ -869,7 +868,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = rustix::process::Pid::from_raw(child.id().try_into().unwrap()).unwrap();
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let error = GitRunner::new("git", GIT_PHASE_BOUND)
             .git
             .collect_child::<()>(child, PROCESS_ERROR, |_, _| Err(git_error(BATCH_ERROR)))
