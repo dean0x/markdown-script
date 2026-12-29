@@ -261,6 +261,25 @@ impl World {
         self.state().live(&self.path(name)).unwrap()
     }
 
+    /// The yes files of the folders of this world.
+    pub fn yes_files(&self) -> Vec<PathBuf> {
+        let files = self.state_files().into_iter();
+        files.filter(|file| file.ends_with("yes.json")).collect()
+    }
+
+    /// Take the right to read each yes, or give it back: a yes that can not be read now.
+    #[cfg(unix)]
+    pub fn lock_yes(&self, locked: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = if locked { 0o000 } else { 0o600 };
+        let files = self.yes_files();
+        assert!(!files.is_empty(), "no yes to lock");
+        for file in files {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
     /// Each file below the base, with its path.
     pub fn state_files(&self) -> Vec<PathBuf> {
         let mut pending = vec![self.temp.path().join("base")];

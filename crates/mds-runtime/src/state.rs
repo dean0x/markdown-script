@@ -15,7 +15,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -320,6 +322,7 @@ impl StateFolder {
                 identity: identity_of(&record.identity).to_owned(),
                 state,
                 all: self.live.clone(),
+                yes_reads: AtomicU64::new(0),
             }),
         )
     }
@@ -404,6 +407,7 @@ impl StateFolder {
             identity: identity_of(&record.identity).to_owned(),
             state,
             all: self.live.clone(),
+            yes_reads: AtomicU64::new(0),
         })
     }
 
@@ -429,6 +433,7 @@ impl StateFolder {
             identity,
             state,
             all: self.live.clone(),
+            yes_reads: AtomicU64::new(0),
         })
     }
 }
@@ -460,6 +465,8 @@ pub struct LiveFolder {
     state: Dir,
     /// The folder that holds each subfolder.
     all: Dir,
+    /// The reads of the yes file, which the tests count.
+    yes_reads: AtomicU64,
 }
 
 impl fmt::Debug for LiveFolder {
@@ -478,9 +485,25 @@ impl LiveFolder {
         &self.identity
     }
 
+    /// How often the yes of this folder was read from the disk.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn yes_reads(&self) -> u64 {
+        self.yes_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn count_yes_read(&self) {
+        self.yes_reads.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// The identity of what is at the path now; `None` when it is no folder.
     pub(crate) fn identity_now(&self) -> Option<String> {
-        DirIdentity::of(&self.path)?.record_text()
+        self.try_identity_now().ok().flatten()
+    }
+
+    /// [`LiveFolder::identity_now`], with the error of a system that can not say now.
+    pub(crate) fn try_identity_now(&self) -> io::Result<Option<String>> {
+        Ok(DirIdentity::read(&self.path)?.and_then(|folder| folder.record_text()))
     }
 
     /// The name of the folder in places that other live folders share.
@@ -825,12 +848,20 @@ pub(crate) fn write_json(
 /// a link, not a regular file, not for its owner alone, larger than `cap` or not
 /// readable.
 pub(crate) fn read_private(target: &WriteTarget, cap: u64) -> Option<Vec<u8>> {
+    try_read_private(target, cap).ok().flatten()
+}
+
+/// [`read_private`], with the error of a system that can not read the file now: too many
+/// open files, no right or an input error. A file that is not there, or that can not be
+/// trusted, is `Ok(None)`.
+pub(crate) fn try_read_private(target: &WriteTarget, cap: u64) -> io::Result<Option<Vec<u8>>> {
     match read_capped(target, cap) {
         Ok(Some(CappedRead::Bytes {
             bytes,
             private: true,
-        })) => Some(bytes),
-        _ => None,
+        })) => Ok(Some(bytes)),
+        Err(PrivateIo::Io(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(None),
     }
 }
 

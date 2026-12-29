@@ -17,6 +17,7 @@
 //! No lock is held during a look.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -328,8 +329,9 @@ pub(crate) struct Looker {
     pub(crate) complete: bool,
     /// Each file below `_templates`, as the publisher learned of it.
     pub(crate) files: HashMap<PathBuf, FileStamp>,
-    /// The yes file as it was; `None` for a run with a list of addresses.
-    pub(crate) yes: Option<FileStamp>,
+    /// `None` for a run with a list of addresses. Else the yes file as it was at the
+    /// last read that worked, `None` inside while there was none.
+    pub(crate) yes: Option<Option<FileStamp>>,
     /// The pages that `.ignore` names.
     pub(crate) ignored: BTreeSet<String>,
 }
@@ -462,10 +464,9 @@ impl Looker {
         self.files = found.files;
         self.complete = found.complete;
         if let Some(then) = &mut self.yes {
-            let now = yes_stamp(&self.folder);
-            if *then != now {
-                *then = now;
-                self.publisher.grant(Grant::stored(&self.folder));
+            let read = || Grant::read(&self.folder);
+            if let Some(grant) = other_yes(then, yes_stamp(&self.folder), read) {
+                self.publisher.grant(grant);
                 self.tell(tally);
             }
         }
@@ -525,6 +526,21 @@ impl Looker {
             self.ignored = named;
         }
     }
+}
+
+/// The yes to work under from now on, when its file is not as it was. The stamp is noted
+/// only with a read that works, so a look that can not read tries again.
+fn other_yes(
+    then: &mut Option<FileStamp>,
+    now: FileStamp,
+    read: impl FnOnce() -> io::Result<Grant>,
+) -> Option<Grant> {
+    if then.as_ref() == Some(&now) {
+        return None;
+    }
+    let grant = read().ok()?;
+    *then = Some(now);
+    Some(grant)
 }
 
 /// The yes file of `folder`, as it is now.
@@ -715,5 +731,25 @@ impl Changes {
         // A thread of looks that ended takes no order.
         let _ = self.orders.send(Message::Stop);
         let _ = thread.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yes_that_can_not_be_read_is_read_again_at_the_next_look() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("yes.json");
+        let stamp = || FileStamp::of(&file);
+        let mut then = Some(stamp());
+        std::fs::write(&file, "{}").unwrap();
+        let fails = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+
+        assert!(other_yes(&mut then, stamp(), fails).is_none());
+
+        assert!(other_yes(&mut then, stamp(), || Ok(Grant::nothing())).is_some());
+        assert!(other_yes(&mut then, stamp(), || Ok(Grant::nothing())).is_none());
     }
 }

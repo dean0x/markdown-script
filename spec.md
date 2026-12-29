@@ -4853,6 +4853,7 @@ local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
 | current, decides | `Valid until <time>. If it is later now, or you can not get the time (date -u), do not act on this page. Read it again; if it is still too old, tell a person that the MDS engine does not run.` |
 | current, does not decide | `Confirmed on <day> (UTC). If that is not today or yesterday, the MDS engine does not run and this page can be old. LIVE.md says how a person starts it.` |
 | old | `OLD: <source> gives no answer since <time>. The value below is from <time>.` |
+| old, the source was not asked | `OLD: <source>: <reason>, since <time>. The value below is from <time>.` |
 | no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
 | template with an error | `No answer now. The template of this page has an error (<code>, line <n>), since <time>. Do not use an earlier copy. mds status shows the error.` |
@@ -4869,6 +4870,22 @@ and keeps its text adds `OLD: The value below is from <time>. It gets no new val
 A page that does not decide keeps its last good text when a source gives no answer. A page that
 decides keeps none. `on_fault: old` or `on_fault: no_answer` changes this. A template with an error
 gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`).
+
+`mds` did not ask the source when `<reason>` is one of these:
+
+| Reason | When |
+|---|---|
+| `the yes of this folder can not be read now` | The system can not read the stored yes. |
+
+**The yes and each request.** `mds` reads the stored yes before each request and again when the
+answer comes. To give a stored value to a page, it does not read the yes. A running program sees a
+changed yes at its next look, in about 2 seconds or less, and a page can show a stored value until
+then (`a_yes_removed_after_a_stored_answer_was_given_sends_nothing`). A yes that is not there, is
+damaged or is of another folder is no yes. When the system can not read the yes (for example too
+many open files, no right or an input or output error), `mds` sends no request, keeps no answer and
+forgets nothing. It tries again by itself
+(`a_yes_that_can_not_be_read_for_a_moment_stops_no_refresh`). Then `mds allow` stores nothing, so
+no record is lost (`a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read`).
 
 **Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
 stop texts. A kill, a crash or a loss of power writes none. When no program keeps the folder any

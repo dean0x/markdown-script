@@ -399,6 +399,10 @@ fn each_fault_has_one_fixed_reason() {
     let wait = Duration::from_secs(7);
     let errors = [
         (ValueError::Stale, "the yes of this folder changed"),
+        (
+            ValueError::Unread,
+            "the yes of this folder can not be read now",
+        ),
         (ValueError::NotNamed, "no page asked for this value"),
         (
             cache(CacheRefused::Off),
@@ -578,4 +582,36 @@ fn an_output_of_messages_is_refused() {
         "A live page can not have an output of messages. Remove the `@message` blocks."
     );
     assert!(!compiled.may_get_new_day(at(0)));
+}
+
+/// A value that the folder did not ask for never says that its source gives no answer.
+#[test]
+fn a_value_that_was_not_asked_for_says_why_and_not_that_its_source_is_silent() {
+    let kept = |fault| {
+        let mut gate = value("gate");
+        if let Held::Answer {
+            fault: held,
+            past_end,
+            ..
+        } = &mut gate.held
+        {
+            (*held, *past_end) = (Some(fault), true);
+        }
+        gate
+    };
+    let (fault, why) = (Fault::Unread, "the yes of this folder can not be read now");
+    let old = page_text(&state("Yes\n", false, &[kept(fault)], HOUR), TEMPLATE);
+    let line = format!(
+        "OLD: gate (ops.example.com): {why}, since 2026-12-28T13:00:00Z. The value below is \
+         from 2026-12-28T12:00:00Z."
+    );
+    assert!(old.starts_with(&line), "{old}");
+    let none = page_text(&state("Yes\n", true, &[kept(fault)], HOUR), TEMPLATE);
+    assert_eq!(
+        none,
+        only(&format!(
+            "No answer now. gate (ops.example.com): {why}, since 2026-12-28T13:00:00Z. Do \
+             not use an earlier copy."
+        ))
+    );
 }

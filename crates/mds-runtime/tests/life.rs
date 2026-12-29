@@ -1220,3 +1220,24 @@ fn a_running_folder_sees_its_own_request_to_stop() {
     live.folder.ask_to_stop(&owner).unwrap();
     assert!(running.stop_asked());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_yes_that_can_not_be_read_does_not_replace_the_yes_of_now() {
+    let server = Server::start();
+    let live = Folder::new();
+    live.template("node", &remote(&server));
+    allow(&live, "node");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "id 1");
+    looked(&running);
+
+    live.world.lock_yes(true);
+    looked(&running);
+    let locked = whole(&live, "node.md");
+    live.world.lock_yes(false);
+    looked(&running);
+
+    assert!(!locked.contains("waits for a yes"), "{locked}");
+    assert!(whole(&live, "node.md").contains("id 1"));
+}

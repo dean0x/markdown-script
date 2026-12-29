@@ -17,11 +17,13 @@ use mds::{
 };
 use mds_fetch::{run_key, Conditional, Driver, Fetcher, SetupError};
 
-use crate::origin_queue::{backoff, retry_after, Health, OriginQueue, Taken, ORIGINS_AT_ONCE};
+use crate::origin_queue::{
+    backoff, retry_after, Health, OriginQueue, Taken, FIRST_WAIT, ORIGINS_AT_ONCE,
+};
 use crate::state::{LiveFolder, StateError};
 use crate::store::{self, Answer, CacheRefused, Full, Keep, Store, Trouble};
 use crate::text::safe_inline;
-use crate::trust::Grant;
+use crate::trust::{Grant, OnDisk};
 
 pub use crate::store::Fault;
 
@@ -34,6 +36,8 @@ pub const MAX_DEMAND_SENDS: usize = 200;
 const MAX_HOPS: usize = 5;
 /// The longest `etag` that is kept and sent back.
 const MAX_ETAG_BYTES: usize = 1024;
+/// How long no send goes after the yes could not be read.
+const YES_AGAIN: Duration = FIRST_WAIT;
 
 /// The two clocks of the values: the clock of the computer, which counts a sleep, and a
 /// clock that never goes back, for the waits.
@@ -93,6 +97,8 @@ pub struct Rights {
 pub enum ValueError {
     /// The yes or the policy changed after the mark.
     Stale,
+    /// The yes can not be read now. Nothing is sent, and nothing is forgotten.
+    Unread,
     /// No compile under this policy named the request.
     NotNamed,
     /// The `cache:` of the request is not one of a live page.
@@ -127,6 +133,7 @@ impl fmt::Display for ValueError {
         let shown = |origin: &Origin| safe_inline(origin.to_string());
         match self {
             Self::Stale => f.write_str("the yes of this folder changed; compile the page again"),
+            Self::Unread => Fault::Unread.fmt(f),
             Self::NotNamed => f.write_str("no page asked for this value"),
             Self::Cache { origin, rule: why } => write!(f, "a value from {}: {why}", shown(origin)),
             Self::Full(full) => full.fmt(f),
@@ -274,6 +281,8 @@ struct State {
     queue: OriginQueue<Job>,
     /// When the budget of the folder has room again.
     window_until: Option<Instant>,
+    /// The yes could not be read: it is not read for a send before this time.
+    unread_until: Option<Instant>,
     /// When each send for an answer on demand of the last [`WINDOW`] went.
     demand_sends: VecDeque<Instant>,
     stopping: bool,
@@ -348,6 +357,7 @@ impl Values {
                 flights: HashMap::new(),
                 queue: OriginQueue::default(),
                 window_until: None,
+                unread_until: None,
                 demand_sends: VecDeque::new(),
                 stopping: false,
             }),
@@ -439,7 +449,7 @@ impl Values {
         request: &Request,
     ) -> Result<Result<Given, Pending>, ValueError> {
         let mut state = self.shared.held();
-        self.shared.current(&mut state, mark)?;
+        state.marked(mark)?;
         let lifetime =
             store::lifetime(request.declared_cache()).map_err(|rule| ValueError::Cache {
                 origin: request.url().origin(),
@@ -488,15 +498,20 @@ impl Values {
         })
     }
 
-    /// The stored answer of `id`, with no send.
+    /// The stored answer of `id`, with no send and no look at the disk.
     ///
     /// # Errors
     ///
     /// [`ValueError::Stale`].
     pub fn peek(&self, mark: Mark, id: RequestId) -> Result<Option<Given>, ValueError> {
-        let mut state = self.shared.held();
-        self.shared.current(&mut state, mark)?;
+        let state = self.shared.held();
+        state.marked(mark)?;
         Ok(state.given(id, self.shared.clock.wall()))
+    }
+
+    /// Whether the policy of `mark` still is the one of now, with no look at the disk.
+    pub(crate) fn holds_mark(&self, mark: Mark) -> bool {
+        self.shared.held().marked(mark).is_ok()
     }
 
     /// Call `hook` at the end of each send, with its value. It runs on a thread of the
@@ -516,7 +531,7 @@ impl Values {
     /// [`ValueError`]; nothing is sent then.
     pub fn start_refresh(&self, mark: Mark, id: RequestId) -> Result<Pending, ValueError> {
         let mut state = self.shared.held();
-        self.shared.current(&mut state, mark)?;
+        state.marked(mark)?;
         self.shared.send(&mut state, mark, id)
     }
 
@@ -553,7 +568,7 @@ impl Values {
         used: &[(RequestId, DeclaredCache)],
     ) -> Result<(), ValueError> {
         let mut state = self.shared.held();
-        self.shared.current(&mut state, mark)?;
+        state.marked(mark)?;
         let before = state.store.ids_of(user);
         let mut uses = Vec::with_capacity(used.len());
         for &(id, cache) in used {
@@ -631,13 +646,14 @@ impl Drop for Values {
 /// Why no send of a value may go now.
 enum Waits {
     Window(Duration),
+    Unread(Duration),
     Other(Duration),
 }
 
 impl Waits {
     fn free_in(&self) -> Duration {
         match *self {
-            Self::Window(free_in) | Self::Other(free_in) => free_in,
+            Self::Window(free_in) | Self::Unread(free_in) | Self::Other(free_in) => free_in,
         }
     }
 }
@@ -647,6 +663,32 @@ impl State {
         self.current = None;
         self.named.clear();
         self.flights.clear();
+    }
+
+    /// The policy of `mark`, when it is the one of now. No look at the disk.
+    fn marked(&self, mark: Mark) -> Result<&Arc<Current>, ValueError> {
+        self.current
+            .as_ref()
+            .filter(|current| current.mark == mark)
+            .ok_or(ValueError::Stale)
+    }
+
+    /// The send of the value `id` waits, as the yes could not be read. The value keeps
+    /// all that it has.
+    fn hold_unread(&mut self, id: RequestId, now: Instant) {
+        let before = self.store.trouble(id);
+        let wait = self
+            .unread_until
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
+        let retry_at = now.checked_add(wait).max(before.map(|t| t.retry_at));
+        self.store.set_trouble(
+            id,
+            retry_at.map(|retry_at| Trouble {
+                fault: Fault::Unread,
+                count: before.map_or(0, |t| t.count),
+                retry_at,
+            }),
+        );
     }
 
     /// Forget the request of each value of `ids` that no page uses and no send gets: a
@@ -665,6 +707,10 @@ impl State {
         let value = self.store.trouble(id).and_then(|t| left(t.retry_at));
         let other = value.max(self.queue.wait(origin, now));
         let window = self.window_until.and_then(left);
+        let unread = self.unread_until.and_then(left);
+        if let Some(unread) = unread.filter(|unread| Some(*unread) >= window.max(other)) {
+            return Some(Waits::Unread(unread)).filter(|wait| !wait.free_in().is_zero());
+        }
         let wait = match (window, other) {
             (Some(window), other) if Some(window) >= other => Waits::Window(window),
             (_, Some(other)) => Waits::Other(other),
@@ -751,18 +797,25 @@ impl Shared {
         }
     }
 
-    /// The policy of `mark`, when it is the one of now and the yes is still the same.
+    /// The policy of `mark`, when it is the one of now and the yes on the disk is still
+    /// the same. Only a send asks: before it goes, and when its answer is taken in. A yes
+    /// that can not be read forgets nothing.
     fn current(&self, state: &mut State, mark: Mark) -> Result<Arc<Current>, ValueError> {
-        let current = state
-            .current
-            .as_ref()
-            .filter(|current| current.mark == mark)
-            .ok_or(ValueError::Stale)?;
-        if !current.grant.is_current(&self.folder) {
-            state.forget();
-            return Err(ValueError::Stale);
+        let current = Arc::clone(state.marked(mark)?);
+        match current.grant.look(&self.folder) {
+            OnDisk::Same => {
+                state.unread_until = None;
+                Ok(current)
+            }
+            OnDisk::Other => {
+                state.forget();
+                Err(ValueError::Stale)
+            }
+            OnDisk::Unread => {
+                state.unread_until = self.clock.mono().checked_add(YES_AGAIN);
+                Err(ValueError::Unread)
+            }
         }
-        Ok(Arc::clone(current))
     }
 
     /// Queue a send of the value `id`, or join the one that is there. Each limit is
@@ -781,6 +834,10 @@ impl Shared {
                 return Err(ValueError::Window {
                     free_in: Some(free_in),
                 })
+            }
+            Some(Waits::Unread(_)) => {
+                state.hold_unread(id, self.clock.mono());
+                return Err(ValueError::Unread);
             }
             Some(Waits::Other(free_in)) => return Err(ValueError::Wait { origin, free_in }),
             None => {}
@@ -849,6 +906,12 @@ impl Shared {
 
     /// The policy to send `job` under, with room in the budget taken.
     fn ready(&self, state: &mut State, job: &Job) -> Result<Arc<Current>, ValueError> {
+        state.marked(job.mark)?;
+        let now = self.clock.mono();
+        // One read for all that are queued, not one for each.
+        if state.unread_until.is_some_and(|until| now < until) {
+            return Err(ValueError::Unread);
+        }
         let current = self.current(state, job.mark)?;
         if let Err(refused) = self.budget.try_reserve(1) {
             let free_in = refused.free_in();
@@ -863,6 +926,9 @@ impl Shared {
         let current = match self.ready(&mut state, &job) {
             Ok(current) => current,
             Err(refused) => {
+                if refused == ValueError::Unread {
+                    state.hold_unread(job.id, self.clock.mono());
+                }
                 state
                     .queue
                     .job_done(origin, Health::Neutral, self.clock.mono());
@@ -902,14 +968,20 @@ impl Shared {
         .flatten();
 
         let mut state = self.held();
-        // A yes or a policy that went while the send ran takes the answer with it.
+        // A yes or a policy that went while the send ran takes the answer with it, and a
+        // yes that can not be read keeps it out.
         let (health, result) = match self.current(&mut state, job.mark) {
             Ok(current) => {
                 let (health, change) = self.take_in(&mut state, &current, &job, sent, got);
                 let value = state.given(job.id, self.clock.wall());
                 (health, Ok(Outcome { change, value }))
             }
-            Err(stale) => (Health::Neutral, Err(stale)),
+            Err(refused) => {
+                if refused == ValueError::Unread {
+                    state.hold_unread(job.id, self.clock.mono());
+                }
+                (Health::Neutral, Err(refused))
+            }
         };
         state.queue.job_done(origin, health, self.clock.mono());
         let id = job.id;

@@ -173,6 +173,14 @@ fn named(cause: &Cause) -> String {
 }
 
 fn old(cause: &Cause, from: SystemTime) -> String {
+    if let Some(why) = not_asked(cause.reason()) {
+        return format!(
+            "OLD: {}: {why}, since {}. The value below is from {}.",
+            named(cause),
+            utc(cause.since()),
+            utc(from)
+        );
+    }
     let gives = if cause.more() == 0 { "gives" } else { "give" };
     format!(
         "OLD: {} {gives} no answer since {}. The value below is from {}.",
@@ -180,6 +188,15 @@ fn old(cause: &Cause, from: SystemTime) -> String {
         utc(cause.since()),
         utc(from)
     )
+}
+
+/// The reason of a value that the folder did not ask for: its source is not at fault.
+fn not_asked(reason: &Reason) -> Option<String> {
+    match reason {
+        Reason::Fault(fault @ Fault::Unread) => Some(of_fault(*fault)),
+        Reason::Error(error @ ValueError::Unread) => Some(of_error(error)),
+        _ => None,
+    }
 }
 
 fn no_answer(cause: &Cause) -> String {
@@ -225,7 +242,7 @@ fn of_fault(fault: Fault) -> String {
     match fault {
         Fault::Full(full) => of_full(full).to_owned(),
         // Their texts are fixed: they hold no text of the server.
-        Fault::Answer(_) | Fault::Panic => fault.to_string(),
+        Fault::Answer(_) | Fault::Panic | Fault::Unread => fault.to_string(),
     }
 }
 
@@ -241,6 +258,7 @@ fn of_full(full: Full) -> &'static str {
 fn of_error(error: &ValueError) -> String {
     let text = match error {
         ValueError::Stale => "the yes of this folder changed",
+        ValueError::Unread => return of_fault(Fault::Unread),
         ValueError::NotNamed => "no page asked for this value",
         ValueError::Cache {
             rule: CacheRefused::Off,

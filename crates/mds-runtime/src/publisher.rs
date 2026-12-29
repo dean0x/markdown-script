@@ -521,7 +521,7 @@ impl Core {
             if !self.paused {
                 self.timers();
                 if std::mem::take(&mut self.stale) {
-                    self.regrant(Grant::stored(&self.folder));
+                    self.take_grant_again();
                 }
                 self.dispatch();
                 self.flush();
@@ -709,6 +709,17 @@ impl Core {
                 }
                 _ => true,
             };
+        }
+    }
+
+    /// Work under the stored yes of now. A folder that is not there, or a yes that can
+    /// not be read now, waits for a later turn.
+    fn take_grant_again(&mut self) {
+        if self.folder.identity_now().as_deref() != Some(self.folder.identity()) {
+            return;
+        }
+        if let Ok(grant) = Grant::read(&self.folder) {
+            self.regrant(grant);
         }
     }
 
@@ -1172,10 +1183,8 @@ impl Core {
     }
 
     fn landed(&mut self, id: RequestId, result: &Result<Outcome, ValueError>) {
-        // A send of an old yes says nothing about the values of now. But the yes can be
-        // gone with no word, and then this is the only sign.
+        // A send of an old yes says nothing about the values of now.
         if matches!(result, Err(ValueError::Stale | ValueError::Stopped)) {
-            self.stale |= !self.rights.grant.is_current(&self.folder);
             return;
         }
         let new = matches!(
@@ -1570,6 +1579,8 @@ impl Core {
 
     /// All that is due by the clock.
     fn timers(&mut self) {
+        // The yes can go with no word, and the values then know no page any more.
+        self.stale |= !self.values.holds_mark(self.rights.mark);
         let now = self.now();
         let Some(today) = self.today() else { return };
         if self.day != Some(today) {

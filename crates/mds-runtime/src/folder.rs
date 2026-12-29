@@ -780,7 +780,15 @@ impl Running {
         writer.prepare().map_err(FolderError::Git)?;
 
         // Taken before the yes is read: a later change then shows.
-        let yes = setup.grant.is_none().then(|| yes_stamp(&folder));
+        let stamp = yes_stamp(&folder);
+        let (grant, yes) = match setup.grant {
+            Some(grant) => (grant, None),
+            // A yes that can not be read now is read again at a look.
+            None => match Grant::read(&folder) {
+                Ok(grant) => (grant, Some(Some(stamp))),
+                Err(_) => (Grant::nothing(), Some(None)),
+            },
+        };
         let mut notes = Notes::default();
         let ignored = named_pages(&scan.pages, &writer);
         notes.ignore(write_ignore(&root, &folder, &ignored));
@@ -800,7 +808,6 @@ impl Running {
             permits: setup.permits,
             own_port: address.port(),
         };
-        let grant = setup.grant.unwrap_or_else(|| Grant::stored(&folder));
         let publisher = Publisher::launch(Arc::clone(&folder), values, grant, host)
             .map_err(FolderError::Values)?;
         publisher.set_pages(scan.pages.clone());

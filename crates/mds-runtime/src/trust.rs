@@ -14,13 +14,14 @@
 //! or query of a URL: a record holds names, origins and hashes only.
 
 use std::fmt;
+use std::io;
 
 use mds::{AllowItem, CheckedUrl, EntrySends, FixedText, Method, Origin, SentSource};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::is_own_address;
-use crate::state::{read_private, wait_for_lock, write_json, LiveFolder, StateError};
-use crate::text::safe_inline;
+use crate::state::{try_read_private, wait_for_lock, write_json, LiveFolder, StateError};
+use crate::text::{io_cause, safe_inline};
 
 /// The format of the yes file.
 const YES_VERSION: u32 = 1;
@@ -181,15 +182,35 @@ impl fmt::Debug for Grant {
     }
 }
 
+/// What a look at the yes on the disk finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnDisk {
+    Same,
+    /// Another yes, or none.
+    Other,
+    /// The system can not read it now.
+    Unread,
+}
+
 impl Grant {
     /// The stored yes of `folder`. A folder with no file that can be trusted, or with
-    /// another identity, has a yes for nothing.
+    /// another identity, has a yes for nothing; so has one whose yes can not be read now.
     #[must_use]
     pub fn stored(folder: &LiveFolder) -> Self {
-        Self {
-            records: read_yes(folder).unwrap_or_default(),
+        Self::read(folder).unwrap_or_else(|_| Self::nothing())
+    }
+
+    /// [`Grant::stored`], for a caller that keeps an earlier yes while the system can not
+    /// read the file.
+    ///
+    /// # Errors
+    ///
+    /// The error of the system.
+    pub fn read(folder: &LiveFolder) -> io::Result<Self> {
+        Ok(Self {
+            records: read_yes(folder)?.unwrap_or_default(),
             run: None,
-        }
+        })
     }
 
     /// No yes: that of a folder that has no state yet.
@@ -321,8 +342,15 @@ impl Grant {
 
     /// Whether the yes of `folder` still is the one of this grant. The yes of one run
     /// does not change.
-    pub(crate) fn is_current(&self, folder: &LiveFolder) -> bool {
-        self.run.is_some() || read_yes(folder).unwrap_or_default() == self.records
+    pub(crate) fn look(&self, folder: &LiveFolder) -> OnDisk {
+        if self.run.is_some() {
+            return OnDisk::Same;
+        }
+        match read_yes(folder) {
+            Ok(records) if records.as_deref().unwrap_or_default() == self.records => OnDisk::Same,
+            Ok(_) => OnDisk::Other,
+            Err(_) => OnDisk::Unread,
+        }
     }
 
     /// Whether a request of entries with the records `sends` carries a secret of the
@@ -364,7 +392,10 @@ pub fn give(
     if folder.identity_now().as_deref() != Some(folder.identity()) {
         return Err(TrustError::Changed);
     }
-    let mut records = read_yes(folder).unwrap_or_default();
+    // A yes that can not be read now is not replaced: its records would be lost.
+    let mut records = read_yes(folder)
+        .map_err(|e| StateError::State(safe_inline(io_cause(&e))))?
+        .unwrap_or_default();
     // A secret of an entry that a record takes a value from can be in either list.
     let both = [seen, &records].concat();
     if let Some(refused) = seen.iter().find_map(|record| never(record, &both)) {
@@ -542,11 +573,27 @@ enum StoredSource {
     },
 }
 
-/// The records of the yes file of `folder`. `None` for each file that is no yes.
-fn read_yes(folder: &LiveFolder) -> Option<Vec<EntrySends>> {
-    let identity = folder.identity_now()?;
-    let bytes = read_private(&folder.state_file("yes.json"), MAX_YES_BYTES)?;
-    let file: YesFile = serde_json::from_slice(&bytes).ok()?;
+/// The records of the yes file of `folder`. `None` for each file that is no yes, and an
+/// error when the system can not read it now.
+fn read_yes(folder: &LiveFolder) -> io::Result<Option<Vec<EntrySends>>> {
+    let records = records_on_disk(folder);
+    folder.count_yes_read();
+    records
+}
+
+fn records_on_disk(folder: &LiveFolder) -> io::Result<Option<Vec<EntrySends>>> {
+    let Some(identity) = folder.try_identity_now()? else {
+        return Ok(None);
+    };
+    let Some(bytes) = try_read_private(&folder.state_file("yes.json"), MAX_YES_BYTES)? else {
+        return Ok(None);
+    };
+    Ok(records_of(&bytes, &identity))
+}
+
+/// The records of the file `bytes`, when it is a yes of the folder `identity`.
+fn records_of(bytes: &[u8], identity: &str) -> Option<Vec<EntrySends>> {
+    let file: YesFile = serde_json::from_slice(bytes).ok()?;
     if file.version != YES_VERSION || file.identity != identity || file.records.len() > MAX_RECORDS
     {
         return None;

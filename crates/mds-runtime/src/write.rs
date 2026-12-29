@@ -360,8 +360,18 @@ pub struct DirIdentity {
 impl DirIdentity {
     /// The directory at `path`, through a symlink; `None` when there is none.
     pub fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_dir())?;
-        Some(Self::of_metadata(&meta))
+        Self::read(path).ok().flatten()
+    }
+
+    /// [`DirIdentity::of`], with the error of a system that can not say now.
+    pub(crate) fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(meta.is_dir().then(|| Self::of_metadata(&meta))),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The identity as text, for a record: two directories that are not equal give two

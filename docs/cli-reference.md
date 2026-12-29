@@ -574,7 +574,8 @@ Asks for each address that the stored yes does not cover.
 mds allow ./notes --remove
 ```
 
-After `--remove`, each page that reads a network address waits for a yes, as above.
+After `--remove`, `mds` sends no more requests for the folder.
+Each page that reads a network address then waits for a yes, as above, in about 2 seconds.
 
 Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed; `1` for "no";
 `2` with no terminal, or for a fault.

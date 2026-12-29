@@ -770,3 +770,73 @@ fn a_drop_ends_within_the_send_deadline() {
     assert!(matches!(change, Change::Faulted(_)), "{change:?}");
     gate.open();
 }
+
+// ── A yes that can not be read now ──────────────────────────────────────────
+
+/// Only a user with no right to the file sees this fault, so Unix has the test.
+#[cfg(unix)]
+#[test]
+fn a_yes_that_can_not_be_read_sends_nothing_and_forgets_nothing() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(json("1", &[]));
+    let (live, id) = compiled(&world, &clock, &one(&server.url("/a")));
+    clock.pass(500);
+    world.lock_yes(true);
+
+    assert_eq!(live.values.refresh(live.mark, id), Err(ValueError::Unread));
+
+    assert_eq!(server.count(), 1);
+    assert_eq!(live.values.named_count(), 1);
+    let kept = live.values.peek(live.mark, id).unwrap().unwrap();
+    assert_eq!(kept.fault, Some(Fault::Unread));
+    // It is tried again by itself, after a wait.
+    let due = live.values.due();
+    assert_eq!(due.now, Vec::new());
+    assert_eq!(due.next, Some(clock.wall() + Duration::from_secs(5)));
+
+    world.lock_yes(false);
+    clock.pass(5);
+    assert_eq!(live.values.due().now, vec![id]);
+    live.values.refresh(live.mark, id).unwrap();
+    assert_eq!(server.count(), 2);
+    let fresh = live.values.peek(live.mark, id).unwrap().unwrap();
+    assert_eq!(fresh.fault, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_yes_that_can_not_be_read_when_the_answer_comes_keeps_no_answer() {
+    let (world, clock, gate) = (World::new(), Hands::new(), Gate::default());
+    let server = held_back(&gate, json("1", &[]), json("2", &[]));
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+    clock.pass(500);
+    let pending = live.values.start_refresh(live.mark, id).unwrap();
+    server.wait_for(2);
+    world.lock_yes(true);
+    gate.open();
+
+    assert_eq!(pending.wait(), Err(ValueError::Unread));
+
+    world.lock_yes(false);
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "1");
+    assert_eq!(server.count(), 2);
+}
+
+#[test]
+fn a_yes_removed_after_a_stored_answer_was_given_sends_nothing() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(json("1", &[]));
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+
+    trust::remove(&live.folder).unwrap();
+    // A stored answer needs no read of the yes.
+    let reads = live.folder.yes_reads();
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "1");
+    assert_eq!(live.folder.yes_reads(), reads);
+    clock.pass(500);
+    assert_eq!(live.values.refresh(live.mark, id), Err(ValueError::Stale));
+
+    assert_eq!(server.count(), 1);
+}

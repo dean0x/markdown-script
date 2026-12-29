@@ -640,7 +640,9 @@ original source fails the check, the gate compares the tokens of the two sources
   and each value that a request sends. It stores SHA-256 hashes of the fixed text of each request
   (address, query, headers and body), not the text. A request that no yes covers is not sent, also
   after an edit of a template. A redirect to an origin that the yes does not name for the same entry
-  is refused. Only `GET` and `HEAD` requests can get a yes.
+  is refused. Only `GET` and `HEAD` requests can get a yes. `mds` reads the yes before each request
+  and again when the answer comes. If the system can not read it then, `mds` sends nothing and keeps
+  no answer.
 - **`--allow-net`.** It permits the named addresses for one run and stores nothing. A free text
   answer never goes into a URL or a header in such a run.
 - **The address of a folder.** It listens on `127.0.0.1` only, on a random port, and each request

@@ -174,6 +174,9 @@ pub enum Fault {
     Full(Full),
     /// The send stopped with a fault of this program.
     Panic,
+    /// The yes of the folder could not be read, so no send went or its answer is not
+    /// kept.
+    Unread,
 }
 
 impl fmt::Display for Fault {
@@ -192,6 +195,7 @@ impl fmt::Display for Fault {
             Self::Answer(_) => f.write_str("the answer can not be read"),
             Self::Full(full) => full.fmt(f),
             Self::Panic => f.write_str("the send stopped with a fault of this program"),
+            Self::Unread => f.write_str("the yes of this folder can not be read now"),
         }
     }
 }

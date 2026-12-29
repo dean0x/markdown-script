@@ -665,3 +665,160 @@ fn a_page_with_no_good_text_says_its_error_at_once() {
     site.writer.wait_for("p", ERROR);
     settle(&publisher);
 }
+
+// ── A yes that can not be read now ──────────────────────────────────────────
+
+/// Wait until the yes of the folder of `site` was read more than `before` times.
+#[track_caller]
+fn read_after(site: &Site, before: u64) {
+    let end = Instant::now() + LIMIT;
+    while site.folder.yes_reads() <= before {
+        assert!(Instant::now() < end, "the yes is not read");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A page that shows ten values of `server`, each with the lifetime `cache`.
+fn ten(server: &Server, cache: &str) -> String {
+    let entries: Vec<String> = (0..10)
+        .map(|n| {
+            format!(
+                "g{n}: {{url: '{}', cache: {cache}}}",
+                server.url(&format!("/{n}"))
+            )
+        })
+        .collect();
+    let body: String = (0..10).map(|n| format!("{{{{g{n}.id}}}} ")).collect();
+    page(&entries, &body)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_yes_that_can_not_be_read_for_a_moment_stops_no_refresh() {
+    let world = World::new();
+    let server = Server::start();
+    let site = Site::new(&world, "docs");
+    site.template("p", &deciding(&server.url("/g"), "1m"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "open");
+    settle(&publisher);
+
+    world.lock_yes(true);
+    let reads = site.folder.yes_reads();
+    pass(&site, &publisher, 50);
+    read_after(&site, reads);
+    world.lock_yes(false);
+    pass(&site, &publisher, 5);
+
+    server.wait_for(2);
+    let calls = site.writer.calls("p");
+    assert!(
+        calls.iter().all(|text| !text.contains("waits for a yes")),
+        "{calls:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn many_due_values_read_a_yes_that_can_not_be_read_one_time() {
+    let world = World::new();
+    let server = Server::start();
+    let site = Site::new(&world, "docs");
+    site.template("p", &ten(&server, "1m"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "1 1 1");
+    settle(&publisher);
+
+    world.lock_yes(true);
+    let reads = site.folder.yes_reads();
+    pass(&site, &publisher, 50);
+    read_after(&site, reads);
+    std::thread::sleep(Duration::from_millis(100));
+    pass(&site, &publisher, 0);
+
+    assert_eq!(site.folder.yes_reads(), reads + 1);
+    assert_eq!(server.count(), 10);
+}
+
+#[test]
+fn a_page_rendered_again_reads_the_yes_no_time() {
+    let world = World::new();
+    let server = Server::start();
+    let site = Site::new(&world, "docs");
+    site.template("p", &ten(&server, "forever"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "1 1 1");
+    settle(&publisher);
+    let reads = site.folder.yes_reads();
+
+    pass(&site, &publisher, 2 * 24 * 60 * 60);
+
+    site.writer.wait_for("p", "Confirmed on 2030-03-19");
+    assert_eq!(site.folder.yes_reads(), reads);
+    assert_eq!(server.count(), 10);
+}
+
+#[test]
+fn a_yes_that_was_away_for_a_moment_stops_no_refresh() {
+    let world = World::new();
+    let gate = Gate::default();
+    let server = once_then(&gate, &answer("1"));
+    let site = Site::new(&world, "docs");
+    site.template("p", &deciding(&server.url("/g"), "1m"));
+    site.template("q", "text q\n");
+    site.allow(&["p"]);
+    let publisher = site.start(&["p", "q"]);
+    site.writer.wait_for("p", "open");
+    settle(&publisher);
+    site.clock.pass(50);
+    publisher.wake();
+    server.wait_for(2);
+    // The publisher is busy with `q` while the answer comes.
+    let busy = site.writer.hold("q");
+    site.template("q", "another text\n");
+    publisher.files_changed(vec![site.path("_templates/q.mds")]);
+    busy.entered();
+
+    let yes = world.yes_files().remove(0);
+    let away = yes.with_extension("away");
+    std::fs::rename(&yes, &away).unwrap();
+    let reads = site.folder.yes_reads();
+    gate.open();
+    read_after(&site, reads);
+    std::fs::rename(&away, &yes).unwrap();
+    busy.open();
+
+    server.wait_for(3);
+}
+
+#[test]
+fn a_folder_that_was_away_for_a_moment_keeps_its_yes() {
+    let world = World::new();
+    let server = Server::start();
+    let site = Site::new(&world, "docs");
+    site.template("p", &deciding(&server.url("/g"), "1m"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "open");
+    settle(&publisher);
+    let folder = site.folder.path().to_owned();
+    let away = folder.with_extension("away");
+
+    std::fs::rename(&folder, &away).unwrap();
+    let reads = site.folder.yes_reads();
+    pass(&site, &publisher, 50);
+    read_after(&site, reads);
+    pass(&site, &publisher, 1);
+    std::fs::rename(&away, &folder).unwrap();
+    pass(&site, &publisher, 1);
+
+    server.wait_for(2);
+    let calls = site.writer.calls("p");
+    assert!(
+        calls.iter().all(|text| !text.contains("waits for a yes")),
+        "{calls:?}"
+    );
+}

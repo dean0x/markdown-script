@@ -1161,3 +1161,23 @@ fn a_secret_of_an_old_yes_is_told_before_the_question() {
     let own = [record(&["S"], vec![free])];
     assert_eq!(stored.old_secret(&own), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read() {
+    let world = World::new();
+    let folder = world.folder("docs");
+    let records = many(2);
+    yes(&folder, &records[..1]);
+    world.lock_yes(true);
+
+    let added = give(
+        &folder,
+        PersonAtTerminal::stated_by_the_caller(),
+        &records[1..],
+    );
+
+    world.lock_yes(false);
+    assert!(matches!(added, Err(TrustError::State(_))), "{added:?}");
+    assert_eq!(check(&folder, &records[..1]), Check::Allowed);
+}
