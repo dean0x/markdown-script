@@ -509,6 +509,19 @@ mod signals {
     }
 
     #[test]
+    fn a_stop_of_a_folder_with_no_page_left_says_only_that_it_stopped() {
+        let home = plain();
+        let start = Run::start(home.mds(&["start", "notes"]));
+        start.wait("Ctrl-C stops it");
+        fs::remove_file(home.notes().join("_templates/plain.mds")).unwrap();
+        until("the page goes", || !home.notes().join("plain.md").exists());
+        start.signal(libc::SIGINT);
+        let (code, text) = start.finish();
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.ends_with("\nStopped.\n"), "{text}");
+    }
+
+    #[test]
     fn a_no_to_the_example_writes_nothing_and_exits_0() {
         for typed in ["n\n", "\n", "\u{4}"] {
             let home = ordinary();

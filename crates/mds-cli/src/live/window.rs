@@ -374,14 +374,19 @@ fn ended(running: &Running, lines: &Lines<'_>, stop: Stop) -> i32 {
             safe_inline(answers.len())
         );
     }
-    if !lines.quiet && !running.told_a_page() {
-        ewriteln!("Stopped. No page got the stop text.");
-    } else if !lines.quiet {
+    if lines.quiet {
+        return 0;
+    }
+    if running.told_a_page() {
         let which = if failed.is_empty() { "" } else { "other " };
         ewriteln!(
             "Stopped. The {}pages now say that they are not kept current.",
             safe_inline(which)
         );
+    } else if pages.is_empty() && failed.is_empty() {
+        ewriteln!("Stopped.");
+    } else {
+        ewriteln!("Stopped. No page got the stop text.");
     }
     0
 }
