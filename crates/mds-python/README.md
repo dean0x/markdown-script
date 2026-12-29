@@ -9,6 +9,21 @@ the Node.js / WASM bindings. Output is byte-identical across every binding.
 pip install markdown-script
 ```
 
+## The `mds` command
+
+From version 0.14.0, the wheel also gives the `mds` command. You do not need Rust or Node.js.
+
+```bash
+mds --version
+mds build page.mds
+```
+
+There are wheels for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+On a different system, pip builds the package from the source package. The source package has no
+`mds` program. For the command there, run `cargo install mds-cli`.
+
+The [command reference](https://github.com/dean0x/markdown-script/blob/main/docs/cli-reference.md) gives each command.
+
 ## Quick start
 
 ```python

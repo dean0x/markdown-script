@@ -489,7 +489,8 @@ runtime on the affected platform. Do not proceed past a failing gate.
 
 Release-surface PRs — those touching `.github/workflows/release.yml`,
 `.github/actions/**`, `crates/mds-napi/**`, `crates/mds-python/**`,
-`scripts/verify-napi-names.mjs`, or `scripts/musl-load-probe.cjs` — also
+`scripts/verify-napi-names.mjs`, `scripts/musl-load-probe.cjs`,
+`scripts/verify-pack-contents.mjs`, `scripts/install-test.mjs`, or `scripts/install-test.py` — also
 trigger the workflow via the `pull_request` event, so a Dependabot bump to an
 action reachable only from a tag-guarded job is exercised on the PR instead of
 first running on a tag push after crates.io has published (PF-039).
@@ -572,15 +573,30 @@ The `credential-probe` job checks the registry inputs first. After it passes,
       A read-only job regenerates NOTICE and compares both copies (#136).
    2. **build-napi** (parallel with build-python) — cross-compiles the addon for
       all 7 targets.
-   3. **build-python** (parallel with build-napi) — builds `cp311-abi3` wheels for seven platforms and one sdist.
+   3. **build-program** (parallel with build-napi) — builds the `mds` program one time for
+      five targets: macOS x64 and arm64, Windows x64, and static Linux (musl) x64 and arm64.
+      It builds from `Cargo.lock` with no `--features`, and has no OIDC permission.
+      On Linux, `readelf` must find no shared library and no program interpreter, and
+      the processor must be correct. A positive control runs first. On macOS, `lipo`
+      must name the processor. On Windows, `mds.exe` must need no C runtime DLL (with a
+      positive control), and `mds.exe --version` must run.
+   4. **build-python** (after build-program) — builds `cp311-abi3` wheels for seven platforms and one sdist.
       It checks the Linux wheel linkage and the NOTICE entries in the sdist (#136).
-   4. **stage-and-verify-napi** — stages the seven platform packages with `LICENSE` and `NOTICE` after `build-napi`.
+      Each wheel leg downloads the program of its processor and system (both Linux wheel flavours
+      take the static one) into `crates/mds-python/markdown_script._markdown_script.data/scripts`,
+      sets the execute right, and lets maturin pack it. The wheel then gives the `mds` command.
+      `scripts/verify-pack-contents.mjs --wheel <target>` fails if the wheel does not have exactly
+      this program, or does not have the NOTICE of the package. The sdist must hold no program.
+   5. **stage-and-verify-napi** — stages the seven platform packages with `LICENSE` and `NOTICE`
+      after `build-napi` and `build-program`. It puts the program into each package (`mds`,
+      on Windows `mds.exe`). The gnu and musl packages of one processor get the same
+      static program. A failed `build-program` stops this job, so nothing reaches crates.io.
       It checks each packed file list for `NOTICE` before the **A3 name-gate** (#136).
       The last step runs the x64 Alpine load test (`linux-x64-musl`) inside `node:22-alpine`
       after the staged artifact upload, so the artifact is preserved even when
       the x64 test fails; if x64 fails, the arm64 job is skipped and both are
       re-run together after the fix.
-   5. **load-test-musl-arm64** — unguarded job on a native `ubuntu-24.04-arm`
+   6. **load-test-musl-arm64** — unguarded job on a native `ubuntu-24.04-arm`
       runner (no QEMU); downloads the `napi-staged` artifact; asserts the arm64
       ELF shape with a positive control; runs the arm64 Alpine load test
       (`linux-arm64-musl`) on `node:22-alpine` with a run block byte-identical
@@ -591,23 +607,37 @@ The `credential-probe` job checks the registry inputs first. After it passes,
       PF-038, #340).
       **build-npm** runs in parallel. It builds the WASM and TypeScript packages and packs all 15 npm tarballs.
       It checks the restored platform NOTICE files before the A3 re-run (#136), then the workspace pack lists.
+      An artifact keeps no execute right, so the job sets it on each program before the pack.
+      After the pack, `scripts/verify-pack-contents.mjs --programs` runs in the folder of the
+      tarballs and reads the seven platform `.tgz` files. It fails if a package has no program, a program has no execute right, or the
+      file header shows a different system or processor.
       It has no OIDC permission, so it can not publish (#516). It also runs on each PR and dry run.
-   6. **rehearse-publish-python** — pin shape, GHCR manifest, `docker pull` and
+   7. **rehearse-publish-python** — pin shape, GHCR manifest, `docker pull` and
       `twine check` (each with a positive control); uploads nothing and holds no
       OIDC token. publish-crates blocks on this so a broken action pin aborts
       before crates.io (irreversible).
-   7. **publish-crates** — blocked until `stage-and-verify-napi`, `build-npm`,
-      `load-test-musl-arm64`, `build-python`, AND `rehearse-publish-python`
+   8. **install-test** — installs the finished packages in an empty folder on macOS arm64 and x64,
+      Linux glibc x64 and arm64, Alpine x64 and arm64, and Windows x64. It takes the tarballs of
+      `build-npm`, the wheels of `build-python` and the programs of `build-program`, and builds nothing.
+      `scripts/install-test.mjs` installs `@mdscript/mds` from a registry on `127.0.0.1`, checks
+      that each installed program is byte for byte the built one, runs `mds --version` and a build,
+      and checks the message with no platform package. `scripts/install-test.py` does the install
+      and the build for the wheel, with no package index. On one glibc system and on Alpine, the
+      program also fetches from a local server by a host name.
+      On Alpine, `docker run` uses `node:22-alpine` and `python:3.11-alpine` with no network.
+      It has no OIDC permission. It also runs on each PR and dry run.
+   9. **publish-crates** — blocked until `stage-and-verify-napi`, `build-npm`,
+      `load-test-musl-arm64`, `build-python`, `install-test`, AND `rehearse-publish-python`
       succeed. `cargo publish` `mds-core`, polls the crates.io index for up to
       5 min (bounded, max 20 × 15 s), then publishes `mds-fetch` with the same
       bounded poll, then `mds-cli`. Spec S34 in
       `scripts/__test__/release-auth-probe.spec.mjs` pins this order.
-   8. **publish-npm**, then **publish-python** (`publish-python` `needs` `publish-npm`).
+  10. **publish-npm**, then **publish-python** (`publish-python` `needs` `publish-npm`).
       The npm job only installs the pinned npm, checks the manifest in each tarball of `build-npm`, and uploads them.
       The platform packages go first.
       It has no checkout, because GitHub grants the publish permission to the whole job (#516).
       The Python job publishes `markdown-script` with OIDC, PEP 740 attestations, and `skip-existing: true`.
-   9. **github-release** — `gh release create` with generated notes; runs only
+  11. **github-release** — `gh release create` with generated notes; runs only
       after all three publish jobs succeed.
 
    `publish-testpypi` never runs on a tag: it is guarded by `inputs.testpypi`,
@@ -626,7 +656,7 @@ the failed job tells you what has already happened: nothing publishes before
 | `Version gate` — version mismatch, CI-history gate on a still-running CI run, source hygiene | Nothing | Fix the cause. CI still running or just finished: wait for it, then `gh run rerun <run-id> --failed`. Wrong commit tagged (version mismatch, hygiene): delete the tag (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`), land the fix via PR, wait for its CI, re-tag. |
 | `Version gate` — stale NOTICE (#136) | Nothing | Run `refresh_notice` from [Check NOTICE freshness](#check-notice-freshness-136). Copy the result to both NOTICE paths in a pull request. If no registry has the version, move the tag to the corrected commit after CI passes. |
 | `Version gate` — cargo-about install or version check fails (#136) | Nothing | If the archive host failed temporarily, run `gh run rerun <run-id> --failed`. If the pin or archive is wrong, fix it in a pull request. Verify the local install and the release dry run. If no registry has the version, move the tag to the corrected commit after CI passes. |
-| `build-napi`, `build-python`, `Stage + verify platform packages`, `Build npm packages`, `Alpine load test (linux-arm64-musl)`, `Rehearse PyPI publish (no upload)` | Nothing | Transient (runner, Docker Hub pull, registry outage): `gh run rerun <run-id> --failed` — re-runs the failed jobs and their dependents; upstream artifacts are reused. Genuine defect: land the fix, bump to the next patch version, tag that. Do not move a tag that a defect was found on. |
+| `build-napi`, `build-program`, `build-python`, `Stage + verify platform packages`, `Build npm packages`, `Alpine load test (linux-arm64-musl)`, `Install test`, `Rehearse PyPI publish (no upload)` | Nothing | Transient (runner, Docker Hub pull, registry outage): `gh run rerun <run-id> --failed` — re-runs the failed jobs and their dependents; upstream artifacts are reused. Genuine defect: land the fix, bump to the next patch version, tag that. Do not move a tag that a defect was found on. |
 | `Publish to crates.io` at `Publish mds-core` — the v0.4.0 case: HTTP 403 from a revoked token, run 33569514359 | Nothing | Fix the secret or cause, then `gh run rerun <run-id> --failed`. |
 | `Publish to crates.io` after `mds-core` is live — index poll timeout, `Publish mds-fetch` failure | `mds-core@X.Y.Z` on crates.io (cannot be deleted; `cargo yank` only hides it from new resolutions) | Transient: `gh run rerun <run-id> --failed` — the `mds-core` step treats "already uploaded" as success and proceeds to `mds-fetch`. A new-crate scope error on the first `mds-fetch` release: fix the token scope (prerequisite 3), then rerun. Defect in `mds-fetch`: the version is consumed for the whole workspace (one coordinated version); land the fix, bump to the next patch, optionally `cargo yank --version X.Y.Z mds-core`, and say so in the GitHub Release body. |
 | `Publish to crates.io` after `mds-fetch` is live — index poll timeout, `Publish mds-cli` failure | `mds-core@X.Y.Z` and `mds-fetch@X.Y.Z` on crates.io | Transient: `gh run rerun <run-id> --failed` — the `mds-core` and `mds-fetch` steps treat "already uploaded" as success and proceed to `mds-cli`. Defect in `mds-cli`: land the fix, bump to the next patch, optionally yank both crates at X.Y.Z, and say so in the GitHub Release body. |
@@ -660,6 +690,7 @@ Across rows:
   - npm: `npm i @mdscript/mds` then `node -e "import('@mdscript/mds').then(m=>m.init())"`
   - Python: `pip install markdown-script` then
     `python -c "import markdown_script as m; print(m.compile('{{x}}', vars={'x':'ok'}).output)"`
+    and `mds --version`
 - Confirm `## [Unreleased]` is empty — `bump-version.mjs` inserts the new version
   heading beneath it and leaves the heading in place.
 

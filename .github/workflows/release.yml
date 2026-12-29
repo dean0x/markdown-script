@@ -11,7 +11,7 @@ name: Release
 # scripts/verify-pr-checks.mjs for exactly the five enumerated job names in
 # TIER_B_EXPECTED_SKIPPED). crates/mds-core/**, Cargo.toml, and package.json
 # are excluded on purpose: they change on most PRs and ci.yml already covers
-# them; a dependency sweep that does not touch the six paths below still needs
+# them; a dependency sweep that does not touch the nine paths below still needs
 # the manual workflow_dispatch dry-run.
 on:
   push:
@@ -25,6 +25,9 @@ on:
       - 'crates/mds-python/**'
       - 'scripts/verify-napi-names.mjs'
       - 'scripts/musl-load-probe.cjs'
+      - 'scripts/verify-pack-contents.mjs'
+      - 'scripts/install-test.mjs'
+      - 'scripts/install-test.py'
   workflow_dispatch:
     inputs:
       testpypi:
@@ -500,7 +503,7 @@ jobs:
           version: 0.16.0
       - name: Assert cargo-zigbuild is the pinned version
         if: matrix.settings.use-zig
-        run: |
+        run: &assert-zigbuild-pin |
           set -euo pipefail
           EXPECTED=0.23.0
           # Positive control (PF-013): the matcher must REJECT a wrong version.
@@ -522,7 +525,7 @@ jobs:
       - run: npm ci
       - name: Verify no lingering musl linker export or wrapper (no-op detector)
         if: matrix.settings.use-zig
-        run: |
+        run: &assert-no-musl-linker |
           set -euo pipefail
           # Resolve the wrapper cache exactly the way cargo-zigbuild does: its cache_dir()
           # (src/zig.rs) is dirs::cache_dir() - $XDG_CACHE_HOME when set, else $HOME/.cache -
@@ -542,7 +545,7 @@ jobs:
       # (not a restored cache from a prior run). The post-build step below asserts it.
       - name: Assert cargo-zigbuild 0.23.0 wrappers were generated
         if: matrix.settings.use-zig
-        run: |
+        run: &assert-zigbuild-wrappers |
           set -euo pipefail
           # Same resolution rule as the no-op detector (cargo-zigbuild's cache_dir(), src/zig.rs).
           CZB_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/cargo-zigbuild/0.23.0"
@@ -613,15 +616,177 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # A3/A7/D2 — stage the per-platform npm packages from the built .node files,
+  # Build the `mds` program one time for each of five targets. The seven npm
+  # platform packages carry it: the gnu and the musl package of one processor
+  # carry the same static Linux program, so it needs no C library of the system.
+  # The job runs the build tools of the repo, so it has no OIDC permission.
+  # No --features: the features of mds-cli are for tests and must not ship.
+  # ---------------------------------------------------------------------------
+  build-program:
+    name: Build program (${{ matrix.settings.target }})
+    needs: [version-gate]
+    if: ${{ !cancelled() && needs.version-gate.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            program: mds
+            arch: arm64
+          - host: macos-latest
+            target: x86_64-apple-darwin
+            program: mds
+            arch: x86_64
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            program: mds
+            machine: Advanced Micro Devices X86-64
+            use-zig: true
+          - host: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            program: mds
+            machine: AArch64
+            use-zig: true
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            program: mds.exe
+    runs-on: ${{ matrix.settings.host }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+      # Same compiler channel, zig setup and cache-key rule as build-napi.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.settings.target }}
+      # Before rust-cache, which deletes older binaries from ~/.cargo/bin when it saves (#339).
+      - name: Install cargo-zigbuild (pinned)
+        if: matrix.settings.use-zig
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39  # v2.90.3
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: cargo-zigbuild@0.23.0
+          fallback: none
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: ${{ matrix.settings.target }}
+      - name: Install zig
+        if: matrix.settings.use-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+        with:
+          version: 0.16.0
+      - name: Assert cargo-zigbuild is the pinned version
+        if: matrix.settings.use-zig
+        run: *assert-zigbuild-pin
+      - name: Verify no lingering musl linker export or wrapper (no-op detector)
+        if: matrix.settings.use-zig
+        run: *assert-no-musl-linker
+      - name: Build the program with zig
+        if: matrix.settings.use-zig
+        run: cargo zigbuild --locked --release -p mds-cli --bin mds --target ${{ matrix.settings.target }}
+      - name: Build the program
+        if: ${{ !matrix.settings.use-zig }}
+        env:
+          # A Windows with no developer tools can lack the C runtime DLL.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release -p mds-cli --bin mds --target ${{ matrix.settings.target }}
+      - name: Assert cargo-zigbuild 0.23.0 wrappers were generated
+        if: matrix.settings.use-zig
+        run: *assert-zigbuild-wrappers
+      - name: Assert the Linux program is static
+        if: ${{ endsWith(matrix.settings.target, '-linux-musl') }}
+        env:
+          TARGET: ${{ matrix.settings.target }}
+          MACHINE: ${{ matrix.settings.machine }}
+        run: |
+          set -euo pipefail
+          NEEDED_RE='\(NEEDED\)'
+          INTERP_RE='^ *INTERP '
+          # Positive control: the shell of the runner is dynamic, so the same two
+          # patterns must find its library and its interpreter.
+          readelf -W -h -l -d /bin/bash > "$RUNNER_TEMP/control.txt"
+          grep -Eq "$NEEDED_RE" "$RUNNER_TEMP/control.txt" || { echo "::error::control: no NEEDED entry found in /bin/bash"; exit 1; }
+          grep -Eq "$INTERP_RE" "$RUNNER_TEMP/control.txt" || { echo "::error::control: no program interpreter found in /bin/bash"; exit 1; }
+          file="target/$TARGET/release/mds"
+          readelf -W -h -l -d "$file" > "$RUNNER_TEMP/program.txt"
+          # A static program has no entry to find, so first prove that readelf read it.
+          grep -Eq '^ *LOAD ' "$RUNNER_TEMP/program.txt" || { echo "::error::no program header parsed from $file"; exit 1; }
+          grep -Eq "^ *Machine: +${MACHINE}\$" "$RUNNER_TEMP/program.txt" || { echo "::error::$file is not for ${MACHINE}"; exit 1; }
+          if grep -E "$NEEDED_RE" "$RUNNER_TEMP/program.txt"; then
+            echo "::error::$file needs a shared library; it must be static"
+            exit 1
+          fi
+          if grep -E "$INTERP_RE" "$RUNNER_TEMP/program.txt"; then
+            echo "::error::$file has a program interpreter; it must be static"
+            exit 1
+          fi
+          echo "$file is static, for ${MACHINE}"
+      - name: Assert the macOS processor
+        if: ${{ endsWith(matrix.settings.target, '-apple-darwin') }}
+        env:
+          TARGET: ${{ matrix.settings.target }}
+          ARCH: ${{ matrix.settings.arch }}
+        run: |
+          set -euo pipefail
+          file="target/$TARGET/release/mds"
+          ACTUAL=$(lipo -archs "$file")
+          [ "$ACTUAL" = "$ARCH" ] || { echo "::error::$file is for '${ACTUAL}', expected ${ARCH}"; exit 1; }
+          echo "$file is for ${ARCH}"
+      - name: Assert the Windows program needs no C runtime DLL
+        if: ${{ endsWith(matrix.settings.target, '-windows-msvc') }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.settings.target }}
+        run: |
+          set -euo pipefail
+          # The import table holds each DLL name as plain text, so read the whole file.
+          CRT_RE='(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)[a-z0-9_-]*\.dll'
+          crt_names() { LC_ALL=C grep -aoiE "$CRT_RE" "$1" | sort -u; }
+          # Positive control: the same compiler, with no static C runtime.
+          cd "$RUNNER_TEMP"
+          printf 'fn main() {}\n' > control.rs
+          rustc --target "$TARGET" -o control.exe control.rs
+          crt_names control.exe || { echo "::error::control: no C runtime DLL found in a program that needs it"; exit 1; }
+          file="$GITHUB_WORKSPACE/target/$TARGET/release/mds.exe"
+          [ -s "$file" ] || { echo "::error::there is no $file"; exit 1; }
+          if crt_names "$file"; then
+            echo "::error::mds.exe needs a C runtime DLL; it must be static"
+            exit 1
+          fi
+          echo "mds.exe needs no C runtime DLL"
+      - name: Assert the Windows program runs
+        if: ${{ endsWith(matrix.settings.target, '-windows-msvc') }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.settings.target }}
+        run: |
+          set -euo pipefail
+          OUT=$("target/$TARGET/release/mds.exe" --version)
+          printf '%s\n' "$OUT"
+          [[ "$OUT" == "mds "* ]] || { echo "::error::mds.exe --version did not name mds"; exit 1; }
+      # An artifact keeps no execute right. The jobs that use the file set it again.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: program-${{ matrix.settings.target }}
+          path: target/${{ matrix.settings.target }}/release/${{ matrix.settings.program }}
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # A3/A7/D2 — stage the per-platform npm packages from the built .node files
+  # and the mds program of each system,
   # then run the CRITICAL name<->loader gate. Runs on BOTH tag push and the
   # workflow_dispatch dry run; it never publishes. The publish job consumes the
   # exact staged tree this job uploads.
   # ---------------------------------------------------------------------------
   stage-and-verify-napi:
     name: Stage + verify platform packages
-    needs: [build-napi]
-    if: ${{ !cancelled() && needs.build-napi.result == 'success' }}
+    needs: [build-napi, build-program]
+    if: ${{ !cancelled() && needs.build-napi.result == 'success' && needs.build-program.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -641,6 +806,36 @@ jobs:
         run: |
           npx napi create-npm-dirs
           npx napi artifacts --output-dir .
+      # One folder for each artifact: the five programs share two file names.
+      - name: Download the program artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/programs
+          pattern: program-*
+      - name: Add the mds program to each platform package
+        shell: bash
+        env:
+          PROGRAMS: ${{ runner.temp }}/programs
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/napi-program.XXXXXX")
+          # add <platform package> <target of the program> <file name>
+          add() {
+            src="$PROGRAMS/program-$2/$3"
+            dir="crates/mds-napi/npm/$1"
+            [ -f "$src" ] || { echo "::error::no program for $1: $src"; exit 1; }
+            cp "$src" "$dir/$3"
+            chmod 755 "$dir/$3"
+            jq --arg file "$3" '.files += [$file]' "$dir/package.json" > "$work/package.json"
+            mv "$work/package.json" "$dir/package.json"
+          }
+          add darwin-arm64 aarch64-apple-darwin mds
+          add darwin-x64 x86_64-apple-darwin mds
+          add linux-x64-gnu x86_64-unknown-linux-musl mds
+          add linux-x64-musl x86_64-unknown-linux-musl mds
+          add linux-arm64-gnu aarch64-unknown-linux-musl mds
+          add linux-arm64-musl aarch64-unknown-linux-musl mds
+          add win32-x64-msvc x86_64-pc-windows-msvc mds.exe
       - name: Add LICENSE and NOTICE to each platform package
         shell: bash
         run: |
@@ -826,6 +1021,15 @@ jobs:
         with:
           name: napi-staged
           path: crates/mds-napi
+      # An artifact keeps no execute right, so set it again before the pack.
+      - name: Set the execute right on each program
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          programs=(crates/mds-napi/npm/*/mds crates/mds-napi/npm/*/mds.exe)
+          [ "${#programs[@]}" -eq 7 ] || { echo "::error::Expected seven programs; found ${#programs[@]}"; exit 1; }
+          chmod 755 "${programs[@]}"
       # A4 — regenerate index.d.ts on this host (hand-written index.js is
       # preserved by --no-js); the stray host .node is not in the package `files`.
       - name: Generate napi types
@@ -887,6 +1091,10 @@ jobs:
             npm pack --ignore-scripts --pack-destination "$OUT" "./$dir"
           done
           npm pack --ignore-scripts --pack-destination "$OUT" --workspaces
+      # npm publishes the .tgz files, so the check reads those.
+      - name: Assert the program in each platform tarball
+        working-directory: ${{ runner.temp }}/npm-packages
+        run: node "$GITHUB_WORKSPACE/scripts/verify-pack-contents.mjs" --programs
       # publish-npm runs the same check. Here, a fault stops the release before crates.io.
       - name: Check the npm tarballs
         shell: bash
@@ -1069,8 +1277,8 @@ jobs:
   # ---------------------------------------------------------------------------
   build-python:
     name: Build Python (${{ matrix.target || 'sdist' }})
-    needs: [version-gate]
-    if: ${{ !cancelled() && needs.version-gate.result == 'success' }}
+    needs: [version-gate, build-program]
+    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.build-program.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1078,37 +1286,44 @@ jobs:
           # --- manylinux (glibc) ---
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            program-target: x86_64-unknown-linux-musl
             manylinux: "2_17"
             plat-tag: manylinux_2_17_x86_64
             libc: glibc
           - host: ubuntu-latest
             target: aarch64-unknown-linux-gnu
+            program-target: aarch64-unknown-linux-musl
             manylinux: "2_17"
             plat-tag: manylinux_2_17_aarch64
             libc: glibc
           # --- musllinux ---
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
+            program-target: x86_64-unknown-linux-musl
             manylinux: musllinux_1_2
             plat-tag: musllinux_1_2_x86_64
             libc: musl
           - host: ubuntu-latest
             target: aarch64-unknown-linux-musl
+            program-target: aarch64-unknown-linux-musl
             manylinux: musllinux_1_2
             plat-tag: musllinux_1_2_aarch64
             libc: musl
           # --- macOS ---
           - host: macos-latest
             target: aarch64-apple-darwin
+            program-target: aarch64-apple-darwin
             plat-tag: macosx_.*_arm64
             expect-arch: arm64
           - host: macos-latest
             target: x86_64-apple-darwin
+            program-target: x86_64-apple-darwin
             plat-tag: macosx_.*_x86_64
             expect-arch: x86_64
           # --- Windows ---
           - host: windows-latest
             target: x86_64-pc-windows-msvc
+            program-target: x86_64-pc-windows-msvc
             plat-tag: win_amd64
           # --- sdist (source distribution, once) ---
           - host: ubuntu-latest
@@ -1144,6 +1359,20 @@ jobs:
         if: ${{ !matrix.sdist }}
         with:
           key: ${{ matrix.target }}-${{ matrix.manylinux }}
+      # --- the mds program of the wheel ---
+      # maturin packs the folder <module-name>.data beside pyproject.toml, and pip
+      # puts its scripts folder on PATH. The source package gets no program.
+      - name: Download the mds program
+        if: ${{ !matrix.sdist }}
+        uses: actions/download-artifact@v8
+        with:
+          name: program-${{ matrix.program-target }}
+          path: crates/mds-python/markdown_script._markdown_script.data/scripts
+      # An artifact keeps no execute right, and maturin takes the right from the file.
+      - name: Set the execute right on the mds program
+        if: ${{ !matrix.sdist }}
+        shell: bash
+        run: chmod 755 crates/mds-python/markdown_script._markdown_script.data/scripts/mds*
       # --- build wheel ---
       # The C cross compiler of the manylinux 2_17 aarch64 container does not define
       # the ACLE macro __ARM_ARCH, and the assembly of ring stops without it. The
@@ -1221,6 +1450,25 @@ jobs:
           [ "$WS_VER" = "$WHEEL_VER" ] \
             || { echo "::error::wheel version $WHEEL_VER != workspace version $WS_VER"; exit 1; }
           echo "Wheel version OK"
+      # --- program gate (all wheel legs) ---
+      - uses: actions/setup-node@v7
+        if: ${{ !matrix.sdist }}
+        with:
+          node-version: 22
+      - name: Assert the mds program in the wheel
+        if: ${{ !matrix.sdist }}
+        shell: bash
+        working-directory: dist
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # Control: an unknown target must end with exit code 2, so a check that
+          # did not run can not read as a pass.
+          rc=0
+          node ../scripts/verify-pack-contents.mjs --wheel no-such-target || rc=$?
+          [ "$rc" -eq 2 ] || { echo "::error::the wheel check did not run (exit $rc)"; exit 1; }
+          node ../scripts/verify-pack-contents.mjs --wheel "$TARGET"
       # --- libc linkage gate (Linux wheel legs only — readelf available) ---
       # Asserts the .so inside the wheel links the correct libc. A cross-compile
       # toolchain with no musl entry silently falls back to the host glibc
@@ -1322,6 +1570,10 @@ jobs:
             exit 1
           fi
           echo 'Sdist NOTICE control: exit 1, no match'
+          # A build from source has no program.
+          rc=0
+          grep -F -- '.data/' "$work/sdist.txt" || rc=$?
+          [ "$rc" -eq 1 ] || { echo "::error::Sdist must hold no data folder (grep exit $rc)"; exit 1; }
       # --- macOS arch gate (macOS wheel legs only — lipo available) ---
       # Darwin analogue of the Linux readelf gate (PF-038): asserts the .so inside
       # the wheel carries the expected architecture slice.
@@ -1343,6 +1595,139 @@ jobs:
           name: python-${{ matrix.target || 'sdist' }}
           path: dist/
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Install the finished packages in an empty folder on the seven systems, and
+  # run `mds` from them. It takes the tarballs of build-npm and the wheels of
+  # build-python, and builds nothing. It has no ref guard, so a pull request and
+  # a dry run test the same packages as a tag. publish-crates waits for it.
+  # On Alpine, docker runs from the host, as the Alpine load tests do.
+  # ---------------------------------------------------------------------------
+  install-test:
+    name: Install test (${{ matrix.platform }})
+    needs: [build-npm, build-program, build-python]
+    if: ${{ !cancelled() && needs.build-npm.result == 'success' && needs.build-program.result == 'success' && needs.build-python.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: macos-latest
+            platform: darwin-arm64
+            program-target: aarch64-apple-darwin
+            wheel: aarch64-apple-darwin
+            program: mds
+          - host: macos-15-intel
+            platform: darwin-x64
+            program-target: x86_64-apple-darwin
+            wheel: x86_64-apple-darwin
+            program: mds
+          - host: ubuntu-latest
+            platform: linux-x64-gnu
+            program-target: x86_64-unknown-linux-musl
+            wheel: x86_64-unknown-linux-gnu
+            program: mds
+            host-name: mds-install.test
+          - host: ubuntu-24.04-arm
+            platform: linux-arm64-gnu
+            program-target: aarch64-unknown-linux-musl
+            wheel: aarch64-unknown-linux-gnu
+            program: mds
+          - host: ubuntu-latest
+            platform: linux-x64-musl
+            program-target: x86_64-unknown-linux-musl
+            wheel: x86_64-unknown-linux-musl
+            program: mds
+            alpine: true
+            host-name: mds-install.test
+          - host: ubuntu-24.04-arm
+            platform: linux-arm64-musl
+            program-target: aarch64-unknown-linux-musl
+            wheel: aarch64-unknown-linux-musl
+            program: mds
+            alpine: true
+            host-name: mds-install.test
+          - host: windows-latest
+            platform: win32-x64-msvc
+            program-target: x86_64-pc-windows-msvc
+            wheel: x86_64-pc-windows-msvc
+            program: mds.exe
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@v7
+        if: ${{ !matrix.alpine }}
+        with:
+          node-version: 22
+      # The oldest Python of the wheel.
+      - uses: actions/setup-python@v7
+        if: ${{ !matrix.alpine }}
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: install-test/npm
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-${{ matrix.wheel }}
+          path: install-test/wheel
+      - uses: actions/download-artifact@v8
+        with:
+          name: program-${{ matrix.program-target }}
+          path: install-test/program
+      # On Alpine, docker adds the name instead.
+      - name: Add the host name of the test server
+        if: ${{ matrix.host-name && !matrix.alpine }}
+        shell: bash
+        env:
+          HOST_NAME: ${{ matrix.host-name }}
+        run: printf '127.0.0.1 %s\n' "$HOST_NAME" | sudo tee -a /etc/hosts
+      - name: Install the npm packages and run mds
+        if: ${{ !matrix.alpine }}
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          PROGRAM: ${{ matrix.program }}
+          HOST_NAME: ${{ matrix.host-name }}
+        run: |
+          set -euo pipefail
+          node scripts/install-test.mjs install-test/npm "$PLATFORM" "install-test/program/$PROGRAM" ${HOST_NAME:+"$HOST_NAME"}
+      - name: Install the wheel and run mds
+        if: ${{ !matrix.alpine }}
+        shell: bash
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: |
+          set -euo pipefail
+          python scripts/install-test.py install-test/wheel "install-test/program/$PROGRAM"
+      - name: Install both packages on Alpine and run mds
+        if: ${{ matrix.alpine }}
+        shell: bash
+        env:
+          NODE_IMAGE: node:22-alpine
+          PYTHON_IMAGE: python:3.11-alpine
+          PLATFORM: ${{ matrix.platform }}
+          HOST_NAME: ${{ matrix.host-name }}
+        run: |
+          set -euo pipefail
+          # A bounded retry, as in the Alpine load tests.
+          for image in "$NODE_IMAGE" "$PYTHON_IMAGE"; do
+            pulled=0
+            for i in 1 2 3; do
+              if timeout 300 docker pull --quiet "$image"; then pulled=1; break; fi
+              echo "::notice::docker pull attempt ${i}/3 failed for ${image}; retrying in 10 s"; sleep 10
+            done
+            [ "$pulled" -eq 1 ] || { echo "::error::docker pull failed for ${image} after 3 attempts"; exit 1; }
+          done
+          timeout 600 docker run --rm --network none --pull=never --add-host "$HOST_NAME:127.0.0.1" \
+            -v "$PWD:/w:ro" -w /w "$NODE_IMAGE" node scripts/install-test.mjs install-test/npm "$PLATFORM" install-test/program/mds "$HOST_NAME"
+          timeout 600 docker run --rm --network none --pull=never \
+            -v "$PWD:/w:ro" -w /w "$PYTHON_IMAGE" python -I scripts/install-test.py install-test/wheel install-test/program/mds
 
   # ===========================================================================
   # Rehearsal jobs — run on pull_request, workflow_dispatch, AND tag push.
@@ -1622,7 +2007,8 @@ jobs:
     # stage-and-verify-napi is listed here so the critical A3 name<->loader gate
     # (RELEASING.md "hard checkpoint") must pass before crates.io (irreversible)
     # publishes. Without this, the 7-target napi matrix can still be running while
-    # crates.io is already live at the new version.
+    # crates.io is already live at the new version. That job needs build-program,
+    # so a failed build of the mds program also stops the release here.
     # build-python is listed here so a Python wheel build failure aborts the
     # release before ANY registry write. crates.io is irreversible; blocking
     # on Python here avoids a partial state where crates.io is live but PyPI
@@ -1635,13 +2021,15 @@ jobs:
     # native arm64 runner must pass before the irreversible crates.io publish.
     # build-npm is listed here so that all 15 npm tarballs exist before the
     # irreversible crates.io publish (#516).
+    # install-test is listed here so the finished npm packages and wheels install
+    # and run on the seven systems before the irreversible crates.io publish.
     # Because the condition starts with !cancelled(), the implicit
     # success-of-dependencies gate is gone and the needs list is ordering-only;
     # every dependency's result must be enumerated as an if-conjunct. A needs
     # entry without its conjunct would let a failed load test reach cargo publish,
     # which is irreversible (PF-023, PF-047).
-    needs: [version-gate, stage-and-verify-napi, build-npm, load-test-musl-arm64, build-python, rehearse-publish-python]
-    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.stage-and-verify-napi.result == 'success' && needs.build-npm.result == 'success' && needs.load-test-musl-arm64.result == 'success' && needs.build-python.result == 'success' && needs.rehearse-publish-python.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [version-gate, stage-and-verify-napi, build-npm, load-test-musl-arm64, build-python, install-test, rehearse-publish-python]
+    if: ${{ !cancelled() && needs.version-gate.result == 'success' && needs.stage-and-verify-napi.result == 'success' && needs.build-npm.result == 'success' && needs.load-test-musl-arm64.result == 'success' && needs.build-python.result == 'success' && needs.install-test.result == 'success' && needs.rehearse-publish-python.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

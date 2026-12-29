@@ -14,6 +14,15 @@ Your prompts run your agents and your product. They deserve better than copy and
 cargo install mds-cli
 ```
 
+This gives you the `mds` command with [Rust](https://rustup.rs) 1.88+. From version 0.14.0, npm and pip give you the same command, and you do not need Rust:
+
+```bash
+npm install -g @mdscript/mds   # Node.js 22.12+
+pip install markdown-script    # Python 3.11+
+```
+
+The npm and pip packages have the program for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+
 ## Change one line here. Both agents change.
 
 ```
@@ -88,7 +97,7 @@ Find the untested paths. Write a test for each one.
 
 Claude Code reads an agent as one finished file. Markdown Script (MDS) builds that file from shared parts, so your agents can share a rule that the rest of the session never sees.
 
-The install needs [Rust](https://rustup.rs) 1.88+. Save the three files above in `agents/`, and build your first two agents:
+Save the three files above in `agents/`, and build your first two agents:
 
 ```console
 $ mds build agents --out-dir .claude/agents
