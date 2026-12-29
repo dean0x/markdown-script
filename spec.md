@@ -4877,6 +4877,13 @@ gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`)
 |---|---|
 | `the yes of this folder can not be read now` | The system can not read the stored yes. |
 
+**Waits after a fault.** A server that gives no answer, or answers with status 408, 429 or 500 to
+599, gets no request for 5 seconds, then twice as long after each such fault in a row, at most 15
+minutes (`the_wait_after_a_fault_doubles_up_to_15_minutes`). A longer `Retry-After`, at most 24
+hours, is used instead. A shorter one does not make the wait shorter
+(`a_broken_server_with_no_wait_leaves_requests_for_the_other_values`). A value with any fault
+waits in the same steps before its own next request.
+
 **The yes and each request.** `mds` reads the stored yes before each request and again when the
 answer comes. To give a stored value to a page, it does not read the yes. A running program sees a
 changed yes at its next look, in about 2 seconds or less, and a page can show a stored value until

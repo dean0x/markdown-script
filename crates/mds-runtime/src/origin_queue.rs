@@ -16,9 +16,9 @@ use mds::{Date, Origin};
 
 /// The most origins that send at one time.
 pub const ORIGINS_AT_ONCE: usize = 4;
-/// The wait after the first fault with no `Retry-After`.
+/// The wait after the first fault.
 pub const FIRST_WAIT: Duration = Duration::from_secs(5);
-/// The longest wait after faults with no `Retry-After`.
+/// The longest wait that faults alone give.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 /// The longest time of a `Retry-After` that counts.
 pub const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -94,7 +94,8 @@ fn number(text: &str, digits: usize) -> Option<u64> {
 pub enum Health {
     /// A good answer: the origin starts again with no fault.
     Good,
-    /// A fault, with the time of `Retry-After` when the server gave one.
+    /// A fault, with the time of `Retry-After` when the server gave one. That time never
+    /// makes the wait after the faults shorter.
     Fault(Option<Duration>),
     /// A good answer that asks for a wait.
     Asked(Duration),
@@ -179,11 +180,11 @@ impl<J> OriginQueue<J> {
                 return;
             }
             Health::Neutral => return,
-            Health::Asked(time) | Health::Fault(Some(time)) => time,
-            Health::Fault(None) => {
+            Health::Asked(time) => time,
+            Health::Fault(asked) => {
                 let state = self.origins.entry(origin.clone()).or_default();
                 state.faults = state.faults.saturating_add(1);
-                backoff(state.faults)
+                backoff(state.faults).max(asked.unwrap_or_default())
             }
         };
         let state = self.origins.entry(origin.clone()).or_default();

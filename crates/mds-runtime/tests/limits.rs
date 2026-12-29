@@ -225,14 +225,19 @@ fn the_wait_after_a_fault_doubles_up_to_15_minutes() {
     assert_eq!(queue.wait(&a, now), Some(Duration::from_secs(5)));
 }
 
-/// The time that a server asks for stops its origin for that time. It is no step of the
-/// doubled wait. A fault of one value changes nothing.
+/// The time that a server asks for stops its origin for that time. A fault with a time
+/// still counts, and the origin waits for the longer of the two waits. A good answer that
+/// asks for a wait is no fault. A fault of one value changes nothing.
 #[test]
 fn the_time_that_a_server_asks_for_stops_the_origin() {
     let a = origin("a.example");
     let now = Instant::now();
     let half = Duration::from_secs(30);
-    for health in [Health::Fault(Some(half)), Health::Asked(half)] {
+    // The wait of a fault that follows: the second step after a fault, else the first.
+    for (health, after) in [
+        (Health::Fault(Some(half)), 2 * FIRST_WAIT),
+        (Health::Asked(half), FIRST_WAIT),
+    ] {
         let mut queue = OriginQueue::<u32>::default();
         queue.push(a.clone(), 0);
         sent(queue.next_job(now));
@@ -246,8 +251,19 @@ fn the_time_that_a_server_asks_for_stops_the_origin() {
         queue.push(a.clone(), 4);
         sent(queue.next_job(now + half));
         queue.job_done(&a, Health::Fault(None), now + half);
-        let first = Some(FIRST_WAIT);
-        assert_eq!(queue.wait(&a, now + half), first, "after {health:?}");
+        assert_eq!(queue.wait(&a, now + half), Some(after), "after {health:?}");
+    }
+    // A short time of a server does not make the doubled wait short.
+    let mut queue = OriginQueue::<u32>::default();
+    let mut at = now;
+    for (asked, wait) in [(0, 5), (1, 10), (30, 30), (0, 40)] {
+        queue.push(a.clone(), 6);
+        sent(queue.next_job(at));
+        let asked = Duration::from_secs(asked);
+        queue.job_done(&a, Health::Fault(Some(asked)), at);
+        let wait = Duration::from_secs(wait);
+        assert_eq!(queue.wait(&a, at), Some(wait), "{asked:?}");
+        at += wait;
     }
     let mut queue = OriginQueue::<u32>::default();
     queue.push(a.clone(), 2);
@@ -453,21 +469,21 @@ fn a_429_stops_the_origin_and_later_faults_double_the_wait() {
     let sent = server.count();
     clock.pass(1);
 
-    // Faults of the origin in a row: 5 s, then 10 s.
+    // The 429 was the first fault of the origin in a row, so the next waits are 10 s and
+    // 20 s.
     set("500", "500");
     assert_eq!(fault(b), status(500));
-    waits(a, 5);
-    clock.pass(5);
+    waits(a, 10);
+    clock.pass(10);
     assert_eq!(fault(a), status(500));
-    waits(b, 10);
-    clock.pass(9);
+    waits(b, 20);
+    clock.pass(19);
     waits(b, 1);
     clock.pass(1);
     set("500", "");
     assert_eq!(fault(b), Change::Unchanged);
 
-    // A good answer set the wait back. Value `a` has its own wait of 20 s.
-    clock.pass(10);
+    // A good answer set the wait back, and the wait of value `a` itself is over.
     assert_eq!(fault(a), status(500));
     waits(b, 5);
     assert_eq!(server.count(), sent + 4);
@@ -510,4 +526,59 @@ fn an_answer_that_can_not_be_read_does_not_stop_its_origin() {
         let again = live.values.refresh(live.mark, a);
         assert!(matches!(again, Err(ValueError::Wait { .. })), "{again:?}");
     }
+}
+
+/// A broken server that asks to be asked again at once does not take the requests of its
+/// folder.
+#[test]
+fn a_broken_server_with_no_wait_leaves_requests_for_the_other_values() {
+    let (world, clock) = (World::new(), Hands::new());
+    let broken = Server::replying(reply("503 Busy", &[("retry-after", "0")], ""));
+    let good = Server::start();
+    // A module has at most 64 entries, so four pages hold the 200 values.
+    let pages: Vec<String> = (0..4)
+        .map(|part| {
+            let entries: Vec<String> = (part * 50..(part + 1) * 50)
+                .map(|n| {
+                    let url = broken.url(&format!("/{n}"));
+                    format!("u{n}: {{url: '{url}', cache: 1m}}")
+                })
+                .collect();
+            page(&entries, "text")
+        })
+        .collect();
+    let other = two(&good.url("/b"));
+    let mut live = Live::open(&world, "folder", &clock);
+    for many in &pages {
+        live.allow(many);
+    }
+    live.allow(&other);
+    live.compile("b.mds", &other).unwrap();
+    let b = live.requests(&other)[0].id();
+    for (part, many) in pages.iter().enumerate() {
+        let requests = live.requests(many);
+        assert_eq!(requests.len(), 50);
+        let user = format!("{part}.mds");
+        let given = live.values.give(live.mark, &user, &requests);
+        assert!(given.iter().all(Result::is_err));
+    }
+    assert_eq!(live.values.named_count(), 201);
+
+    for second in (0..600).step_by(2) {
+        let due = live.values.due().now;
+        let sends: Vec<_> = due
+            .into_iter()
+            .filter_map(|id| live.values.start_refresh(live.mark, id).ok())
+            .collect();
+        for send in sends {
+            // Refused in the queue, or a fault.
+            let _ = send.wait();
+        }
+        let kept = live.values.peek(live.mark, b).unwrap().unwrap();
+        assert!(!kept.past_end, "the other value ended at {second} s");
+        clock.pass(2);
+    }
+
+    assert!(broken.count() <= 10, "{}", broken.count());
+    assert!(good.count() >= 10, "{}", good.count());
 }
