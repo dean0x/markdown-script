@@ -4884,6 +4884,11 @@ hours, is used instead. A shorter one does not make the wait shorter
 (`a_broken_server_with_no_wait_leaves_requests_for_the_other_values`). A value with any fault
 waits in the same steps before its own next request.
 
+**A clock that jumps.** After a sleep or a clock that was set forward, `mds` makes each page again
+from its files and asks only for the values that are due by the clock
+(`a_jump_forward_asks_for_no_value_that_is_still_good`). After a clock that was set back, it asks
+for each value (`a_clock_that_goes_back_asks_for_each_value`).
+
 **The yes and each request.** `mds` reads the stored yes before each request and again when the
 answer comes. To give a stored value to a page, it does not read the yes. A running program sees a
 changed yes at its next look, in about 2 seconds or less, and a page can show a stored value until

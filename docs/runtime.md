@@ -316,7 +316,9 @@ A kill, a crash or a loss of power writes no stop text. The page stays as it was
 Then its end time or its day is the only safety.
 On a page that does not decide, a reader can see the fault only after about 2 days.
 
-During sleep, the pages do not change. When the computer wakes, `mds` checks each value again.
+During sleep, the pages do not change. When the computer wakes, `mds` makes each page again from its files.
+It reads again only the values whose time to be read came during the sleep.
+After a clock that was set back, it checks each value again.
 
 When you start the command again, a page keeps its old line until `mds` can use or check its values again.
 

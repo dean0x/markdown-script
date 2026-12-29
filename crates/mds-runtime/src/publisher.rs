@@ -152,6 +152,14 @@ pub trait PageWriter: Send + Sync + 'static {
     fn await_later(&self, _pages: &[String], _limit: Duration) {}
 }
 
+/// Which way the clock of the computer jumped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jump {
+    /// Also after a sleep.
+    Forward,
+    Back,
+}
+
 /// One page of the folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageSpec {
@@ -179,7 +187,7 @@ enum Event {
     WriteAgain(Vec<String>),
     Wake,
     Pause(bool),
-    Recheck,
+    Recheck(Jump),
     Landed(RequestId, Result<Outcome, ValueError>),
     Compiled(Box<Finished>),
     Settle(Sender<()>),
@@ -552,7 +560,7 @@ impl Core {
             }
             Event::Wake | Event::Stop(_) => {}
             Event::Pause(paused) => self.pause(paused),
-            Event::Recheck => self.recheck(),
+            Event::Recheck(jump) => self.recheck(jump),
             Event::Landed(id, result) => self.landed(id, &result),
             Event::Compiled(finished) => self.compiled(*finished),
             Event::Settle(reply) => self.settles.push(reply),
@@ -569,17 +577,26 @@ impl Core {
         }
     }
 
-    /// The clock of the computer jumped, or it slept: each value is checked again.
-    fn recheck(&mut self) {
-        for id in self.values.named_ids() {
-            if matches!(
-                self.values.start_refresh(self.rights.mark, id),
-                Err(ValueError::Stale)
-            ) {
-                self.stale = true;
+    /// The clock of the computer jumped, or it slept: each page is made again from the
+    /// files. After a jump forward the timers ask for the values that are due. A clock
+    /// that went back says nothing of the age of a value, so each one is checked.
+    fn recheck(&mut self, jump: Jump) {
+        if jump == Jump::Back {
+            for id in self.values.named_ids() {
+                self.start_refresh(id);
             }
         }
         self.read_all_again();
+    }
+
+    /// Ask for a new value of `id`. A send that can not go now is tried by a later turn.
+    fn start_refresh(&mut self, id: RequestId) {
+        if matches!(
+            self.values.start_refresh(self.rights.mark, id),
+            Err(ValueError::Stale)
+        ) {
+            self.stale = true;
+        }
     }
 
     /// Make each page again, from the files as they are now.
@@ -1595,12 +1612,7 @@ impl Core {
             self.switch();
         }
         for id in self.values.due().now {
-            if matches!(
-                self.values.start_refresh(self.rights.mark, id),
-                Err(ValueError::Stale)
-            ) {
-                self.stale = true;
-            }
+            self.start_refresh(id);
         }
         self.expire(now);
         self.expire_demands();
@@ -2068,9 +2080,9 @@ impl Publisher {
         self.post(Event::Pause(paused));
     }
 
-    /// Check each value and file again: the computer slept, or its clock jumped.
-    pub fn recheck(&self) {
-        self.post(Event::Recheck);
+    /// Make each page again, from its files: the computer slept, or its clock jumped.
+    pub fn recheck(&self, jump: Jump) {
+        self.post(Event::Recheck(jump));
     }
 
     /// What the compiles of the pages read or looked for.

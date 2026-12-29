@@ -30,7 +30,7 @@ use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher as _};
 use crate::burst::{is_content_event, DebounceWindow, EmptyHold, HoldVerdict};
 use crate::folder::{left_over, named_pages, scan, write_ignore, Notes, Root, Scan, TEMPLATES};
 use crate::publish::{OnDisk, Writer};
-use crate::publisher::{PageSpec, PageWriter, Publisher};
+use crate::publisher::{Jump, PageSpec, PageWriter, Publisher};
 use crate::refresh::Clock;
 use crate::repo::FileStamp;
 use crate::snapshot::Watched;
@@ -373,21 +373,22 @@ impl Looker {
         tally.told.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Whether the clock of the computer and the steady clock went apart.
-    fn jumped(&self, memory: &mut Memory) -> bool {
+    /// Where the clock of the computer went, when it and the steady clock went apart.
+    fn jumped(&self, memory: &mut Memory) -> Option<Jump> {
         let (wall, mono) = (self.clock.wall(), self.clock.mono());
         let (then, since) = std::mem::replace(&mut memory.clocks, (wall, mono));
         let steady = mono.saturating_duration_since(since);
-        let apart = match wall.duration_since(then) {
-            Ok(passed) => passed.abs_diff(steady),
-            Err(back) => back.duration().saturating_add(steady),
+        let (apart, jump) = match wall.duration_since(then) {
+            Ok(passed) if passed > steady => (passed.saturating_sub(steady), Jump::Forward),
+            Ok(passed) => (steady.saturating_sub(passed), Jump::Back),
+            Err(back) => (back.duration().saturating_add(steady), Jump::Back),
         };
-        apart > JUMP
+        (apart > JUMP).then_some(jump)
     }
 
     fn look(&mut self, memory: &mut Memory, watcher: &mut Watcher, tally: &Tally) {
-        if self.jumped(memory) {
-            self.publisher.recheck();
+        if let Some(jump) = self.jumped(memory) {
+            self.publisher.recheck(jump);
             self.tell(tally);
         }
         let gone = self.folder.identity_now().as_deref() != Some(self.folder.identity());

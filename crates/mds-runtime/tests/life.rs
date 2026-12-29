@@ -376,21 +376,70 @@ fn a_full_disk_keeps_the_old_page_until_a_write_works() {
 
 // ── Time and the live folder ────────────────────────────────────────────────
 
-#[test]
-fn after_a_clock_that_jumped_each_value_is_checked_again() {
+/// A running folder whose page `node` shows 50 values of one server, each good for one
+/// day, at rest.
+fn fifty_values() -> (Folder, Running, Server) {
     let server = Server::start();
     let live = Folder::new();
-    live.template("node", &remote(&server));
+    let entries: Vec<String> = (0..50)
+        .map(|n| {
+            format!(
+                "g{n}: {{url: '{}', cache: 1d}}",
+                server.url(&format!("/{n}"))
+            )
+        })
+        .collect();
+    live.template("node", &page(&entries, "id {{g0.id}} {{g49.id}}"));
     allow(&live, "node");
     let running = live.start_with(still(&live));
-    live.holds("node.md", "id 1");
+    live.holds("node.md", "id 1 1");
     looked(&running);
-    assert_eq!(server.count(), 1);
-    // Ten minutes, as after a sleep: the value is still good by the clock.
+    assert_eq!(server.count(), 50);
+    (live, running, server)
+}
+
+/// The clock of the computer is set `seconds` ahead, as after a sleep of this length.
+fn slept(live: &Folder, running: &Running, seconds: u64) {
     let wall = mds_runtime::refresh::Clock::wall(&*live.clock);
-    live.clock.set_wall(wall + Duration::from_secs(600));
+    live.clock.set_wall(wall + Duration::from_secs(seconds));
+    looked(running);
+}
+
+/// The requests that `server` has after a short time with none more.
+fn settled_count(server: &Server) -> usize {
+    thread::sleep(Duration::from_millis(200));
+    server.count()
+}
+
+#[test]
+fn a_jump_forward_asks_for_no_value_that_is_still_good() {
+    let (live, running, server) = fifty_values();
+
+    for _ in 0..12 {
+        slept(&live, &running, 60 * 60);
+    }
+    assert_eq!(settled_count(&server), 50);
+
+    // Control: each value that ended in a sleep is asked for at once.
+    slept(&live, &running, 24 * 60 * 60);
+    server.wait_for(100);
+    assert_eq!(settled_count(&server), 100);
+}
+
+#[test]
+fn a_clock_that_goes_back_asks_for_each_value() {
+    let (live, running, server) = fifty_values();
+    // Two hours pass on both clocks, so no value has its check after the time that the
+    // clock goes back to.
+    live.clock.pass(2 * 60 * 60);
     looked(&running);
-    server.wait_for(2);
+    assert_eq!(settled_count(&server), 50);
+    let wall = mds_runtime::refresh::Clock::wall(&*live.clock);
+
+    live.clock.set_wall(wall - Duration::from_secs(60 * 60));
+    looked(&running);
+
+    server.wait_for(100);
 }
 
 #[test]
