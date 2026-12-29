@@ -350,11 +350,11 @@ stops without it. Thus the `Build wheel` step sets
 
 Both musl matrix entries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) use
 `napi build --platform --release --target <triple> --no-js -x`. The `-x` flag instructs
-`@napi-rs/cli` 3.8.6 to run `cargo zigbuild` instead of `cargo build` for non-Windows targets;
+`@napi-rs/cli` 3.10.12 to run `cargo zigbuild` instead of `cargo build` for non-Windows targets;
 it cannot be combined with `--use-napi-cross`.
 
 **cargo-zigbuild 0.23.0** is pinned via `taiki-e/install-action` at SHA
-`5b4d68e2e660441203ab128a23676f1e4faf1532` (= v2.86.3, composite action; SHA pin is correct
+`cfdb7ed4ccc7c7dce37759eae89dc5674b469b39` (= v2.90.3, composite action; SHA pin is correct
 by the general rule of KB-AP-4) with `tool: cargo-zigbuild@0.23.0`, `fallback: none`, placed BEFORE
 `Swatinem/rust-cache`. Step ordering in `build-napi` (musl legs):
 
