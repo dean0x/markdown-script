@@ -3752,3 +3752,9 @@ fn page_text_helpers_exist() {
     let _: fn(std::time::SystemTime) -> Option<mds::Date> = mds::Date::of_time;
     let _: fn(mds::Date) -> Option<std::time::SystemTime> = mds::Date::start;
 }
+
+/// The function that a Rust host uses to say where an address is.
+#[test]
+fn address_kind_exists() {
+    let _: fn(std::net::IpAddr) -> Option<mds::AddressKind> = mds::address_kind;
+}

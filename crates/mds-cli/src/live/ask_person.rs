@@ -2,9 +2,9 @@
 //! Each name in it goes through the escapes of a line, so a template draws no line of it.
 
 use std::io::{BufRead as _, BufReader, IsTerminal as _, Read};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
-use mds::{AllowItem, EntrySends, Host, MdsError, Origin, SentSource};
+use mds::{AddressKind, AllowItem, EntrySends, Host, MdsError, Origin, SentSource};
 use mds_runtime::folder::{NotListed, PageSends};
 use mds_runtime::trust::{Check, Grant, Refused, SinceYes, TextPart, TrustError};
 
@@ -16,6 +16,7 @@ const MAX_ANSWER: u64 = 1024;
 
 const HERE: &str = " (a program on this computer)";
 const NEAR: &str = " (in your own network)";
+const SPECIAL: &str = " (a special address, not on the internet)";
 
 #[derive(Clone, Copy)]
 pub(super) enum Question {
@@ -389,39 +390,20 @@ fn source(source: &SentSource) -> String {
 /// Where an address is, when it is not on the internet. A name can point anywhere; the
 /// request checks the address that it gets.
 fn place(origin: &Origin) -> &'static str {
-    match origin.host() {
-        Host::Name(name) if name == "localhost" || name.ends_with(".localhost") => HERE,
-        Host::V4(address) => place_v4(*address),
-        Host::V6(address) => match address.to_ipv4_mapped() {
-            Some(mapped) => place_v4(mapped),
-            None => place_v6(*address),
-        },
-        _ => "",
-    }
-}
-
-fn place_v4(address: Ipv4Addr) -> &'static str {
-    let [first, second, ..] = address.octets();
-    if address.is_loopback() || first == 0 {
-        HERE
-    } else if address.is_private()
-        || address.is_link_local()
-        || (first == 100 && (64..128).contains(&second))
-    {
-        NEAR
-    } else {
-        ""
-    }
-}
-
-fn place_v6(address: Ipv6Addr) -> &'static str {
-    let first = address.segments()[0];
-    if address.is_loopback() || address.is_unspecified() {
-        HERE
-    } else if first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80 || first & 0xffc0 == 0xfec0 {
-        NEAR
-    } else {
-        ""
+    let kind = match origin.host() {
+        Host::Name(name) if name == "localhost" || name.ends_with(".localhost") => {
+            Some(AddressKind::ThisComputer)
+        }
+        Host::V4(address) => mds::address_kind(IpAddr::V4(*address)),
+        Host::V6(address) => mds::address_kind(IpAddr::V6(*address)),
+        _ => None,
+    };
+    match kind {
+        None => "",
+        Some(AddressKind::ThisComputer) => HERE,
+        Some(AddressKind::OwnNetwork) => NEAR,
+        // A kind of a newer version of mds-core is not on the internet either.
+        Some(_) => SPECIAL,
     }
 }
 
@@ -541,8 +523,28 @@ mod tests {
             "https://100.64.0.1",
             "https://[fd00::1]",
             "https://[fe80::1]",
+            "https://[fec0::1]",
+            "https://[::ffff:10.0.0.1]",
         ] {
             assert_eq!(at(text), " (in your own network)", "{text}");
+        }
+        for text in [
+            "https://192.0.0.1",
+            "https://198.18.0.5",
+            "https://224.0.0.1",
+            "https://240.0.0.1",
+            "https://255.255.255.255",
+            "https://[::2]",
+            "https://[::ffff:0:808:808]",
+            "https://[64:ff9b::a00:1]",
+            "https://[64:ff9b:1::1]",
+            "https://[2001::1]",
+            "https://[2002::1]",
+            "https://[ff02::1]",
+            "https://[::ffff:8.8.8.8]",
+        ] {
+            let special = " (a special address, not on the internet)";
+            assert_eq!(at(text), special, "{text}");
         }
         for text in ["https://a.test", "https://8.8.8.8", "https://100.128.0.1"] {
             assert_eq!(at(text), "", "{text}");
