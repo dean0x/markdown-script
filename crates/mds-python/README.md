@@ -11,7 +11,7 @@ pip install markdown-script
 
 ## The `mds` command
 
-The wheel also gives the `mds` command. You do not need Rust or Node.js.
+From version 0.14.0, the wheel also gives the `mds` command. You do not need Rust or Node.js.
 
 ```bash
 mds --version

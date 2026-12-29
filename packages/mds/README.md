@@ -10,7 +10,7 @@ npm install @mdscript/mds
 
 ## The `mds` command
 
-This package also gives the `mds` command. You do not need Rust.
+From version 0.14.0, this package also gives the `mds` command. You do not need Rust.
 
 ```sh
 npx @mdscript/mds build page.mds
