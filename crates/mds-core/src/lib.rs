@@ -96,7 +96,7 @@ pub use data::request::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use data::sends::{EntrySends, SentSource};
 #[cfg(not(target_arch = "wasm32"))]
-pub use data::step::UsedRequest;
+pub use data::step::{BadAnswer, UsedRequest};
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
 pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};

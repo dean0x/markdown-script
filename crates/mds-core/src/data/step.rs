@@ -86,6 +86,10 @@ use super::request::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::sends::EntrySends;
+#[cfg(not(target_arch = "wasm32"))]
+use super::sends::SentSource;
+#[cfg(not(target_arch = "wasm32"))]
+use super::url::CheckedUrl;
 use super::url::{self, Host, Origin};
 use super::{convert, envelope, Accept, DataInput, DataLabel};
 use crate::error::request_location;
@@ -1100,12 +1104,17 @@ fn follow(
         if let Some(needed) = ctx.needed.get_mut(&id) {
             needed.merge_cache(request.cache());
             #[cfg(not(target_arch = "wasm32"))]
-            needed.merge_declared(request.declared_cache());
+            {
+                needed.merge_declared(request.declared_cache());
+                add_reader(&ctx.listed, needed, shape.envelope, node, mem)?;
+            }
             return Ok(Bound::Pending);
         }
         let Some(response) = responses.get(&id) else {
             ctx.count_new()?;
             mem.charge(Part::Buffers, retained_bytes(&request))?;
+            #[cfg(not(target_arch = "wasm32"))]
+            add_reader(&ctx.listed, &mut request, shape.envelope, node, mem)?;
             ctx.needed.insert(id, request);
             return Ok(Bound::Pending);
         };
@@ -1133,30 +1142,18 @@ fn follow(
                 body,
             } => (*status, headers, body),
         };
-        let header_bytes = headers.iter().try_fold(0usize, |sum, (name, value)| {
-            sum.checked_add(name.len())?.checked_add(value.len() + 4)
-        });
-        if header_bytes.is_none_or(|bytes| bytes > MAX_RESPONSE_HEADER_BYTES) {
-            return Err(label.network(TransportFailure::HeadersTooLarge.kind()));
+        if let Some(failure) = past_caps(headers, body) {
+            return Err(label.network(failure.kind()));
         }
-        // The body cap applies to every status, a redirect answer too.
-        if u64::try_from(body.len()).map_or(true, |len| len > MAX_RESPONSE_BYTES) {
-            return Err(label.network(TransportFailure::BodyTooLarge.kind()));
+        if follows(status, request.method()) {
+            let next = redirect(node, &request, shape.accept, headers, hop, &label, ctx, mem)?;
+            let origin = next.url().origin();
+            mem.charge(Part::Temp, Some(origin_text_bytes(&origin)))?;
+            label.origin = origin.to_string();
+            request = next;
+            continue;
         }
-        let bound = match status {
-            301 | 302 | 303 | 307 | 308 if !request.method().is_effect() => {
-                let next = redirect(node, &request, shape.accept, headers, hop, &label, ctx, mem)?;
-                let origin = next.url().origin();
-                mem.charge(Part::Temp, Some(origin_text_bytes(&origin)))?;
-                label.origin = origin.to_string();
-                request = next;
-                continue;
-            }
-            200..=299 => true,
-            300..=599 => shape.envelope,
-            _ => false,
-        };
-        if !bound {
+        if !takes(status, shape.envelope) {
             return Err(label.network(&format!("the server answered with HTTP status {status}")));
         }
         let data = DataLabel {
@@ -1203,6 +1200,208 @@ fn follow(
     Err(MdsError::internal())
 }
 
+/// The header or body cap that an answer is past. The body cap applies to every status,
+/// a redirect answer too.
+fn past_caps(headers: &[(String, Vec<u8>)], body: &[u8]) -> Option<TransportFailure> {
+    let header_bytes = headers.iter().try_fold(0usize, |sum, (name, value)| {
+        sum.checked_add(name.len())?.checked_add(value.len() + 4)
+    });
+    if header_bytes.is_none_or(|bytes| bytes > MAX_RESPONSE_HEADER_BYTES) {
+        return Some(TransportFailure::HeadersTooLarge);
+    }
+    u64::try_from(body.len())
+        .map_or(true, |len| len > MAX_RESPONSE_BYTES)
+        .then_some(TransportFailure::BodyTooLarge)
+}
+
+/// Whether the core follows an answer of `status` to a request of `method`: a redirect
+/// of a request that is no effect.
+fn follows(status: u16, method: Method) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308) && !method.is_effect()
+}
+
+/// Whether an entry takes an answer of `status` that the core does not follow: a 2xx
+/// status, and with the envelope each one from 200 to 599.
+fn takes(status: u16, envelope: bool) -> bool {
+    matches!(status, 200..=299) || (envelope && matches!(status, 300..=599))
+}
+
+/// The text of the one `location` header of a redirect.
+fn one_location(headers: &[(String, Vec<u8>)]) -> Result<&str, Refusal> {
+    let mut locations = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("location"));
+    let (Some((_, location)), None) = (locations.next(), locations.next()) else {
+        return Err(Refusal::new(
+            Layer::RedirectCheck,
+            "a redirect needs exactly one location header",
+        ));
+    };
+    std::str::from_utf8(location).map_err(|_| {
+        Refusal::new(
+            Layer::UrlParser,
+            "URL can contain only visible ASCII characters",
+        )
+    })
+}
+
+/// Record on `request` that the entry of `node` reads its answer, with what the entry
+/// sends when there is a closed list.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_reader(
+    listed: &HashMap<(String, String), EntrySends>,
+    request: &mut Request,
+    envelope: bool,
+    node: Node<'_>,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    let sends = if listed.is_empty() {
+        None
+    } else {
+        listed.get(&(node.module.to_owned(), node.entry.name.clone()))
+    };
+    if let Some(sends) = sends {
+        let names = sends.secrets.iter().map(String::len).sum::<usize>();
+        mem.charge(
+            Part::Buffers,
+            Some(
+                size_of::<EntrySends>()
+                    + sends.module.len()
+                    + sends.entry.len()
+                    + names
+                    + sends.sources.len() * size_of::<SentSource>(),
+            ),
+        )?;
+    }
+    request.add_reader(envelope, sends);
+    Ok(())
+}
+
+/// Why a step compile can not read an answer. It holds no text of the server.
+///
+/// This enum is `#[non_exhaustive]`: new kinds may be added in minor releases.
+#[cfg(not(target_arch = "wasm32"))]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadAnswer {
+    /// No HTTP answer, or one past a size cap.
+    Transport(TransportFailure),
+    /// A status that an entry of the request does not take.
+    Status(u16),
+    /// A redirect that the compile does not follow.
+    Redirect,
+    /// A body or headers that are no data of the form of the entry.
+    Body,
+    /// The answer holds the value of a host secret.
+    Secret,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Request {
+    /// The address that a step compile goes to when `response` is a redirect that it
+    /// follows. It says nothing about whether the policy permits the address.
+    #[must_use]
+    pub fn redirect_target(&self, response: &Response) -> Option<CheckedUrl> {
+        let Response::Http {
+            status, headers, ..
+        } = response
+        else {
+            return None;
+        };
+        if !follows(*status, self.method()) {
+            return None;
+        }
+        url::parse_location(self.url(), one_location(headers).ok()?).ok()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FetchContext {
+    /// Whether a step compile of this context reads `response` as the answer to
+    /// `request`: its caps, its status, its redirect, its body in the form of each
+    /// entry and the secrets of the host. A host that keeps answers asks this before it
+    /// replaces a good one. Give a request of a step compile of this context.
+    ///
+    /// The hop count of a redirect chain is not known here, and a value can be read and
+    /// still not fit its page.
+    ///
+    /// # Errors
+    ///
+    /// [`BadAnswer`].
+    pub fn check_answer(&self, request: &Request, response: &Response) -> Result<(), BadAnswer> {
+        let (status, headers, body) = match response {
+            Response::Failed(failure) => return Err(BadAnswer::Transport(*failure)),
+            Response::Http {
+                status,
+                headers,
+                body,
+            } => (*status, headers, body),
+        };
+        if let Some(failure) = past_caps(headers, body) {
+            return Err(BadAnswer::Transport(failure));
+        }
+        if follows(status, request.method()) {
+            return self.check_redirect(request, response);
+        }
+        let (bare, wrapped) = request.shapes();
+        if !takes(status, !bare) {
+            return Err(BadAnswer::Status(status));
+        }
+        let data = DataLabel {
+            module: "",
+            entry: "",
+            input: DataInput::Response,
+        };
+        let mem = &mut MemBudget::default();
+        let value = if request.method() == Method::Head {
+            Value::Null
+        } else {
+            convert(body, request.accept_form(), data, mem).map_err(|_| BadAnswer::Body)?
+        };
+        let value = if wrapped {
+            envelope::envelope(status, headers, value, data, mem).map_err(|_| BadAnswer::Body)?
+        } else {
+            value
+        };
+        match scan_secrets(&value, &self.policy) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(BadAnswer::Secret),
+            // Only a value past its depth fails here.
+            Err(_) => Err(BadAnswer::Body),
+        }
+    }
+
+    fn check_redirect(&self, request: &Request, response: &Response) -> Result<(), BadAnswer> {
+        let next = request
+            .redirect_target(response)
+            .ok_or(BadAnswer::Redirect)?;
+        if let Response::Http { headers, .. } = response {
+            let location = one_location(headers).map_err(|_| BadAnswer::Redirect)?;
+            if find_secret(location, &self.policy).is_some() {
+                return Err(BadAnswer::Secret);
+            }
+        }
+        self.policy
+            .check_hop(request.url(), &next, 1)
+            .map_err(|_| BadAnswer::Redirect)?;
+        if self.policy.has_closed_list() {
+            // Each entry that needs the request is held to its own records.
+            let listed = !request.sends().is_empty()
+                && request.sends().iter().all(|sends| {
+                    let hop = EntrySends {
+                        origin: next.origin(),
+                        ..sends.clone()
+                    };
+                    self.policy.check_closed_list(&hop).is_ok()
+                });
+            if !listed {
+                return Err(BadAnswer::Redirect);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The next request of a redirect response to `request`, after the location, the hop
 /// and the header checks.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -1217,27 +1416,7 @@ fn redirect(
     ctx: &StepCtx,
     mem: &mut MemBudget,
 ) -> Result<Request, MdsError> {
-    let mut locations = headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("location"));
-    let (Some((_, location)), None) = (locations.next(), locations.next()) else {
-        return Err(label.refused(
-            Refusal::new(
-                Layer::RedirectCheck,
-                "a redirect needs exactly one location header",
-            ),
-            None,
-        ));
-    };
-    let Ok(location) = std::str::from_utf8(location) else {
-        return Err(label.refused(
-            Refusal::new(
-                Layer::UrlParser,
-                "URL can contain only visible ASCII characters",
-            ),
-            None,
-        ));
-    };
+    let location = one_location(headers).map_err(|refusal| label.refused(refusal, None))?;
     if let Some(secret) = find_secret(location, &ctx.policy) {
         return Err(label.refused(response_check(), Some(secret)));
     }

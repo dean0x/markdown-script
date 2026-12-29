@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use super::digest::{hex, hmac_sha256, sha256};
 use super::policy::{NetworkPolicy, Refusal, SecretValue};
+#[cfg(not(target_arch = "wasm32"))]
+use super::sends::EntrySends;
 use super::url::{CheckedUrl, Host};
 use super::Accept;
 
@@ -324,6 +326,21 @@ pub struct Request {
     cache: CacheRule,
     #[cfg(not(target_arch = "wasm32"))]
     declared: DeclaredCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    readers: Readers,
+}
+
+/// What the entries that need a request read of its answer.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Readers {
+    /// An entry takes the body of a 2xx answer alone.
+    /// Else each entry takes an error status as data too.
+    bare: bool,
+    /// An entry takes the envelope.
+    wrapped: bool,
+    /// With a closed list, what each of the entries sends, each one time.
+    sends: Vec<EntrySends>,
 }
 
 impl fmt::Debug for Request {
@@ -363,6 +380,31 @@ impl Request {
     #[must_use]
     pub fn declared_cache(&self) -> DeclaredCache {
         self.declared
+    }
+
+    /// With a closed list, what each entry that needs the request sends; else empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn sends(&self) -> &[EntrySends] {
+        &self.readers.sends
+    }
+
+    /// Add what the entries of `other` read: the same request, as another compile made
+    /// it. A request with another ID changes nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn join(&mut self, other: &Request) {
+        if other.id != self.id {
+            return;
+        }
+        self.merge_cache(other.cache);
+        self.merge_declared(other.declared);
+        self.readers.bare |= other.readers.bare;
+        self.readers.wrapped |= other.readers.wrapped;
+        for sends in &other.readers.sends {
+            if !self.readers.sends.contains(sends) {
+                self.readers.sends.push(sends.clone());
+            }
+        }
     }
 
     /// The URL as declared, with its `{{…}}` text. A message about the request shows
@@ -442,6 +484,8 @@ impl Request {
             cache: CacheRule::Off,
             #[cfg(not(target_arch = "wasm32"))]
             declared: DeclaredCache::of(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            readers: Readers::default(),
         })
     }
 
@@ -461,6 +505,30 @@ impl Request {
     pub(crate) fn with_cache(mut self, cache: CacheRule) -> Self {
         self.cache = cache;
         self
+    }
+
+    /// An entry that takes the body with or without its `envelope` needs the request,
+    /// with `sends` as its record of a closed list.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_reader(&mut self, envelope: bool, sends: Option<&EntrySends>) {
+        self.readers.bare |= !envelope;
+        self.readers.wrapped |= envelope;
+        if let Some(sends) = sends.filter(|sends| !self.readers.sends.contains(sends)) {
+            self.readers.sends.push(sends.clone());
+        }
+    }
+
+    /// Whether an entry that needs the request takes the body alone, and whether one
+    /// takes the envelope.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shapes(&self) -> (bool, bool) {
+        (self.readers.bare, self.readers.wrapped)
+    }
+
+    /// The form of the body that the entries read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn accept_form(&self) -> Accept {
+        self.accept
     }
 
     pub(crate) fn merge_cache(&mut self, cache: CacheRule) {
