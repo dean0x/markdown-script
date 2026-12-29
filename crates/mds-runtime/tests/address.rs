@@ -536,7 +536,8 @@ fn the_status_gives_the_folder_and_the_state_of_each_page() {
     let live = Folder::new();
     live.template("good", "x\n");
     live.template("bad", "@if nothing:\ny\n");
-    live.template("Not a page?", "z\n");
+    // No page name, and still a file name on Windows.
+    live.template("Not a page!", "z\n");
     let running = live.start_with(still(&live));
     live.holds("good.md", "x\n");
     live.holds("bad.md", "has an error");
@@ -557,7 +558,7 @@ fn the_status_gives_the_folder_and_the_state_of_each_page() {
     assert_eq!(pages[1]["page"], "good");
     assert_eq!(pages[1]["state"], "now");
     assert_eq!(pages[1]["error"], Value::Null);
-    assert_eq!(status["refused"][0]["name"], "Not a page?");
+    assert_eq!(status["refused"][0]["name"], "Not a page!");
     assert!(status["watching_off"].is_string(), "{status}");
     assert_eq!(status["gone"], false);
     assert_eq!(status["kept"], serde_json::json!([]));
