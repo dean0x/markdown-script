@@ -546,7 +546,10 @@ the computer. Before that, it does not run. This is off for each folder until yo
 The command registers nothing and says why in these cases:
 
 - Linux has no systemd user manager.
-- On macOS or Linux, another user or a group can write a folder above the copy.
+- On macOS or Linux, another user or a group can write a folder above the copy. Linux permits
+  your own group: your primary group, with your name and no other user, on a folder with no
+  access list. mds reads the users and groups of this computer only, not those of a network
+  directory.
 - `HOME` (on Windows `LOCALAPPDATA`) is not the folder of your account.
 - A path holds a character that the entry can not keep, for example `%` on Windows.
 - An entry with this name is there, and this state folder did not write it. It stays.

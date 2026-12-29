@@ -1070,7 +1070,7 @@ pub fn read_capped(target: &WriteTarget, cap: u64) -> Result<Option<CappedRead>,
     imp::read_capped(&below, target.checked_anchor(), cap).map_err(PrivateIo::from)
 }
 
-fn read_opened_capped(
+pub(crate) fn read_opened_capped(
     mut reader: impl std::io::Read,
     size: u64,
     cap: u64,

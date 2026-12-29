@@ -670,13 +670,16 @@ fn a_folder_that_another_user_can_write_stops_the_start() {
     let state = state(&home);
     let base = root(&home).parent().unwrap().to_owned();
     let mode = |mode| fs::set_permissions(&base, fs::Permissions::from_mode(mode)).unwrap();
-    for open in [0o770, 0o707, 0o777] {
+    // Linux permits a group of the user alone, which this account can have: the tests of
+    // the runtime crate cover that.
+    let group = (!cfg!(target_os = "linux")).then_some(0o770);
+    for open in group.into_iter().chain([0o707, 0o777]) {
         mode(open);
         let fake = Fake::default();
         let system = system(Os::Macos, &fake, &home);
         let error = autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION).unwrap_err();
         assert!(
-            matches!(&error, AutostartError::Writable(folder) if folder == &base),
+            matches!(&error, AutostartError::Writable { folder, .. } if folder == &base),
             "{open:o}: {error}"
         );
         assert!(

@@ -10,6 +10,8 @@
 //! The order of a turn on is copy, list, entry, start; of a turn off list, folder, entry,
 //! copy. So a stop in the middle leaves nothing that says more than is true.
 
+#[cfg(unix)]
+mod above;
 mod account;
 pub mod entry_text;
 pub mod system;
@@ -27,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use self::entry_text::Named;
 pub use self::system::{Call, Found, Os, Ran, Runner, System, SystemRunner};
 use crate::state::{folder_name, wait_for_lock, write_json, Dir, Starter, StateError, StateFolder};
-use crate::text::{io_cause, safe_inline, safe_path};
+use crate::text::{command_path, io_cause, safe_inline, safe_path};
 use crate::write::{self, CappedRead, Locked};
 
 const FOLDER: &str = "autostart";
@@ -60,7 +62,10 @@ pub enum AutostartError {
     /// The list of the folders can not be used.
     Damaged(PathBuf),
     /// Another user can change this folder, which holds the program or a folder around it.
-    Writable(PathBuf),
+    Writable {
+        folder: PathBuf,
+        owner: FolderOwner,
+    },
     /// A value of the entry that its format can not hold.
     Value(&'static str),
     /// Linux with no systemd user manager.
@@ -75,6 +80,16 @@ pub enum AutostartError {
     System(String),
 }
 
+/// Who owns a folder that another user can change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderOwner {
+    /// The user of this run.
+    Me,
+    Administrator,
+    /// Another user: no command of this user repairs the folder.
+    Other,
+}
+
 impl fmt::Display for AutostartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const HERE: &str = "the start by itself is not possible here";
@@ -86,12 +101,32 @@ impl fmt::Display for AutostartError {
                  file, then run `mds start <folder> --autostart` for each folder",
                 safe_path(list)
             ),
-            Self::Writable(folder) => write!(
-                f,
-                "another user can write the folder {}, so nothing is registered. Take the write \
-                 right of other users away from this folder",
-                safe_path(folder)
-            ),
+            Self::Writable { folder, owner } => {
+                let shown = safe_path(folder);
+                if *owner == FolderOwner::Other {
+                    return write!(
+                        f,
+                        "another user owns the folder {shown}, so nothing is registered"
+                    );
+                }
+                write!(
+                    f,
+                    "another user can possibly write the folder {shown}, so nothing is \
+                     registered. "
+                )?;
+                // Words follow the command, so no mark of a sentence is copied with it.
+                let sudo = if *owner == FolderOwner::Administrator {
+                    "sudo "
+                } else {
+                    ""
+                };
+                match command_path(folder) {
+                    Some(word) => write!(f, "Run {sudo}chmod go-w {word} to repair this"),
+                    None => f.write_str(
+                        "Take the write right of the group and of all users away from this folder",
+                    ),
+                }
+            }
             Self::Value(why) => write!(f, "a value of the entry {why}"),
             Self::NoManager => write!(
                 f,
@@ -378,39 +413,6 @@ fn remove_programs(bin: &Dir, keep: Option<&str>) -> Result<Vec<PathBuf>, Autost
     Ok(left)
 }
 
-// ── The folders above the program ───────────────────────────────────────────
-
-/// Whether a user other than this one and the administrator can change what a folder
-/// with this owner and mode holds. A folder with the sticky bit lets a user change only
-/// the entries of that user.
-#[cfg(unix)]
-fn others_can_write(owner: u32, mode: u32, me: u32) -> bool {
-    let trusted = owner == me || owner == 0;
-    let open = mode & 0o022 != 0 && mode & 0o1000 == 0;
-    !trusted || open
-}
-
-/// Check `folder`, a canonical path, and each folder above it. On Windows the folders are
-/// in the folder of the account, whose rights the system sets.
-fn closed_to_others(folder: &Path) -> Result<(), AutostartError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let me = rustix::process::geteuid().as_raw();
-        for above in folder.ancestors() {
-            let meta = fs::symlink_metadata(above)
-                .map_err(|e| AutostartError::Program(safe_inline(io_cause(&e))))?;
-            if !meta.is_dir() || others_can_write(meta.uid(), meta.mode(), me) {
-                return Err(AutostartError::Writable(above.to_owned()));
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = folder;
-    Ok(())
-}
-
 // ── On and off ──────────────────────────────────────────────────────────────
 
 fn canonical_root(state: &StateFolder) -> Result<PathBuf, AutostartError> {
@@ -471,7 +473,10 @@ pub fn turn_on(
 ) -> Result<TurnedOn, AutostartError> {
     system.possible()?;
     let root = canonical_root(state)?;
-    closed_to_others(&root)?;
+    // On Windows the folders are in the folder of the account, whose rights the system
+    // sets.
+    #[cfg(unix)]
+    above::closed_to_others(&root)?;
     let path = as_text(folder)?.to_owned();
     let change = hold_list(state)?;
     let before = read_list(&change.dir)?;
@@ -632,20 +637,6 @@ pub fn state_of_copy(root: &Path, program: &Path) -> Result<StateFolder, Autosta
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn only_this_user_and_the_administrator_can_change_a_closed_folder() {
-        let (me, other) = (501, 502);
-        assert!(!others_can_write(me, 0o700, me));
-        assert!(!others_can_write(0, 0o755, me));
-        // A folder of temporary files.
-        assert!(!others_can_write(0, 0o1777, me));
-        assert!(others_can_write(other, 0o755, me), "another owner");
-        assert!(others_can_write(me, 0o775, me), "a group");
-        assert!(others_can_write(me, 0o757, me), "all users");
-        assert!(others_can_write(0, 0o777, me));
-    }
 
     #[test]
     fn the_verbatim_prefix_of_windows_goes() {
