@@ -334,7 +334,7 @@ impl Writer {
             root,
             identity,
             records: folder.pages_folder()?,
-            kept: Kept::of(&folder)?,
+            kept: Kept::in_state(&folder)?,
             faults: options.faults,
             state: Mutex::default(),
         };

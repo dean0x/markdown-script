@@ -42,7 +42,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn of(file: String) -> Option<Self> {
+    fn parse_name(file: String) -> Option<Self> {
         let mut parts = file.strip_suffix(".md")?.split('-');
         let (key, number, hash) = (parts.next()?, parts.next()?, parts.next()?);
         if parts.next().is_some() {
@@ -63,7 +63,7 @@ impl Entry {
 ///
 /// [`StateError`].
 pub fn kept_edits(folder: &LiveFolder) -> Result<Vec<KeptEdit>, StateError> {
-    Kept::of(folder)?.list()
+    Kept::in_state(folder)?.list()
 }
 
 /// The folder of the kept edits.
@@ -72,7 +72,7 @@ pub(super) struct Kept {
 }
 
 impl Kept {
-    pub(super) fn of(folder: &LiveFolder) -> Result<Self, StateError> {
+    pub(super) fn in_state(folder: &LiveFolder) -> Result<Self, StateError> {
         Ok(Self {
             folder: folder.edits_folder()?,
         })
@@ -81,7 +81,7 @@ impl Kept {
     /// The edits, by page hash and then by number.
     fn entries(&self) -> Result<Vec<Entry>, StateError> {
         let names = self.folder.names(MAX_FILES)?;
-        let mut entries: Vec<Entry> = names.into_iter().filter_map(Entry::of).collect();
+        let mut entries: Vec<Entry> = names.into_iter().filter_map(Entry::parse_name).collect();
         entries.sort_by(|a, b| (&a.key, a.number).cmp(&(&b.key, b.number)));
         Ok(entries)
     }
