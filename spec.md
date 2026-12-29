@@ -4802,7 +4802,10 @@ and `mds read` gives one page. [Live pages](docs/runtime.md) describes their use
 
 **Templates and pages.** A `.mds` file below `_templates` gives the page with the same path and the
 ending `.md`: `_templates/ops/deploy.mds` gives `ops/deploy.md`. A file whose name starts with `_`
-is a part for imports, as in `mds build`. No link is followed. A name that can not be a page is
+is a part for imports, as in `mds build`. No link is followed. A folder of templates that can not
+be read takes no page: each of its pages says that it has no answer, and it goes only when its
+template is not there (`a_folder_of_templates_that_can_not_be_read_takes_no_page`,
+`a_template_that_is_deleted_in_a_scan_that_is_not_complete_takes_its_page`). A name that can not be a page is
 named with its reason (`a_name_that_can_not_be_a_page_is_refused_with_its_reason`). A template with
 one question and a list of choices gives a list page and one answer page for each choice, in a
 folder with the name of the page. A choice gets an answer page if it has 1 to 64 of `a-z`, `0-9`,

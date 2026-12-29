@@ -2260,3 +2260,115 @@ fn after_a_move_of_the_folder_a_page_says_that_mds_has_no_record_of_it() {
     assert_eq!(live.read("c.md").as_deref(), Some("my own notes\n"));
     running.stop();
 }
+
+// ── A folder of templates that can not be read ──────────────────────────────
+
+/// A folder with no rights, which are given back also when the test fails.
+#[cfg(unix)]
+struct Closed(PathBuf);
+
+#[cfg(unix)]
+impl Closed {
+    fn new(folder: PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        Self(folder)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Some looks, with the holds of the test clock over after each one.
+#[cfg(unix)]
+#[track_caller]
+fn some_looks(live: &Folder, running: &Running) {
+    for _ in 0..3 {
+        live.clock.pass(2);
+        assert!(running.look_now(LIMIT));
+        assert!(running.settle(LIMIT));
+    }
+}
+
+/// Wait until the page file says that it is current, or that it is not, with the holds of
+/// the test clock over.
+#[cfg(unix)]
+#[track_caller]
+fn until_current(live: &Folder, running: &Running, file: &str, current: bool) {
+    until(&format!("{file} never said current: {current}"), || {
+        live.clock.pass(2);
+        assert!(running.look_now(LIMIT));
+        let text = live.read(file)?;
+        let says = text.contains("Confirmed on") && !text.contains("NOT LIVE");
+        (says == current).then_some(())
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_of_templates_that_can_not_be_read_takes_no_page() {
+    for (closed, unread) in [
+        ("_templates", &["a.md", "ops/b.md"][..]),
+        ("_templates/ops", &["ops/b.md"][..]),
+    ] {
+        let live = Folder::new();
+        live.template("a", "one\n");
+        live.template("ops/b", "two\n");
+        let running = live.start();
+        live.holds("a.md", "one");
+        live.holds("ops/b.md", "two");
+        {
+            let _closed = Closed::new(live.path(closed));
+            some_looks(&live, &running);
+            for file in unread {
+                until_current(&live, &running, file, false);
+            }
+        }
+        for file in unread {
+            until_current(&live, &running, file, true);
+        }
+        running.stop();
+        drop(running);
+
+        // And before a start.
+        let running = {
+            let _closed = Closed::new(live.path(closed));
+            let running = live.start();
+            some_looks(&live, &running);
+            for file in unread {
+                assert!(live.exists(file), "{closed}: {file} is gone");
+                until_current(&live, &running, file, false);
+            }
+            running
+        };
+        for file in unread {
+            until_current(&live, &running, file, true);
+        }
+        running.stop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_template_that_is_deleted_in_a_scan_that_is_not_complete_takes_its_page() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    live.template("ops/b", "two\n");
+    let running = live.start();
+    live.holds("a.md", "one");
+    live.holds("ops/b.md", "two");
+    let _closed = Closed::new(live.path("_templates/ops"));
+    fs::remove_file(live.path("_templates/a.mds")).unwrap();
+    until("a.md stays", || {
+        live.clock.pass(2);
+        assert!(running.look_now(LIMIT));
+        (!live.exists("a.md")).then_some(())
+    });
+    assert!(live.exists("ops/b.md"));
+    running.stop();
+}

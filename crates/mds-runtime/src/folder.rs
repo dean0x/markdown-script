@@ -254,6 +254,14 @@ fn template_of(name: &str) -> String {
     format!("{TEMPLATES}/{name}.mds")
 }
 
+/// Whether the template of the page `name` is gone, for a scan that did not look at each
+/// folder: only a look that finds nothing says so. A look that fails for another reason,
+/// such as a folder with no rights, takes no page.
+fn template_gone(root: &Path, name: &str) -> bool {
+    let looked = fs::symlink_metadata(root.join(template_of(name)));
+    matches!(looked, Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
 /// Look at the templates of the live folder `root`. `known` are the pages that it has.
 #[must_use]
 pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
@@ -280,8 +288,7 @@ pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
     let complete = walk.limit.is_none();
     // What was not looked at is not gone.
     if !complete {
-        let there =
-            |name: &&String| !pages.contains(name) && root.join(template_of(name)).is_file();
+        let there = |name: &&String| !pages.contains(name) && !template_gone(root, name);
         let kept: Vec<String> = known.iter().filter(there).cloned().collect();
         pages.extend(kept);
         pages.sort();
@@ -736,8 +743,7 @@ pub(crate) fn left_over(
     writer: &Writer,
 ) -> Vec<String> {
     let listed: BTreeSet<&str> = pages.iter().map(|page| page.name.as_str()).collect();
-    let stays =
-        |name: &str| listed.contains(name) || (!complete && root.join(template_of(name)).is_file());
+    let stays = |name: &str| listed.contains(name) || (!complete && !template_gone(root, name));
     writer
         .recorded()
         .into_iter()
