@@ -50,5 +50,5 @@ data:
 
 Run these two commands in this folder:
 
-    mv node.md _templates/node.mds
-    git rm --cached node.md
+    mv team.md _templates/team.mds
+    git rm --cached team.md

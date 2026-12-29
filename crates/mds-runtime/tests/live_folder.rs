@@ -1493,8 +1493,8 @@ fn a_start_writes_each_page_and_the_two_files_beside_them() {
         "cache:",
         "ask:",
         "@if",
-        "mv node.md _templates/node.mds",
-        "git rm --cached node.md",
+        "mv team.md _templates/team.mds",
+        "git rm --cached team.md",
         "A person gives the yes, not you.",
     ] {
         assert!(guide.contains(part), "{part}");
