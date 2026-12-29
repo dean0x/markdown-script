@@ -529,8 +529,9 @@ fn init_with_stderr_closed_exits_0_and_writes_the_file() {
 
 // ── The commands of a live folder ────────────────────────────────────────────
 //
-// Each row names a folder that is not there, so no run looks at a state folder.
-// `tests/cli_live.rs` closes the error output of a folder that runs.
+// Each row names a folder that is not there, or an answer in a wrong form, so no run
+// looks at a state folder. `tests/cli_live.rs` closes the error output of a folder that
+// runs, and `tests/cli_read.rs` closes the output that gets a page.
 
 #[test]
 fn start_with_stdout_closed_exits_2() {
@@ -577,6 +578,26 @@ fn stop_with_stderr_closed_exits_2() {
         verdict: 2,
         closed: Stream::Stderr,
         open_contains: "no folder at missing",
+    });
+}
+
+#[test]
+fn read_with_stdout_closed_exits_2() {
+    assert_closing_an_unused_stream_changes_nothing(
+        &["read", "--ask", "x", "missing.md"],
+        2,
+        Stream::Stdout,
+    );
+}
+
+#[test]
+fn read_with_stderr_closed_exits_2() {
+    assert_closing_keeps_the_verdict(&Row {
+        args: &["read", "--ask", "x", "missing.md"],
+        stdin: "",
+        verdict: 2,
+        closed: Stream::Stderr,
+        open_contains: "Use --ask <name>=<value>.",
     });
 }
 
@@ -1088,6 +1109,18 @@ const TABLE: &[Cell] = &[
         stream: Stream::Stderr,
         file: "broken_pipe.rs",
         test: "stop_with_stderr_closed_exits_2",
+    },
+    Cell {
+        subcommand: "read",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "read_with_stdout_closed_exits_2",
+    },
+    Cell {
+        subcommand: "read",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "read_with_stderr_closed_exits_2",
     },
     Cell {
         subcommand: "cache",

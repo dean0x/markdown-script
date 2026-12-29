@@ -81,6 +81,9 @@ pub enum ReadError {
         questions: Vec<String>,
         /// Which answer is missing, wrong or not known.
         why: Option<String>,
+        /// The page of the list, when the page that was read is an answer that left it:
+        /// the question is answered there.
+        list: Option<String>,
         text: String,
     },
     /// The template has an error.
@@ -213,6 +216,19 @@ pub fn read_from(
     reading(&name, shown, why, clock.wall())
 }
 
+/// The recorded live folder that holds `path`, for a message about a read that failed.
+/// `var` gives the state folder. Nothing is made.
+#[must_use]
+pub fn holding_folder(
+    var: impl FnMut(&str) -> Option<OsString>,
+    path: &Path,
+) -> Option<LiveFolder> {
+    let path = std::path::absolute(path).ok()?;
+    let state = StateFolder::look(var).ok()??;
+    let (folder, _) = live_folder(&state, &path).ok()?;
+    Some(folder)
+}
+
 /// The live folder that holds `path`, and `path` below it: the nearest recorded folder
 /// that a program holds, else the nearest recorded one. A link to a folder is the folder;
 /// below it, `path` is taken as written, as the folder follows no link.
@@ -310,19 +326,24 @@ fn no_text(kind: Kind, name: &str, shown: ShownPage, why: Option<String>) -> Rea
         Kind::NeedsValue => ReadError::NeedsValue {
             questions: shown.questions,
             why,
+            list: None,
             text,
         },
         // Its name left its list: another value of the question is needed.
-        Kind::Left => ReadError::NeedsValue {
-            questions: name
+        Kind::Left => {
+            let parts = name
                 .rsplit_once('/')
-                .and_then(|(list, _)| parts_of(list, name))
-                .map(|(question, _)| question.to_owned())
-                .into_iter()
-                .collect(),
-            why: None,
-            text,
-        },
+                .and_then(|(list, _)| Some((list, parts_of(list, name)?.0)));
+            ReadError::NeedsValue {
+                questions: parts
+                    .iter()
+                    .map(|(_, question)| (*question).to_owned())
+                    .collect(),
+                why: None,
+                list: parts.map(|(list, _)| list.to_owned()),
+                text,
+            }
+        }
         Kind::Error => ReadError::Template { text },
         Kind::Stopped => ReadError::NoProgram { text: Some(text) },
         Kind::Now | Kind::Old | Kind::NoAnswer => ReadError::NoAnswer { text: Some(text) },

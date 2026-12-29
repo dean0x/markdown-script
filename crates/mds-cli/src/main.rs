@@ -408,6 +408,20 @@ enum Commands {
         /// The folder of the pages [default: .]
         folder: Option<PathBuf>,
     },
+    /// Print one live page, or say why it has no good text
+    ///
+    /// A program must keep the folder of the page: see `mds start`. The text goes to
+    /// standard output only when it is good, so a script never takes a bad text.
+    #[command(
+        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes, 8 needs a value.\n\nExamples:\n  mds read ./notes/node.md                             Print the page node.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
+    )]
+    Read {
+        /// The page file or its template
+        page: PathBuf,
+        /// Give a text answer (repeatable). If a name repeats, the last answer wins.
+        #[arg(long = "ask", value_name = "NAME=VALUE")]
+        answers: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -897,6 +911,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Allow { folder, remove } => output::exit(live::run_allow(folder, remove, quiet)?),
         Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
+        Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
     }
 }
 

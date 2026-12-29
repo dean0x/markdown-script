@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime};
 use mds::list_sends_virtual_fs;
 use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
-use mds_runtime::read::{read_from, Freshness, ReadError, ReadLimits, Reading, FIRST_READ};
+use mds_runtime::read::{
+    holding_folder, read_from, Freshness, ReadError, ReadLimits, Reading, FIRST_READ,
+};
 use mds_runtime::refresh::Clock as _;
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
@@ -247,7 +249,12 @@ fn a_name_that_left_its_list_needs_a_value() {
     holds(&live, &running, "deploy/service-search.md", "no longer");
 
     match fails(&live, "deploy/service-search.md", &[]) {
-        ReadError::NeedsValue { questions, .. } => assert_eq!(questions, ["service"]),
+        ReadError::NeedsValue {
+            questions, list, ..
+        } => {
+            assert_eq!(questions, ["service"]);
+            assert_eq!(list.as_deref(), Some("deploy"));
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -441,4 +448,19 @@ fn a_program_with_no_address_does_not_answer() {
 fn the_first_text_has_30_seconds() {
     assert_eq!(FIRST_READ, Duration::from_secs(30));
     assert_eq!(ReadLimits::default().first_text, FIRST_READ);
+}
+
+#[test]
+fn the_live_folder_that_holds_a_path_is_known_also_with_no_program() {
+    let world = World::new();
+    let notes = world.path("notes");
+    let folder = world.folder("notes");
+    let held =
+        |path: &Path| holding_folder(variables(&world), path).map(|live| live.path().to_owned());
+
+    let top = notes.canonicalize().unwrap();
+    assert_eq!(held(&notes.join("ops/deploy.md")), Some(top.clone()));
+    assert_eq!(held(&notes.join("_templates/ops/deploy.mds")), Some(top));
+    assert_eq!(held(&world.path("elsewhere.md")), None);
+    drop(folder);
 }

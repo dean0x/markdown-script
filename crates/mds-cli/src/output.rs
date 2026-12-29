@@ -490,12 +490,21 @@ const IO_FAILURE_EXIT: i32 = 2;
 const RESOURCE_LIMIT_EXIT: i32 = 3;
 pub(crate) const DIFFERENCE_EXIT: i32 = 4;
 pub(crate) const TOKEN_BUDGET_EXIT: i32 = 5;
+/// `mds read`: the page has no answer now.
+pub(crate) const NO_ANSWER_EXIT: i32 = 6;
+/// `mds read`: the page needs the yes of a person.
+pub(crate) const NEEDS_YES_EXIT: i32 = 7;
+/// `mds read`: the page needs a value for a question.
+pub(crate) const NEEDS_VALUE_EXIT: i32 = 8;
 
 /// Exit codes in order from lowest to highest rank. Failures outrank findings.
-const EXIT_CODES_BY_RANK: [i32; 7] = [
+const EXIT_CODES_BY_RANK: [i32; 10] = [
     0,
     TOKEN_BUDGET_EXIT,
     DIFFERENCE_EXIT,
+    NO_ANSWER_EXIT,
+    NEEDS_YES_EXIT,
+    NEEDS_VALUE_EXIT,
     1,
     IO_FAILURE_EXIT,
     RESOURCE_LIMIT_EXIT,
@@ -5192,7 +5201,7 @@ mod tests {
 
     #[test]
     fn each_pair_of_exit_codes_gives_the_higher_rank() {
-        let highest_first = [101, 3, 2, 1, 4, 5, 0];
+        let highest_first = [101, 3, 2, 1, 8, 7, 6, 4, 5, 0];
         for (index, &higher) in highest_first.iter().enumerate() {
             for &lower in &highest_first[index..] {
                 assert_eq!(

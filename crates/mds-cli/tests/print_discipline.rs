@@ -340,6 +340,7 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("ask_person.rs", 17),
     ("example.rs", 6),
     ("live.rs", 14),
+    ("read_page.rs", 16),
     ("window.rs", 23),
     ("main.rs", 11),
     // 4 since the write primitive and its tests moved out of `output.rs` (#160).
@@ -995,6 +996,12 @@ const MESSAGE_FIELD: &str = "message";
 /// [`messages_interpolate_an_error_only_as_its_cause`] fails on a count that differs, in
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
+    (
+        "read_page.rs",
+        "safe_inline(error)",
+        2,
+        "A ReadError names no path: it keeps a cause of the state folder without its path.",
+    ),
     (
         "publisher.rs",
         "error.serialize().code",

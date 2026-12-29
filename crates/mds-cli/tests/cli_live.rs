@@ -6,10 +6,10 @@ mod live_support;
 mod net_listener;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use live_support::{remote, run, server, until, Home, Run};
+use live_support::{address_file, remote, run, server, started, until, Home, Run};
 use mds_runtime::state::{Owner, Starter};
 use net_listener::{answer, Server};
 
@@ -28,14 +28,6 @@ fn plain() -> Home {
     let home = Home::new();
     home.template("plain", "A\n");
     home
-}
-
-/// `mds start notes`, run until its pages are reported.
-#[track_caller]
-fn started(home: &Home) -> Run {
-    let start = Run::start(home.mds(&["start", "notes"]));
-    start.wait("Ctrl-C stops it");
-    start
 }
 
 /// Stop the folder from another process, and give the output of the run that ended.
@@ -151,15 +143,6 @@ fn a_second_start_names_the_first_and_changes_nothing() {
         assert_eq!(home.files(), before, "{folder}");
     }
     stopped(&home, start);
-}
-
-/// The one address file below the home.
-fn address_file(home: &Home) -> PathBuf {
-    let files = home.files();
-    let mut found = files.keys().filter(|path| path.ends_with("address.json"));
-    let file = found.next().expect("no address file").clone();
-    assert!(found.next().is_none());
-    file
 }
 
 #[test]

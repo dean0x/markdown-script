@@ -336,3 +336,67 @@ impl Terminal {
         self.typed.flush().unwrap();
     }
 }
+
+// ── What a command printed, and a false program ────────────────────────────
+
+/// The exit code and the two outputs of one whole run with no terminal.
+#[track_caller]
+pub fn outputs(mut command: Command) -> (Option<i32>, String, String) {
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let out = tap_reader(child.stdout.take().unwrap());
+    let errors = tap_reader(child.stderr.take().unwrap());
+    let mut child = ChildGuard(child);
+    let status = ended(&mut child, &errors);
+    let out = String::from_utf8(out.finish(&mut child)).expect("text on standard output");
+    (status.code(), out, errors.finish_text(&mut child))
+}
+
+/// The one address file below the home.
+pub fn address_file(home: &Home) -> PathBuf {
+    let files = home.files();
+    let mut found = files.keys().filter(|path| path.ends_with("address.json"));
+    let file = found.next().expect("no address file").clone();
+    assert!(found.next().is_none());
+    file
+}
+
+/// Point the clients of the program that runs at the server at `port`, as a false program
+/// would answer them. The result is the real address file and its text.
+pub fn answers_from(home: &Home, port: u16) -> (PathBuf, String) {
+    let file = address_file(home);
+    let real = fs::read_to_string(&file).unwrap();
+    let mut address: serde_json::Value = serde_json::from_str(&real).unwrap();
+    address["port"] = port.into();
+    fs::write(&file, address.to_string()).unwrap();
+    (file, real)
+}
+
+/// A server that gives each request the JSON `body`.
+pub fn replies(body: String) -> Server {
+    Server::plain(move |_| {
+        Some(answer(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            &body,
+        ))
+    })
+}
+
+/// `mds start notes`, run until its pages are reported.
+#[track_caller]
+pub fn started(home: &Home) -> Run {
+    let start = Run::start(home.mds(&["start", "notes"]));
+    start.wait("Ctrl-C stops it");
+    start
+}
+
+/// Stop the folder from another process, and wait until the run ended.
+#[track_caller]
+pub fn stopped(home: &Home, start: Run) {
+    let (code, text) = run(home.mds(&["stop", "notes"]));
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = start.finish();
+    assert_eq!(code, Some(0), "{text}");
+}

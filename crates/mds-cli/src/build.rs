@@ -50,8 +50,9 @@ pub(crate) use stdio::{read_stdin, write_output};
 pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
     build_runtime_vars, build_runtime_vars_for_variants, build_runtime_vars_logged,
-    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value, runtime_error,
-    vars_file_error, FolderQuestions, RuntimeInputs, RuntimeVarArgs, RuntimeVars,
+    emit_duplicate_answer_warnings, emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings,
+    parse_key_value, runtime_error, vars_file_error, FolderQuestions, RuntimeInputs,
+    RuntimeVarArgs, RuntimeVars,
 };
 
 /// The current build does not match the lock manifest.
