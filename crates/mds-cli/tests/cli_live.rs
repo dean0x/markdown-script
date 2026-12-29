@@ -491,3 +491,102 @@ mod signals {
         }
     }
 }
+
+// ── What Git reports after a stop ───────────────────────────────────────────
+
+/// What Git reports of the live folder.
+#[track_caller]
+fn reported(home: &Home) -> Vec<String> {
+    let args = ["status", "--porcelain", "--untracked-files=all"];
+    git(home, &args).lines().map(str::to_owned).collect()
+}
+
+/// A folder in a repository with the pages `plain` and `team`, started and stopped.
+fn stopped_in_a_repository() -> Home {
+    let home = Home::new();
+    git(&home, &["init", "-q"]);
+    home.template("plain", "A\n");
+    home.template("team", "my own words\n");
+    let start = started(&home);
+    until("the folder has not each page", || {
+        home.page("plain").contains('A') && home.page("team").contains("my own words")
+    });
+    stopped(&home, start);
+    home
+}
+
+/// `mv _templates/team.mds team.md`, also over a page, which is read-only.
+fn make_team_ordinary(home: &Home) {
+    let page = home.notes().join("team.md");
+    #[cfg(windows)]
+    fs::remove_file(&page).unwrap();
+    fs::rename(home.notes().join("_templates/team.mds"), page).unwrap();
+}
+
+/// `mds stop` for a folder that no program keeps, with what it says.
+#[track_caller]
+fn stop_again(home: &Home) -> String {
+    let (code, text) = run(home.mds(&["stop", "notes"]));
+    assert_eq!(code, Some(0), "{text}");
+    text
+}
+
+const NEW: [&str; 2] = ["?? LIVE.md", "?? _templates/plain.mds"];
+
+#[test]
+fn a_stop_frees_the_name_of_a_file_that_is_no_live_page() {
+    let home = stopped_in_a_repository();
+    make_team_ordinary(&home);
+    assert_eq!(reported(&home), NEW, "Git still hides the file");
+    assert_eq!(stop_again(&home), "No program keeps notes.\n");
+    assert_eq!(reported(&home), [NEW[0], NEW[1], "?? team.md"]);
+}
+
+/// Git must not report a page only because it can not be read: it can hold a private
+/// value.
+#[cfg(unix)]
+#[test]
+fn a_stop_keeps_the_name_of_a_page_that_can_not_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = stopped_in_a_repository();
+    make_team_ordinary(&home);
+    let plain = home.notes().join("plain.md");
+    let mode = |mode| fs::set_permissions(&plain, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let text = stop_again(&home);
+    let status = reported(&home);
+    mode(0o400);
+    assert_eq!(text, "No program keeps notes.\n");
+    assert_eq!(status, [NEW[0], NEW[1], "?? team.md"]);
+}
+
+#[test]
+fn a_stop_writes_no_block_into_an_exclude_file_that_has_none() {
+    let home = stopped_in_a_repository();
+    let exclude = home.notes().join(".git/info/exclude");
+    fs::write(&exclude, "# mine\n").unwrap();
+    assert_eq!(stop_again(&home), "No program keeps notes.\n");
+    assert_eq!(fs::read(&exclude).unwrap(), b"# mine\n");
+}
+
+/// The repository is not of the folder any more, as after `git init --separate-git-dir`.
+#[test]
+fn a_stop_is_good_when_the_exclude_file_is_not_its_to_write() {
+    let home = stopped_in_a_repository();
+    make_team_ordinary(&home);
+    let moved = home.temp.path().join("home/data.git");
+    fs::rename(home.notes().join(".git"), &moved).unwrap();
+    let link = format!("gitdir: {}\n", moved.display());
+    fs::write(home.notes().join(".git"), link).unwrap();
+    let exclude = moved.join("info/exclude");
+    let before = fs::read(&exclude).unwrap();
+
+    let text = stop_again(&home);
+    let said = "No program keeps notes.\n\
+                Git can still ignore a file that is not a live page: the exclude file of Git \
+                can not be written: the repository is outside the work tree and does not \
+                name it.\n";
+    assert_eq!(text, said);
+    assert_eq!(fs::read(&exclude).unwrap(), before);
+}

@@ -585,6 +585,10 @@ Asks the program that keeps the folder to stop, and waits until it did. It also 
 [start by itself](#start-by-itself-after-a-restart) of the folder, also when no program runs or
 the folder is gone. `-q`, `--quiet` hides the status line.
 
+When no program keeps the folder any more, it also brings the exclude file of Git up to date:
+Git then reports each file again that is [not a live page now](runtime.md#make-a-live-page-ordinary-again).
+If that fails, the command prints why, and the exit code stays.
+
 Exit codes: `0` when the program stopped, or no program keeps the folder; `2` when it did not
 stop in 30 seconds, is another version of `mds`, or for a fault.
 

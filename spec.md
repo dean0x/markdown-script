@@ -4830,7 +4830,8 @@ as for a linked worktree or a submodule, and when `info` in it is not a link
 (`each_repository_of_the_folder_itself_ignores_its_pages`,
 `a_git_file_that_names_another_repository_writes_nothing_there`,
 `an_info_folder_that_is_a_link_is_not_written_through`). Else it writes no page, and the start
-stops.
+stops. A repository with its Git folder outside the project is accepted once `core.worktree` names
+the work tree (`a_git_folder_outside_the_project_is_accepted_once_it_names_the_work_tree`).
 
 **Time.** A page *decides* when it has a question, or when an `@if` or `@elseif` condition or an
 `@for` list reads data. A page that decides names an end time. The end is the first of: the end of
@@ -4864,7 +4865,12 @@ decides keeps none. `on_fault: old` or `on_fault: no_answer` changes this. A tem
 gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`).
 
 **Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
-stop texts. A kill, a crash or a loss of power writes none.
+stop texts. A kill, a crash or a loss of power writes none. When no program keeps the folder any
+more, `mds stop` also takes out of the exclude file each name whose file is not a live page, also
+when no program ran before it (`a_stop_frees_the_name_of_a_file_that_is_no_live_page`). A file that
+can not be read keeps its name (`a_stop_keeps_the_name_of_a_page_that_can_not_be_read`). An
+exclude file with no block is not written. A failure prints one sentence and keeps the exit code
+(`a_stop_is_good_when_the_exclude_file_is_not_its_to_write`).
 
 **Address.** While a program keeps a folder, it listens on `127.0.0.1`, on a random port, with a
 random path. Both are in the state folder. It only reads. `mds read` and `mds status` use it.

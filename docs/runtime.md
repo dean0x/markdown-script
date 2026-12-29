@@ -141,6 +141,29 @@ When you remove a template, `mds` removes its page.
 It removes only a page with the text that it wrote, or with the last line of a live page.
 It keeps a copy of an edit first. Each other file at that name stays, and Git reports it again.
 
+## Make a live page ordinary again
+
+Move the template over the page. The page then holds the text of the template.
+`{{` values, lines that start with `@` and the header are now plain text, and nothing fills them.
+Write the words that you want in their place.
+
+In the folder `notes`, run this command. The page is read-only, so `mv` needs `-f`.
+
+```console
+$ mv -f _templates/team.mds team.md
+```
+
+If a program keeps the folder, that is all. It leaves your file, and Git reports it in a few seconds.
+
+If no program keeps the folder, and the folder is in a Git repository, also run this command:
+
+```console
+$ mds stop .
+No program keeps notes.
+```
+
+Until you run it, Git still ignores `team.md`, and `git add .` skips it with no message.
+
 ## A page that asks a question
 
 A template can ask a question with `ask:`. Put this template in `notes/_templates/escalate.mds`:
@@ -368,6 +391,14 @@ For the entry that `mds` adds to the system, and for the cases in which it adds 
 
 In a Git repository, `mds` writes the names of the live pages into the exclude file of the repository (`.git/info/exclude`).
 `mds` writes this file only in the repository of the folder.
+
+Some repositories keep their Git folder outside the project, after `git init --separate-git-dir` or with a `.git` that is a link.
+`mds` can not see that such a repository is of the folder, so `mds start` stops.
+To tell it, run this command in the top folder of the project, and start again:
+
+```console
+$ git config core.worktree "$PWD"
+```
 Git then reports only the templates and `LIVE.md` as new files:
 
 ```console
@@ -381,7 +412,9 @@ Commit the templates and `LIVE.md`. A clone has no live pages until a program ke
 Each computer asks for its own yes.
 
 `mds` also writes `.ignore`, so that a search tool finds the pages and not the templates.
-A stop removes `.ignore`. The names stay in the exclude file, so a search tool that obeys Git then skips the pages.
+A stop removes `.ignore`. The names of the live pages stay in the exclude file, so a search tool that obeys Git then skips the pages.
+`mds stop` also removes from the exclude file each name whose file is not a live page now.
+It keeps the name of a file that it can not read.
 
 ## Limits
 

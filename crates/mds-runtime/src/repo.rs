@@ -32,8 +32,9 @@ use mds::MdsError;
 use crate::exclude;
 use crate::notice::last_line_template;
 use crate::publish::MAX_LOOK_BYTES;
+use crate::state::LiveFolder;
 use crate::text::{io_cause, safe_inline};
-use crate::write::{read_capped, CappedRead, WriteTarget};
+use crate::write::{read_capped, CappedRead, PrivateIo, WriteTarget};
 
 /// The longest time of one run of Git commands.
 pub const GIT_PHASE_BOUND: Duration = Duration::from_secs(30);
@@ -539,12 +540,31 @@ pub fn ask(git: &GitProgram, question: &Question<'_>) -> Answers {
     }
 }
 
-/// Whether the file `path` ends with the last line of a live page.
-fn holds_a_live_page(path: &Path) -> bool {
-    matches!(
-        read_capped(&WriteTarget::as_typed(path.to_owned()), MAX_LOOK_BYTES),
-        Ok(Some(CappedRead::Bytes { bytes, .. })) if last_line_template(&bytes).is_some()
-    )
+/// Whether a name of the block stays for the file `path`: it is a live page, or it can
+/// not be read. Git must not report a page, and with it its values, only because a look
+/// at it failed.
+fn keeps_its_name(path: &Path) -> bool {
+    match read_capped(&WriteTarget::as_typed(path.to_owned()), MAX_LOOK_BYTES) {
+        Ok(Some(CappedRead::Bytes { bytes, .. })) => last_line_template(&bytes).is_some(),
+        Ok(None) | Err(PrivateIo::Link | PrivateIo::NotAFile) => false,
+        Ok(Some(CappedRead::TooLarge)) | Err(_) => true,
+    }
+}
+
+/// Bring the block of `folder` up to date when no program keeps it: a name stays only for
+/// a live page. A folder in no repository asks Git nothing, and an exclude file with no
+/// block is not written.
+///
+/// # Errors
+///
+/// The reason, with no path.
+pub fn free_names(git: &GitProgram, folder: &LiveFolder) -> Result<(), String> {
+    if !in_repository(folder.path()) {
+        return Ok(());
+    }
+    let place = locate(&git.process(), folder.path())?;
+    let is_live = |name: &str| keeps_its_name(&place.top.join(name));
+    exclude::free_names(&place.common, &folder.id(), &place.prefix, &is_live)
 }
 
 fn ask_at(
@@ -552,7 +572,7 @@ fn ask_at(
     place: &Place,
     question: &Question<'_>,
 ) -> Result<HashMap<String, Admission>, String> {
-    let is_live = |name: &str| holds_a_live_page(&place.top.join(name));
+    let is_live = |name: &str| keeps_its_name(&place.top.join(name));
     exclude::write_block(
         &place.common,
         question.id,

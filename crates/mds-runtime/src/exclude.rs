@@ -2,7 +2,8 @@
 //!
 //! The block is between two marker lines that hold the ID of the folder. It names each
 //! page from the top of the work tree, `.ignore` of the live folder and the temporary
-//! files of the writer. A name stays in the block while its file is a live page. All text
+//! files of the writer. A name stays in the block while its file is a live page, or can
+//! not be read. All text
 //! outside the block stays byte for byte, so two live folders, or a person, can share
 //! the file. The file is replaced only while it is unchanged since it was read. No link
 //! below the folder of the repository is followed on the way to it.
@@ -40,6 +41,38 @@ pub fn write_block(
     is_live: &dyn Fn(&str) -> bool,
     between: &mut dyn FnMut(),
 ) -> Result<(), String> {
+    change(common, between, &|old| {
+        Some(rewrite(old, id, prefix, pages, is_live))
+    })
+}
+
+/// Drop from the block of the folder `id` each name that `is_live` says is no live page.
+/// An exclude file with no such block stays as it is. The arguments are those of
+/// [`write_block`].
+///
+/// # Errors
+///
+/// The reason, with no path.
+pub fn free_names(
+    common: &Path,
+    id: &str,
+    prefix: &str,
+    is_live: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    change(common, &mut || {}, &|old| {
+        let lines: Vec<&[u8]> = old.split_inclusive(|byte| *byte == b'\n').collect();
+        block_of(&lines, id)?;
+        Some(rewrite(old, id, prefix, &BTreeSet::new(), is_live))
+    })
+}
+
+/// Replace the exclude file of `common` with what `new` makes of it, while it is the file
+/// that was read. `None` leaves it.
+fn change(
+    common: &Path,
+    between: &mut dyn FnMut(),
+    new: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<(), String> {
     // A link at `info` would take the write to another folder.
     match fs::symlink_metadata(common.join("info")) {
         Ok(meta) if !meta.is_dir() => {
@@ -58,13 +91,9 @@ pub fn write_block(
             Some(CappedRead::TooLarge) => return Err("the exclude file is too large".to_owned()),
         };
         between();
-        let new = rewrite(
-            old.as_deref().unwrap_or_default(),
-            id,
-            prefix,
-            pages,
-            is_live,
-        );
+        let Some(new) = new(old.as_deref().unwrap_or_default()) else {
+            return Ok(());
+        };
         if old.as_ref() == Some(&new)
             || replace_shared(&target, old.as_deref(), &new).map_err(failed)?
         {
@@ -122,18 +151,18 @@ fn content(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// The exclude file `old` with the block of the folder `id` as it is now.
-fn rewrite(
-    old: &[u8],
-    id: &str,
-    prefix: &str,
-    pages: &BTreeSet<String>,
-    is_live: &dyn Fn(&str) -> bool,
-) -> Vec<u8> {
-    let start = format!("# >>> mds live folder {id} >>>");
-    let end = format!("# <<< mds live folder {id} <<<");
-    let lines: Vec<&[u8]> = old.split_inclusive(|byte| *byte == b'\n').collect();
-    // The last whole block: a first line with no last line is text of a person.
+fn first_line(id: &str) -> String {
+    format!("# >>> mds live folder {id} >>>")
+}
+
+fn last_line(id: &str) -> String {
+    format!("# <<< mds live folder {id} <<<")
+}
+
+/// The first and the last line of the last whole block of the folder `id`: a first line
+/// with no last line is text of a person.
+fn block_of(lines: &[&[u8]], id: &str) -> Option<(usize, usize)> {
+    let (start, end) = (first_line(id), last_line(id));
     let mut block = None;
     let mut open = None;
     for (at, line) in lines.iter().enumerate() {
@@ -145,6 +174,19 @@ fn rewrite(
             }
         }
     }
+    block
+}
+
+/// The exclude file `old` with the block of the folder `id` as it is now.
+fn rewrite(
+    old: &[u8],
+    id: &str,
+    prefix: &str,
+    pages: &BTreeSet<String>,
+    is_live: &dyn Fn(&str) -> bool,
+) -> Vec<u8> {
+    let lines: Vec<&[u8]> = old.split_inclusive(|byte| *byte == b'\n').collect();
+    let block = block_of(&lines, id);
 
     let own_ignore = format!("{prefix}.ignore");
     let mut names: BTreeSet<String> = pages
@@ -165,7 +207,7 @@ fn rewrite(
     let live = prefix.strip_suffix('/').unwrap_or_default();
     folders.insert(live);
 
-    let mut new = format!("{start}\n/{}\n", escape(&own_ignore));
+    let mut new = format!("{}\n/{}\n", first_line(id), escape(&own_ignore));
     for folder in folders {
         let folder = match folder {
             "" => String::new(),
@@ -176,7 +218,7 @@ fn rewrite(
     for name in &names {
         new.push_str(&format!("/{}\n", escape(name)));
     }
-    new.push_str(&end);
+    new.push_str(&last_line(id));
     new.push('\n');
 
     match block {

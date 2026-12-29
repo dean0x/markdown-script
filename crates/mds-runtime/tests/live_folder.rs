@@ -889,6 +889,45 @@ fn folder_with_a_git_file(home: &Path, name: &str, gitdir: &str) -> PathBuf {
     folder
 }
 
+/// The way out of the documents for a Git folder that is outside the project: the
+/// repository then names the project as its work tree.
+#[test]
+fn a_git_folder_outside_the_project_is_accepted_once_it_names_the_work_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let mut trees = vec!["separate"];
+    git(
+        &home,
+        &home,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            "separate.git",
+            "separate",
+        ],
+    );
+    #[cfg(unix)]
+    {
+        let tree = init(&home, &home.join("linked"));
+        fs::rename(tree.join(".git"), home.join("linked.git")).unwrap();
+        std::os::unix::fs::symlink(home.join("linked.git"), tree.join(".git")).unwrap();
+        trees.push("linked");
+    }
+    for name in trees {
+        let tree = home.join(name);
+        let exclude = home.join(format!("{name}.git/info/exclude"));
+        refused_and_unchanged(&home, &tree, &exclude);
+        git(
+            &home,
+            &tree,
+            &["config", "core.worktree", tree.to_str().unwrap()],
+        );
+        let answers = ask_for(&home, &tree, "a1", &["node"]);
+        assert_eq!(answers.pages["node"].answer, Ok(()), "{name}");
+    }
+}
+
 #[test]
 fn a_git_file_that_names_another_repository_writes_nothing_there() {
     let other = repository_with_a_worktree_and_a_submodule();

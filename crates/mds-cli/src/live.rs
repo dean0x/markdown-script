@@ -24,6 +24,7 @@ use mds::{AllowItem, MdsError};
 use mds_runtime::client::{self, AskError, AskLimits};
 use mds_runtime::folder::{list_pages, scan};
 use mds_runtime::publisher::Guard;
+use mds_runtime::repo::{self, GitProgram};
 use mds_runtime::state::{LiveFolder, Owner, Relation, Starter, StateError, StateFolder};
 use mds_runtime::text::command_path;
 use mds_runtime::trust::{self, Grant, PersonAtTerminal};
@@ -390,6 +391,7 @@ pub(crate) fn run_stop(folder: Option<PathBuf>, quiet: bool) -> Result<i32, MdsE
                         safe_inline(off)
                     );
                 }
+                free_names(live);
                 0
             } else {
                 ewriteln!(
@@ -409,6 +411,9 @@ pub(crate) fn run_stop(folder: Option<PathBuf>, quiet: bool) -> Result<i32, MdsE
                     safe_inline(off)
                 );
             }
+            if let Some(live) = &live {
+                free_names(live);
+            }
             0
         }
     };
@@ -416,6 +421,21 @@ pub(crate) fn run_stop(folder: Option<PathBuf>, quiet: bool) -> Result<i32, MdsE
         service::take_down(&state, removed, was)?;
     }
     Ok(code)
+}
+
+/// Let Git report each file again that is no live page now, such as a template that was
+/// moved to the name of its page. The stop is good also when this fails.
+fn free_names(live: &LiveFolder) {
+    // A folder that is gone has no file for Git to report.
+    if !live.path().is_dir() {
+        return;
+    }
+    if let Err(why) = repo::free_names(&GitProgram::default(), live) {
+        ewriteln!(
+            "Git can still ignore a file that is not a live page: {}.",
+            safe_inline(why)
+        );
+    }
 }
 
 /// Ask the run `owner` to stop, and wait until it no longer holds the folder. `false`: not
