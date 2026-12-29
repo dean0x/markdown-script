@@ -12,8 +12,9 @@ Example
 ('markdown', 'Hello Alice!')
 
 Errors raise :class:`MdsError`, which carries ``.code``, ``.message``, ``.help``,
-``.file``, and ``.span``. Compilation is synchronous CPU work and releases the GIL, so it
-parallelises across threads; wrap a call in ``asyncio.to_thread`` for async code.
+``.file``, ``.span``, and ``.questions``. Only ``mds::ask`` errors have questions.
+Compilation is synchronous CPU work and releases the GIL, so it parallelises
+across threads; wrap a call in ``asyncio.to_thread`` for async code.
 
 URL data entries send nothing unless a call gives the ``network`` keyword. With it,
 ``compile``, ``compile_file`` and ``compile_virtual`` send the requests and release the
@@ -26,6 +27,7 @@ from __future__ import annotations
 from importlib import metadata as _metadata
 
 from ._markdown_script import (
+    AskQuestion,
     CheckResult,
     CompileResult,
     LintDiagnostic,
@@ -61,6 +63,7 @@ except _metadata.PackageNotFoundError:  # pragma: no cover - source tree without
     __version__ = "0.0.0"
 
 __all__ = [
+    "AskQuestion",
     "CheckResult",
     "CompileResult",
     "LintDiagnostic",

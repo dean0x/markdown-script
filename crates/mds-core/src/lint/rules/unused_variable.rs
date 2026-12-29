@@ -14,16 +14,15 @@
 //! - `Arg::Var(key)` — `func(key)` argument
 //! - `Arg::MemberAccess { object: key, .. }` — `func(key.field)` argument
 //! - a reference in a data declaration — `{{key}}` in a URL, header or body
+//! - the data entry in a question's `from:` path
 //!
 //! This covers ALL recursive bodies including `@if` conditions, `@for` iterables,
 //! and nested `@define`/`@message` bodies.
 //!
 //! ## Reserved skip-set
 //!
-//! The following keys are NEVER flagged: `imports`, `type`, `extends`, `prompt`,
-//! `data`. These are either structural keys consumed by the resolver/compiler or
-//! automatically injected by merge imports. The entries of the `data` mapping
-//! are checked one by one, with "data entry" text.
+//! The rule skips the keys in `facts::RESERVED`. It checks the entries of the
+//! `data` mapping one by one, with "data entry" text.
 //!
 //! ## Agent, command and skill files
 //!

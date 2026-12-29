@@ -203,11 +203,13 @@ impl ResolvedModule {
     }
 
     pub(crate) fn shared_prompt_value(&self) -> Option<Arc<Value>> {
-        if self.is_exported("prompt") {
-            self.prompt_body.as_ref().map(PromptText::shared_value)
-        } else {
-            None
-        }
+        self.exported_prompt().map(PromptText::shared_value)
+    }
+
+    pub(crate) fn exported_prompt(&self) -> Option<&PromptText> {
+        self.prompt_body
+            .as_ref()
+            .filter(|_| self.is_exported("prompt"))
     }
 
     pub(crate) fn shared_namespace(&self) -> Arc<NamespaceScope> {
@@ -220,6 +222,7 @@ impl ResolvedModule {
         explicit_exports: &HashSet<String>,
         prompt_body: Option<&PromptText>,
         prompt_map: Option<&Arc<crate::sourcemap::FragmentMap>>,
+        data: bool,
     ) -> Arc<NamespaceScope> {
         let is_exported = |name| is_visible_export(has_explicit_exports, explicit_exports, name);
         let functions = functions
@@ -236,6 +239,7 @@ impl ResolvedModule {
         };
         Arc::new(NamespaceScope {
             functions,
+            prompt_uses_data: prompt_exported && data,
             prompt_body,
             prompt_map,
             prompt_suppressed_by_exports,

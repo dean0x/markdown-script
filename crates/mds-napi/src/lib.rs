@@ -58,10 +58,9 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::ptr;
 
-use mds::{format_unknown_keys_error, parse_json_vars, Value, VarsError};
+use mds::{format_unknown_keys_error, parse_json_vars, AskChoices, AskQuestion, Value, VarsError};
 use napi::bindgen_prelude::*;
-use napi::sys;
-use napi::Env;
+use napi::{sys, Env, Property};
 use napi_derive::napi;
 
 pub mod net;
@@ -210,16 +209,12 @@ unsafe fn raw_create_span_obj(env: sys::napi_env, span: &mds::SerializedSpan) ->
 
 /// Convert an [`mds::MdsError`] into a thrown JS exception with structured metadata.
 ///
-/// Creates a JS Error via `napi_create_error` (which sets `.code`), then attaches
-/// optional `.help`, `.file` and `.span` properties. Finally calls `napi_throw` to make the
-/// exception pending.
-///
 /// Returns `napi::Error::new(Status::PendingException, "")` to signal napi-rs
 /// that a JS exception is already pending — it must not create another one.
 fn throw_mds_error(env: &Env, err: mds::MdsError) -> napi::Error {
     let serialized = err.serialize();
     let raw_env = env.raw();
-    let err_obj = create_mds_error(env, &serialized);
+    let err_obj = create_mds_error(env, &err, &serialized);
 
     // SAFETY: raw_env is obtained from a valid napi-rs Env that is alive for this
     // callback invocation. All napi_value handles are created and consumed within
@@ -236,11 +231,53 @@ fn throw_mds_error(env: &Env, err: mds::MdsError) -> napi::Error {
     napi::Error::new(Status::PendingException, "")
 }
 
-/// Create the JS Error of a serialized [`mds::MdsError`]: `.code`, the message, and
-/// `.help`, `.file` and `.span` when the error has them. The error is not thrown.
+/// Attach the full list for known kinds. Use only the error message for new kinds.
+fn attach_ask_questions(
+    env: &Env,
+    error: &mut Object<'_>,
+    questions: &[AskQuestion],
+) -> napi::Result<()> {
+    let mut items = env.create_array(0)?;
+    // The core caps both the number of questions and the number of choices per question.
+    for question in questions {
+        let (kind, choices): (&str, &[String]) = match &question.choices {
+            AskChoices::FreeText => ("text", &[]),
+            AskChoices::List(choices) => ("list", choices),
+            AskChoices::Pending => ("pending", &[]),
+            _ => return Ok(()),
+        };
+        let mut values = env.create_array(0)?;
+        for choice in choices {
+            values.insert(choice)?;
+        }
+        let mut item = Object::new(env)?;
+        item.define_properties(&[
+            Property::new()
+                .with_utf8_name("name")?
+                .with_napi_value(env, &question.name)?,
+            Property::new()
+                .with_utf8_name("kind")?
+                .with_napi_value(env, kind)?,
+            Property::new()
+                .with_utf8_name("choices")?
+                .with_napi_value(env, values)?,
+        ])?;
+        items.insert(item)?;
+    }
+    error.define_properties(&[Property::new()
+        .with_utf8_name("questions")?
+        .with_napi_value(env, items)?])
+}
+
+/// Create the JS Error without throwing it. Use the serialized error for diagnostic
+/// fields and the typed error for question data.
 ///
 /// Returns null when the object can not be created.
-fn create_mds_error(env: &Env, serialized: &mds::SerializedError) -> sys::napi_value {
+fn create_mds_error(
+    env: &Env,
+    error: &mds::MdsError,
+    serialized: &mds::SerializedError,
+) -> sys::napi_value {
     let raw_env = env.raw();
     // SAFETY: raw_env is obtained from a valid napi-rs Env that is alive on this
     // thread for the current callback or deferred settle. All napi_value handles are
@@ -261,6 +298,13 @@ fn create_mds_error(env: &Env, serialized: &mds::SerializedError) -> sys::napi_v
                         let _ =
                             sys::napi_set_named_property(raw_env, err_obj, ckey.as_ptr(), span_obj);
                     }
+                }
+            }
+            if let mds::MdsError::Ask { questions, .. } = error {
+                let attached = Object::from_napi_value(raw_env, err_obj)
+                    .and_then(|mut object| attach_ask_questions(env, &mut object, questions));
+                if attached.is_err() {
+                    return ptr::null_mut();
                 }
             }
         }
@@ -655,7 +699,100 @@ fn extract_bool_direct(
     }
 }
 
-/// Extract and validate the `sourceMap` and `sourcesContent` options.
+fn apply_runtime_options(
+    env: &Env,
+    obj: &Object,
+    mut opts: mds::CompileOptions,
+) -> napi::Result<mds::CompileOptions> {
+    let mut shared = false;
+    if obj.has_own_property("askShared")? {
+        let value: Unknown = obj.get_named_property_unchecked("askShared")?;
+        match value.get_type()? {
+            ValueType::Undefined => (),
+            ValueType::Boolean => {
+                // SAFETY: get_type checked for a boolean before the cast.
+                shared = unsafe { value.cast()? };
+            }
+            _ => {
+                return Err(throw_options_error(
+                    env,
+                    "options.askShared must be a boolean",
+                ))
+            }
+        }
+    }
+    if obj.has_own_property("ask")? {
+        let ask: Unknown = obj.get_named_property_unchecked("ask")?;
+        if !matches!(ask.get_type()?, ValueType::Null | ValueType::Undefined) {
+            opts = opts.with_answers(extract_answers(env, ask)?);
+            opts.shared_answers = shared;
+        }
+    }
+    if obj.has_own_property("today")? {
+        let day: Unknown = obj.get_named_property_unchecked("today")?;
+        match day.get_type()? {
+            ValueType::Null | ValueType::Undefined => (),
+            ValueType::String => {
+                // SAFETY: get_type checked for a string before the cast.
+                let day: String = unsafe { day.cast()? };
+                opts = opts
+                    .with_today(&day)
+                    .map_err(|err| throw_mds_error(env, err))?;
+            }
+            _ => {
+                return Err(throw_options_error(
+                    env,
+                    "Give the today option as text in YYYY-MM-DD form.",
+                ))
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn extract_answers(env: &Env, ask: Unknown<'_>) -> napi::Result<HashMap<String, String>> {
+    let not_map = || throw_options_error(env, "options.ask must be a plain object");
+    if ask.get_type()? != ValueType::Object {
+        return Err(not_map());
+    }
+    let map = Object::from_raw(env.raw(), ask.raw());
+    let proto = map.get_prototype()?;
+    if map.is_array()?
+        || (proto.get_type()? != ValueType::Null
+            && Object::from_raw(env.raw(), proto.raw())
+                .get_prototype()?
+                .get_type()?
+                != ValueType::Null)
+    {
+        return Err(not_map());
+    }
+    let keys = map.get_property_names()?;
+    let len = keys.get_array_length_unchecked()?;
+    if len as usize > MAX_OPTION_VALUES {
+        return Err(throw_options_error(env, "options.ask has too many answers"));
+    }
+    let mut answers = HashMap::new();
+    for index in 0..len {
+        let key: Unknown = keys.get_element(index)?;
+        if !map.has_own_property_js(key)? {
+            continue;
+        }
+        let value: Unknown = map.get_property_unchecked(key)?;
+        let key: String = keys.get_element(index)?;
+        if value.get_type()? != ValueType::String {
+            let key = mds::sanitize_control_chars_wire(&key);
+            return Err(throw_options_error(
+                env,
+                &format!("options.ask[{key:?}] must be text"),
+            ));
+        }
+        // SAFETY: get_type checked for a string before the cast.
+        answers.insert(key, unsafe { value.cast()? });
+    }
+    Ok(answers)
+}
+
+/// Extract and validate the compile options.
 ///
 /// Delegates the cross-field constraint check to [`mds::CompileOptions::validate`] —
 /// the single enforcement point (avoids PF-004/PF-005).
@@ -672,7 +809,7 @@ fn extract_compile_options_direct(env: &Env, obj: &Object) -> napi::Result<mds::
             "option \"sourcesContent\" requires \"sourceMap\" to be true",
         )
     })?;
-    Ok(opts)
+    apply_runtime_options(env, obj, opts)
 }
 
 /// Parse options for `compile` and `check` (source-string variants).
@@ -686,10 +823,25 @@ type CompileOpts = (
 );
 
 /// The option keys of `compile`. `compileStep` takes these keys and `network`.
-const COMPILE_KEYS: [&str; 4] = ["basePath", "vars", "sourceMap", "sourcesContent"];
+const COMPILE_KEYS: [&str; 7] = [
+    "basePath",
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+    "ask",
+    "askShared",
+    "today",
+];
 
 /// The option keys of `compileFile`. `compileFileStep` takes these keys and `network`.
-const COMPILE_FILE_KEYS: [&str; 3] = ["vars", "sourceMap", "sourcesContent"];
+const COMPILE_FILE_KEYS: [&str; 6] = [
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+    "ask",
+    "askShared",
+    "today",
+];
 
 fn parse_compile_opts(env: &Env, opts: Option<Object>) -> napi::Result<CompileOpts> {
     let Some(opts_obj) = opts else {

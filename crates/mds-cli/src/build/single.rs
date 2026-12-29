@@ -260,7 +260,9 @@ fn build_single(
             compute_source_map_base(input, &run.output, &run.out_dir, config)
         })
         .transpose()?;
-    let opts = mds::CompileOptions::default()
+    let opts = vars
+        .runtime
+        .compile_options()
         .with_source_map(flags.use_source_map)
         .with_include_sources_content(flags.use_embed_sources)
         .with_source_map_base(source_map_base);
@@ -322,6 +324,15 @@ fn build_single(
         // The panic hook reported the failure. Do not publish a manifest.
         return Ok(PANIC_EXIT);
     };
+    if let (Err(error), Some(disk)) = (&compiled, &disk) {
+        if super::lock::inputs_blocked(error) {
+            if let Some(mismatch) =
+                disk.report_runtime_drift(&variant, run.all_variants().then_some(name))
+            {
+                return Err(mismatch.into());
+            }
+        }
+    }
     let (checked, output, record) = compiled?;
     let compiled = checked.compiled;
     let budget = checked.budget;

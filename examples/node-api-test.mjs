@@ -663,7 +663,7 @@ test('lintVirtual: duplicate-import finding across a 2-module map', () => {
 
 test('lintFile: canonical shape on a real template', async () => {
   const result = await mds.lintFile(
-    resolve(__dirname, 'prompt-library/personas.mds'),
+    resolve(__dirname, 'prompt-library/_personas.mds'),
   );
   assert(result.version === 1, `lint result version must be 1, got ${result.version}`);
   assert(Array.isArray(result.files), 'lintFile result must have files array');

@@ -253,6 +253,18 @@ pub(crate) struct SourceLoc<'a> {
     pub(crate) len: usize,
 }
 
+/// The interpolation token starts at `{{`, but its stored text is trimmed.
+pub(crate) fn interpolation_span(
+    source: &str,
+    offset: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    let rest = source.get(offset..)?.strip_prefix("{{")?;
+    let trimmed = rest.trim_start();
+    trimmed.get(..len)?;
+    Some((source.len() - trimmed.len(), len))
+}
+
 /// Build the `(span, src)` pair shared by all `_at` constructors.
 ///
 /// Defense-in-depth guard: if `offset` or `offset + len` is out of bounds for
@@ -454,6 +466,35 @@ pub enum MdsError {
         src: Option<Arc<miette::NamedSource<String>>>,
     },
 
+    /// An operand has the wrong type for a numeric expression.
+    #[error("{operation} requires {expected}. Got {got}.")]
+    #[diagnostic(code(mds::type_mismatch))]
+    #[non_exhaustive]
+    NumericTypeMismatch {
+        operation: &'static str,
+        expected: &'static str,
+
+        got: &'static str,
+        #[help]
+        help: Option<&'static str>,
+        #[label("wrong operand type")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
+
+    /// A calculation cannot produce a finite number.
+    #[error("{reason}")]
+    #[diagnostic(code(mds::calculation))]
+    #[non_exhaustive]
+    Calculation {
+        reason: &'static str,
+        #[label("invalid calculation")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        src: Option<Arc<miette::NamedSource<String>>>,
+    },
+
     #[error("circular import detected: {cycle}")]
     #[diagnostic(
         code(mds::circular_import),
@@ -564,10 +605,20 @@ pub enum MdsError {
         message: String,
         #[help]
         help: Option<String>,
-        #[label("imported here")]
+        #[label("here")]
         span: Option<SourceSpan>,
         #[source_code]
         src: Option<Arc<miette::NamedSource<String>>>,
+    },
+
+    /// The supplied answers do not match the questions of the entry module.
+    #[error("{message}")]
+    #[diagnostic(code(mds::ask))]
+    #[non_exhaustive]
+    Ask {
+        message: String,
+        /// The questions in source order.
+        questions: Vec<crate::AskQuestion>,
     },
 
     /// Data entries need network access but have no replay value, or a step compile
@@ -776,6 +827,8 @@ impl MdsError {
         Self::Internal
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn syntax(message: impl Into<String>) -> Self {
         MdsError::Syntax {
             message: message.into(),
@@ -784,6 +837,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn syntax_at(
         message: impl Into<String>,
         file: &str,
@@ -799,6 +854,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn undefined_var(name: impl Into<String>) -> Self {
         MdsError::UndefinedVariable {
             name: name.into(),
@@ -807,6 +864,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn undefined_var_at(
         name: impl Into<String>,
         file: &str,
@@ -822,6 +881,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn undefined_fn(name: impl Into<String>) -> Self {
         MdsError::UndefinedFunction {
             name: name.into(),
@@ -830,6 +891,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn undefined_fn_at(
         name: impl Into<String>,
         file: &str,
@@ -845,6 +908,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn arity(
         name: impl Into<String>,
         expected_min: usize,
@@ -866,6 +931,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn arity_at(
         name: impl Into<String>,
         expected_min: usize,
@@ -889,6 +956,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn builtin_error(msg: impl Into<String>) -> Self {
         MdsError::BuiltinError {
             message: msg.into(),
@@ -898,6 +967,8 @@ impl MdsError {
     }
 
     #[allow(dead_code)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn builtin_error_at(
         msg: impl Into<String>,
         file: &str,
@@ -913,6 +984,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn type_error(got: impl Into<String>) -> Self {
         MdsError::TypeError {
             got: got.into(),
@@ -921,6 +994,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn type_error_at(
         got: impl Into<String>,
         file: &str,
@@ -936,6 +1011,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn type_mismatch(lhs_type: impl Into<String>, rhs_type: impl Into<String>) -> Self {
         MdsError::TypeMismatch {
             lhs_type: lhs_type.into(),
@@ -945,6 +1022,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn type_mismatch_at(
         lhs_type: impl Into<String>,
         rhs_type: impl Into<String>,
@@ -962,6 +1041,55 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn numeric_type_mismatch(
+        operation: &'static str,
+        expected: &'static str,
+
+        got: &'static str,
+        help: Option<&'static str>,
+    ) -> Self {
+        Self::NumericTypeMismatch {
+            operation,
+            expected,
+
+            got,
+            help,
+            span: None,
+            src: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn calculation(reason: &'static str) -> Self {
+        Self::Calculation {
+            reason,
+            span: None,
+            src: None,
+        }
+    }
+
+    /// Keep an inner error's location when an expression calls another module.
+    pub(crate) fn at_expression(&mut self, file: &str, source: &str, offset: usize, len: usize) {
+        match self {
+            Self::Syntax { span, src, .. }
+            | Self::BuiltinError { span, src, .. }
+            | Self::TypeError { span, src, .. }
+            | Self::NumericTypeMismatch { span, src, .. }
+            | Self::Calculation { span, src, .. }
+            | Self::Data { span, src, .. }
+                if span.is_none() && src.is_none() =>
+            {
+                (*span, *src) = at(file, source, offset, len);
+            }
+            _ => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(crate) fn name_collision(name: impl Into<String>) -> Self {
         MdsError::NameCollision {
             name: name.into(),
@@ -970,6 +1098,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn name_collision_at(
         name: impl Into<String>,
         file: &str,
@@ -985,6 +1115,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn recursion(name: impl Into<String>) -> Self {
         MdsError::Recursion {
             name: name.into(),
@@ -994,6 +1126,8 @@ impl MdsError {
     }
 
     #[allow(dead_code)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn recursion_at(
         name: impl Into<String>,
         file: &str,
@@ -1009,6 +1143,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn file_not_found(path: impl Into<String>) -> Self {
         MdsError::FileNotFound {
             path: path.into(),
@@ -1021,6 +1157,8 @@ impl MdsError {
     ///
     /// Use this for `VirtualFs`-backed paths only; `NativeFs` uses
     /// [`file_not_found`][MdsError::file_not_found].
+    #[cold]
+    #[inline(never)]
     pub(crate) fn module_not_found(key: impl Into<String>) -> Self {
         MdsError::ModuleNotFound {
             key: key.into(),
@@ -1031,12 +1169,16 @@ impl MdsError {
 
     /// Construct the error for a data file key that a virtual module map does not hold.
     /// The key is escaped for the message.
+    #[cold]
+    #[inline(never)]
     pub fn data_file_not_found(key: &str) -> Self {
         Self::DataFileNotFound {
             key: crate::escape_path_for_message(key).into_owned(),
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn import_error(message: impl Into<String>) -> Self {
         MdsError::ImportError {
             message: message.into(),
@@ -1045,6 +1187,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn import_error_at(
         message: impl Into<String>,
         file: &str,
@@ -1060,6 +1204,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn circular_import(cycle: impl Into<String>) -> Self {
         MdsError::CircularImport {
             cycle: cycle.into(),
@@ -1069,6 +1215,8 @@ impl MdsError {
     }
 
     #[allow(dead_code)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn export_error_at(
         message: impl Into<String>,
         file: &str,
@@ -1084,6 +1232,8 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn resource_limit(message: impl Into<String>) -> Self {
         MdsError::ResourceLimit {
             message: message.into(),
@@ -1093,6 +1243,8 @@ impl MdsError {
     /// Construct a spanless data error. Pass a project-relative module label.
     /// Supply the entry and field if the error applies to them.
     /// Pass diagnostic prose as `reason` and `help`, not raw paths or names.
+    #[cold]
+    #[inline(never)]
     pub fn data(
         module: &str,
         entry: Option<&str>,
@@ -1110,6 +1262,8 @@ impl MdsError {
     }
 
     /// Refuse a module-only use of a page. Pass the path as the caller typed it.
+    #[cold]
+    #[inline(never)]
     pub fn page_import_form(path: &str) -> Self {
         Self::PageImportForm {
             path: crate::escape_path_for_message(path).into_owned(),
@@ -1120,6 +1274,8 @@ impl MdsError {
 
     /// Construct a page YAML diagnostic. Pass the project-relative page path.
     /// Use fixed diagnostic text for `reason`, never the page text.
+    #[cold]
+    #[inline(never)]
     pub fn page_yaml(path: &str, reason: &'static str) -> Self {
         Self::PageYaml {
             path: crate::escape_path_for_message(path).into_owned(),
@@ -1145,6 +1301,8 @@ impl MdsError {
 
     /// Construct a spanless denial for the ordered list of entries with no replay value.
     /// Each pair contains the project-relative module label and the entry name.
+    #[cold]
+    #[inline(never)]
     pub fn network_denied(entries: &[(&str, &str)]) -> Self {
         Self::NetworkDenied {
             entries: entries
@@ -1162,6 +1320,8 @@ impl MdsError {
     /// its `{{…}}` text) and the origin of the request. Never pass the expanded URL, a
     /// header value or a body. Pass fixed prose as `kind`, for example
     /// `request timed out`, never text that a host error or a server supplies.
+    #[cold]
+    #[inline(never)]
     pub fn network(module: &str, entry: &str, template: &str, origin: &str, kind: &str) -> Self {
         Self::Network {
             message: format!(
@@ -1175,6 +1335,8 @@ impl MdsError {
     /// request, the name of the check and its fixed reason, with the fixed help of the
     /// check. Pass the other arguments as for [`MdsError::network`]. A sender that
     /// refuses an address passes the refusal of [`crate::NetworkPolicy::check_address`].
+    #[cold]
+    #[inline(never)]
     pub fn network_refused(
         module: &str,
         entry: &str,
@@ -1187,6 +1349,8 @@ impl MdsError {
 
     /// [`MdsError::network_refused`] about the host secret `secret`: the message names
     /// the secret, never its value.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn refused_request(
         module: &str,
         entry: &str,
@@ -1216,6 +1380,8 @@ impl MdsError {
     /// as `reason`, never text that a host or a server supplies. The one exception is a
     /// key name that the host wrote, wire-escaped, as the JSON forms of the step API name
     /// an unknown key or a secret name. A value never shows.
+    #[cold]
+    #[inline(never)]
     pub fn invalid_options(reason: &str) -> Self {
         Self::InvalidOptions {
             message: reason.to_owned(),
@@ -1225,6 +1391,8 @@ impl MdsError {
     /// Construct a spanless type error of a data value in a request field.
     /// Pass the project-relative module label, the entry and the field. Pass diagnostic
     /// prose as `reason`, never the value.
+    #[cold]
+    #[inline(never)]
     pub fn data_type_error(module: &str, entry: &str, field: &str, reason: &str) -> Self {
         Self::DataTypeError {
             message: format!(
@@ -1238,6 +1406,8 @@ impl MdsError {
     ///
     /// The only place this message is built (#415); every output append reports it
     /// through the evaluator's `push_capped`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn output_size_exceeded() -> Self {
         Self::resource_limit(format!(
             "output exceeds maximum size of {MAX_OUTPUT_SIZE} bytes"
@@ -1291,12 +1461,16 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn io(message: impl Into<String>) -> Self {
         MdsError::Io {
             message: message.into(),
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn yaml_error(message: impl Into<String>) -> Self {
         MdsError::YamlError {
             message: message.into(),
@@ -1376,18 +1550,24 @@ impl MdsError {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn json_error(message: impl Into<String>) -> Self {
         MdsError::JsonError {
             message: message.into(),
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn invalid_vars(message: impl Into<String>) -> Self {
         MdsError::InvalidVars {
             message: message.into(),
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn extends_error_at(
         message: impl Into<String>,
         file: &str,
@@ -1406,6 +1586,8 @@ impl MdsError {
     /// Construct a spanless [`NotMdsFile`][MdsError::NotMdsFile] error.
     ///
     /// `path` is display text escaped with [`crate::escape_path_for_message`].
+    #[cold]
+    #[inline(never)]
     pub fn not_mds_file(path: impl Into<String>) -> Self {
         MdsError::NotMdsFile {
             path: path.into(),
@@ -1419,6 +1601,8 @@ impl MdsError {
     /// `path` is the target's display text, escaped with [`crate::escape_path_for_message`].
     /// `file` is the importer's root-relative label; `offset` and `len` index its `source`.
     /// The shared span constructor sanitizes the label and source for display.
+    #[cold]
+    #[inline(never)]
     pub fn not_mds_file_at(
         path: impl Into<String>,
         file: &str,
@@ -1436,6 +1620,8 @@ impl MdsError {
 
     /// Construct a `FormatterInvariant` error, signaling that the formatter's
     /// rewritten source failed the compile-equivalence safety gate.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn formatter_invariant(message: impl Into<String>) -> Self {
         MdsError::FormatterInvariant {
             message: message.into(),
@@ -1455,6 +1641,8 @@ impl MdsError {
     /// `offset`/`len` index into `source`; the shared [`at`] guard drops `src`
     /// (keeping raw offset/length for `serialize()`) if they fall out of bounds,
     /// so a cross-source offset can never cause a miette `OutOfBounds` render.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn mixed_content_at(file: &str, source: &str, offset: usize, len: usize) -> Self {
         let (span, src) = at(file, source, offset, len);
         MdsError::MixedContent { span, src }
@@ -1491,6 +1679,8 @@ impl MdsError {
             | MdsError::ArityMismatch { span, src, .. }
             | MdsError::TypeError { span, src, .. }
             | MdsError::TypeMismatch { span, src, .. }
+            | MdsError::NumericTypeMismatch { span, src, .. }
+            | MdsError::Calculation { span, src, .. }
             | MdsError::CircularImport { span, src, .. }
             | MdsError::FileNotFound { span, src, .. }
             | MdsError::NotMdsFile { span, src, .. }
@@ -1530,6 +1720,7 @@ impl MdsError {
             | MdsError::NetworkDenied { .. }
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
+            | MdsError::Ask { .. }
             | MdsError::DataTypeError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }
@@ -1616,6 +1807,8 @@ impl MdsError {
             | MdsError::ArityMismatch { src, .. }
             | MdsError::TypeError { src, .. }
             | MdsError::TypeMismatch { src, .. }
+            | MdsError::NumericTypeMismatch { src, .. }
+            | MdsError::Calculation { src, .. }
             | MdsError::CircularImport { src, .. }
             | MdsError::FileNotFound { src, .. }
             | MdsError::NotMdsFile { src, .. }
@@ -1637,6 +1830,7 @@ impl MdsError {
             | MdsError::NetworkDenied { .. }
             | MdsError::Network { .. }
             | MdsError::InvalidOptions { .. }
+            | MdsError::Ask { .. }
             | MdsError::DataTypeError { .. }
             | MdsError::JsonError { .. }
             | MdsError::InvalidVars { .. }

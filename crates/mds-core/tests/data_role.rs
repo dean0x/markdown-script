@@ -289,3 +289,27 @@ fn lint_counts_a_data_reference_as_a_use() {
     let used = head("https://example.com/{{base.id}}");
     assert!(messages(lint(&used, "main.mds", &[], &config), "unused-variable").is_empty());
 }
+
+#[test]
+fn lint_counts_a_question_choice_source_as_a_data_use() {
+    let source = "---\ndata: {catalog: ./items.json, other: ./unused.json}\nask: {team: {from: catalog.teams, each: name}}\n---\n{{ask.team}}\n";
+    let result = lint(source, "main.mds", &[], &LintConfig::default());
+    assert_eq!(
+        messages(result, "unused-variable"),
+        ["Data entry 'other' is declared in frontmatter but never referenced in the body."]
+    );
+}
+
+#[test]
+fn lint_rejects_page_data_as_a_message_role() {
+    let extra = [("note.md", "---\ntype: Rule\ntitle: user\n---\nPage.\n")];
+    let control = "@import \"./note.md\" as note\n@message user:\n{{note.meta.title}}\n@end\n";
+    let config = LintConfig::default();
+    assert!(messages(lint(control, "main.mds", &extra, &config), "unused-import").is_empty());
+    let source = "@import \"./note.md\" as note\n@message {{note.meta.title}}:\nBody\n@end\n";
+    let error = lint_virtual(files(source, &extra), "main.mds", None, &config).unwrap_err();
+    assert_eq!(error.serialize().code, "mds::data");
+    assert!(error
+        .to_string()
+        .contains("@message role must not depend on a data entry"));
+}

@@ -40,9 +40,12 @@
 //! ```
 
 pub(crate) mod arity;
+pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod builtins;
+mod code_site;
 pub(crate) mod data;
+mod date;
 mod directory_observations;
 pub(crate) mod error;
 pub(crate) mod escape_class;
@@ -58,15 +61,19 @@ pub(crate) mod names;
 pub(crate) mod options;
 pub(crate) mod parser;
 pub(crate) mod resolver;
+pub(crate) mod safe_text;
 pub(crate) mod scope;
 pub(crate) mod source_path;
 pub(crate) mod sourcemap;
 pub(crate) mod validator;
+
 pub(crate) mod value;
 pub(crate) mod vars_json;
 #[cfg(any(windows, test))]
 pub(crate) mod verbatim;
 
+pub use ask::{inspect_runtime_header, OnFault, RuntimeHeader};
+pub use ask::{AskChoices, AskQuestion};
 pub use data::envelope::envelope_keeps_header;
 pub use data::policy::{
     AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
@@ -135,7 +142,9 @@ use std::path::Path;
 use evaluator::budget::{MemBudget, Part};
 use resolver::{parse_frontmatter_yaml_with, Allowance};
 
+pub use date::Date;
 pub use error::{module_count_exceeded, MdsError, SerializedError, SerializedSpan};
+
 pub use value::Value;
 
 /// The output of a compiled MDS template — either Markdown or structured messages.
@@ -252,6 +261,9 @@ pub struct CompileResult {
     /// One record for each page read, in first-read order. Index files are not pages.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PageRecord>,
+    /// The names of the entry's questions in header order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
     /// Absent bundle-root `index.md` probes, in the same path form as `dependencies`.
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
     #[serde(skip)]
@@ -292,6 +304,7 @@ impl CompileResult {
                     )
                 })
                 .collect(),
+            asked: cache.take_asked(),
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
             dependency_dirs: cache.take_walked_directories(path_form),
         }
@@ -404,6 +417,9 @@ impl CompileResult {
         }
         if let Some(inputs) = remote_inputs {
             obj.insert("remoteInputs".into(), inputs);
+        }
+        if !self.asked.is_empty() {
+            obj.insert("asked".into(), self.asked.into());
         }
         if !self.pages.is_empty() {
             let pages = self
@@ -1226,6 +1242,16 @@ pub(crate) const RESERVED_OUTPUT_KEYS: &[ReservedOutputKey] = &[
         name: "data",
         only_value: None,
         form_message: "write `data:` at the start of a line",
+    },
+    ReservedOutputKey {
+        name: ask::NAME,
+        only_value: None,
+        form_message: "write `ask:` at the start of a line",
+    },
+    ReservedOutputKey {
+        name: ask::FAULT,
+        only_value: None,
+        form_message: "write `on_fault:` at the start of a line",
     },
 ];
 const RESERVED_KEY_FORM: &str = "write reserved frontmatter keys at the start of a line";

@@ -1,5 +1,6 @@
 # Command line reference
 
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
 The complete rules are in [spec §7](../spec.md#7-cli-interface). This page gives the commands, their options and their behavior.
 
 - [Install the CLI](#install-the-cli)
@@ -110,6 +111,10 @@ Build and watch options (--vars, --set and --set-string also work with check, di
   --set-string KEY=VALUE      Set a single variable as a string, bypassing type coercion (repeatable)
                               Repeating a key warns; the last value wins.
 
+Runtime inputs:
+  --ask <NAME>=<VALUE>        Supply one text answer. Repeat for each question (build, diff and watch).
+  --today YYYY-MM-DD          Supply one UTC day (build and diff only).
+
 Build-only options:
   --source-map                Write a Source Map v3 sidecar (<output-file>.map, e.g. -o out.md → out.md.map); output is
                               byte-identical to a no-flag build. Ignored for messages-mode
@@ -123,7 +128,7 @@ Build-only options:
                               Requires --source-map. See "Privacy" below. Do not use it if
                               templates contain secrets or PII.
   --manifest <PATH>           Write a build manifest to PATH, or read it with --locked.
-  --locked                    Check the build against the manifest. See release-checks.md.
+  --locked                    Check the build against the manifest. See the lock rules below.
   --variant <NAME>            Build a named variant from mds.json. Repeat to select more than one.
   --all-variants              Build every variant. Use for variant manifests and lock checks.
   --tokens                    Report an approximate token count for each output on stderr.
@@ -196,6 +201,12 @@ The output extension comes from the template: `.md` for Markdown templates, `.js
 
 If you give no file, `mds build`, `mds check`, `mds fmt`, `mds lint` and `mds watch` use the one `.mds` file of the current directory.
 If there is no `.mds` file or more than one, the command stops with an error. See [spec §7.7](../spec.md#77-auto-detection).
+
+Supply inputs for the template with `--ask` and `--today` as in the [decision example](../examples/README.md#a-decision-with-a-date-and-an-answer).
+See [questions and the UTC day](../spec.md#questions-and-the-utc-day) for the input rules.
+See [directory answers](../spec.md#72-mds-build) for how a folder build uses `--ask`.
+If `watch` needs `today`, use `mds build` with `--today`. The watch process stays active.
+For `--locked`, see the [manifest and lock rules](../spec.md#712-build-manifest).
 
 ## Failures and exit codes
 

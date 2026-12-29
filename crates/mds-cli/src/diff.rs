@@ -128,6 +128,7 @@ fn compare_revisions(
     let [left, right] = trees.files;
     let left_net = revision_net(&left, &key, old, net_flags)?;
     let right_net = revision_net(&right, &key, new, net_flags)?;
+    let options = vars.runtime.compile_options();
     Ok([
         compile_revision(
             entry,
@@ -136,8 +137,17 @@ fn compare_revisions(
             vars.vars.clone(),
             quiet,
             left_net.as_ref(),
+            options.clone(),
         ),
-        compile_revision(entry, right, &key, vars.vars, quiet, right_net.as_ref()),
+        compile_revision(
+            entry,
+            right,
+            &key,
+            vars.vars,
+            quiet,
+            right_net.as_ref(),
+            options,
+        ),
     ])
 }
 
@@ -270,7 +280,7 @@ fn compile_variant(
                 entry,
                 vars.vars,
                 quiet,
-                mds::CompileOptions::default(),
+                vars.runtime.compile_options(),
                 net,
                 None,
             )
@@ -286,10 +296,11 @@ fn compile_revision(
     vars: Option<HashMap<String, mds::Value>>,
     quiet: bool,
     net: Option<&NetRun>,
+    options: mds::CompileOptions,
 ) -> Result<String, i32> {
     let compiled = catch_compile(
         entry,
-        AssertUnwindSafe(|| compile_virtual_to_content(files, key, vars, quiet, net)),
+        AssertUnwindSafe(|| compile_virtual_to_content(files, key, vars, quiet, net, options)),
     );
     finish_compile(net, compiled)
 }

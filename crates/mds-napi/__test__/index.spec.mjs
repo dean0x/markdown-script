@@ -368,6 +368,20 @@ describe('check', () => {
 // ── Error shape tests ─────────────────────────────────────────────────────────
 
 describe('error shape', () => {
+  test('ask errors give all choices and text questions in source order', () => {
+    const choices = Array.from({ length: 25 }, (_, i) => `choice${i}`);
+    const source = `---\nask: {service: [${choices.join(', ')}], note: text}\n---\nBody\n`;
+    assert.throws(() => compile(source), (err) => {
+      assert.equal(err.code, 'mds::ask');
+      assert.ok(!err.message.includes(choices.at(-1)));
+      assert.deepEqual(err.questions, [
+        { name: 'service', kind: 'list', choices },
+        { name: 'note', kind: 'text', choices: [] },
+      ]);
+      return true;
+    });
+  });
+
   test('E-1: error is instanceof Error', () => {
     assert.throws(
       () => compile('Hello {{undefined_var}}!\n'),
@@ -400,11 +414,12 @@ describe('error shape', () => {
     );
   });
 
-  test('E-4: undefined var error has correct code', () => {
+  test('E-4: undefined var error has correct code and no questions', () => {
     assert.throws(
       () => compile('Hello {{undefined_var}}!\n'),
       (err) => {
         assert.equal(err.code, 'mds::undefined_var', `got: ${err.code}`);
+        assert.equal('questions' in err, false);
         return true;
       },
     );
@@ -2342,6 +2357,21 @@ describe('local data (#405)', () => {
       const names = (result) => result.dependencies.map((d) => path.basename(d));
       assert.deepEqual(names(fromFile), ['cfg.json', 'list.yaml', 'more.yml']);
       assert.deepEqual(names(fromString), names(fromFile));
+    });
+  });
+
+  test('file compile ask errors give choices from data without changes', () => {
+    const choices = ['**Café** "blue"; x: y', '__proto__'];
+    const files = {
+      'main.mds': '---\nask: {team: {from: catalog.teams}}\ndata: {catalog: ./catalog.json}\n---\nBody\n',
+      'catalog.json': JSON.stringify({ teams: choices }),
+    };
+    inProject(files, (dir) => {
+      assert.throws(() => compileFile(path.join(dir, 'main.mds')), (err) => {
+        assert.equal(err.code, 'mds::ask');
+        assert.deepEqual(err.questions, [{ name: 'team', kind: 'list', choices }]);
+        return true;
+      });
     });
   });
 

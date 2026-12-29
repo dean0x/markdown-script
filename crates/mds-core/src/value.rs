@@ -5,8 +5,48 @@ use crate::data::DataLabel;
 use crate::error::MdsError;
 use crate::escape_class::is_control_char;
 
-const DATA_NUMBER_LIMIT: u64 = 1 << 53;
+/// The largest integer up to which binary64 holds every integer exactly.
+pub(crate) const MAX_EXACT_INTEGER: u64 = 1 << 53;
 const DATA_NUMBER_ERROR: &str = "number exceeds the allowed range of -2^53 to 2^53";
+
+pub(crate) enum NumberFault {
+    NonFinite,
+    OutOfRange,
+}
+
+pub(crate) fn check_number(number: f64, limit: u64) -> Result<f64, NumberFault> {
+    if !number.is_finite() {
+        return Err(NumberFault::NonFinite);
+    }
+    if number.abs() > limit as f64 {
+        return Err(NumberFault::OutOfRange);
+    }
+    Ok(number)
+}
+
+pub(crate) fn check_yaml_number(number: &serde_yaml_ng::Number) -> Result<f64, NumberFault> {
+    // Check integer magnitudes before a cast can round them to the limit.
+    let magnitude = number
+        .as_i64()
+        .map(i64::unsigned_abs)
+        .or_else(|| number.as_u64());
+    if magnitude.is_some_and(|n| n > MAX_EXACT_INTEGER) {
+        return Err(NumberFault::OutOfRange);
+    }
+    check_number(
+        number.as_f64().ok_or(NumberFault::NonFinite)?,
+        MAX_EXACT_INTEGER,
+    )
+}
+
+impl NumberFault {
+    pub(crate) fn calculation(self, nonfinite: &'static str) -> MdsError {
+        MdsError::calculation(match self {
+            Self::NonFinite => nonfinite,
+            Self::OutOfRange => "Number exceeds the allowed range of -2^53 + 1 to 2^53 - 1.",
+        })
+    }
+}
 
 type DataPolicy<'a> = Option<DataContext<'a>>;
 
@@ -84,21 +124,60 @@ impl DataContext<'_> {
         Ok(Value::String(text))
     }
 
+    fn validate_replay(self, value: &Value, depth: usize) -> Result<(), MdsError> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(self.error("data value nesting exceeds the maximum depth"));
+        }
+        match value {
+            Value::String(text) => {
+                self.check_crlf(text)?;
+            }
+            Value::Number(n) => {
+                check_number(*n, MAX_EXACT_INTEGER).map_err(|fault| self.number_error(fault))?;
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let path = DataPath {
+                        parent: self.path,
+                        segment: Segment::Index(i),
+                    };
+                    DataContext {
+                        path: Some(&path),
+                        label: self.label,
+                    }
+                    .validate_replay(item, depth + 1)?;
+                }
+            }
+            Value::Object(items) => {
+                for (key, item) in items {
+                    self.check_chars(key)?;
+                    let path = DataPath {
+                        parent: self.path,
+                        segment: Segment::Key(key),
+                    };
+                    DataContext {
+                        path: Some(&path),
+                        label: self.label,
+                    }
+                    .validate_replay(item, depth + 1)?;
+                }
+            }
+            Value::Boolean(_) | Value::Null | Value::Date(_) => (),
+        }
+        Ok(())
+    }
+
+    fn number_error(self, fault: NumberFault) -> MdsError {
+        self.error(match fault {
+            NumberFault::NonFinite => "data numbers must be finite",
+            NumberFault::OutOfRange => DATA_NUMBER_ERROR,
+        })
+    }
+
     fn number(self, n: &serde_yaml_ng::Number) -> Result<Value, MdsError> {
-        // Check integer magnitudes before a cast can round them to the limit.
-        let magnitude = n.as_i64().map(i64::unsigned_abs).or_else(|| n.as_u64());
-        if magnitude.is_some_and(|n| n > DATA_NUMBER_LIMIT) {
-            return Err(self.error(DATA_NUMBER_ERROR));
-        }
-        let n = n
-            .as_f64()
-            .filter(|n| n.is_finite())
-            .ok_or_else(|| self.error("data numbers must be finite"))?;
-        // A parser can report a large integer as a float.
-        if n.abs() > DATA_NUMBER_LIMIT as f64 {
-            return Err(self.error(DATA_NUMBER_ERROR));
-        }
-        Ok(Value::Number(n))
+        check_yaml_number(n)
+            .map(Value::Number)
+            .map_err(|fault| self.number_error(fault))
     }
 }
 
@@ -149,6 +228,8 @@ fn yaml_type_name(v: &serde_yaml_ng::Value) -> &'static str {
 pub enum Value {
     String(String),
     Number(f64),
+    Date(crate::Date),
+
     Boolean(bool),
     Array(Vec<Value>),
     Object(HashMap<String, Value>),
@@ -166,6 +247,8 @@ impl Value {
             Value::Null => false,
             Value::String(s) => !s.is_empty(),
             Value::Number(n) => *n != 0.0 && !n.is_nan(),
+            Value::Date(_) => true,
+
             Value::Array(a) => !a.is_empty(),
             Value::Object(m) => !m.is_empty(),
         }
@@ -175,6 +258,11 @@ impl Value {
     /// cloned: only the converted strings are copied.
     pub(crate) fn from_yaml_ref(yaml: &serde_yaml_ng::Value) -> Result<Value, MdsError> {
         Self::from_yaml_inner(yaml, 0, None)
+    }
+
+    /// Apply the data conversion checks to a typed runtime replacement.
+    pub(crate) fn validate_data_replay(&self, label: DataLabel<'_>) -> Result<(), MdsError> {
+        DataContext { label, path: None }.validate_replay(self, 0)
     }
 
     pub(crate) fn from_data_yaml(
@@ -322,10 +410,13 @@ impl Value {
 
     /// Return a human-readable type name for error messages.
     #[must_use]
+    #[inline(never)]
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::String(_) => "string",
             Value::Number(_) => "number",
+            Value::Date(_) => "date",
+
             Value::Boolean(_) => "boolean",
             Value::Array(_) => "array",
             Value::Object(_) => "object",
@@ -400,6 +491,8 @@ impl fmt::Display for Value {
                 }
             }
             Value::Boolean(b) => write!(f, "{b}"),
+            Value::Date(day) => day.fmt(f),
+
             Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {

@@ -1,6 +1,6 @@
 //! Inheritance resolution, merged frontmatter, and skeleton modules.
 
-use crate::data::resolve::Chain;
+use crate::data::resolve::{self, Chain};
 
 use super::{
     apply_block_overrides, attach_import_span, build_cycle_string, build_scope_from_frontmatter,
@@ -35,9 +35,10 @@ impl ModuleCache {
         scope: &mut crate::scope::Scope,
         warnings: &mut Vec<String>,
         budget: &mut EvalBudget,
+        entry: bool,
     ) -> Result<(String, Option<crate::sourcemap::MapBuilder>), MdsError> {
         let builder = seed.map(|origin| crate::sourcemap::MapBuilder::new(origin.clone()));
-        Self::evaluate_regions_with_map(regions, scope, warnings, builder, budget)
+        Self::evaluate_regions_with_map(regions, scope, warnings, builder, budget, entry)
     }
 
     /// Messages-mode twin of [`Self::evaluate_regions_with_map`]: collect the
@@ -142,16 +143,18 @@ impl ModuleCache {
             &child_fm_imports,
             &[],
         )?;
-        let (names, pending) = self.bind_data(
+        let bindings = self.bind_data(
             &data_chain,
-            Some(&merged_mapping),
-            false,
+            resolve::FrontmatterNames::Parsed {
+                mapping: Some(&merged_mapping),
+                is_md: false,
+                questions: crate::ask::Questions::new(child_fm.as_ref(), ctx.key),
+            },
             ctx.runtime_vars,
             &mut vars,
         )?;
         let mut scope = Scope::with_layers(Arc::clone(ctx.runtime_vars), Arc::new(vars));
-        scope.set_data_names(names);
-        scope.set_pending_data(pending);
+        bindings.apply(&mut scope);
 
         // 3d-iv: Resolve base frontmatter imports against base_key (frontmatter-first ordering,
         // PF-004 safe via resolve_frontmatter_imports → resolve_import_from).
@@ -454,14 +457,17 @@ impl ModuleCache {
     pub(super) fn validate_extends_components(
         components: &ExtendsComponents,
         scope: &mut Scope,
+        entry: &str,
     ) -> Result<(), MdsError> {
         for (nodes, origin) in spliced_regions(
             &components.effective_skeleton,
             &components.effective_blocks,
             &components.skeleton_origin,
         ) {
+            scope.hide_ask = origin.file.as_ref() != entry;
             validator::validate(nodes, scope, &origin.display, &origin.source)?;
         }
+        scope.hide_ask = false;
         Ok(())
     }
 
@@ -498,7 +504,9 @@ impl ModuleCache {
         // against the merged leaf scope. (dynamically-assembled content is re-validated
         // even though each part was checked at parse time.)
         let mut scope = components.scope.clone();
-        Self::validate_extends_components(&components, &mut scope)?;
+        Self::validate_extends_components(&components, &mut scope, ctx.key)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, None);
 
         let ExtendsComponents {
@@ -533,6 +541,7 @@ impl ModuleCache {
                 &mut scope,
                 warnings,
                 self.budget.start_module(),
+                false,
             )?;
             self.prompt_body_and_map(body_raw, builder, ctx.file_str, warnings)
         };
@@ -543,6 +552,7 @@ impl ModuleCache {
             &explicit_exports,
             prompt_body.as_ref(),
             prompt_map.as_ref(),
+            scope.reaches_data() && (self.data.pending || prompt_body.is_some()),
         );
         self.keep(merged_mapping_bytes);
         Ok(ResolvedModule {
@@ -748,6 +758,8 @@ impl ModuleCache {
         let (own_fm_values, own_fm_bytes) =
             parse_frontmatter_mapping(module.frontmatter.as_ref(), &mut self.budget.mem)?;
 
+        crate::ask::check_entry(own_fm_values.as_ref(), false)?;
+
         // Build scope for @define closure capture (base functions must be available).
         let (mut scope, fm_imports) = build_scope_from_frontmatter(
             module.frontmatter.as_ref(),
@@ -837,6 +849,7 @@ impl ModuleCache {
             &explicit_exports,
             prompt_body.as_ref(),
             None,
+            false,
         );
         Ok(ResolvedModule {
             functions,

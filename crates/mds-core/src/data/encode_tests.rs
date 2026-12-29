@@ -558,3 +558,17 @@ fn the_body_charges_its_cap_before_the_write() {
     assert_eq!(refused.unwrap_err().serialize().code, "mds::resource_limit");
     assert_eq!(body_text(&body, &values), r#"{"v":"s"}"#);
 }
+
+#[test]
+fn a_date_reference_becomes_a_json_string() {
+    let day = crate::Date::parse("2026-04-30").unwrap();
+    let values = one_value("day", Value::Date(day));
+    let body = map(vec![
+        ("day", leaf("{{day}}")),
+        ("label", leaf("As of {{day}}")),
+    ]);
+    assert_eq!(
+        body_text(&body, &values),
+        r#"{"day":"2026-04-30","label":"As of 2026-04-30"}"#
+    );
+}

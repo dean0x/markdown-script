@@ -28,7 +28,13 @@ fn validate_node(node: &Node, scope: &mut Scope, file: &str, source: &str) -> Re
     match node {
         Node::Text(_) | Node::EscapedBrace { .. } => Ok(()),
         Node::Interpolation(interp) => {
-            validate_expr(&interp.expr, scope, file, source, interp.offset, interp.len)
+            let (offset, len) = if matches!(interp.expr, Expr::Calc(..)) {
+                crate::error::interpolation_span(source, interp.offset, interp.len)
+                    .unwrap_or((interp.offset, 0))
+            } else {
+                (interp.offset, interp.len)
+            };
+            validate_expr(&interp.expr, scope, file, source, offset, len)
         }
         Node::If(block) => validate_if_node(block, scope, file, source),
         Node::For(block) => validate_for_node(block, scope, file, source),
@@ -212,9 +218,10 @@ fn validate_for_node(
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
         | Expr::BooleanLiteral(_)
-        | Expr::NullLiteral => {
+        | Expr::NullLiteral
+        | Expr::Calc(..) => {
             return Err(MdsError::syntax(
-                "internal error: literal value used as @for iterable — should have been rejected at parse time",
+                "internal error: invalid expression in @for iterable",
             ));
         }
     }
@@ -255,7 +262,7 @@ fn validate_condition(
         Condition::Truthy(expr) | Condition::Not(expr) => {
             validate_condition_expr(expr, scope, file, source, offset)
         }
-        Condition::Eq(lhs, rhs) | Condition::NotEq(lhs, rhs) => {
+        Condition::Eq(lhs, rhs) | Condition::NotEq(lhs, rhs) | Condition::Order(_, lhs, rhs) => {
             validate_condition_expr(lhs, scope, file, source, offset)?;
             validate_condition_expr(rhs, scope, file, source, offset)
         }
@@ -286,9 +293,17 @@ fn validate_condition_expr(
                 Expr::Call { name, .. } => name.len(),
                 Expr::QualifiedCall { name, .. } => name.len(),
                 Expr::MemberAccess { object, .. } => object.len(),
+                Expr::Calc(..) => line_len_at(source, offset),
                 _ => unreachable!("literal variants handled above"),
             };
-            validate_expr(expr, scope, file, source, offset, len)
+            validate_expr(
+                expr,
+                scope,
+                file,
+                source,
+                offset,
+                name_span_len(source, offset, len),
+            )
         }
     }
 }
@@ -351,6 +366,18 @@ fn validate_call_arity(
     }
 }
 
+/// A name's byte length can end inside a character at the expression anchor.
+fn name_span_len(source: &str, offset: usize, len: usize) -> usize {
+    let Some(rest) = source.get(offset..) else {
+        return len;
+    };
+    let end = len.min(rest.len());
+    (end.saturating_sub(3)..=end)
+        .rev()
+        .find(|&index| rest.is_char_boundary(index))
+        .unwrap_or(0)
+}
+
 /// Return `None` for a defined name whose value is pending.
 fn validate_var<'a>(
     name: &str,
@@ -361,15 +388,20 @@ fn validate_var<'a>(
 ) -> Result<Option<&'a Value>, MdsError> {
     scope.note_read(name);
     let value = scope.get_var(name);
-    if value.is_some() || scope.is_pending_data(name) {
+    if (name != crate::ask::NAME || !scope.hide_ask)
+        && (value.is_some() || scope.is_pending_data(name))
+    {
         Ok(value)
+    } else if scope.can_use_today(name) {
+        scope.today_read.set(true);
+        Ok(None)
     } else {
         Err(MdsError::undefined_var_at(
             name,
             file,
             source,
             offset,
-            name.len(),
+            name_span_len(source, offset, name.len()),
         ))
     }
 }
@@ -422,6 +454,13 @@ fn validate_expr(
             }
             validate_var_args(args, scope, file, source, offset, 0)
         }
+        Expr::Calc(first, rest) => {
+            validate_expr(first, scope, file, source, offset, len)?;
+            for (_, operand) in rest {
+                validate_expr(operand, scope, file, source, offset, len)?;
+            }
+            Ok(())
+        }
         // Literal variants are always valid — no scope lookup required.
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
@@ -458,7 +497,7 @@ fn validate_var_args(
                 args: inner_args,
             } => {
                 // Validate the nested call — check user-defined first, then builtins.
-                // Nested calls use name.len() as the span (no full call-site span available).
+                // Nested calls have no full call-site span.
                 validate_call_arity(
                     name,
                     inner_args.len(),
@@ -466,7 +505,7 @@ fn validate_var_args(
                     file,
                     source,
                     offset,
-                    name.len(),
+                    name_span_len(source, offset, name.len()),
                 )?;
                 validate_var_args(inner_args, scope, file, source, offset, depth + 1)?;
             }

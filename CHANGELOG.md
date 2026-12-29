@@ -7,8 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Before you upgrade
+
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+
+- Rename old `ask` bindings and old `ask:` or `on_fault:` metadata in templates and OKF pages. MDS reserves these names for [runtime inputs](spec.md#questions-and-the-utc-day).
+- Data prints on [one safe line](spec.md#the-safe-line). This includes answers, page fields, and data entry overrides from `vars`, `--vars`, `--set`, or `--set-string`.
+  For example, `List<String>` becomes `List&lt;String>`.
+- A runtime replacement of a `data:` entry, including plain text, must pass the [data checks](spec.md#replay-and-network-access).
+- An arithmetic or order operator between two function calls now acts as an operator. MDS no longer treats it as part of a single call argument.
+- A page collection body prints on one safe line in a define or a loop over `slice()` or `reverse()`. To keep the Markdown, loop directly over the collection and print `{{ rule.body }}`.
+- To print a data list on separate lines, use a loop instead of `join` with a line break.
+- Use `quote()` for a quote block or `code()` for a code block.
+- If a manifest build rejects a variable named `ask.<name>` or `--today`, rename the variable or omit the runtime flag that uses that name.
+
 ### Added
 
+- Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
+  These operators reject non-finite numbers and numbers with an absolute value greater than 2^53 - 1.
+- Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.
+- Use `ask:` to declare questions. Pass answers and a day from the CLI, libraries, or bundler plugins.
+- The compiler accepts and [validates `on_fault:`](spec.md#questions-and-the-utc-day) in the entry template. It does not apply the policy.
+- Share one `ask` map across pages in a folder build or bundler build. Each page uses only the answers it needs.
+  The folder build rejects unused answer names. Bundlers report unused names after a successful build.
+- Read the questions of an `mds::ask` error as data from `err.questions` in Python and in Node.js with the native addon. See [the fields of a question](docs/libraries.md#the-fields-of-a-question).
+- Use `quote()`, `code()` and `parse_json()` to work with structured values and blocks. Try the [decision example](examples/README.md#a-decision-with-a-date-and-an-answer).
 - The npm package `@mdscript/mds` gives the `mds` command. `npx @mdscript/mds <command>` and
   `npm install -g @mdscript/mds` need Node.js 22.12 or later. You do not need Rust.
   The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
@@ -23,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each wheel gets larger by one program. On macOS arm64, the download of the wheel goes from 1.9 MB to 5.0 MB,
   and its installed size goes from 3.6 MB to 9.6 MB. To keep the old size, stay on version 0.13.1.
 - `NOTICE` has the license of the musl C library, which is a part of the Linux program.
+
+### Changed
+
+- Build manifests now record answer names and the supplied UTC day. The manifest version is unchanged. See the [lock rules](spec.md#712-build-manifest).
+- Errors from `number()` and errors for a `slice()` index that is too large no longer show the input.
 
 ## [0.13.1] — 2026-12-27
 

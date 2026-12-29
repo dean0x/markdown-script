@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mds::MdsError;
 use miette::Result;
@@ -67,6 +68,7 @@ pub(crate) fn parse_cli_value(val: String) -> mds::Value {
 /// Groups `--vars`, `--set`, and `--set-string` together so they can be passed
 /// as a single unit through CLI dispatch functions.
 pub(crate) struct RuntimeVarArgs {
+    pub(crate) runtime: RuntimeInputs,
     /// Optional JSON vars file (`--vars`).
     pub(crate) vars: Option<PathBuf>,
     /// Auto-coerced `--set KEY=VALUE` overrides (bool/number/null/array/string).
@@ -118,6 +120,7 @@ pub(crate) fn vars_file_error(typed: &Path, e: MdsError) -> MdsError {
 /// lists for warning emission via [`emit_duplicate_var_warnings`].
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeVars {
+    pub(crate) runtime: RuntimeInputs,
     /// The merged variable map (`None` when no vars were given at all).
     pub(crate) vars: Option<HashMap<String, mds::Value>>,
     /// Keys that appeared more than once inside `--set` (first-occurrence order,
@@ -265,6 +268,7 @@ fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result
         vars,
         set_vars,
         set_string_vars,
+        runtime,
     } = args;
 
     // Cross-flag hard error must come BEFORE duplicate detection (test U5).
@@ -343,6 +347,7 @@ fn build_runtime_vars_into(args: RuntimeVarArgs, logging: VarsLog<'_>) -> Result
             .insert(key, mds::Value::String(val));
     }
     Ok(RuntimeVars {
+        runtime,
         vars: runtime_vars,
         duplicate_set_keys,
         duplicate_set_string_keys,
@@ -416,6 +421,160 @@ pub(crate) fn emit_duplicate_var_warnings(resolved: &RuntimeVars, quiet: bool) {
             crate::output::safe_inline(key)
         ));
     }
+    for key in &resolved.runtime.duplicate_answers {
+        crate::output::eprint_warning(&format!(
+            "warning: answer '{}' is set more than once in --ask; the last value wins",
+            crate::output::safe_inline(key)
+        ));
+    }
+}
+
+/// Inputs to the evaluator that are not variable overrides.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimeInputs {
+    pub(crate) answers: Option<Arc<HashMap<String, String>>>,
+    pub(crate) today: Option<mds::Date>,
+    duplicate_answers: Vec<String>,
+}
+
+impl RuntimeInputs {
+    pub(crate) fn from_flags(answers: Vec<String>, today: Option<&str>) -> Result<Self> {
+        let today = today
+            .map(|text| {
+                mds::Date::parse(text).ok_or_else(|| {
+                    MdsError::invalid_options("Use --today YYYY-MM-DD with a valid UTC date.")
+                })
+            })
+            .transpose()?;
+        let answers = answers
+            .into_iter()
+            .map(|answer| {
+                parse_key_value(&answer)
+                    .map_err(|_| MdsError::invalid_options("Use --ask <name>=<value>."))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let duplicate_answers = duplicate_keys(&answers);
+        Ok(Self {
+            answers: (!answers.is_empty()).then(|| Arc::new(answers.into_iter().collect())),
+            today,
+            duplicate_answers,
+        })
+    }
+
+    pub(crate) fn compile_options(&self) -> mds::CompileOptions {
+        let mut options = mds::CompileOptions::default();
+        options.answers = self.answers.clone();
+        options.today = self.today;
+        options
+    }
+
+    pub(crate) fn folder_compile_options(&self) -> mds::CompileOptions {
+        let mut options = self.compile_options();
+        options.shared_answers = true;
+        options
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct CliAnswerError(String);
+
+impl std::fmt::Display for CliAnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CliAnswerError {}
+
+impl miette::Diagnostic for CliAnswerError {
+    fn code(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        Some(Box::new("mds::ask"))
+    }
+
+    fn help(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        Some(Box::new("Use --ask <name>=<value>."))
+    }
+}
+
+/// Answers still unused by the entries in a folder.
+#[derive(Clone, Default)]
+pub(crate) struct FolderQuestions(BTreeSet<String>);
+
+impl FolderQuestions {
+    pub(crate) fn new(inputs: &RuntimeInputs) -> Self {
+        Self(
+            inputs
+                .answers
+                .iter()
+                .flat_map(|map| map.keys())
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub(crate) fn observe(&mut self, asked: Option<&[String]>) {
+        if let Some(asked) = asked {
+            for name in asked {
+                self.0.remove(name);
+            }
+        } else {
+            // The compile already reported its error. Do not guess what it uses.
+            self.0.clear();
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .0
+            .iter()
+            .map(crate::output::safe_inline)
+            .collect::<Vec<_>>();
+        Err(CliAnswerError(format!("No page declares ask: for {}.", names.join(", "))).into())
+    }
+
+    pub(crate) fn check_after<'a>(
+        &self,
+        pages: impl IntoIterator<Item = Option<&'a [String]>>,
+    ) -> Result<()> {
+        let mut remaining = self.clone();
+        for asked in pages {
+            remaining.observe(asked);
+            if remaining.0.is_empty() {
+                break;
+            }
+        }
+        remaining.check()
+    }
+}
+
+const MISSING_DAY: &str =
+    "Set the today option to a UTC date. For mds build, use --today YYYY-MM-DD.";
+
+pub(super) fn missing_day(error: &miette::Report) -> bool {
+    matches!(core_error(error), Some(MdsError::InvalidOptions { message, .. }) if message == MISSING_DAY)
+}
+
+fn core_error(error: &miette::Report) -> Option<&MdsError> {
+    error.downcast_ref::<MdsError>().or_else(|| {
+        error
+            .downcast_ref::<crate::output::StdinRelabeledError>()
+            .map(crate::output::StdinRelabeledError::inner)
+    })
+}
+
+pub(crate) fn runtime_error(error: miette::Report, watch: bool) -> miette::Report {
+    let core = core_error(&error);
+    match core {
+        Some(MdsError::Ask { message, .. }) => CliAnswerError(message.clone()).into(),
+        _ if watch && missing_day(&error) => MdsError::invalid_options(
+            "Watch does not know the UTC day. Use mds build --today YYYY-MM-DD.",
+        )
+        .into(),
+        _ => error,
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +591,7 @@ mod tests {
             vars: Some(path.clone()),
             set_vars: vec![("set".into(), "42".into())],
             set_string_vars: vec![("text".into(), "007".into())],
+            runtime: Default::default(),
         };
         assert!(build_runtime_vars(args()).unwrap().manifest.is_none());
         let resolved = build_runtime_vars_for_manifest(args()).unwrap();
@@ -502,6 +662,7 @@ mod tests {
             vars: None,
             set_vars: vec![("x".to_string(), "1".to_string())],
             set_string_vars: vec![("x".to_string(), "2".to_string())],
+            runtime: Default::default(),
         });
         assert!(result.is_err(), "cross-flag duplicate key must be rejected");
         let msg = format!("{}", result.unwrap_err());
@@ -523,6 +684,7 @@ mod tests {
             vars: None,
             set_vars: vec![("count".to_string(), "3".to_string())],
             set_string_vars: vec![("count".to_string(), "three".to_string())],
+            runtime: Default::default(),
         });
         assert!(
             result.is_err(),
@@ -545,6 +707,7 @@ mod tests {
                 ("x".to_string(), "2".to_string()),
             ],
             set_string_vars: vec![],
+            runtime: Default::default(),
         })
         .expect("same-flag last-wins must not error");
         let map = resolved.vars.expect("non-empty vars");
@@ -575,6 +738,7 @@ mod tests {
                 ("id".to_string(), "007".to_string()),
                 ("id".to_string(), "009".to_string()),
             ],
+            runtime: Default::default(),
         })
         .expect("same-flag last-wins in --set-string must not error");
         let map = resolved.vars.expect("non-empty vars");
@@ -608,6 +772,7 @@ mod tests {
                 ("x".to_string(), "3".to_string()),
             ],
             set_string_vars: vec![],
+            runtime: Default::default(),
         })
         .expect("triple repeat must not error");
         assert_eq!(
@@ -631,6 +796,7 @@ mod tests {
                 ("b".to_string(), "2".to_string()),
             ],
             set_string_vars: vec![("c".to_string(), "three".to_string())],
+            runtime: Default::default(),
         })
         .expect("distinct keys must not error");
         assert!(
@@ -659,6 +825,7 @@ mod tests {
                 ("x".to_string(), "2".to_string()),
             ],
             set_string_vars: vec![("x".to_string(), "three".to_string())],
+            runtime: Default::default(),
         });
         assert!(
             result.is_err(),
@@ -678,6 +845,7 @@ mod tests {
             vars: None,
             set_vars: vec![("num".to_string(), "42".to_string())],
             set_string_vars: vec![("id".to_string(), "007".to_string())],
+            runtime: Default::default(),
         })
         .expect("distinct keys across flags must not error");
         let map = resolved.vars.expect("non-empty vars");
@@ -697,6 +865,7 @@ mod tests {
             vars: Some(path.clone()),
             set_vars: vec![],
             set_string_vars: vec![],
+            runtime: Default::default(),
         })
         .expect("duplicate vars-file key must not error");
         assert_eq!(resolved.duplicate_vars_file_keys, vec!["x".to_string()]);
@@ -715,6 +884,7 @@ mod tests {
             vars: Some(path),
             set_vars: vec![],
             set_string_vars: vec![],
+            runtime: Default::default(),
         })
         .expect("nested duplicate vars-file key must not error");
         assert_eq!(resolved.duplicate_vars_file_keys, vec!["cfg.a".to_string()]);
@@ -732,6 +902,7 @@ mod tests {
             vars: Some(path.clone()),
             set_vars: vec![],
             set_string_vars: vec![],
+            runtime: Default::default(),
         })
         .expect("clean vars file must not error");
         assert!(
@@ -749,6 +920,7 @@ mod tests {
             vars: None,
             set_vars: vec![("a".to_string(), "1".to_string())],
             set_string_vars: vec![],
+            runtime: Default::default(),
         })
         .expect("no vars file must not error");
         assert!(
@@ -772,6 +944,7 @@ mod tests {
             vars: Some(PathBuf::from("/does/not/exist/vars.json")),
             set_vars: vec![("x".to_string(), "1".to_string())],
             set_string_vars: vec![("x".to_string(), "2".to_string())],
+            runtime: Default::default(),
         });
         assert!(
             result.is_err(),

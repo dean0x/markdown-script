@@ -248,7 +248,7 @@ fn data_values_are_text_and_do_not_add_module_edges() {
     assert!(literal
         .into_markdown()
         .unwrap()
-        .ends_with("{{unknown}}\n@import \"./absent.mds\" as p\n@message user:\nPart.\n"));
+        .ends_with("{{unknown}} @import \"./absent.mds\" as p @message user:\nPart.\n"));
 }
 
 #[test]
@@ -356,4 +356,22 @@ fn typed_markdown_uses_the_mds_data_scope() {
         CompileOptions::default()
     ))
     .ends_with("42\n"));
+}
+
+#[test]
+fn a_runtime_replacement_passes_the_data_character_check() {
+    let source = "---\ndata: {x: ./absent.json}\n---\n{{x}}\n";
+    let files = [("main.mds", source)];
+    let runtime = |text| Some(HashMap::from([("x".into(), Value::from(text))]));
+    assert_eq!(
+        rendered(compile(&files, runtime("\n# New\nline"))),
+        "\\# New line\n"
+    );
+    assert_eq!(
+        rendered(compile(&[("main.mds", "{{x}}")], runtime("bad\x1b"))),
+        "bad\x1b\n"
+    );
+    let error = compile(&files, runtime("bad\x1b")).unwrap_err();
+    assert_eq!(error.serialize().code, "mds::data");
+    assert!(error.to_string().contains("forbidden character"));
 }

@@ -122,7 +122,7 @@ Open Claude Code and type: `Use the reviewer agent to look at my last commit.` Y
 | A section only for one model | `@if model == "claude-sonnet":` |
 | One line for each tool | `@for tool in tools:` |
 | A base agent that others specialize | `@extends "./base-agent.mds"` |
-| Fresh facts in every build, from JSON, YAML or an API you allow | `data:` then `team: ./team.json` in the frontmatter |
+| Fresh values in every build, from JSON, YAML or an API you allow | `data:` then `team: ./team.json` in the frontmatter |
 
 Import from the ready-made [prompt library](https://github.com/dean0x/markdown-script/tree/main/examples/prompt-library), or start from the [base agent](https://github.com/dean0x/markdown-script/tree/main/examples/inheritance). See it all in the [language reference](https://github.com/dean0x/markdown-script/blob/main/spec.md).
 

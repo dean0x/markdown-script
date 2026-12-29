@@ -248,8 +248,8 @@ pub(super) fn compile_virtual(
     entry: &str,
     runtime_vars: Option<HashMap<String, Value>>,
     net: Option<&NetRun>,
+    opts: CompileOptions,
 ) -> Result<CompileResult, MdsError> {
-    let opts = CompileOptions::default();
     match net {
         None => mds::compile_virtual_fs(files, entry, runtime_vars, opts),
         Some(net) => net.driver.drive(|ctx, state| {

@@ -289,7 +289,7 @@ fn build_refuses_a_module_header_from_a_page_body() {
 }
 
 #[test]
-fn build_refuses_a_module_header_from_a_rendered_page_title() {
+fn a_rendered_page_title_stays_on_one_header_line() {
     let source = format!("{IMPORT}---\ntype: Rule\ntitle: {{{{rule.meta.title}}}}\n---\n");
     let dir = project(&[
         ("main.mds", &source),
@@ -309,10 +309,11 @@ fn build_refuses_a_module_header_from_a_rendered_page_title() {
     )
     .unwrap();
 
-    let out = run(root, &["build", "main.mds"]);
-    expect_exit(&out, 1, "mds::data");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("a compile that binds a page, data file"));
-    assert!(!output.exists());
+    expect_success(&run(root, &["build", "main.mds"]));
+    assert_eq!(
+        fs::read(&output).unwrap(),
+        b"---\ntype: Rule\ntitle: x type: mds\n---\n"
+    );
 }
 
 #[test]
@@ -354,7 +355,7 @@ fn a_generated_subdirectory_index_has_no_frontmatter() {
     let root = dir.path();
 
     expect_exit(&run(root, &["build", "."]), 0, "1 built");
-    assert_eq!(fs::read(root.join("kb/index.md")).unwrap(), b"# Bundle\n");
+    assert_eq!(fs::read(root.join("kb/index.md")).unwrap(), b"\\# Bundle\n");
 }
 
 #[test]

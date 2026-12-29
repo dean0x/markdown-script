@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_yaml_ng::{Mapping, Value};
 
-use super::encode::{check_header_value, EncodeRefusal, MAX_EXACT_INTEGER, MAX_EXACT_INTEGER_U64};
+use super::encode::{check_header_value, EncodeRefusal};
 use super::refs::{pieces, references, Piece};
 use super::request::{CacheRule, Method};
 use super::url::{self, UrlError};
@@ -17,16 +17,19 @@ use crate::limits::{
 };
 use crate::parser::is_valid_identifier;
 use crate::value::MAX_VALUE_DEPTH;
+use crate::value::{check_yaml_number, NumberFault};
 use crate::{escape_path_for_message, MdsError};
 
 // SYNC POINT: each reserved frontmatter key is a reserved entry name. Audit
 // `RESERVED_OUTPUT_KEYS` in lib.rs and the sites that it names.
-pub(crate) const RESERVED_NAMES: [&str; 6] = [
+pub(crate) const RESERVED_NAMES: [&str; 8] = [
     "prompt",
     "imports",
     "type",
     "extends",
     "data",
+    crate::ask::NAME,
+    crate::ask::FAULT,
     "indented-directives",
 ];
 const RENAME_HELP: &str = "`data` is reserved for data sources; rename the variable";
@@ -262,7 +265,7 @@ fn parse_mapping(
             input: crate::data::DataInput::Declaration,
         };
         if RESERVED_NAMES.contains(&name.as_str()) {
-            return Err(label.error(None, "data entry name is reserved"));
+            return Err(label.error(None, "data entry name is reserved; rename the entry"));
         }
         if !is_valid_identifier(name) {
             return Err(label.error(None, "data entry name must be an identifier"));
@@ -685,21 +688,17 @@ impl DataLabel<'_> {
     /// absolute value of at most 2^53. Every `f64` past 2^53 is an integer, so a float
     /// literal past 2^53 fails with the integer rule too.
     fn body_number(self, number: &serde_yaml_ng::Number) -> Result<f64, MdsError> {
-        const INTEGER: &str = "an integer in a body can have an absolute value of at most 2^53";
-        let exact = if let Some(integer) = number.as_i64() {
-            (integer.unsigned_abs() <= MAX_EXACT_INTEGER_U64).then_some(integer as f64)
-        } else if let Some(integer) = number.as_u64() {
-            (integer <= MAX_EXACT_INTEGER_U64).then_some(integer as f64)
-        } else {
-            match number.as_f64() {
-                Some(float) if !float.is_finite() => {
-                    return Err(self.error(Some("body"), "a number in a body must be finite"))
-                }
-                Some(float) => (float.abs() <= MAX_EXACT_INTEGER).then_some(float),
-                None => None,
-            }
-        };
-        exact.ok_or_else(|| self.error(Some("body"), INTEGER))
+        check_yaml_number(number).map_err(|fault| {
+            self.error(
+                Some("body"),
+                match fault {
+                    NumberFault::NonFinite => "a number in a body must be finite",
+                    NumberFault::OutOfRange => {
+                        "an integer in a body can have an absolute value of at most 2^53"
+                    }
+                },
+            )
+        })
     }
 
     fn add_refs(

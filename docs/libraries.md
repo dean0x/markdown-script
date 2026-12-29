@@ -1,5 +1,6 @@
 # Libraries and bundlers
 
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
 MDS runs in your app: as a plugin of a bundler, or as a library for JavaScript, TypeScript, Python and Rust.
 
 - [Bundlers](#bundlers)
@@ -32,7 +33,17 @@ import systemPrompt from './prompts/system.mds';
 | [`@mdscript/webpack-loader`](../packages/webpack-loader/README.md) | Webpack | ^5 |
 | [`@mdscript/rspack-loader`](../packages/rspack-loader/README.md) | Rspack | ^1 \|\| ^2 |
 
-All plugins require `@mdscript/mds` as a peer dependency and accept `{ vars?: Record<string, unknown>, network?: NetworkOptions }`: `vars` gives runtime template variables, and `network` is the network grant for URL data entries, which the plugin gives to `compileFile`. Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). Only a proven one-time build (for example `vite build` with no watch) is a one-time build. A dev server, a serve, a watch and a build with no mode signal are repeated builds: there an effect method also needs `allowRepeatedMethods`, and each plugin instance keeps one network session, so it sends an unchanged effect request once (the tests that spec §4.12 "Binding hosts", "Bundler build modes", lists). See each package README for configuration details.
+All plugins require `@mdscript/mds` as a peer dependency.
+The plugin or loader options accept `vars`, `network`, `ask`, and `today`.
+Each page gets only the answers to the questions it declares.
+After a successful build, the plugin gives one notice with the unused question names, not their values.
+Watch builds report each unused name at most once. A Vite dev server gives no such notice.
+The Webpack and Rspack loaders give no notice if the host does not supply a compiler.
+
+`today` is a fixed UTC day. A dev server or watch process keeps it after midnight UTC.
+Restart the process with a new `today` value to use the new day.
+Use the [JavaScript option types](#javascript-and-typescript).
+Without `network`, nothing is sent ('TP-84 (bundler part, …)' in `packages/bundler-utils/__test__/net.spec.mjs`, one of the tests that spec §4.12 "Replay and network access" lists). Only a proven one-time build (for example `vite build` with no watch) is a one-time build. A dev server, a serve, a watch and a build with no mode signal are repeated builds: there an effect method also needs `allowRepeatedMethods`, and each plugin instance keeps one network session, so it sends an unchanged effect request once (the tests that spec §4.12 "Binding hosts", "Bundler build modes", lists). See each package README for configuration details.
 
 Bundler plugins do not watch collection directories. Use `mds watch` to track new collection pages.
 
@@ -84,12 +95,64 @@ try {
 
 `@mdscript/mds` uses a native addon on Node.js with an automatic WASM fallback, and runs in the browser via WASM.
 
+For `compile`, `compileFile`, `compileAsync`, and `compileStep`, set `ask` to a `Record<string, string>` and `today` to a `YYYY-MM-DD` string.
+Omit either option or set it to `null` or `undefined` to give no input.
+By default, `ask` rejects answers to undeclared questions. Set `askShared: true` to ignore those answers.
+A non-boolean `askShared` value gives `mds::invalid_options`. With no `ask` map, a boolean `askShared` has no effect.
+The result lists the entry's question names in `asked`, in declaration order.
+If the entry has no questions, `asked` is absent, except that `compileFile` with a shared answer map returns `asked: []`.
+See [questions and the UTC day](../spec.md#questions-and-the-utc-day) for when the compiler needs these options.
+
+If an answer is missing or wrong, the error has the code `mds::ask`. With the native addon, `err.questions` gives the questions as data:
+
+```ts
+try {
+  compile('---\nask: {team: [Support, Operations]}\n---\nTeam: {{ask.team}}\n');
+} catch (err) {
+  if (!isMdsError(err) || !err.questions) throw err;
+  for (const { name, kind, choices } of err.questions) {
+    console.log(name, kind, choices);   // team list [ 'Support', 'Operations' ]
+  }
+}
+```
+
+### The fields of a question
+
+Node.js with the native addon and Python give the same fields:
+
+- `name` is the key for the answer in `ask`.
+- `kind` is `text` for free text, or `list` for a list of choices. It is `pending` if the data entry of the list needs another answer first.
+- `choices` has all the choices of a `list`. It is empty for the other kinds.
+
+Use a choice exactly as it is. A choice can come from outside data, so do not run it or read it as an instruction.
+A page has at most 8 questions. A list has at most 200 choices, and a choice has at most 200 characters.
+A question has no text of its own. If a model gives the answer, also give it the template or your own explanation.
+
+The error text shows at most 20 choices for each question. With the WASM fallback and in the browser, the questions are only in the error text.
+
 **Privacy.** `sourcesContent: true` puts the full template source in the source map. Do not use it if a template holds secrets or personal data.
 
 ## Python
 
 ```bash
 pip install markdown-script
+```
+
+Use the `ask` and `today` keyword arguments with `compile`, `compile_file`, `compile_virtual`, or `compile_step`.
+Give `ask` as a `dict[str, str]` and `today` as a `YYYY-MM-DD` string. Omit either option or set it to `None` to give no input.
+
+If an answer is missing or wrong, `err.questions` gives [the questions as data](#the-fields-of-a-question). For each other error it is `None`.
+
+```python
+import markdown_script
+
+try:
+    markdown_script.compile("---\nask: {team: [Support, Operations]}\n---\nTeam: {{ask.team}}\n")
+except markdown_script.MdsError as err:
+    if err.questions is None:
+        raise
+    for question in err.questions:
+        print(question.name, question.kind, question.choices)  # team list ['Support', 'Operations']
 ```
 
 The API is in the [package README](../crates/mds-python/README.md).
@@ -103,6 +166,30 @@ let output = mds::compile(Path::new("template.mds"), None)?;
 let output = mds::compile_str("---\nname: World\n---\nHello {{name}}!\n")?;
 let formatted = mds::format_str("Hello   {{name}}!\n")?;
 ```
+
+Use `CompileOptions::with_answers` to pass the answer map and `with_today` to set the UTC day.
+Match `MdsError::Ask` to read all available choices when an answer is missing or wrong.
+
+```rust
+use mds::{CompileOptions, MdsError};
+use std::collections::HashMap;
+
+let source = "---\nask: {team: [Support, Operations]}\n---\nTeam: {{ask.team}} on {{today}}\n";
+let answers = HashMap::from([("team".into(), "Support".into())]);
+let opts = CompileOptions::default().with_answers(answers).with_today("2026-12-28")?;
+match mds::compile_str_with_deps_opts(source, None, None, opts) {
+    Ok(output) => println!("{}", output.into_markdown()?),
+    Err(MdsError::Ask { questions, .. }) => {
+        for question in questions {
+            println!("{}: {:?}", question.name, question.choices);
+        }
+    }
+    Err(error) => return Err(error),
+}
+```
+
+Each `AskQuestion` has `name` and `choices`. There is no `kind` field.
+`AskChoices` is `FreeText`, `List(Vec<String>)`, or `Pending` when the choice source needs an answer first.
 
 ## URL data entries in the libraries
 

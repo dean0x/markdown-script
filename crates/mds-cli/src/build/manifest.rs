@@ -522,7 +522,7 @@ impl std::fmt::Display for DigestRecord {
     }
 }
 
-#[derive(PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum VariableRecord {
     Recorded {
@@ -597,6 +597,7 @@ impl Serialize for ValueRef<'_> {
             mds::Value::Null => s.serialize_unit(),
             mds::Value::Boolean(value) => s.serialize_bool(*value),
             mds::Value::String(value) => s.serialize_str(value),
+            mds::Value::Date(day) => s.collect_str(day),
             mds::Value::Number(value) => {
                 if !value.is_finite() {
                     return Err(S::Error::custom("manifest value is not finite"));
@@ -1136,6 +1137,17 @@ mod tests {
         assert_eq!(
             json["variants"]["default"]["variables"]["value"]["value"]["z"],
             text
+        );
+    }
+
+    #[test]
+    fn canonical_writer_serializes_a_date_as_text() {
+        let day = mds::Date::parse("2026-04-30").unwrap();
+        let bytes = canonical_bytes(&with_value(mds::Value::Date(day))).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["variants"]["default"]["variables"]["value"]["value"],
+            "2026-04-30"
         );
     }
 

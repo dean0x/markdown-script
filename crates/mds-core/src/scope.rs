@@ -18,6 +18,10 @@ pub struct CapturedScope {
     pub(crate) runtime: Option<Arc<VarLayer>>,
     frontmatter: Option<Arc<VarLayer>>,
     pending_data: Option<Arc<HashSet<String>>>,
+    data_names: Option<Arc<HashSet<String>>>,
+    page_aliases: Option<Arc<HashSet<String>>>,
+    own_data: bool,
+    own_prompt: Option<PromptBinding>,
     /// The definition scope reached data, so a call can return data.
     pub(crate) data: bool,
     head: Option<Arc<CaptureLink>>,
@@ -388,11 +392,13 @@ pub struct Scope {
     frontmatter: Option<Arc<VarLayer>>,
     pending_data: Option<Arc<HashSet<String>>>,
     pending_prompt: bool,
-    page_aliases: Option<HashSet<String>>,
+    page_aliases: Option<Arc<HashSet<String>>>,
+    collections: Option<HashSet<String>>,
     /// The data entry names of this scope, replayed entries included.
     data_names: Option<Arc<HashSet<String>>>,
     /// A function, namespace or prompt bound in this scope can return data.
     bound_data: bool,
+    data_frames: usize,
     vars_generation: u64,
     own_vars_snapshot: Option<OwnVarsSnapshot>,
     pending_functions: HashMap<String, Arc<FunctionDef>>,
@@ -400,6 +406,9 @@ pub struct Scope {
     head: Option<Arc<CaptureLink>>,
     /// A validation found a read of the prompt that an import gave.
     prompt_read: std::cell::Cell<bool>,
+    /// A validation found a read of the host day.
+    pub(crate) today_read: std::cell::Cell<bool>,
+    pub(crate) hide_ask: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +426,27 @@ struct Frame {
     callee: Option<Arc<FunctionDef>>,
     /// The variables of this frame can hold data.
     data: bool,
+    data_params: Option<HashSet<String>>,
+    page_item: bool,
+    imported_prompt: Option<PromptBinding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptBinding {
+    Markdown,
+    Code,
+}
+
+/// A dynamic binding must name its source at the point of insertion.
+#[derive(Clone, Copy)]
+pub(crate) enum BindingOrigin {
+    Author,
+    Data,
+    ImportedPrompt { data: bool, kind: PromptBinding },
+    LocalPageAlias,
+    LocalPageItem,
+    // The frame classifies each argument before it binds the parameters.
+    Parameter,
 }
 
 impl Frame {
@@ -427,17 +457,23 @@ impl Frame {
 
 /// A module's prompt text, shared with its namespace and imported variables.
 #[derive(Clone)]
-pub(crate) struct PromptText(Arc<Value>);
+pub(crate) struct PromptText {
+    value: Arc<Value>,
+    pub(crate) has_code: bool,
+}
 
 impl From<String> for PromptText {
     fn from(text: String) -> Self {
-        Self(Arc::new(Value::String(text)))
+        Self {
+            value: Arc::new(Value::String(text)),
+            has_code: false,
+        }
     }
 }
 
 impl PromptText {
     pub(crate) fn shared_value(&self) -> Arc<Value> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.value)
     }
 }
 
@@ -445,7 +481,7 @@ impl std::ops::Deref for PromptText {
     type Target = str;
 
     fn deref(&self) -> &str {
-        match self.0.as_ref() {
+        match self.value.as_ref() {
             Value::String(text) => text,
             _ => unreachable!("PromptText contains only a string"),
         }
@@ -467,6 +503,7 @@ pub struct NamespaceScope {
     pub functions: HashMap<String, Arc<FunctionDef>>,
     /// The compiled prompt body of the imported module.
     pub(crate) prompt_body: Option<PromptText>,
+    pub(crate) prompt_uses_data: bool,
     /// Pre-computed source-map fragment for the module's `prompt` body.
     ///
     /// Populated when the parent compilation runs in source-map mode and the
@@ -500,14 +537,18 @@ impl Scope {
             pending_data: None,
             pending_prompt: false,
             page_aliases: None,
+            collections: None,
             data_names: None,
             bound_data: false,
+            data_frames: 0,
             vars_generation: 0,
             own_vars_snapshot: None,
             pending_functions: HashMap::new(),
             pending_namespaces: HashMap::new(),
             head: None,
             prompt_read: Default::default(),
+            today_read: Default::default(),
+            hide_ask: false,
         }
     }
 
@@ -540,7 +581,13 @@ impl Scope {
                 "internal error: cannot pop the global scope frame — this is a compiler bug, please report it",
             ));
         }
-        self.frames.pop();
+        if self
+            .frames
+            .pop()
+            .is_some_and(|frame| frame.data || frame.data_params.is_some())
+        {
+            self.data_frames -= 1;
+        }
         Ok(())
     }
 
@@ -551,33 +598,51 @@ impl Scope {
     /// never empty. Converting to `Result` would add unwrap noise at every call site
     /// for an invariant that is structurally guaranteed by private fields.
     pub fn set_var(&mut self, name: &str, value: Value) {
-        self.set_var_shared(name, Arc::new(value));
+        self.set_var_shared(name, Arc::new(value), BindingOrigin::Author);
     }
 
-    pub(crate) fn set_var_shared(&mut self, name: &str, root: Arc<Value>) {
-        self.set_slot(name, Slot::from_root(root));
+    pub(crate) fn set_var_shared(&mut self, name: &str, root: Arc<Value>, origin: BindingOrigin) {
+        self.set_slot(name, Slot::from_root(root), origin);
     }
 
-    pub(crate) fn set_slot(&mut self, name: &str, slot: Slot) {
+    pub(crate) fn set_slot(&mut self, name: &str, slot: Slot, origin: BindingOrigin) {
+        match origin {
+            BindingOrigin::Author | BindingOrigin::Parameter => (),
+            BindingOrigin::ImportedPrompt { data: false, kind } => {
+                self.bound_data |= kind == PromptBinding::Code;
+            }
+            BindingOrigin::Data | BindingOrigin::ImportedPrompt { data: true, .. } => {
+                self.mark_frame_data();
+            }
+            BindingOrigin::LocalPageAlias => {
+                Arc::make_mut(self.page_aliases.get_or_insert_with(Default::default))
+                    .insert(name.to_owned());
+            }
+            BindingOrigin::LocalPageItem => {
+                self.mark_frame_data();
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.page_item = true;
+                }
+            }
+        }
         if self.frames.len() == 1 {
             self.vars_generation = self.vars_generation.wrapping_add(1);
             if self.vars_generation == 0 {
                 self.own_vars_snapshot = None;
             }
         }
-        self.frames
-            .last_mut()
-            .expect("BUG: scope has no frames")
-            .vars
-            .insert(name.to_string(), slot);
+        let frame = self.frames.last_mut().expect("BUG: scope has no frames");
+        if name == "prompt" {
+            frame.imported_prompt = match origin {
+                BindingOrigin::ImportedPrompt { kind, .. } => Some(kind),
+                _ => None,
+            };
+        }
+        frame.vars.insert(name.to_string(), slot);
     }
 
     pub(crate) fn set_page_alias(&mut self, name: &str, value: Arc<Value>) {
-        self.page_aliases
-            .get_or_insert_with(HashSet::new)
-            .insert(name.to_owned());
-        self.set_var_shared(name, value);
-        self.mark_frame_data();
+        self.set_var_shared(name, value, BindingOrigin::LocalPageAlias);
     }
 
     pub(crate) fn is_page_alias(&self, name: &str) -> bool {
@@ -586,8 +651,8 @@ impl Scope {
             .is_some_and(|names| names.contains(name))
     }
 
-    pub(crate) fn take_page_aliases(&mut self) -> HashSet<String> {
-        self.page_aliases.take().unwrap_or_default()
+    pub(crate) fn shared_page_aliases(&self) -> Arc<HashSet<String>> {
+        self.page_aliases.clone().unwrap_or_default()
     }
 
     pub(crate) fn set_pending_data(&mut self, names: HashSet<String>) {
@@ -612,6 +677,11 @@ impl Scope {
         }
     }
 
+    /// A host day is a fallback, not an import or a variable in the scope.
+    pub(crate) fn can_use_today(&self, name: &str) -> bool {
+        name == "today" && !self.is_page_alias(name) && self.get_namespace(name).is_none()
+    }
+
     pub(crate) fn reads_prompt(&self) -> bool {
         self.prompt_read.get()
     }
@@ -623,31 +693,111 @@ impl Scope {
 
     /// Mark the variables of the innermost frame as data, and the scope as one
     /// that reaches data.
-    pub(crate) fn mark_frame_data(&mut self) {
-        self.bound_data = true;
-        self.frames
-            .last_mut()
-            .expect("BUG: scope has no frames")
-            .data = true;
+    fn mark_frame_data(&mut self) {
+        let frame = self.frames.last_mut().expect("BUG: scope has no frames");
+        if !frame.data && frame.data_params.is_none() {
+            self.data_frames += 1;
+        }
+        frame.data = true;
+    }
+
+    pub(crate) fn set_param_data(&mut self, names: Option<HashSet<String>>) {
+        if let Some(names) = names {
+            let frame = self.frames.last_mut().expect("BUG: scope has no frames");
+            if !frame.data && frame.data_params.is_none() {
+                self.data_frames += 1;
+            }
+            frame.data_params = Some(names);
+        }
+    }
+
+    pub(crate) fn set_collections(&mut self, names: HashSet<String>) {
+        self.collections = (!names.is_empty()).then_some(names);
+    }
+
+    pub(crate) fn is_local_collection(&self, name: &str) -> bool {
+        self.collections
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+            && !self
+                .frames
+                .iter()
+                .any(|frame| frame.callee.is_some() || frame.vars.contains_key(name))
+    }
+
+    /// A direct read of a rendered prompt uses the mark of the binding it resolves to.
+    pub(crate) fn imported_prompt(&self, name: &str) -> Option<PromptBinding> {
+        if name != "prompt" {
+            return None;
+        }
+        for frame in self.frames.iter().rev() {
+            if frame.vars.contains_key(name) {
+                return frame.imported_prompt;
+            }
+            if let Some(captured) = frame
+                .capture()
+                .filter(|scope| scope.get_slot(name).is_some())
+            {
+                return captured.own_prompt;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn is_local_page_body(&self, name: &str) -> bool {
+        // Only a direct binding to a project file can qualify. A future URL
+        // page import or collection must not set either of these markers.
+        for (index, frame) in self.frames.iter().enumerate().rev() {
+            if frame.callee.is_some() {
+                return false;
+            }
+            if frame.vars.contains_key(name) {
+                return frame.page_item || index == 0 && self.is_page_alias(name);
+            }
+        }
+        false
     }
 
     /// Return `true` when this scope declares data entries or binds a function,
     /// namespace or prompt that can return data. Otherwise no binding of the
     /// scope can hold data.
     pub(crate) fn reaches_data(&self) -> bool {
-        self.data_names.is_some() || self.bound_data
+        self.data_names.is_some()
+            || self.bound_data
+            || self.page_aliases.is_some()
+            || self.data_frames != 0
     }
 
     /// Return `true` when the binding that `name` resolves to can hold data.
     /// The lookup order is the order of [`Self::get_slot`].
     pub(crate) fn is_data_binding(&self, name: &str) -> bool {
+        if self.imported_prompt(name) == Some(PromptBinding::Code) {
+            return true;
+        }
         for frame in self.frames.iter().rev() {
             if frame.vars.contains_key(name) {
-                return frame.data;
+                return frame.data
+                    || self.is_page_alias(name) && std::ptr::eq(frame, &self.frames[0])
+                    || frame
+                        .data_params
+                        .as_ref()
+                        .is_some_and(|names| names.contains(name));
             }
             if let Some(captured) = frame.capture() {
                 if captured.get_slot(name).is_some() {
-                    return captured.data;
+                    return captured
+                        .data_names
+                        .as_ref()
+                        .is_some_and(|names| names.contains(name))
+                        || captured
+                            .page_aliases
+                            .as_ref()
+                            .is_some_and(|names| names.contains(name))
+                        || captured.own_data
+                            && captured
+                                .own_vars
+                                .as_ref()
+                                .is_some_and(|vars| vars.contains_key(name));
                 }
             }
         }
@@ -730,7 +880,8 @@ impl Scope {
     pub fn set_namespace(&mut self, alias: &str, ns: impl Into<Arc<NamespaceScope>>) {
         let ns = ns.into();
         if !self.bound_data {
-            self.bound_data = ns.functions.values().any(|func| func.captured.data);
+            self.bound_data =
+                ns.prompt_uses_data || ns.functions.values().any(|func| func.captured.data);
         }
         if self.frames.len() == 1 {
             self.pending_namespaces
@@ -831,6 +982,10 @@ impl Scope {
             runtime: self.runtime.clone(),
             frontmatter: self.frontmatter.clone(),
             pending_data: self.pending_data.clone(),
+            data_names: self.data_names.clone(),
+            page_aliases: self.page_aliases.clone(),
+            own_data: frame.data,
+            own_prompt: frame.imported_prompt,
             data: self.reaches_data(),
             head: self.head.clone(),
         })
@@ -1006,6 +1161,7 @@ mod tests {
             functions: HashMap::new(),
             prompt_body: None,
             prompt_map: None,
+            prompt_uses_data: false,
             prompt_suppressed_by_exports: false,
         }
     }
@@ -1027,6 +1183,7 @@ mod tests {
                 functions: HashMap::new(),
                 prompt_body: Some("outer".to_owned().into()),
                 prompt_map: None,
+                prompt_uses_data: false,
                 prompt_suppressed_by_exports: false,
             },
         );
@@ -1037,6 +1194,7 @@ mod tests {
                 functions: HashMap::new(),
                 prompt_body: Some("inner".to_owned().into()),
                 prompt_map: None,
+                prompt_uses_data: false,
                 prompt_suppressed_by_exports: false,
             },
         );

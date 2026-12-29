@@ -11,12 +11,21 @@
 //! **Array:** `split`, `join`, `length`, `first`, `last`, `reverse`, `sort`,
 //! `unique`, `slice` (array variant)
 //!
-//! **Conversion:** `string`, `number`
+//! **Conversion:** `string`, `number`, `date`, `parse_json`
+//!
+//! **Date arithmetic:** `days_between`
+//!
+//! **Markdown blocks:** `quote`, `code`
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use crate::error::MdsError;
-use crate::evaluator::budget::{display_len, format_exact, render_prefixed_value, render_value};
+use crate::evaluator::budget::{
+    display_len, format_exact, render_prefixed_value, render_value, MemBudget,
+};
+
+mod blocks;
 use crate::limits::{MAX_ARRAY_ELEMENTS, MAX_OUTPUT_SIZE};
 use crate::value::Value;
 
@@ -29,8 +38,38 @@ pub(crate) struct BuiltinMeta {
     pub name: &'static str,
     pub min_args: usize,
     pub max_args: usize,
-    pub handler: fn(&[Value]) -> Result<Value, MdsError>,
+    pub(crate) handler: Handler,
     pub bound: Bound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Plain,
+    Quote,
+    Code,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct QuoteTail {
+    pub(crate) next: Option<Option<char>>,
+    pub(crate) protect_pipe: bool,
+    pub(crate) heading: bool,
+}
+
+type ManagedBuiltin = fn(&[Value], Option<QuoteTail>, &mut MemBudget) -> Result<Value, MdsError>;
+
+pub(crate) enum Handler {
+    Plain(fn(&[Value]) -> Result<Value, MdsError>),
+    Managed(Output, ManagedBuiltin),
+}
+
+impl Handler {
+    pub(crate) fn output(&self) -> Output {
+        match self {
+            Self::Plain(_) => Output::Plain,
+            Self::Managed(output, _) => *output,
+        }
+    }
 }
 
 /// The memory a built-in call can make, which the compile budget charges before
@@ -49,6 +88,8 @@ pub(crate) enum Bound {
     Input,
     /// The parts of a split string and the array that holds them.
     Split,
+    /// The handler counts and charges its own temporary values and result.
+    Managed,
 }
 
 /// All built-in function definitions.
@@ -57,7 +98,7 @@ pub(crate) enum Bound {
 /// dispatch handler live in one place. `get_builtin` and `call_builtin` both
 /// read this array, so a new built-in needs exactly one entry here.
 ///
-/// Linear scan over 18 elements is intentional — the array is small and
+/// Linear scan over this table is intentional — the array is small and
 /// cache-resident. A hash map would add allocation and indirection for no
 /// measurable gain at this cardinality.
 static BUILTINS: &[BuiltinMeta] = &[
@@ -66,63 +107,63 @@ static BUILTINS: &[BuiltinMeta] = &[
         name: "upper",
         min_args: 1,
         max_args: 1,
-        handler: builtin_upper,
+        handler: Handler::Plain(builtin_upper),
         bound: Bound::Exact(upper_result_len),
     },
     BuiltinMeta {
         name: "lower",
         min_args: 1,
         max_args: 1,
-        handler: builtin_lower,
+        handler: Handler::Plain(builtin_lower),
         bound: Bound::Exact(lower_capacity),
     },
     BuiltinMeta {
         name: "trim",
         min_args: 1,
         max_args: 1,
-        handler: builtin_trim,
+        handler: Handler::Plain(builtin_trim),
         bound: Bound::Exact(trim_result_len),
     },
     BuiltinMeta {
         name: "replace",
         min_args: 3,
         max_args: 3,
-        handler: builtin_replace,
+        handler: Handler::Plain(builtin_replace),
         bound: Bound::Exact(replace_output_len),
     },
     BuiltinMeta {
         name: "split",
         min_args: 2,
         max_args: 2,
-        handler: builtin_split,
+        handler: Handler::Plain(builtin_split),
         bound: Bound::Split,
     },
     BuiltinMeta {
         name: "starts_with",
         min_args: 2,
         max_args: 2,
-        handler: builtin_starts_with,
+        handler: Handler::Plain(builtin_starts_with),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "ends_with",
         min_args: 2,
         max_args: 2,
-        handler: builtin_ends_with,
+        handler: Handler::Plain(builtin_ends_with),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "slice",
         min_args: 2,
         max_args: 3,
-        handler: builtin_slice,
+        handler: Handler::Plain(builtin_slice),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "contains",
         min_args: 2,
         max_args: 2,
-        handler: builtin_contains,
+        handler: Handler::Plain(builtin_contains),
         bound: Bound::Scalar,
     },
     // Array operations
@@ -130,49 +171,49 @@ static BUILTINS: &[BuiltinMeta] = &[
         name: "join",
         min_args: 2,
         max_args: 2,
-        handler: builtin_join,
+        handler: Handler::Plain(builtin_join),
         bound: Bound::Exact(join_result_len),
     },
     BuiltinMeta {
         name: "length",
         min_args: 1,
         max_args: 1,
-        handler: builtin_length,
+        handler: Handler::Plain(builtin_length),
         bound: Bound::Scalar,
     },
     BuiltinMeta {
         name: "first",
         min_args: 1,
         max_args: 1,
-        handler: builtin_first,
+        handler: Handler::Plain(builtin_first),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "last",
         min_args: 1,
         max_args: 1,
-        handler: builtin_last,
+        handler: Handler::Plain(builtin_last),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "reverse",
         min_args: 1,
         max_args: 1,
-        handler: builtin_reverse,
+        handler: Handler::Plain(builtin_reverse),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "sort",
         min_args: 1,
         max_args: 1,
-        handler: builtin_sort,
+        handler: Handler::Plain(builtin_sort),
         bound: Bound::Input,
     },
     BuiltinMeta {
         name: "unique",
         min_args: 1,
         max_args: 1,
-        handler: builtin_unique,
+        handler: Handler::Plain(builtin_unique),
         bound: Bound::Input,
     },
     // Type conversion
@@ -180,17 +221,61 @@ static BUILTINS: &[BuiltinMeta] = &[
         name: "string",
         min_args: 1,
         max_args: 1,
-        handler: builtin_string,
+        handler: Handler::Plain(builtin_string),
         bound: Bound::Exact(string_result_len),
     },
     BuiltinMeta {
         name: "number",
         min_args: 1,
         max_args: 1,
-        handler: builtin_number,
+        handler: Handler::Plain(builtin_number),
         bound: Bound::Scalar,
     },
+    BuiltinMeta {
+        name: "date",
+        min_args: 1,
+        max_args: 1,
+        handler: Handler::Plain(builtin_date),
+        bound: Bound::Scalar,
+    },
+    BuiltinMeta {
+        name: "days_between",
+        min_args: 2,
+        max_args: 2,
+        handler: Handler::Plain(builtin_days_between),
+        bound: Bound::Scalar,
+    },
+    BuiltinMeta {
+        name: "quote",
+        min_args: 1,
+        max_args: 1,
+        handler: Handler::Managed(Output::Quote, blocks::quote),
+        bound: Bound::Managed,
+    },
+    BuiltinMeta {
+        name: "code",
+        min_args: 1,
+        max_args: 2,
+        handler: Handler::Managed(Output::Code, blocks::code),
+        bound: Bound::Managed,
+    },
+    BuiltinMeta {
+        name: "parse_json",
+        min_args: 1,
+        max_args: 1,
+        handler: Handler::Managed(Output::Plain, builtin_parse_json),
+        bound: Bound::Managed,
+    },
 ];
+
+fn builtin_parse_json(
+    args: &[Value],
+    _: Option<QuoteTail>,
+    mem: &mut MemBudget,
+) -> Result<Value, MdsError> {
+    let text = require_string(args, "parse_json")?;
+    crate::data::parse_json_expression(text, mem)
+}
 
 /// Look up a built-in function by name.
 ///
@@ -210,8 +295,9 @@ pub(crate) fn get_builtin(name: &str) -> Option<&'static BuiltinMeta> {
 /// `MdsError::arity` when the wrong number of arguments is passed.
 #[cfg(test)]
 pub(crate) fn call_builtin(name: &str, args: &[Value]) -> Result<Value, MdsError> {
-    match get_builtin(name) {
-        Some(def) => (def.handler)(args),
+    match get_builtin(name).map(|def| &def.handler) {
+        Some(Handler::Plain(handler)) => handler(args),
+        Some(Handler::Managed(_, handler)) => handler(args, None, &mut MemBudget::default()),
         None => Err(MdsError::undefined_fn(name)),
     }
 }
@@ -236,6 +322,7 @@ fn require_string<'a>(args: &'a [Value], fn_name: &str) -> Result<&'a str, MdsEr
 }
 
 /// Require the argument at `idx` to be a string.
+#[inline(never)]
 fn require_string_at<'a>(
     args: &'a [Value],
     idx: usize,
@@ -536,7 +623,7 @@ fn require_number_index(val: &Value, fn_name: &str, pos: &str) -> Result<usize, 
             // length and can be clamped to usize::MAX without information loss.
             if clamped > usize::MAX as f64 {
                 return Err(MdsError::builtin_error(format!(
-                    "{fn_name}() {pos} argument is too large: {n}"
+                    "{fn_name}() {pos} argument is too large"
                 )));
             }
             Ok(clamped as usize)
@@ -558,13 +645,14 @@ fn builtin_join(args: &[Value]) -> Result<Value, MdsError> {
         .map_or_else(|| join_len(arr, sep).map_err(JoinError::diagnostic), Ok)?;
     let mut out = String::with_capacity(len);
     for (i, v) in arr.iter().enumerate() {
-        let Value::String(s) = v else {
-            return Err(JoinError::Element(v.type_name()).diagnostic());
-        };
         if i > 0 {
             out.push_str(sep);
         }
-        out.push_str(s);
+        match v {
+            Value::String(s) => out.push_str(s),
+            Value::Date(day) => write!(out, "{day}").map_err(|_| MdsError::internal())?,
+            _ => return Err(JoinError::Element(v.type_name()).diagnostic()),
+        }
     }
     Ok(Value::String(out))
 }
@@ -588,7 +676,7 @@ impl JoinError {
     fn diagnostic(self) -> MdsError {
         match self {
             Self::Element(kind) => MdsError::builtin_error(format!(
-                "join() requires an array of strings, but found {kind} in array"
+                "join() requires an array of strings or dates, but found {kind} in array"
             )),
             Self::Size => builtin_output_too_large("join"),
         }
@@ -598,13 +686,16 @@ impl JoinError {
 fn join_len(arr: &[Value], sep: &str) -> Result<usize, JoinError> {
     let mut len = 0usize;
     for (i, v) in arr.iter().enumerate() {
-        let Value::String(s) = v else {
-            return Err(JoinError::Element(v.type_name()));
+        let count = match v {
+            Value::String(s) => s.len(),
+            Value::Date(_) => crate::Date::TEXT_LEN,
+            _ => return Err(JoinError::Element(v.type_name())),
         };
+
         let separator = if i == 0 { 0 } else { sep.len() };
         len = len
             .checked_add(separator)
-            .and_then(|n| n.checked_add(s.len()))
+            .and_then(|n| n.checked_add(count))
             .filter(|&n| n <= MAX_OUTPUT_SIZE)
             .ok_or(JoinError::Size)?;
     }
@@ -665,74 +756,71 @@ fn builtin_sort(args: &[Value]) -> Result<Value, MdsError> {
         Value::Array(a) => a,
         other => return Err(type_err("sort", "", "array", other.type_name())),
     };
-    if arr.is_empty() {
+    let Some(first) = arr.first() else {
         return Ok(Value::Array(vec![]));
+    };
+    if !matches!(first, Value::String(_) | Value::Number(_) | Value::Date(_)) {
+        return Err(MdsError::builtin_error(format!(
+            "sort() requires an array of strings, numbers or dates, got array of {}",
+            first.type_name()
+        )));
     }
-    // Dispatch on the first element's type; helpers validate and sort.
-    match &arr[0] {
-        Value::String(_) => sort_strings(arr),
-        Value::Number(_) => sort_numbers(arr),
-        other => Err(MdsError::builtin_error(format!(
-            "sort() requires an array of strings or numbers, got array of {}",
-            other.type_name()
-        ))),
-    }
-}
 
-/// Sort a non-empty homogeneous array of strings alphabetically.
-///
-/// Validates homogeneity BEFORE cloning so a type error on a large array pays
-/// no allocation cost.
-fn sort_strings(arr: &[Value]) -> Result<Value, MdsError> {
+    // Check types and finiteness before the clone. Report the first error.
     for item in arr {
-        if !matches!(item, Value::String(_)) {
+        if std::mem::discriminant(item) != std::mem::discriminant(first) {
             return Err(MdsError::builtin_error(format!(
-                "sort() requires a homogeneous array; found {} mixed with string",
-                item.type_name()
+                "sort() requires a homogeneous array; found {} mixed with {}",
+                item.type_name(),
+                first.type_name()
             )));
         }
-    }
-    // SAFE to use unstable sort: `Value::String` comparisons are total on the full
-    // payload — two elements that compare equal ARE identical strings, so any
-    // permutation of ties produces the same observable array (tie-free in effect).
-    let mut sorted = arr.to_vec();
-    sorted.sort_unstable_by(|a, b| match (a, b) {
-        (Value::String(a), Value::String(b)) => a.cmp(b),
-        _ => unreachable!(),
-    });
-    Ok(Value::Array(sorted))
-}
-
-/// Sort a non-empty homogeneous array of finite numbers ascending.
-///
-/// Validates homogeneity and finiteness together before cloning to avoid
-/// paying allocation cost on large arrays with type or NaN errors.
-fn sort_numbers(arr: &[Value]) -> Result<Value, MdsError> {
-    for item in arr {
-        match item {
-            Value::Number(n) if !n.is_finite() => {
+        if let Value::Number(n) = item {
+            if !n.is_finite() {
                 return Err(MdsError::builtin_error(format!(
                     "sort() cannot sort non-finite number: {n}"
                 )));
             }
-            Value::Number(_) => {}
-            _ => {
-                return Err(MdsError::builtin_error(format!(
-                    "sort() requires a homogeneous array; found {} mixed with number",
-                    item.type_name()
-                )));
-            }
         }
     }
-    // SAFE to use unstable sort: `total_cmp` equality implies identical bit patterns —
-    // equal elements are physically identical `f64` values, so any permutation of ties
-    // produces the same observable array (tie-free in effect).
-    let mut sorted = arr.to_vec();
-    sorted.sort_unstable_by(|a, b| match (a, b) {
-        (Value::Number(a), Value::Number(b)) => a.total_cmp(b),
-        _ => unreachable!(),
-    });
-    Ok(Value::Array(sorted))
+    // Equal elements have identical values, including the bit patterns of numbers.
+    // Both sorts use a type that the crate sorts elsewhere, so they add no sort code.
+    if matches!(first, Value::String(_)) {
+        let mut texts: Vec<&String> = arr
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        texts.sort_unstable();
+        return Ok(Value::Array(
+            texts.into_iter().cloned().map(Value::String).collect(),
+        ));
+    }
+    let mut keys: Vec<(u64, usize)> = arr
+        .iter()
+        .enumerate()
+        .map(|(at, item)| match item {
+            Value::Date(date) => (u64::from(date.ordinal().unsigned_abs()), at),
+            Value::Number(n) => (total_order_key(*n), at),
+            _ => (0, at),
+        })
+        .collect();
+    keys.sort_unstable();
+    Ok(Value::Array(
+        keys.into_iter().map(|(_, at)| arr[at].clone()).collect(),
+    ))
+}
+
+/// Give a key whose integer order is the order of `f64::total_cmp`.
+fn total_order_key(n: f64) -> u64 {
+    let bits = n.to_bits();
+    if n.is_sign_negative() {
+        !bits
+    } else {
+        bits | 1 << 63
+    }
 }
 
 /// Produce a type-discriminated key for use in `builtin_unique`'s seen-set.
@@ -752,6 +840,8 @@ fn unique_key(v: &Value) -> Result<String, MdsError> {
         // Match the ordinary f64 display used for numeric keys, which differs
         // from Value's display at the i64 boundary and for negative zero.
         Value::Number(n) => return render_number_key(*n),
+        Value::Date(_) => "d:",
+
         Value::Boolean(_) => "b:",
         Value::Null => "null:",
         Value::Array(_) => "a:",
@@ -800,17 +890,35 @@ fn string_result_len(args: &[Value]) -> Option<usize> {
     display_len(args.first()?)
 }
 
+fn builtin_date(args: &[Value]) -> Result<Value, MdsError> {
+    let text = require_string(args, "date")?;
+    crate::Date::from_text(text)
+        .map(Value::Date)
+        .map_err(MdsError::builtin_error)
+}
+
+fn builtin_days_between(args: &[Value]) -> Result<Value, MdsError> {
+    match args {
+        [Value::Date(first), Value::Date(last)] => {
+            Ok(Value::Number(f64::from(last.ordinal() - first.ordinal())))
+        }
+        _ => Err(MdsError::builtin_error(
+            "days_between() requires two dates. Use date(...) to convert a string to a date.",
+        )),
+    }
+}
+
 fn builtin_number(args: &[Value]) -> Result<Value, MdsError> {
     match &args[0] {
         Value::Number(n) => Ok(Value::Number(*n)),
         Value::String(s) => {
             let n: f64 = s.trim().parse().map_err(|_| {
-                MdsError::builtin_error(format!("number() cannot convert string '{s}' to a number"))
+                MdsError::builtin_error("number() cannot convert this string to a number")
             })?;
             if !n.is_finite() {
-                return Err(MdsError::builtin_error(format!(
-                    "number() produced a non-finite value from '{s}'"
-                )));
+                return Err(MdsError::builtin_error(
+                    "number() produced a non-finite value",
+                ));
             }
             Ok(Value::Number(n))
         }
@@ -1321,7 +1429,7 @@ mod tests {
         assert_eq!(error.code, "mds::builtin");
         assert_eq!(
             error.message,
-            "join() requires an array of strings, but found null in array"
+            "join() requires an array of strings or dates, but found null in array"
         );
         if let Value::Array(values) = &mut items {
             values.swap(1, 2);
@@ -1458,6 +1566,35 @@ mod tests {
 
     #[test]
     fn sort_numbers_ascending() {
+        let edges = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            5e-324,
+            -5e-324,
+            1.0,
+            0.0,
+            -0.0,
+        ];
+        let mut expected = edges;
+        expected.sort_by(f64::total_cmp);
+        let Value::Array(sorted) = call_builtin("sort", &[num_arr(&edges)]).unwrap() else {
+            panic!("sort() must return an array");
+        };
+        let bits: Vec<u64> = sorted
+            .iter()
+            .map(|item| match item {
+                Value::Number(n) => n.to_bits(),
+                other => panic!("not a number: {other:?}"),
+            })
+            .collect();
+        assert_eq!(bits, expected.map(f64::to_bits));
+
         let result = call_builtin("sort", &[num_arr(&[3.0, 1.0, 2.0])]).unwrap();
         assert_eq!(result, num_arr(&[1.0, 2.0, 3.0]));
     }

@@ -50,8 +50,8 @@ pub(crate) use stdio::{read_stdin, write_output};
 pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
     build_runtime_vars, build_runtime_vars_for_variants, build_runtime_vars_logged,
-    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value,
-    vars_file_error, RuntimeVarArgs, RuntimeVars,
+    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value, runtime_error,
+    vars_file_error, FolderQuestions, RuntimeInputs, RuntimeVarArgs, RuntimeVars,
 };
 
 /// The current build does not match the lock manifest.
@@ -209,6 +209,7 @@ pub(crate) struct CompileOutput {
     pub(crate) source_map: Option<mds::SourceMap>,
     remote_inputs: Vec<mds::RemoteInput>,
     pub(crate) pages: Vec<mds::PageRecord>,
+    pub(crate) asked: Vec<String>,
     pub(crate) watch_paths: Vec<String>,
     pub(crate) dependency_dirs: Vec<mds::DependencyDir>,
 }
@@ -282,7 +283,7 @@ pub(crate) fn compile_to_content(
             net,
             record::observer(capture),
         )
-        .map_err(|e| crate::output::relabel_stdin_error(&e, &source))?;
+        .map_err(|e| runtime_error(crate::output::relabel_stdin_error(&e, &source), false))?;
         return compiled_content(result, quiet);
     }
     compile_pinned_to_content(|| Ok(fs()), input, runtime_vars, quiet, opts, net, capture)
@@ -307,7 +308,7 @@ pub(crate) fn compile_pinned_to_content(
         net,
         record::observer(capture),
     )
-    .map_err(miette::Error::from)?;
+    .map_err(|error| runtime_error(error.into(), false))?;
     compiled_content(result, quiet)
 }
 
@@ -316,7 +317,7 @@ pub(crate) fn compile_pinned_to_content(
 /// checked that the path it compiles still leads to the file it watches. A URL entry
 /// with no runtime value fails with `mds::network_denied`.
 ///
-/// The watch paths never emit maps, so they pass `mds::CompileOptions::default()`.
+/// The watch paths never emit maps.
 pub(crate) fn compile_native_to_content(
     fs: mds::NativeFs,
     input: &Path,
@@ -324,8 +325,8 @@ pub(crate) fn compile_native_to_content(
     quiet: bool,
     opts: mds::CompileOptions,
 ) -> Result<CompileOutput> {
-    let result =
-        mds::compile_native_fs(fs, input, runtime_vars, opts).map_err(miette::Error::from)?;
+    let result = mds::compile_native_fs(fs, input, runtime_vars, opts)
+        .map_err(|error| runtime_error(error.into(), true))?;
     compiled_content(result, quiet)
 }
 
@@ -336,8 +337,11 @@ pub(crate) fn compile_virtual_to_content(
     runtime_vars: Option<HashMap<String, mds::Value>>,
     quiet: bool,
     net: Option<&NetRun>,
+    opts: mds::CompileOptions,
 ) -> Result<CompileOutput> {
-    compiled_content(net::compile_virtual(files, key, runtime_vars, net)?, quiet)
+    let result = net::compile_virtual(files, key, runtime_vars, net, opts)
+        .map_err(|error| runtime_error(error.into(), false))?;
+    compiled_content(result, quiet)
 }
 
 /// Emit compile warnings and convert a core result to the CLI output format.
@@ -360,6 +364,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
         source_map,
         remote_inputs: result.remote_inputs,
         pages: result.pages,
+        asked: result.asked,
         watch_paths: result.watch_paths,
         dependency_dirs: result.dependency_dirs,
     })
@@ -368,6 +373,7 @@ fn compiled_content(result: mds::CompileResult, quiet: bool) -> Result<CompileOu
 // ── Build args struct ─────────────────────────────────────────────────────────
 
 pub(crate) struct BuildArgs {
+    pub(crate) runtime: RuntimeInputs,
     pub(crate) input: Option<PathBuf>,
     /// `-o/--output` as given; [`reject_forbidden_output_flags`] turns it into text.
     pub(crate) output: Option<OsString>,
@@ -396,6 +402,7 @@ pub(crate) struct BuildArgs {
 
 pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
     let BuildArgs {
+        runtime,
         input,
         output,
         out_dir,
@@ -424,6 +431,7 @@ pub(crate) fn run_build(args: BuildArgs) -> Result<()> {
         vars,
         set_vars,
         set_string_vars,
+        runtime,
     };
 
     // Resolve the input: explicit path, or auto-detect from cwd.
@@ -621,6 +629,7 @@ fn run_build_directory(
     let (dir, setup) = (run.dir, run.setup);
     let sources = setup.sources();
     let mut summary = DirectorySummary::default();
+    let mut questions = FolderQuestions::new(run.runtime);
     let quiet = writer.quiet;
     let (local, shared) = match network {
         DirectoryNet::Local(flags, config) => (Some((flags, config)), None),
@@ -633,10 +642,18 @@ fn run_build_directory(
             .transpose()?
             .flatten();
         for &file in &sources {
-            let result =
-                run.compile_directory_file(file, &mut writer, net.as_ref().or(shared), None)?;
+            let result = run.compile_directory_file(
+                file,
+                &mut writer,
+                net.as_ref().or(shared),
+                &mut questions,
+                None,
+            )?;
             let outcome = result.map_or_else(|outcome| outcome, |_| directory::WriteOutcome::Built);
-            if matches!(outcome, directory::WriteOutcome::Failed) {
+            if matches!(
+                outcome,
+                directory::WriteOutcome::Failed | directory::WriteOutcome::RuntimeDrift
+            ) {
                 if let Some((lock, record)) = writer.lock.as_mut().zip(writer.manifest.as_ref()) {
                     let relative = file.strip_prefix(dir).map_err(|_| MdsError::Internal)?;
                     lock.note_failed_entry(
@@ -689,11 +706,19 @@ fn run_build_directory(
             crate::output::pause_after_admission();
             (reads, targets)
         };
+        // A wrong answer name must not publish outputs. Still compile the pages so
+        // a page error can take precedence over the folder-wide diagnostic.
+        let question_check =
+            questions.check_after(reads.by_source.values().map(|reads| Some(reads.asked())));
+        let publish = question_check.is_ok();
         let DirectoryTargets {
-            generators,
+            mut generators,
             unproved_modules,
         } = targets;
 
+        if !publish {
+            generators.clear();
+        }
         // No writable cache setup before admission and the generator proof.
         let mut net = local
             .map(|(flags, config)| NetRun::from_flags(flags, config, true, !generators.is_empty()))
@@ -711,6 +736,7 @@ fn run_build_directory(
                     file,
                     &mut writer,
                     net.as_ref().or(shared),
+                    &mut questions,
                     Some(admission),
                 )? {
                     Ok((output, text)) => {
@@ -796,10 +822,14 @@ fn run_build_directory(
                 file,
                 &mut writer,
                 net.as_ref().or(shared),
+                &mut questions,
                 Some(admission),
             )?;
             let outcome = match result {
-                Ok((output, text)) => directory::publish_output(output, text, &mut writer),
+                Ok((output, text)) if publish => {
+                    directory::publish_output(output, text, &mut writer)
+                }
+                Ok(_) => directory::WriteOutcome::Built,
                 Err(outcome) => outcome,
             };
             if let Err(error) = summary.add_outcome(outcome) {
@@ -807,7 +837,12 @@ fn run_build_directory(
             }
         }
         NetRun::print_cache_notes(net.as_ref(), quiet);
+        if summary.fail_count == 0 {
+            questions.check()?;
+            question_check?;
+        }
     }
+    questions.check()?;
 
     let DirectorySummary {
         ok_count,
@@ -884,6 +919,7 @@ impl DirectorySummary {
                 self.verdict = higher_ranked_exit_code(self.verdict, 1);
                 self.fail_count += 1;
             }
+            WriteOutcome::RuntimeDrift => {}
             WriteOutcome::Stop(error) => return Err(error),
         }
         Ok(())
@@ -891,6 +927,7 @@ impl DirectorySummary {
 }
 
 struct DirectoryCompile<'a> {
+    runtime: &'a RuntimeInputs,
     dir: &'a Path,
     setup: &'a directory::DirectoryWalk,
     vars: Option<HashMap<String, mds::Value>>,
@@ -1082,11 +1119,14 @@ impl DirectoryCompile<'_> {
         file: &Path,
         writer: &mut directory::DirectoryWriter,
         net: Option<&NetRun>,
+        questions: &mut FolderQuestions,
         admission: Option<&Arc<mds::PageReadSet>>,
     ) -> Result<RecordedFile> {
         use directory::WriteOutcome;
         let base = crate::output::output_base_no_ext(file, self.dir, writer.output_base);
-        let opts = mds::CompileOptions::default()
+        let opts = self
+            .runtime
+            .folder_compile_options()
             .with_source_map(writer.source_map)
             .with_include_sources_content(self.embed_sources)
             .with_source_map_base(base.parent().map(Path::to_path_buf));
@@ -1122,8 +1162,15 @@ impl DirectoryCompile<'_> {
                     capture.as_mut(),
                 )
             }),
-        )
-        .map(|compiled| {
+        );
+        questions.observe(
+            compiled
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref().ok())
+                .map(|out| out.asked.as_slice()),
+        );
+        let compiled = compiled.map(|compiled| {
             let record = capture
                 .zip(writer.manifest.as_ref())
                 .map(|(capture, manifest)| manifest.finish_compile(capture, compiled.as_ref().ok()))
@@ -1144,6 +1191,18 @@ impl DirectoryCompile<'_> {
                 cache_reads,
                 record.as_ref(),
             ),
+            Ok(Err(error))
+                if lock::inputs_blocked(&error)
+                    && writer
+                        .lock
+                        .as_ref()
+                        .zip(writer.manifest.as_ref())
+                        .is_some_and(|(lock, record)| {
+                            lock.runtime_inputs_changed(record.variant())
+                        }) =>
+            {
+                Err(WriteOutcome::RuntimeDrift)
+            }
             Ok(Err(error)) => {
                 crate::output::eprint_file_failure(error);
                 Err(WriteOutcome::Failed)

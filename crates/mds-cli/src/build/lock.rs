@@ -15,6 +15,13 @@ use super::manifest::{
 use crate::output::{safe_inline, safe_path, WriteTarget};
 use crate::write::{read_capped, CappedRead, PrivateIo};
 
+pub(super) fn inputs_blocked(error: &miette::Report) -> bool {
+    error
+        .downcast_ref::<super::vars::CliAnswerError>()
+        .is_some()
+        || super::vars::missing_day(error)
+}
+
 /// Read the selected target and refuse a manifest that does not describe this run shape.
 /// Only the caller's target can reach the file system. The records are data for comparison.
 #[must_use = "a locked build must stop when the manifest cannot be read"]
@@ -80,6 +87,7 @@ pub(super) struct LockCheck {
 pub(super) struct VariantDisk {
     disk: BTreeMap<String, Option<Sha256>>,
     failed_entries: BTreeSet<String>,
+    recorded_runtime: Option<Variant>,
 }
 
 impl LockCheck {
@@ -100,11 +108,45 @@ impl LockCheck {
     }
 
     pub(super) fn for_variant(&mut self, name: &str) -> &mut VariantDisk {
-        self.variants.entry(name.to_owned()).or_default()
+        self.variants
+            .entry(name.to_owned())
+            .or_insert_with(|| VariantDisk {
+                recorded_runtime: self.recorded.variants.get(name).map(|old| Variant {
+                    variables: old
+                        .variables
+                        .iter()
+                        .filter(|(key, _)| runtime_key(key))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                    ..Variant::default()
+                }),
+                ..VariantDisk::default()
+            })
     }
 }
 
 impl VariantDisk {
+    /// An answer or day difference may prevent the compile from producing its records.
+    pub(super) fn runtime_inputs_changed(&self, variant: &Variant) -> bool {
+        let Some(old) = &self.recorded_runtime else {
+            return false;
+        };
+        !old.variables
+            .iter()
+            .eq(variant.variables.iter().filter(|(key, _)| runtime_key(key)))
+    }
+
+    pub(super) fn report_runtime_drift(
+        &self,
+        variant: &Variant,
+        label: Option<&str>,
+    ) -> Option<super::LockMismatch> {
+        let old = self.recorded_runtime.as_ref()?;
+        let mut diff = Differences::default();
+        diff.variable_records(old, variant, label, runtime_key);
+        diff.finish()
+    }
+
     /// A failed source is still present. Its output kind and sidecars are unknown.
     pub(super) fn note_failed_entry(&mut self, canonical: &Path, base: &Path) {
         if let super::manifest::RelativePath::Key(key) =
@@ -189,12 +231,7 @@ impl LockCheck {
                 "warning: recorded mds version differs from the current version"
             );
         }
-        if diff.0 {
-            crate::output::ewriteln!(
-                "help: run the build without --locked to refresh the outputs and manifest"
-            );
-        }
-        Ok(diff.0.then_some(super::LockMismatch))
+        Ok(diff.finish())
     }
 }
 
@@ -202,6 +239,15 @@ impl LockCheck {
 struct Differences(bool);
 
 impl Differences {
+    fn finish(self) -> Option<super::LockMismatch> {
+        if self.0 {
+            crate::output::ewriteln!(
+                "help: run the build without --locked to refresh the outputs and manifest"
+            );
+        }
+        self.0.then_some(super::LockMismatch)
+    }
+
     fn line(
         &mut self,
         kind: &'static str,
@@ -266,11 +312,25 @@ impl Differences {
     }
 
     fn variables(&mut self, old: &Variant, new: &Variant, variant: Option<&str>) {
-        let scoped = |name: &str| match variant {
-            Some(variant) => format!("{variant}/{name}"),
-            None => name.to_owned(),
-        };
-        for (name, record) in &new.variables {
+        self.variable_records(old, new, variant, |_| true);
+        if old.vars_file != new.vars_file {
+            self.line(
+                "variable",
+                scope_variable(variant, "vars_file"),
+                "recorded and current differ",
+            );
+        }
+    }
+
+    fn variable_records(
+        &mut self,
+        old: &Variant,
+        new: &Variant,
+        variant: Option<&str>,
+        includes: impl Fn(&str) -> bool,
+    ) {
+        let scoped = |name: &str| scope_variable(variant, name);
+        for (name, record) in new.variables.iter().filter(|(name, _)| includes(name)) {
             match old.variables.get(name) {
                 Some(previous) if previous != record => {
                     self.line("variable", scoped(name), "recorded and current differ")
@@ -286,19 +346,12 @@ impl Differences {
         for name in old
             .variables
             .keys()
-            .filter(|name| !new.variables.contains_key(*name))
+            .filter(|name| includes(name) && !new.variables.contains_key(*name))
         {
             self.line(
                 "variable removed",
                 scoped(name),
                 "recorded present, current absent",
-            );
-        }
-        if old.vars_file != new.vars_file {
-            self.line(
-                "variable",
-                scoped("vars_file"),
-                "recorded and current differ",
             );
         }
     }
@@ -473,6 +526,17 @@ fn fields<T: DeserializeOwned>(data: Json, field: &'static str) -> Checked<T> {
 // An absent optional field is not the same as a present null.
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Json>, D::Error> {
     Json::deserialize(d).map(Some)
+}
+
+fn runtime_key(key: &str) -> bool {
+    key == "--today" || key.starts_with("ask.")
+}
+
+fn scope_variable(variant: Option<&str>, name: &str) -> String {
+    match variant {
+        Some(variant) => format!("{variant}/{name}"),
+        None => name.to_owned(),
+    }
 }
 
 #[derive(Deserialize)]

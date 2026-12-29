@@ -73,6 +73,8 @@ export interface MarkdownResult {
    * the compile filled one or more.
    */
   remoteInputs?: RemoteInput[];
+  /** Questions in entry declaration order. Shared-answer file compiles report an empty array for a page with no questions. */
+  asked?: string[];
   /** Pages in first-read order. Absent if the compile reads no page. */
   pages?: PageRecord[];
 }
@@ -102,6 +104,8 @@ export interface MessagesResult {
    * the compile filled one or more.
    */
   remoteInputs?: RemoteInput[];
+  /** Questions in entry declaration order. Shared-answer file compiles report an empty array for a page with no questions. */
+  asked?: string[];
   /** Pages in first-read order. Absent if the compile reads no page. */
   pages?: PageRecord[];
 }
@@ -180,6 +184,12 @@ export interface CheckOptions {
  * The `vars` and `basePath` fields are inherited from {@link CheckOptions}.
  */
 export interface CompileOptions extends CheckOptions {
+  /** Text answers to the questions in the entry. */
+  ask?: Record<string, string> | null | undefined;
+  /** Use only the answers to questions that the entry declares. Defaults to false. */
+  askShared?: boolean | undefined;
+  /** UTC day as text in YYYY-MM-DD form. */
+  today?: string | null | undefined;
   /**
    * When `true`, appends a {@link SourceMapV3} document to the result as
    * `result.sourceMap`. Ignored for `@message`-mode templates (no renderable
@@ -208,6 +218,12 @@ export interface CompileOptions extends CheckOptions {
  * a new string-surface option never implicitly appears on the file surface.
  */
 export interface CompileFileOptions {
+  /** Text answers to the questions in the entry. */
+  ask?: Record<string, string> | null | undefined;
+  /** Use only the answers to questions that the entry declares. Defaults to false. */
+  askShared?: boolean | undefined;
+  /** UTC day as text in YYYY-MM-DD form. */
+  today?: string | null | undefined;
   /** Runtime variables made available for interpolation in the template. */
   vars?: Record<string, unknown> | undefined;
   /** When `true`, appends a Source Map v3 document to the result. */
@@ -667,6 +683,16 @@ export interface MdsErrorSpan {
   column?: number;
 }
 
+/** A question from an `mds::ask` error. */
+export interface AskQuestion {
+  /** Name to use in the answer map. */
+  name: string;
+  /** `pending` means the data entry needs an answer to another question first. */
+  kind: 'text' | 'list' | 'pending';
+  /** Exact answer choices in order. Empty unless `kind` is `list`. */
+  choices: string[];
+}
+
 /** Error thrown by the MDS compiler. Use `isMdsError` to identify these. */
 export interface MdsError extends Error {
   /** Namespaced error code, e.g. `"mds::undefined_var"`. */
@@ -682,6 +708,11 @@ export interface MdsError extends Error {
    * and no span, if no line is certain.
    */
   file?: string;
+  /**
+   * Questions in source order on an `mds::ask` error. Only the native addon gives this field.
+   * With the WASM fallback and in the browser, the questions are only in the error text.
+   */
+  questions?: AskQuestion[];
 }
 
 /** Discriminant for the active compiler backend. */

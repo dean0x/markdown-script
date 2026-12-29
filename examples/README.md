@@ -1,11 +1,23 @@
 # MDS Examples
 
-Runnable examples demonstrating the MDS language and its integrations. Compile
-any `.mds` file with the CLI:
+A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
+Build any `.mds` file with the CLI:
 
 ```bash
 mds build examples/ai-agent/system-prompt.mds -o -
 ```
+
+## A decision with a date and an answer
+
+Build the [decision example](decisions/) from the repository root:
+
+```bash
+mds build examples/decisions/decision.mds --today 2026-12-28 --ask team=Support -o -
+```
+
+The `rests_on` component compares the old and current values from a [local file](decisions/review.json).
+It flags the sentence that needs a check. It is an ordinary component, not a builtin.
+Compare the result with the [recorded output](decisions/expected.md).
 
 ## Quick commands
 
@@ -48,7 +60,7 @@ Other fence info words that start with `+` and a letter are [reserved](../spec.m
 | [`ai-agent/`](ai-agent/) | System prompts, multi-turn conversations, tool instructions, and structured `@message` chat output ([`chat-messages.mds`](ai-agent/chat-messages.mds)) for LLM agents |
 | [`api-docs/`](api-docs/) | Generating API documentation from endpoint and response-schema templates |
 | [`blog-generator/`](blog-generator/) | A blog post template driven by frontmatter variables |
-| [`prompt-library/`](prompt-library/) | A reusable prompt library using `@export`/`@import` (personas, formatting, guardrails) |
+| [`prompt-library/`](prompt-library/) | A reusable prompt library using `@export`/`@import` (personas, formatting, guardrails). The names start with `_`, so a folder build writes no file for them |
 | [`inheritance/`](inheritance/) | Template inheritance with `@extends`/`@block` — one base agent skeleton specialized into a data analyst and a code reviewer |
 | [`edge-cases/`](edge-cases/) | Numbered walkthrough of language features — loops, conditionals, imports, escaping, re-exports, runtime vars, built-in functions, default args, logical operators, expression directives, frontmatter imports; v0.4.0 adds interior blank-line preservation, typed comparisons, and `@extends` frontmatter merge; `30_set_string_cli.mds` demos `--set` (coerces to number, may raise `mds::type_mismatch`) vs `--set-string` (keeps string bytes byte-for-byte), and both flags on the same key as a hard error; `31_wide_and_nested_fences.mds` shows a 4-backtick fence wrapping a 3-backtick block verbatim; `32_dynamic_message_role.mds` shows `@message {{role}}:` with the role driven by a frontmatter variable |
 | [`stress-test/`](stress-test/) | A large, deeply-composed template tree exercising the resolver and evaluator |

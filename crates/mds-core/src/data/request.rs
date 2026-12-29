@@ -483,11 +483,11 @@ fn identity(
     method: Method,
     url: &CheckedUrl,
     accept: Accept,
-    mut keys: Vec<String>,
+    keys: Vec<String>,
     body: Option<&[u8]>,
 ) -> RequestId {
-    // The keys are strings, so this sort is the one string sort that the crate has, and
-    // the WASM build carries no other sort code for it.
+    // The crate sorts names as `&String`, so that one copy of the sort code serves all.
+    let mut keys: Vec<&String> = keys.iter().collect();
     keys.sort_unstable();
     let mut text = Vec::new();
     let count = u64::try_from(keys.len()).unwrap_or(u64::MAX).to_be_bytes();
@@ -500,7 +500,7 @@ fn identity(
     ] {
         push_field(&mut text, part);
     }
-    for header in &keys {
+    for header in keys {
         push_field(&mut text, header.as_bytes());
     }
     // The body is the last field: its length goes into the text, and the digest reads

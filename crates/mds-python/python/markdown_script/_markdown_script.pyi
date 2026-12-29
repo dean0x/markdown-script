@@ -23,6 +23,30 @@ _Network = Mapping[str, Any]
 _State = Mapping[str, Any]
 
 @final
+class AskQuestion:
+    """One question attached to an ``mds::ask`` error (frozen, unhashable).
+
+    ``name`` is the key in the answer map. ``pending`` means the data entry needs
+    another answer first. Only ``list`` has choices. Use the strings in ``choices``
+    as exact answers.
+    """
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def kind(self) -> Literal["text", "list", "pending"]: ...
+    @property
+    def choices(self) -> list[str]: ...
+    def __new__(
+        cls,
+        name: str,
+        kind: Literal["text", "list", "pending"],
+        choices: list[str],
+    ) -> AskQuestion: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    __hash__: None  # type: ignore[assignment]
+
+@final
 class Span:
     """A source span attached to an :class:`MdsError` (frozen, unhashable)."""
 
@@ -284,7 +308,8 @@ class MdsError(Exception):
 
     ``str(err) == err.message``. ``file`` is the file that ``span`` points into: the
     path below the project root, or the module key of a virtual compile. It is ``None``
-    for a string source and for an error with no source.
+    for a string source and for an error with no source. ``questions`` lists the
+    questions in source order for ``mds::ask`` and is ``None`` for other errors.
     """
 
     code: str
@@ -292,6 +317,7 @@ class MdsError(Exception):
     help: str | None
     file: str | None
     span: Span | None
+    questions: list[AskQuestion] | None
 
 def compile(
     source: str,
@@ -301,6 +327,8 @@ def compile(
     network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> CompileResult:
     """Compile ``source``.
 
@@ -320,6 +348,8 @@ def compile_file(
     network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> CompileResult: ...
 def compile_virtual(
     modules: Mapping[str, str],
@@ -329,6 +359,8 @@ def compile_virtual(
     network: _Network | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> CompileResult:
     """Compile ``entry`` from the in-memory files of ``modules``.
 
@@ -349,6 +381,8 @@ def compile_step(
     state: _State | None = ...,
     source_map: bool = ...,
     sources_content: bool = ...,
+    ask: dict[str, str] | None = ...,
+    today: str | None = ...,
 ) -> Step:
     """Run one step compile of ``source``: the start or the resume of a compile.
 

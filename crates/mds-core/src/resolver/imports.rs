@@ -67,16 +67,22 @@ impl ModuleCache {
         scope: &mut Scope,
         ctx: &ModuleCtx<'_>,
     ) -> bool {
-        if let Some(prompt) = resolved.shared_prompt_value() {
+        if let Some(text) = resolved.exported_prompt() {
+            let prompt = text.shared_value();
             let same = scope
                 .get_var("prompt")
                 .is_some_and(|old| std::ptr::eq(old, &*prompt));
             ctx.give("prompt", NameKind::Prompt, !same);
-            scope.set_var_shared("prompt", prompt);
-            if resolved.data {
-                // Imports bind the global frame, so its variables can now hold data.
-                scope.mark_frame_data();
-            }
+            use crate::scope::{BindingOrigin, PromptBinding};
+            let origin = BindingOrigin::ImportedPrompt {
+                data: resolved.data,
+                kind: if text.has_code {
+                    PromptBinding::Code
+                } else {
+                    PromptBinding::Markdown
+                },
+            };
+            scope.set_var_shared("prompt", prompt, origin);
             true
         } else if self.data.pending && resolved.is_exported("prompt") {
             // It is not known if this file has text, so it is not known to replace a prompt.
@@ -219,6 +225,7 @@ impl ModuleCache {
         ctx: &ModuleCtx<'_>,
         warnings: &mut Vec<String>,
     ) -> Result<(), MdsError> {
+        crate::ask::check_binding(alias)?;
         let collision =
             || MdsError::name_collision_at(alias, ctx.file_str, ctx.source, offset, alias.len());
         if scope.get_namespace(alias).is_some() || scope.is_page_alias(alias) {

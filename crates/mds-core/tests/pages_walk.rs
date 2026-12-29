@@ -574,6 +574,61 @@ fn compile_walk_propagates_page_yaml_and_character_errors() {
 }
 
 #[test]
+fn a_non_page_with_reserved_metadata_is_skipped() {
+    let p = Project::new();
+    let entry = p.temp.path().join("entry.mds");
+    fs::write(&entry, COLLECTION).unwrap();
+    fs::write(p.child("real.md"), RULE).unwrap();
+    fs::write(
+        p.child("notes.md"),
+        "---\nask: old\non_fault: old\n---\nNotes.\n",
+    )
+    .unwrap();
+    let result = mds::compile_with_deps(&entry, None).unwrap();
+    assert_eq!(
+        result
+            .pages
+            .iter()
+            .map(|page| page.id.as_str())
+            .collect::<Vec<_>>(),
+        ["real"]
+    );
+    let warnings = mds::check_native_fs_opts(
+        NativeFs::new(),
+        &entry,
+        None,
+        mds::CheckOptions::new().with_pages(true),
+    )
+    .unwrap();
+    assert!(warnings.iter().any(|warning| warning.contains("notes.md")
+        && warning.contains("type must be a non-empty string")));
+}
+
+#[test]
+fn a_real_page_with_reserved_metadata_names_the_file() {
+    for key in ["ask", "on_fault"] {
+        let files = HashMap::from([
+            ("main.mds".into(), COLLECTION.into()),
+            (
+                "pages/real.md".into(),
+                format!("---\ntype: Rule\n{key}: private sample\n---\nBody.\n"),
+            ),
+        ]);
+        let error = mds::compile_virtual_fs(
+            VirtualFs::new(files),
+            "main.mds",
+            None,
+            mds::CompileOptions::default(),
+        )
+        .unwrap_err()
+        .serialize();
+        assert!(error.message.contains("real.md"), "{}", error.message);
+        assert!(error.message.contains(key), "{}", error.message);
+        assert!(!error.message.contains("private sample"));
+    }
+}
+
+#[test]
 fn compile_walk_reads_pages_in_id_order_and_checks_the_explicit_root() {
     let p = Project::new();
     let entry = p.temp.path().join("entry.mds");
