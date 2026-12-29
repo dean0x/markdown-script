@@ -4892,12 +4892,14 @@ good value, it keeps the value by the rules for a source that gives no answer
 
 **Waits after a fault.** A server that gives no answer, or answers with status 408, 429 or 500 to
 599, gets no request for 5 seconds, then twice as long after each such fault in a row, at most 15
-minutes (`the_wait_after_a_fault_doubles_up_to_15_minutes`). This is so also when a page with
-`envelope: true` reads that status as a value
-(`a_busy_status_that_a_page_takes_as_a_value_stops_the_origin`). A longer `Retry-After`, at most 24
+minutes (`the_wait_after_a_fault_doubles_up_to_15_minutes`). A longer `Retry-After`, at most 24
 hours, is used instead. A shorter one does not make the wait shorter
 (`a_broken_server_with_no_wait_leaves_requests_for_the_other_values`). A value with any fault
-waits in the same steps before its own next request.
+waits in the same steps before its own next request. When a page with `envelope: true` reads such a
+status, it is a value and no fault: only a `Retry-After` stops the server then
+(`with_the_envelope_an_error_status_is_a_value_and_a_429_or_503_still_stops_the_origin`), so the
+page stays current while the server is down
+(`a_page_with_the_envelope_stays_current_while_its_server_is_down`).
 
 **A clock that jumps.** After a sleep or a clock that was set forward, `mds` makes each page again
 from its files and asks only for the values that are due by the clock

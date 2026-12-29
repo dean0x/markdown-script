@@ -227,29 +227,33 @@ fn the_wait_after_a_fault_doubles_up_to_15_minutes() {
 }
 
 /// The time that a server asks for stops its origin for that time. A fault with a time
-/// still counts, and the origin waits for the longer of the two waits. A fault of one
-/// value changes nothing.
+/// still counts, and the origin waits for the longer of the two waits. A good answer that
+/// asks for a wait is no fault. A fault of one value changes nothing.
 #[test]
 fn the_time_that_a_server_asks_for_stops_the_origin() {
     let a = origin("a.example");
     let now = Instant::now();
     let half = Duration::from_secs(30);
-    let mut queue = OriginQueue::<u32>::default();
-    queue.push(a.clone(), 0);
-    sent(queue.next_job(now));
-    queue.job_done(&a, Health::Fault(Some(half)), now);
-    assert_eq!(queue.wait(&a, now), Some(half));
-    assert_eq!(queue.wait(&a, now + half), None);
-    queue.push(a.clone(), 1);
-    sent(queue.next_job(now + half));
-    queue.job_done(&a, Health::Neutral, now + half);
-    assert_eq!(queue.wait(&a, now + half), None);
-    queue.push(a.clone(), 4);
-    sent(queue.next_job(now + half));
-    queue.job_done(&a, Health::Fault(None), now + half);
-    // The second step of the doubled wait: the fault with a time counted.
-    assert_eq!(queue.wait(&a, now + half), Some(2 * FIRST_WAIT));
-
+    // The wait of a fault that follows: the second step after a fault, else the first.
+    for (health, after) in [
+        (Health::Fault(Some(half)), 2 * FIRST_WAIT),
+        (Health::Asked(half), FIRST_WAIT),
+    ] {
+        let mut queue = OriginQueue::<u32>::default();
+        queue.push(a.clone(), 0);
+        sent(queue.next_job(now));
+        queue.job_done(&a, health, now);
+        assert_eq!(queue.wait(&a, now), Some(half), "{health:?}");
+        assert_eq!(queue.wait(&a, now + half), None, "{health:?}");
+        queue.push(a.clone(), 1);
+        sent(queue.next_job(now + half));
+        queue.job_done(&a, Health::Neutral, now + half);
+        assert_eq!(queue.wait(&a, now + half), None, "{health:?}");
+        queue.push(a.clone(), 4);
+        sent(queue.next_job(now + half));
+        queue.job_done(&a, Health::Fault(None), now + half);
+        assert_eq!(queue.wait(&a, now + half), Some(after), "after {health:?}");
+    }
     // A short time of a server does not make the doubled wait short.
     let mut queue = OriginQueue::<u32>::default();
     let mut at = now;
@@ -262,6 +266,14 @@ fn the_time_that_a_server_asks_for_stops_the_origin() {
         assert_eq!(queue.wait(&a, at), Some(wait), "{asked:?}");
         at += wait;
     }
+    let mut queue = OriginQueue::<u32>::default();
+    queue.push(a.clone(), 2);
+    sent(queue.next_job(now));
+    queue.job_done(&a, Health::Asked(half), now);
+    queue.push(a.clone(), 3);
+    sent(queue.next_job(now + half));
+    queue.job_done(&a, Health::Fault(None), now + half);
+    assert_eq!(queue.wait(&a, now + half), Some(Duration::from_secs(5)));
 
     // A fault of one value does not end the count of the faults of its origin.
     let mut queue = OriginQueue::<u32>::default();

@@ -1186,26 +1186,28 @@ fn a_page_that_joins_a_send_is_judged_with_it() {
     assert_eq!(server.count(), 1);
 }
 
-/// A 429 or a 503 stops the origin, also when a page takes it as a value and the server
-/// asks for no time.
+/// A page that shows the status of a server stays current while that server is down: the
+/// status is its value, and the value does not wait as after a fault.
 #[test]
-fn a_busy_status_that_a_page_takes_as_a_value_stops_the_origin() {
+fn a_page_with_the_envelope_stays_current_while_its_server_is_down() {
     for busy in ["429 Too Many Requests", "503 Busy"] {
         let (world, clock) = (World::new(), Hands::new());
         let (server, _status) = with_status(busy);
-        let wrapped = enveloped(&server.url("/a"));
-        let other = two(&server.url("/b"));
-        let mut live = Live::open(&world, "folder", &clock);
-        live.allow(&wrapped);
-        live.allow(&other);
+        let text = enveloped(&server.url("/a"));
+        let (live, id) = compiled(&world, &clock, &text);
 
-        assert_eq!(live.compile("a.mds", &wrapped).unwrap(), busy[..3]);
-        let refused = live.first("b.mds", &other).unwrap_err();
-        assert!(
-            matches!(refused, ValueError::Wait { free_in, .. } if free_in == Duration::from_secs(5)),
-            "{refused:?}"
-        );
-        assert_eq!(server.count(), 1);
+        for second in (0..1800).step_by(4) {
+            for due in live.values.due().now {
+                live.values.refresh(live.mark, due).unwrap();
+            }
+            let kept = live.values.peek(live.mark, id, Form::Envelope);
+            let kept = kept.unwrap().unwrap();
+            assert!(!kept.past_end, "{busy}: the value ended at {second} s");
+            clock.pass(4);
+        }
+
+        // One request for each 48 of the 60 seconds, and not more.
+        assert!(server.count() <= 40, "{}", server.count());
     }
 }
 

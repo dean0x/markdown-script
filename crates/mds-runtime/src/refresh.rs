@@ -1227,7 +1227,7 @@ impl Shared {
                 Err((Fault::Answer(bad), of_fault(bad, &response, sent)))
             }
             Some(Got::Answer(response, Ok(()))) => {
-                let health = of_taken(&response, sent);
+                let health = asked(&response, sent).map_or(Health::Good, Health::Asked);
                 let (response, etag) = kept(response);
                 let turned = before.as_ref().map_or(0, |old| {
                     if target(&request, &old.response) == target(&request, &response) {
@@ -1278,7 +1278,7 @@ impl Shared {
                 let count = state.store.trouble(id).map_or(0, |t| t.count);
                 let count = count.saturating_add(1);
                 let asked = match health {
-                    Health::Fault(Some(asked)) => asked,
+                    Health::Fault(Some(asked)) | Health::Asked(asked) => asked,
                     _ => Duration::ZERO,
                 };
                 let now = self.clock.mono();
@@ -1311,18 +1311,6 @@ fn asked(response: &Response, now: SystemTime) -> Option<Duration> {
             ..
         } => retry_after(headers, now),
         _ => None,
-    }
-}
-
-/// What an answer that is taken says about its origin: a server that is busy or broken
-/// stops it, also when a page reads that status as a value.
-fn of_taken(response: &Response, now: SystemTime) -> Health {
-    match response {
-        Response::Http {
-            status: 408 | 429 | 500..=599,
-            ..
-        } => Health::Fault(asked(response, now)),
-        _ => Health::Good,
     }
 }
 
