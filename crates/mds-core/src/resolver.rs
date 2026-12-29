@@ -353,6 +353,12 @@ impl ModuleCache {
         self.data.conditions.read_data()
     }
 
+    /// The compile took the built-in `today`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_today(&self) -> bool {
+        self.budget.read_today
+    }
+
     /// Take the step context back after a step compile.
     pub(crate) fn take_step(&mut self) -> Option<crate::data::step::StepCtx> {
         self.data.net.take()

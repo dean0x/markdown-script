@@ -161,6 +161,31 @@ pub use error::{module_count_exceeded, MdsError, SerializedError, SerializedSpan
 
 pub use value::Value;
 
+/// One line that holds `value` as data, with no Markdown block, link or HTML mark: the
+/// safe form of a printed value from outside, for a Rust host that writes a value into a
+/// text of its own. The place of the value in that line is not known.
+///
+/// # Errors
+/// Returns `mds::resource_limit` if the line is longer than the output limit.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn safe_line(value: &str) -> Result<String, MdsError> {
+    let text = safe_text::SafeText::new(value, false, safe_text::Place::default());
+    let len = text.render(false, limits::MAX_OUTPUT_SIZE, None)?;
+    let mut line = String::with_capacity(len);
+    text.render(false, len, Some(&mut line))?;
+    Ok(line)
+}
+
+/// The byte length of the header of `source`, its closing line included, by the rule of
+/// the lexer; `None` with no header. For a Rust host that adds text to a compiled page.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn header_end(source: &str) -> Option<usize> {
+    lexer::header_end(source)
+}
+
 /// The output of a compiled MDS template — either Markdown or structured messages.
 ///
 /// Shape is intrinsic to the template: any `@message` block → Messages, otherwise Markdown.
@@ -287,6 +312,12 @@ pub struct CompileResult {
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
     pub decides: bool,
+    /// The output read the built-in `today`, so it can be another one on the next UTC
+    /// day. A variable of the template with the name `today` does not set it. Not
+    /// serialized.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    pub read_today: bool,
     /// The requests whose responses a step compile read, in the order of their first
     /// use, also one whose value the output skips. Empty for a compile that is not a
     /// step compile. Not serialized.
@@ -315,6 +346,8 @@ impl CompileResult {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             decides: !asked.is_empty() || cache.data_decides(),
+            #[cfg(not(target_arch = "wasm32"))]
+            read_today: cache.read_today(),
             #[cfg(not(target_arch = "wasm32"))]
             used_requests: Vec::new(),
             output,

@@ -3733,3 +3733,13 @@ fn effect_method_api_exists() {
     .unwrap_err();
     assert_eq!(err.serialize().code, "mds::invalid_options");
 }
+
+/// The functions that a Rust host uses to write a live page.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn page_text_helpers_exist() {
+    let _: fn(&str) -> Result<String, mds::MdsError> = mds::safe_line;
+    let _: fn(&str) -> Option<usize> = mds::header_end;
+    let _: fn(std::time::SystemTime) -> Option<mds::Date> = mds::Date::of_time;
+    let _: fn(mds::Date) -> Option<std::time::SystemTime> = mds::Date::start;
+}

@@ -275,6 +275,35 @@ pub(crate) fn header(source: &str) -> Result<Option<crate::ast::Frontmatter>, Md
     }
 }
 
+/// The byte offset of the fence that closes a header: the first line from `from`, the
+/// start of a line, that is `---`.
+fn closing_fence(source: &str, from: usize) -> Option<usize> {
+    let mut at = from;
+    while let Some(rest) = source.get(at..).filter(|rest| !rest.is_empty()) {
+        if rest
+            .strip_prefix("---")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(['\n', '\r']))
+        {
+            return Some(at);
+        }
+        at += rest.find('\n')? + 1;
+    }
+    None
+}
+
+/// The byte length of the header of `source`, its closing line included.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn header_end(source: &str) -> Option<usize> {
+    if !starts_frontmatter(source) {
+        return None;
+    }
+    let after = closing_fence(source, source.find('\n')? + 1)? + "---".len();
+    let rest = &source[after..];
+    let rest = rest.strip_prefix('\r').unwrap_or(rest);
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    Some(source.len() - rest.len())
+}
+
 /// Find the index of the first `}}` outside quotes, after an opening `{{`.
 /// The input supplies indices in the caller's units (bytes or characters).
 pub(crate) fn find_interpolation_close(
@@ -399,45 +428,8 @@ impl<'a> Lexer<'a> {
         self.pos = skip_newline(&self.chars, 3);
 
         let fm_start = self.pos;
-        let mut found_close = false;
-
-        while self.pos < self.chars.len() {
-            let bp = self.byte_pos(self.pos);
-            if is_line_start_chars(&self.chars, self.pos) && self.source[bp..].starts_with("---") {
-                let end_pos = self.pos + 3;
-                let at_end = end_pos >= self.chars.len()
-                    || self.chars[end_pos] == '\n'
-                    || self.chars[end_pos] == '\r';
-                if at_end {
-                    // Strip \r for Windows line endings (\r\n) in frontmatter
-                    let content: String = self.chars[fm_start..self.pos]
-                        .iter()
-                        .filter(|&&c| c != '\r')
-                        .collect();
-                    let fm_byte_offset = self.byte_pos(fm_start);
-                    self.indented_directives = probe_file_key(&content)
-                        .map_err(|err| {
-                            let prefix_len: usize = self.source[fm_byte_offset..bp]
-                                .split_inclusive('\n')
-                                .take(err.line)
-                                .map(str::len)
-                                .sum();
-                            self.syntax_line(err.message, fm_byte_offset + prefix_len)
-                        })?
-                        .unwrap_or(false);
-                    self.tokens
-                        .push(Token::FrontmatterContent(content, fm_byte_offset));
-                    self.tokens
-                        .push(Token::FrontmatterFence(self.byte_pos(self.pos)));
-                    self.pos = skip_newline(&self.chars, end_pos);
-                    found_close = true;
-                    break;
-                }
-            }
-            self.pos += 1;
-        }
-
-        if !found_close {
+        let fm_byte_offset = self.byte_pos(fm_start);
+        let Some(bp) = closing_fence(self.source, fm_byte_offset) else {
             return Err(MdsError::syntax_at(
                 "unclosed frontmatter (missing closing ---)",
                 self.file,
@@ -445,7 +437,28 @@ impl<'a> Lexer<'a> {
                 0,
                 3,
             ));
-        }
+        };
+        self.pos = self.byte_offsets.partition_point(|&offset| offset < bp);
+        // Strip \r for Windows line endings (\r\n) in frontmatter
+        let content: String = self.chars[fm_start..self.pos]
+            .iter()
+            .filter(|&&c| c != '\r')
+            .collect();
+        self.indented_directives = probe_file_key(&content)
+            .map_err(|err| {
+                let prefix_len: usize = self.source[fm_byte_offset..bp]
+                    .split_inclusive('\n')
+                    .take(err.line)
+                    .map(str::len)
+                    .sum();
+                self.syntax_line(err.message, fm_byte_offset + prefix_len)
+            })?
+            .unwrap_or(false);
+        self.tokens
+            .push(Token::FrontmatterContent(content, fm_byte_offset));
+        self.tokens
+            .push(Token::FrontmatterFence(self.byte_pos(self.pos)));
+        self.pos = skip_newline(&self.chars, self.pos + 3);
         Ok(())
     }
 
@@ -1394,6 +1407,28 @@ mod tests {
             for fence in ["---\n", "---\r\n", "---", "---\r"] {
                 assert_lexer_error(&format!("{prefix}{fence}"), prefix.len(), "---", message);
             }
+        }
+    }
+
+    /// The end of the header for a host is the place where the lexer ends it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn header_end_is_where_the_lexer_ends_the_header() {
+        for (source, end) in [
+            ("---\na: 1\n---\nbody\n", Some(13)),
+            ("---\r\na: 1\r\n---\r\nbody\r\n", Some(16)),
+            ("---\n---\nbody\n", Some(8)),
+            ("---\na: 1\n---", Some(12)),
+            ("---\na: \"--- x\"\n --- \n----\n---\nz", Some(30)),
+            ("---\nno close\n", None),
+            ("---", None),
+            ("--- \na\n---\n", None),
+            ("text\n---\na\n---\n", None),
+            ("", None),
+        ] {
+            assert_eq!(header_end(source), end, "{source:?}");
+            let lexed = header(source).ok().flatten().is_some();
+            assert_eq!(lexed, end.is_some(), "{source:?}");
         }
     }
 

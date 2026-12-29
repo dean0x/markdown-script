@@ -32,6 +32,9 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 - For Rust hosts: `mds-fetch` can send a kept `etag` (`Fetcher::send_conditional`), count requests in a time window (`Driver::with_window`) and compile from given answers with no send (`Driver::drive_from`).
 - For Rust hosts that keep answers: `FetchContext::check_answer` says if a compile can read an answer,
   and `FetchContext::with_policy` keeps the run key under another policy.
+- For Rust hosts that write a page: a compile says that it read `today` (`CompileResult::read_today`).
+  `safe_line` gives the safe one-line form of a value, `header_end` gives the length of the header of a
+  compiled page, and `Date::of_time` and `Date::start` go from a moment to its UTC day and back.
 - Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
   These operators reject non-finite numbers and numbers with an absolute value greater than 2^53 - 1.
 - Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.

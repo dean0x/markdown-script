@@ -284,3 +284,60 @@ fn a_for_list_in_an_import_or_a_base_marks_the_page() {
     let child = "@extends \"./lib.mds\"\n@block body:\n@for item in cfg.items:\ny\n@end\n@end\n";
     assert!(compile(child, base, &[]).decides);
 }
+
+/// Compile `main` with `lib` on a known day.
+fn compile_on_a_day(main: &str, lib: &str) -> CompileResult {
+    let options = CompileOptions::default().with_today("2026-12-28").unwrap();
+    let fs = VirtualFs::new(files(main, lib));
+    mds::compile_virtual_fs(fs, "main.mds", None, options)
+        .unwrap_or_else(|error| panic!("{main}: {error}"))
+}
+
+/// Whether the compile of the page with `body` says that it read `today`.
+fn read_today(body: &str) -> bool {
+    compile_on_a_day(&page(body), "").read_today
+}
+
+/// A compile says that it read the built-in `today`, wherever it read it. A condition
+/// on `today` alone does not mark the page as deciding.
+#[test]
+fn a_compile_that_reads_today_says_so() {
+    for body in [
+        "{{today}}",
+        "{{string(today)}}",
+        "@if today == date(\"2026-12-28\"):\nx\n@end",
+        "@define f():\n{{today}}\n@end\n{{f()}}",
+    ] {
+        assert!(read_today(body), "{body}");
+    }
+    let condition = page("@if today == date(\"2026-12-28\"):\nx\n@end");
+    assert!(!compile_on_a_day(&condition, "").decides);
+}
+
+/// The mark comes from the evaluator, not from the text of the template. A variable with
+/// the name `today` is not the built-in day.
+#[test]
+fn a_compile_that_takes_no_day_does_not_say_so() {
+    for body in [
+        "today is a word",
+        "{{cfg.name}}",
+        // A branch that is not taken takes no day.
+        "@if no:\n{{today}}\n@end",
+        // A define that no call renders.
+        "@define unused():\n{{today}}\n@end\nz",
+        "@for today in cfg.full:\n{{today.ok}}\n@end",
+        "@define f(today):\n{{today}}\n@end\n{{f(\"x\")}}",
+    ] {
+        assert!(!read_today(body), "{body}");
+    }
+    let own = "---\ntoday: mine\n---\n{{today}}\n";
+    assert!(!compile_on_a_day(own, "").read_today);
+}
+
+/// A day that an imported file reads is read by the page.
+#[test]
+fn a_day_read_in_an_import_counts() {
+    let lib = "@define f():\n{{today}}\n@end\n";
+    let main = page("@import \"./lib.mds\" as lib\n{{lib.f()}}");
+    assert!(compile_on_a_day(&main, lib).read_today);
+}

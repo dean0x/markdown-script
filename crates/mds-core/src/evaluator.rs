@@ -69,6 +69,8 @@ pub(crate) struct EvalBudget {
     function_calls: usize,
     pub(crate) mem: MemBudget,
     pub(crate) today: Option<crate::Date>,
+    /// The compile took the built-in `today`.
+    pub(crate) read_today: bool,
     pub(crate) emitted_code: bool,
     code_site: CodeSite,
 }
@@ -1174,6 +1176,7 @@ fn resolve_var(name: &str, scope: &Scope, ctx: &mut EvalContext) -> Result<Slot,
         )
     })?;
     charge_literal(&mut ctx.budget.mem, 0)?;
+    ctx.budget.read_today = true;
     Ok(Slot::from(Value::Date(day)))
 }
 
