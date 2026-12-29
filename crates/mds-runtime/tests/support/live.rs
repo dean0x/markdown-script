@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mds::{
-    compile_step_virtual_fs, list_sends_virtual_fs, CompileOptions, CompiledOutput, FetchContext,
-    FetchState, MdsError, NetworkPolicy, Request, Step, VirtualFs,
+    compile_step_virtual_fs, list_sends_virtual_fs, AllowItem, CompileOptions, CompiledOutput,
+    FetchContext, FetchState, MdsError, NetworkPolicy, Request, Step, VirtualFs,
 };
 use mds_fetch::{Driven, Driver, Fetcher, SetupError};
 use mds_runtime::policy::folder_policy;
@@ -127,6 +127,21 @@ impl Live {
     pub fn permit(&mut self) {
         let grant = Grant::stored(&self.folder);
         let policy = (self.more)(folder_policy(&grant, 1).unwrap());
+        let rights = self.values.permit(grant, policy).unwrap();
+        self.mark = rights.mark;
+        self.driver = rights.driver;
+    }
+
+    /// Work under the grant of one run for the server at `origin` and what `pages` send.
+    /// No file holds it, so a send reads none.
+    pub fn run_for(&mut self, origin: &str, pages: &[String]) {
+        let records: Vec<_> = pages
+            .iter()
+            .flat_map(|page| list_sends_virtual_fs(files(page), "main.mds", None).unwrap())
+            .collect();
+        let item = AllowItem::parse(origin).unwrap();
+        let grant = Grant::for_run(&[item], &records).unwrap();
+        let policy = folder_policy(&grant, 1).unwrap();
         let rights = self.values.permit(grant, policy).unwrap();
         self.mark = rights.mark;
         self.driver = rights.driver;

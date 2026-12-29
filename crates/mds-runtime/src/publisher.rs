@@ -34,6 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -494,6 +495,8 @@ struct Core {
     stale: bool,
     /// The folder is not there: no compile, no send and no write.
     paused: bool,
+    /// The values need more requests than the folder may send, for the status.
+    too_many: Arc<AtomicBool>,
 }
 
 impl Core {
@@ -1614,6 +1617,8 @@ impl Core {
         for id in self.values.due().now {
             self.start_refresh(id);
         }
+        let too_many = self.values.needs_too_many();
+        self.too_many.store(too_many, Ordering::Relaxed);
         self.expire(now);
         self.expire_demands();
         let due: Vec<String> = self
@@ -1955,6 +1960,7 @@ pub struct Publisher {
     events: Sender<Event>,
     published: Arc<Published>,
     watched: Arc<Watched>,
+    too_many: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     stopped: OnceLock<Vec<String>>,
 }
@@ -1996,6 +2002,7 @@ impl Publisher {
         let published = Arc::new(Published::new());
         let files = Files::new(folder.path(), Arc::clone(&host.clock));
         let watched = files.watched();
+        let too_many = Arc::new(AtomicBool::new(false));
         let core = Core {
             files,
             folder,
@@ -2015,6 +2022,7 @@ impl Publisher {
             settles: Vec::new(),
             stale: false,
             paused: false,
+            too_many: Arc::clone(&too_many),
             relist: BTreeSet::new(),
             unshown: BTreeSet::new(),
             relive: false,
@@ -2044,6 +2052,7 @@ impl Publisher {
             published,
             thread: Some(thread),
             watched,
+            too_many,
             stopped: OnceLock::new(),
         })
     }
@@ -2083,6 +2092,12 @@ impl Publisher {
     /// Make each page again, from its files: the computer slept, or its clock jumped.
     pub fn recheck(&self, jump: Jump) {
         self.post(Event::Recheck(jump));
+    }
+
+    /// Whether the values of the folder need more requests than it may send.
+    #[must_use]
+    pub(crate) fn needs_too_many(&self) -> bool {
+        self.too_many.load(Ordering::Relaxed)
     }
 
     /// What the compiles of the pages read or looked for.

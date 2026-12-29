@@ -177,6 +177,15 @@ pub enum Fault {
     /// The yes of the folder could not be read, so no send went or its answer is not
     /// kept.
     Unread,
+    /// The window of the folder has no room, so no send went.
+    Window,
+}
+
+impl Fault {
+    /// Whether the folder did not ask for the value: its source is not at fault.
+    pub(crate) fn not_asked(self) -> bool {
+        matches!(self, Self::Unread | Self::Window)
+    }
 }
 
 impl fmt::Display for Fault {
@@ -196,6 +205,7 @@ impl fmt::Display for Fault {
             Self::Full(full) => full.fmt(f),
             Self::Panic => f.write_str("the send stopped with a fault of this program"),
             Self::Unread => f.write_str("the yes of this folder can not be read now"),
+            Self::Window => f.write_str("the folder sent too many requests"),
         }
     }
 }

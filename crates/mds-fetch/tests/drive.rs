@@ -1196,3 +1196,27 @@ fn a_missing_effect_request_is_an_error_of_a_compile_from_given_answers() {
         );
     }
 }
+
+/// A host that starts a send only when there is room asks for the room first.
+#[test]
+fn a_driver_says_how_much_room_it_has_and_counts_nothing() {
+    let (run, now) = windowed(3);
+    assert_eq!(run.room(), Ok(3));
+    assert!(run.reserve(2).is_ok());
+    assert_eq!(run.room(), Ok(1));
+    advance(&now, 100);
+    assert!(run.reserve(1).is_ok());
+    let none = run.room().unwrap_err();
+    assert_eq!(none.free_in(), Some(PERIOD - Duration::from_secs(100)));
+    advance(&now, PERIOD.as_secs() - 100);
+    assert_eq!(run.room(), Ok(2), "the first group left the window");
+
+    // With no window it is the run cap, and no wait helps.
+    let run = driver(&["api.example"]);
+    assert_eq!(run.room(), Ok(MAX_REQUESTS_PER_RUN));
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN).is_ok());
+    assert_eq!(run.room().unwrap_err().free_in(), None);
+
+    let closed = driver(&["api.example"]).with_window(10, Duration::ZERO);
+    assert_eq!(closed.room().unwrap_err().free_in(), None);
+}

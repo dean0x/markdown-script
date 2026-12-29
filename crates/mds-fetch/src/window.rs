@@ -68,39 +68,69 @@ impl Window {
         // change to the log.
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         let now = clock();
-        let age = |at: Instant| now.saturating_duration_since(at);
-        // Each group leaves one time.
+        self.expire(&mut log, now);
+        if count == 0 {
+            return Ok(());
+        }
+        if count <= self.room_of(&log) {
+            log.groups.push_back((now, count));
+            log.total += count;
+            return Ok(());
+        }
+        Err(ReserveRefused {
+            free_in: self.free_in(&log, now, count),
+        })
+    }
+
+    /// The requests that can be counted at the time of `clock`; with none, the refusal
+    /// of one.
+    pub(crate) fn room(&self, clock: &dyn Fn() -> Instant) -> Result<usize, ReserveRefused> {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = clock();
+        self.expire(&mut log, now);
+        match self.room_of(&log) {
+            0 => Err(ReserveRefused {
+                free_in: self.free_in(&log, now, 1),
+            }),
+            room => Ok(room),
+        }
+    }
+
+    /// Drop the groups that left the window. Each group leaves one time.
+    fn expire(&self, log: &mut Log, now: Instant) {
         while let Some(&(at, taken)) = log.groups.front() {
-            if age(at) < self.period {
+            if now.saturating_duration_since(at) < self.period {
                 break;
             }
             log.groups.pop_front();
             log.total = log.total.saturating_sub(taken);
         }
-        if count == 0 {
-            return Ok(());
+    }
+
+    /// A window with no period would forget each request at once, so it has no room.
+    fn room_of(&self, log: &Log) -> usize {
+        if self.period.is_zero() {
+            0
+        } else {
+            self.limit.saturating_sub(log.total)
         }
-        // The most requests that can stay in the window beside this count. A window with
-        // no period would forget each request at once, so it has no room.
-        let Some(room) = self
+    }
+
+    /// The wait for the last of the oldest groups that must leave before `count` fits.
+    fn free_in(&self, log: &Log, now: Instant, count: usize) -> Option<Duration> {
+        // The most requests that can stay in the window beside this count.
+        let beside = self
             .limit
             .checked_sub(count)
-            .filter(|_| !self.period.is_zero())
-        else {
-            return Err(ReserveRefused { free_in: None });
-        };
-        if log.total <= room {
-            log.groups.push_back((now, count));
-            log.total += count;
-            return Ok(());
-        }
-        // The wait for the last of the oldest groups that must leave.
+            .filter(|_| !self.period.is_zero())?;
         let mut left = log.total;
-        let free_in = log.groups.iter().find_map(|&(at, taken)| {
+        log.groups.iter().find_map(|&(at, taken)| {
             left = left.saturating_sub(taken);
-            (left <= room).then(|| self.period.saturating_sub(age(at)))
-        });
-        Err(ReserveRefused { free_in })
+            (left <= beside).then(|| {
+                self.period
+                    .saturating_sub(now.saturating_duration_since(at))
+            })
+        })
     }
 }
 

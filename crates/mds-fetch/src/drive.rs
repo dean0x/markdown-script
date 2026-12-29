@@ -584,6 +584,24 @@ impl Driver {
             })
     }
 
+    /// How many requests can be counted now: the room of the window, or what the run cap
+    /// leaves. Nothing is counted.
+    ///
+    /// # Errors
+    ///
+    /// [`ReserveRefused`] of one request when there is no room.
+    pub fn room(&self) -> Result<usize, ReserveRefused> {
+        match &self.budget {
+            Budget::Run(sent) => {
+                match MAX_REQUESTS_PER_RUN.saturating_sub(sent.load(Ordering::SeqCst)) {
+                    0 => Err(ReserveRefused { free_in: None }),
+                    room => Ok(room),
+                }
+            }
+            Budget::Window(window) => window.room(self.clock.as_ref()),
+        }
+    }
+
     /// Like [`Self::reserve`], with the time until there is room as data.
     ///
     /// # Errors

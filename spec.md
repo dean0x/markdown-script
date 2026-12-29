@@ -1849,8 +1849,10 @@ gives the `cache-control` values and the new `etag`, and no response for a step 
 the run cap (`Driver::with_window` of `mds-fetch`), for example 600 requests in 10 minutes. The
 driver then counts the requests of the last period. A round over the limit sends nothing and leaves
 the count as it was. The refusal gives the time to wait (`Driver::try_reserve`). The default stays
-512 requests for one run. Tests: `the_window_refuses_one_over_the_limit_and_leaves_the_count` and
-`old_requests_leave_the_window_and_a_refusal_names_the_wait` in `crates/mds-fetch/tests/drive.rs`.
+512 requests for one run. A host can ask how many requests it can count now (`Driver::room`).
+Tests: `the_window_refuses_one_over_the_limit_and_leaves_the_count`,
+`old_requests_leave_the_window_and_a_refusal_names_the_wait` and
+`a_driver_says_how_much_room_it_has_and_counts_nothing` in `crates/mds-fetch/tests/drive.rs`.
 
 **Given answers.** A Rust host can run a compile from the answers that it has
 (`Driver::drive_from` of `mds-fetch`). The driver sends nothing and writes to no store. The result
@@ -4876,6 +4878,7 @@ gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`)
 | Reason | When |
 |---|---|
 | `the yes of this folder can not be read now` | The system can not read the stored yes. |
+| `the folder sent too many requests` | The request window of the folder has no room. |
 
 **Waits after a fault.** A server that gives no answer, or answers with status 408, 429 or 500 to
 599, gets no request for 5 seconds, then twice as long after each such fault in a row, at most 15
@@ -4888,6 +4891,14 @@ waits in the same steps before its own next request.
 from its files and asks only for the values that are due by the clock
 (`a_jump_forward_asks_for_no_value_that_is_still_good`). After a clock that was set back, it asks
 for each value (`a_clock_that_goes_back_asks_for_each_value`).
+
+**More values than requests.** A folder sends at most 600 requests in 10 minutes. When more values
+are due than the window has room for, the value whose turn came first goes first, so each value
+gets its turn (`with_more_values_than_requests_each_value_gets_its_turn`). A value that waits for
+room can end. Its page then says that the folder sent too many requests, and not that the source
+gives no answer (`a_page_whose_values_ended_with_no_room_says_so`). While the values of the folder
+need more requests than the limit permits, `mds status` says so, and that a longer `cache:` helps
+(`the_status_says_that_the_values_need_more_requests_than_the_limit`).
 
 **The yes and each request.** `mds` reads the stored yes before each request and again when the
 answer comes. To give a stored value to a page, it does not read the yes. A running program sees a

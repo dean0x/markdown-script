@@ -37,7 +37,7 @@ use crate::changes::{
 use crate::jobs::{entry_of, entry_text, listed_sends};
 use crate::publish::{KeptEdit, Options, Writer};
 use crate::publisher::{Guard, Host, PageSpec, PageWriter, Permits, Publisher};
-use crate::refresh::{Clock, StartError, SystemClock, Values};
+use crate::refresh::{Clock, StartError, SystemClock, Values, MAX_REQUESTS, WINDOW};
 use crate::repo::FileStamp;
 use crate::snapshot::{Files, Published};
 use crate::state::{read_private, write_json, FolderLock, LiveFolder, Starter, StateError};
@@ -668,6 +668,7 @@ struct Report {
     writer: Arc<Writer>,
     notes: Arc<Mutex<Notes>>,
     watching: Arc<Mutex<Watching>>,
+    publisher: Arc<Publisher>,
 }
 
 impl Report {
@@ -684,17 +685,30 @@ impl Report {
         if over > 0 {
             refused.push((String::new(), format!("and {over} more")));
         }
+        let mut faults = faults(&notes);
+        if self.publisher.needs_too_many() {
+            faults.push(too_many_values());
+        }
         Status {
             pages: notes.pages.clone(),
             refused,
             limit: notes.limit.clone(),
             kept,
             add_to_ignore: notes.add_to_ignore.clone(),
-            faults: faults(&notes),
+            faults,
             watching: held(&self.watching).clone(),
             gone: notes.gone,
         }
     }
+}
+
+/// What a status says while the values need more requests than the folder may send.
+fn too_many_values() -> String {
+    format!(
+        "The values of this folder need more than {MAX_REQUESTS} requests in {} minutes, which \
+         is the limit. Some values are late. A longer `cache:` helps.",
+        WINDOW.as_secs() / 60
+    )
 }
 
 /// The faults of the folder itself.
@@ -835,6 +849,7 @@ impl Running {
             writer,
             notes,
             watching: changes.watching_now(),
+            publisher: Arc::clone(&publisher),
         };
         let status = report.clone();
         let asked = Arc::clone(&publisher);

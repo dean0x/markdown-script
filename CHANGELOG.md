@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - For Rust hosts: `NativeFs::with_default_root` sets the root of a folder that has no `.git` or `.mdsroot`.
 - For Rust hosts: `address_kind` says if an address that the default policy refuses is this computer,
   the own network or a special address.
-- For Rust hosts: `mds-fetch` can send a kept `etag` (`Fetcher::send_conditional`), count requests in a time window (`Driver::with_window`) and compile from given answers with no send (`Driver::drive_from`).
+- For Rust hosts: `mds-fetch` can send a kept `etag` (`Fetcher::send_conditional`), count requests in a time window (`Driver::with_window`), say its room (`Driver::room`) and compile from given answers with no send (`Driver::drive_from`).
 - For Rust hosts that keep answers: `FetchContext::check_answer` says if a compile can read an answer,
   and `FetchContext::with_policy` keeps the run key under another policy.
 - For Rust hosts that write a page: a compile says that it read `today` (`CompileResult::read_today`).

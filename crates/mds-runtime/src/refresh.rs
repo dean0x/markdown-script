@@ -274,6 +274,8 @@ struct State {
     store: Store,
     current: Option<Arc<Current>>,
     marks: u64,
+    /// The sends in the queue that have not taken their place in the window.
+    unplaced: usize,
     /// The requests that a compile under the policy of now named, while a page uses
     /// their value or a send of it runs.
     named: HashMap<RequestId, Request>,
@@ -358,6 +360,7 @@ impl Values {
                 queue: OriginQueue::default(),
                 window_until: None,
                 unread_until: None,
+                unplaced: 0,
                 demand_sends: VecDeque::new(),
                 stopping: false,
             }),
@@ -489,11 +492,11 @@ impl Values {
                 return error;
             };
             match self.shared.held().store.trouble(request.id()) {
-                Some(trouble) => ValueError::Fault {
+                Some(trouble) if !trouble.fault.not_asked() => ValueError::Fault {
                     origin: origin.clone(),
                     fault: trouble.fault,
                 },
-                None => error,
+                _ => error,
             }
         })
     }
@@ -603,24 +606,50 @@ impl Values {
         self.shared.held().named.keys().copied().collect()
     }
 
-    /// The values that are due now, and when the next one is.
+    /// Whether the values that pages use need more requests than the folder may send.
+    pub(crate) fn needs_too_many(&self) -> bool {
+        let state = self.shared.held();
+        let used = state.named.keys().filter(|id| state.store.used(**id));
+        // In thousandths of a request, so that each value counts.
+        let needed: u128 = used
+            .filter_map(|id| state.store.lifetime_of(*id))
+            .filter_map(|lifetime| {
+                (WINDOW.as_millis() * 1000).checked_div(ahead(lifetime).as_millis())
+            })
+            .sum();
+        needed > MAX_REQUESTS as u128 * 1000
+    }
+
+    /// The values that are due now, and when the next one is. A value that only the
+    /// full window keeps back is marked, so that its page says why.
     #[must_use]
     pub fn due(&self) -> Due {
-        let state = self.shared.held();
+        let mut state = self.shared.held();
         let (wall, mono) = (self.shared.clock.wall(), self.shared.clock.mono());
-        let timings = state
-            .named
-            .iter()
-            .filter(|(id, _)| !state.flights.contains_key(id))
-            .map(|(&id, request)| Timing {
+        let (mut timings, mut kept_back) = (Vec::new(), Vec::new());
+        for (&id, request) in &state.named {
+            if state.flights.contains_key(&id) {
+                continue;
+            }
+            let wait = state.wait(id, &request.url().origin(), mono);
+            let timing = Timing {
                 id,
                 checked: state.usable(id).map(|answer| answer.checked),
                 lifetime: state.store.lifetime_of(id),
                 used: state.store.used(id),
-                not_before: state
-                    .wait(id, &request.url().origin(), mono)
-                    .and_then(|wait| wall.checked_add(wait.free_in())),
+                not_before: None,
+            };
+            if matches!(wait, Some(Waits::Window(_))) {
+                kept_back.push(timing);
+            }
+            timings.push(Timing {
+                not_before: wait.and_then(|wait| wall.checked_add(wait.free_in())),
+                ..timing
             });
+        }
+        for id in due(kept_back, wall).now {
+            state.hold_back(id, Fault::Window, mono);
+        }
         due(timings, wall)
     }
 
@@ -673,20 +702,19 @@ impl State {
             .ok_or(ValueError::Stale)
     }
 
-    /// The send of the value `id` waits, as the yes could not be read. The value keeps
-    /// all that it has.
-    fn hold_unread(&mut self, id: RequestId, now: Instant) {
+    /// The folder does not ask for the value `id` now: note why, for its page. The value
+    /// keeps all that it has, and the fault of its own while it waits after it.
+    fn hold_back(&mut self, id: RequestId, why: Fault, now: Instant) {
         let before = self.store.trouble(id);
-        let wait = self
-            .unread_until
-            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
-        let retry_at = now.checked_add(wait).max(before.map(|t| t.retry_at));
+        if before.is_some_and(|t| !t.fault.not_asked() && t.retry_at > now) {
+            return;
+        }
         self.store.set_trouble(
             id,
-            retry_at.map(|retry_at| Trouble {
-                fault: Fault::Unread,
+            Some(Trouble {
+                fault: why,
                 count: before.map_or(0, |t| t.count),
-                retry_at,
+                retry_at: before.map_or(now, |t| t.retry_at),
             }),
         );
     }
@@ -829,18 +857,29 @@ impl Shared {
             return Err(ValueError::Stopped);
         }
         let origin = request.url().origin();
-        match state.wait(id, &origin, self.clock.mono()) {
+        let now = self.clock.mono();
+        match state.wait(id, &origin, now) {
             Some(Waits::Window(free_in)) => {
+                state.hold_back(id, Fault::Window, now);
                 return Err(ValueError::Window {
                     free_in: Some(free_in),
-                })
+                });
             }
             Some(Waits::Unread(_)) => {
-                state.hold_unread(id, self.clock.mono());
+                state.hold_back(id, Fault::Unread, now);
                 return Err(ValueError::Unread);
             }
             Some(Waits::Other(free_in)) => return Err(ValueError::Wait { origin, free_in }),
             None => {}
+        }
+        // No more sends than the window has room, those that wait in the queue counted.
+        match self.budget.room() {
+            Ok(room) if room > state.unplaced => {}
+            full => {
+                state.hold_back(id, Fault::Window, now);
+                let free_in = full.err().and_then(|refused| refused.free_in());
+                return Err(self.full_window(state, free_in));
+            }
         }
         let request = request.clone();
         let demanded = state.store.only_demanded(id);
@@ -868,6 +907,7 @@ impl Shared {
             flight: Arc::clone(&flight),
         };
         state.queue.push(origin, job);
+        state.unplaced += 1;
         if demanded {
             let now = self.clock.mono();
             state.demand_sends.push_back(now);
@@ -887,6 +927,7 @@ impl Shared {
                     state = self.held();
                 }
                 Some(Taken::Wait(job, free_in)) => {
+                    state.unplaced = state.unplaced.saturating_sub(1);
                     let (id, origin) = (job.id, job.request.url().origin());
                     let result = Err(ValueError::Wait { origin, free_in });
                     state.finish_job(job, result.clone());
@@ -904,6 +945,13 @@ impl Shared {
         }
     }
 
+    /// The window has no room for `free_in`; `None` when the sends in the queue have all
+    /// of it.
+    fn full_window(&self, state: &mut State, free_in: Option<Duration>) -> ValueError {
+        state.window_until = free_in.and_then(|free| self.clock.mono().checked_add(free));
+        ValueError::Window { free_in }
+    }
+
     /// The policy to send `job` under, with room in the budget taken.
     fn ready(&self, state: &mut State, job: &Job) -> Result<Arc<Current>, ValueError> {
         state.marked(job.mark)?;
@@ -914,20 +962,25 @@ impl Shared {
         }
         let current = self.current(state, job.mark)?;
         if let Err(refused) = self.budget.try_reserve(1) {
-            let free_in = refused.free_in();
-            state.window_until = free_in.and_then(|free| self.clock.mono().checked_add(free));
-            return Err(ValueError::Window { free_in });
+            return Err(self.full_window(state, refused.free_in()));
         }
         Ok(current)
     }
 
     fn run(&self, origin: &Origin, job: Job) {
         let mut state = self.held();
+        // The job takes its place now, or never.
+        state.unplaced = state.unplaced.saturating_sub(1);
         let current = match self.ready(&mut state, &job) {
             Ok(current) => current,
             Err(refused) => {
-                if refused == ValueError::Unread {
-                    state.hold_unread(job.id, self.clock.mono());
+                let why = match refused {
+                    ValueError::Unread => Some(Fault::Unread),
+                    ValueError::Window { .. } => Some(Fault::Window),
+                    _ => None,
+                };
+                if let Some(why) = why {
+                    state.hold_back(job.id, why, self.clock.mono());
                 }
                 state
                     .queue
@@ -978,7 +1031,7 @@ impl Shared {
             }
             Err(refused) => {
                 if refused == ValueError::Unread {
-                    state.hold_unread(job.id, self.clock.mono());
+                    state.hold_back(job.id, Fault::Unread, self.clock.mono());
                 }
                 (Health::Neutral, Err(refused))
             }
@@ -1217,32 +1270,44 @@ pub struct Due {
     pub next: Option<SystemTime>,
 }
 
+/// How long after its check a value of `lifetime` gets its turn: 80 % of it.
+fn ahead(lifetime: Duration) -> Duration {
+    lifetime / 5 * 4
+}
+
 /// Which of `values` are due at `now`: a used value from 80 % of its lifetime, one
 /// with no answer, and one whose check time is after `now`, as after a clock that was
 /// set back.
+///
+/// The value whose turn came first is first, so that each one gets a request also when
+/// there are more values than requests. One with no answer or with a check time after
+/// `now` goes before the others, and the same turn goes by the ID.
 #[must_use]
 pub fn due(values: impl IntoIterator<Item = Timing>, now: SystemTime) -> Due {
-    let mut found = Due {
-        now: Vec::new(),
-        next: None,
-    };
+    let mut turns = Vec::new();
+    let mut next: Option<SystemTime> = None;
     for value in values.into_iter().filter(|value| value.used) {
-        let at = match value.checked {
+        let (turn, at) = match value.checked {
             Some(checked) if checked <= now => {
-                let ahead = value.lifetime.map(|lifetime| lifetime / 5 * 4);
-                match ahead.and_then(|ahead| checked.checked_add(ahead)) {
-                    Some(at) => at,
+                let after = value.lifetime.map(ahead);
+                match after.and_then(|after| checked.checked_add(after)) {
+                    Some(at) => (at, at),
                     None => continue,
                 }
             }
-            _ => now,
+            _ => (SystemTime::UNIX_EPOCH, now),
         };
+        // A wait moves the send, not the turn.
         let at = value.not_before.map_or(at, |wait| at.max(wait));
         if at <= now {
-            found.now.push(value.id);
+            turns.push((turn, value.id));
         } else {
-            found.next = Some(found.next.map_or(at, |next| next.min(at)));
+            next = Some(next.map_or(at, |next| next.min(at)));
         }
     }
-    found
+    turns.sort_unstable();
+    Due {
+        now: turns.into_iter().map(|(_, id)| id).collect(),
+        next,
+    }
 }

@@ -193,8 +193,10 @@ fn old(cause: &Cause, from: SystemTime) -> String {
 /// The reason of a value that the folder did not ask for: its source is not at fault.
 fn not_asked(reason: &Reason) -> Option<String> {
     match reason {
-        Reason::Fault(fault @ Fault::Unread) => Some(of_fault(*fault)),
-        Reason::Error(error @ ValueError::Unread) => Some(of_error(error)),
+        Reason::Fault(fault) if fault.not_asked() => Some(of_fault(*fault)),
+        Reason::Error(error @ (ValueError::Unread | ValueError::Window { .. })) => {
+            Some(of_error(error))
+        }
         _ => None,
     }
 }
@@ -242,7 +244,7 @@ fn of_fault(fault: Fault) -> String {
     match fault {
         Fault::Full(full) => of_full(full).to_owned(),
         // Their texts are fixed: they hold no text of the server.
-        Fault::Answer(_) | Fault::Panic | Fault::Unread => fault.to_string(),
+        Fault::Answer(_) | Fault::Panic | Fault::Unread | Fault::Window => fault.to_string(),
     }
 }
 

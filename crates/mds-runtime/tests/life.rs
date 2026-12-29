@@ -1290,3 +1290,32 @@ fn a_yes_that_can_not_be_read_does_not_replace_the_yes_of_now() {
     assert!(!locked.contains("waits for a yes"), "{locked}");
     assert!(whole(&live, "node.md").contains("id 1"));
 }
+
+#[test]
+fn the_status_says_that_the_values_need_more_requests_than_the_limit() {
+    // Ten values of five seconds ask for 1500 requests in 10 minutes, of one hour for
+    // two.
+    for (cache, told) in [("5s", true), ("1h", false)] {
+        let server = Server::start();
+        let live = Folder::new();
+        let entries: Vec<String> = (0..10)
+            .map(|n| {
+                let url = server.url(&format!("/{n}"));
+                format!("g{n}: {{url: '{url}', cache: {cache}}}")
+            })
+            .collect();
+        live.template("node", &page(&entries, "id {{g0.id}}"));
+        allow(&live, "node");
+        let running = live.start_with(still(&live));
+        live.holds("node.md", "id 1");
+        looked(&running);
+
+        let faults = running.status().faults;
+
+        let said = faults.iter().any(|fault| {
+            fault.contains("600 requests in 10 minutes")
+                && fault.contains("A longer `cache:` helps")
+        });
+        assert_eq!(said, told, "{cache}: {faults:?}");
+    }
+}

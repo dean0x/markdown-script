@@ -822,3 +822,36 @@ fn a_folder_that_was_away_for_a_moment_keeps_its_yes() {
         "{calls:?}"
     );
 }
+
+// ── A folder with no room for a request ─────────────────────────────────────
+
+#[test]
+fn a_page_whose_values_ended_with_no_room_says_so() {
+    let world = World::new();
+    let server = Server::start();
+    let site = Site::new(&world, "docs");
+    site.template("p", &ten(&server, "5s"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "1 1 1");
+    settle(&publisher);
+
+    // Ten values of five seconds ask for more than the folder may send. Each turn waits
+    // for its requests, so that the test clock does not run ahead of them.
+    let end = Instant::now() + LIMIT * 10;
+    while server.count() < 600 {
+        assert!(Instant::now() < end, "{}", server.count());
+        let before = server.count();
+        pass(&site, &publisher, 4);
+        server.wait_for((before + 10).min(600));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pass(&site, &publisher, 10);
+
+    let text = site
+        .writer
+        .wait_for("p", "the folder sent too many requests");
+    assert!(text.contains("OLD: "), "{text}");
+    assert!(!text.contains("no answer"), "{text}");
+    assert_eq!(server.count(), 600);
+}

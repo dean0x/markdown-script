@@ -840,3 +840,28 @@ fn a_yes_removed_after_a_stored_answer_was_given_sends_nothing() {
 
     assert_eq!(server.count(), 1);
 }
+
+#[test]
+fn the_value_whose_turn_came_first_is_due_first() {
+    let timing = |number, checked: Option<u64>, lifetime, not_before: Option<u64>| Timing {
+        id: id(number),
+        checked: checked.map(at),
+        lifetime: Some(Duration::from_secs(lifetime)),
+        used: true,
+        not_before: not_before.map(at),
+    };
+    // A turn comes at 80% of the lifetime. A wait that is over does not move it.
+    let values = [
+        timing(6, Some(50), 100, None),
+        timing(5, Some(0), 100, None),
+        timing(4, Some(20), 50, None),
+        timing(3, None, 100, None),
+        timing(2, Some(0), 100, None),
+        timing(1, Some(10), 100, Some(150)),
+    ];
+
+    let found = due(values, at(200));
+
+    let order: Vec<_> = [3, 4, 2, 5, 1, 6].into_iter().map(id).collect();
+    assert_eq!(found.now, order);
+}

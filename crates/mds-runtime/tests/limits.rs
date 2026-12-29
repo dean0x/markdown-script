@@ -1,9 +1,10 @@
 //! Each limit of a live folder: the last permitted item passes and the next one is
 //! refused.
 
-use std::time::{Duration, Instant, UNIX_EPOCH};
-
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use mds::{AllowItem, BadAnswer, Origin, RequestId, Response};
 use mds_runtime::origin_queue::{
@@ -15,7 +16,7 @@ use mds_runtime::store::{Answer, Full, Keep, Store, MAX_VALUES, MAX_VALUE_BYTES}
 
 mod support;
 use support::live::{page, Hands, Live};
-use support::{reply, Server, World};
+use support::{reply, Gate, Server, World};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -581,4 +582,176 @@ fn a_broken_server_with_no_wait_leaves_requests_for_the_other_values() {
 
     assert!(broken.count() <= 10, "{}", broken.count());
     assert!(good.count() >= 10, "{}", good.count());
+}
+
+/// 500 values of ten minutes ask for 625 requests in 10 minutes. Each still gets its
+/// turn, and none waits much longer than the others.
+#[test]
+fn with_more_values_than_requests_each_value_gets_its_turn() {
+    const STEP: u64 = 10;
+    const END: u64 = 3600;
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(unkept());
+    let pages: Vec<String> = (0..100)
+        .map(|part| {
+            let entries: Vec<String> = (part * 5..(part + 1) * 5)
+                .map(|n| format!("u{n}: {{url: '{}'}}", server.url(&format!("/{n}"))))
+                .collect();
+            page(&entries, "text")
+        })
+        .collect();
+    let mut live = Live::open(&world, "folder", &clock);
+    // A yes of 500 records is slow to read at each send of a debug build.
+    live.run_for(&server.url(""), &pages);
+    // The time of the last check of each value, and how often it was checked again. The
+    // small pages come one after the other: the values are not due at one time, and more
+    // are due than the window has room for.
+    let mut checks: HashMap<RequestId, (u64, u32)> = HashMap::new();
+    let mut now = 0;
+    for (part, many) in pages.iter().enumerate() {
+        live.compile(&format!("{part}.mds"), many).unwrap();
+        let requests = live.requests(many);
+        checks.extend(requests.iter().map(|request| (request.id(), (now, 0))));
+        clock.pass(5);
+        now += 5;
+    }
+    assert_eq!(checks.len(), 500);
+
+    let mut longest = 0;
+    while now < END {
+        clock.pass(STEP);
+        now += STEP;
+        let sends: Vec<_> = live
+            .values
+            .due()
+            .now
+            .into_iter()
+            .filter_map(|id| Some((id, live.values.start_refresh(live.mark, id).ok()?)))
+            .collect();
+        for (id, send) in sends {
+            // A send that found no room brings nothing.
+            if let Ok(outcome) = send.wait() {
+                assert_eq!(outcome.change, Change::Unchanged, "at {now} s");
+                let (checked, times) = checks.get_mut(&id).unwrap();
+                longest = longest.max(now - *checked);
+                (*checked, *times) = (now, *times + 1);
+            }
+        }
+    }
+
+    let fewest = checks.values().map(|(_, times)| *times).min().unwrap();
+    let oldest = checks.values().map(|(checked, _)| now - *checked).max();
+    assert!(fewest >= 4, "a value was checked again {fewest} times");
+    assert!(longest <= 700, "a value waited {longest} s");
+    assert!(oldest <= Some(700), "a value waits since {oldest:?} s");
+}
+
+/// A value that comes due while the window is full is not sent, and says why.
+#[test]
+fn a_value_that_comes_due_with_no_room_says_so() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(unkept());
+    let (first, second) = (one(&server.url("/a")), two(&server.url("/b")));
+    let mut live = Live::open(&world, "folder", &clock);
+    live.allow(&first);
+    live.allow(&second);
+    live.compile("a.mds", &first).unwrap();
+    live.compile("b.mds", &second).unwrap();
+    let a = live.requests(&first)[0].id();
+    let b = live.requests(&second)[0].id();
+    for _ in 2..MAX_REQUESTS {
+        live.values.refresh(live.mark, a).unwrap();
+    }
+    assert!(live.values.refresh(live.mark, a).is_err());
+    let fault = || live.values.peek(live.mark, b).unwrap().unwrap().fault;
+    assert_eq!(fault(), None);
+
+    // Value `b` is due from 48 s on, and nobody asks for it.
+    clock.pass(50);
+    let due = live.values.due();
+
+    assert_eq!(due.now, Vec::new());
+    assert_eq!(fault(), Some(Fault::Window));
+}
+
+/// The window had no room for a value, then its origin waits after a fault of another
+/// value: the answer names that wait and not the window.
+#[test]
+fn a_value_that_had_no_room_says_the_wait_of_its_origin_later() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::scripted(|head| {
+        if head.starts_with("get /a ") {
+            return reply("503 Busy", &[], "");
+        }
+        unkept()
+    });
+    let (first, second) = (one(&server.url("/a")), two(&server.url("/b")));
+    let mut live = Live::open(&world, "folder", &clock);
+    let third = one(&server.url("/c"));
+    live.run_for(
+        &server.url(""),
+        &[first.clone(), second.clone(), third.clone()],
+    );
+    live.compile("c.mds", &third).unwrap();
+    let c = live.requests(&third)[0].id();
+    for _ in 1..MAX_REQUESTS {
+        live.values.refresh(live.mark, c).unwrap();
+    }
+    let b = &live.requests(&second)[0];
+    let full = live.values.ask(live.mark, "b.mds", b).map(drop);
+    assert!(matches!(full, Err(ValueError::Window { .. })), "{full:?}");
+
+    clock.pass(600);
+    assert!(live.compile("a.mds", &first).is_err());
+
+    let waits = live.values.ask(live.mark, "b.mds", b).map(drop);
+    assert!(matches!(waits, Err(ValueError::Wait { .. })), "{waits:?}");
+}
+
+/// A send that waits in the queue has a place in the window before it goes.
+#[test]
+fn a_send_that_waits_in_the_queue_holds_its_place_in_the_window() {
+    let (world, clock, gate) = (World::new(), Hands::new(), Gate::default());
+    let (held, seen) = (gate.clone(), AtomicUsize::new(0));
+    let server = Server::scripted(move |head| {
+        // The first answer of `/gate` goes at once, each later one waits.
+        if head.starts_with("get /gate ") && seen.fetch_add(1, Ordering::SeqCst) > 0 {
+            held.pass();
+        }
+        unkept()
+    });
+    let entries: Vec<String> = ["gate", "b", "c"]
+        .iter()
+        .map(|name| format!("{name}: {{url: '{}'}}", server.url(&format!("/{name}"))))
+        .collect();
+    let three = page(&entries, "text");
+    let mut live = Live::open(&world, "folder", &clock);
+    live.allow(&three);
+    live.compile("three.mds", &three).unwrap();
+    let requests = live.requests(&three);
+    let id = |path: &str| {
+        let url = server.url(path);
+        let found = requests
+            .iter()
+            .find(|request| request.url().to_text() == url);
+        found.unwrap().id()
+    };
+    let (first, second, third) = (id("/gate"), id("/b"), id("/c"));
+    // Room for two more sends.
+    for _ in 3..MAX_REQUESTS - 2 {
+        live.values.refresh(live.mark, third).unwrap();
+    }
+
+    let running = live.values.start_refresh(live.mark, first).unwrap();
+    server.wait_for(MAX_REQUESTS - 1);
+    let waiting = live.values.start_refresh(live.mark, second).unwrap();
+    let refused = live.values.start_refresh(live.mark, third).map(drop);
+
+    assert_eq!(refused, Err(ValueError::Window { free_in: None }));
+    let kept = live.values.peek(live.mark, third).unwrap().unwrap();
+    assert_eq!(kept.fault, Some(Fault::Window));
+    gate.open();
+    running.wait().unwrap();
+    waiting.wait().unwrap();
+    assert_eq!(server.count(), MAX_REQUESTS);
 }

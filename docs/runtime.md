@@ -302,7 +302,7 @@ A template can change this with `on_fault: old` or `on_fault: no_answer`.
 A page that decides has an exact end time. With no value from an address, it is good for 10 minutes after the last read of its files.
 A value from an address is good for the `cache` time of its entry, 10 minutes if it has none.
 A page that reads `today` ends at midnight (UTC) at the latest.
-`mds` reads each value again before its time ends.
+`mds` reads each value again before its time ends, while the [limit of requests](#limits) permits.
 
 A page that waits for a yes keeps its last good values, with their time, under this line:
 `OLD: The value below is from <time>. It gets no new value before the yes.`
@@ -424,6 +424,7 @@ $ git config core.worktree "$PWD"
 - One program keeps a folder. A second start names the first one and changes nothing.
 - One folder has at most 2,000 pages, the answer files included.
 - One folder holds at most 500 values from addresses, and sends at most 600 requests in 10 minutes.
+  If the values need more, some are late, and `mds status` says so. A longer `cache:` helps.
 - A request of a live page is a `GET` or a `HEAD`.
 - A value from outside is printed as [one safe line](../spec.md#the-safe-line). Its words still reach a model that reads the page.
 - A reader with no clock can not judge an end time.
