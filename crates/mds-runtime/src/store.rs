@@ -358,7 +358,7 @@ impl Store {
         if let Some(held) = self.values.remove(&id).and_then(|entry| entry.held) {
             self.bytes = self.bytes.saturating_sub(held.bytes);
             if held.on_disk {
-                self.remove_file(id);
+                self.delete_entry(id);
             }
         }
         true
@@ -396,12 +396,12 @@ impl Store {
             on_disk,
         });
         if was_on_disk && !on_disk {
-            self.remove_file(id);
+            self.delete_entry(id);
         }
         Ok(())
     }
 
-    fn remove_file(&self, id: RequestId) {
+    fn delete_entry(&self, id: RequestId) {
         let name = id.as_hex();
         let start = start_of_file(&name);
         // A file that is not the value of this name stays. A removal that fails leaves a
