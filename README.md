@@ -11,17 +11,22 @@ Your prompts run your agents and your product. They deserve better than copy and
 **One edit, ten prompts updated.** That's [Devflow](https://github.com/dean0x/devflow/tree/main/src/assets), with 25 prompts built by Markdown Script. All 25 compile in **0.2 seconds**.
 
 ```bash
-cargo install mds-cli
+npm install -g @mdscript/mds
 ```
 
-This gives you the `mds` command with [Rust](https://rustup.rs) 1.88+. From version 0.14.0, npm and pip give you the same command, and you do not need Rust:
+This gives you the `mds` command with Node.js 22.12+. You do not need Rust. The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+
+With Python 3.11+, you can get the same command from pip:
 
 ```bash
-npm install -g @mdscript/mds   # Node.js 22.12+
-pip install markdown-script    # Python 3.11+
+pip install markdown-script
 ```
 
-The npm and pip packages have the program for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
+With [Rust](https://rustup.rs) 1.88+, you can also install it with cargo:
+
+```bash
+cargo install mds-cli
+```
 
 ## Change one line here. Both agents change.
 
