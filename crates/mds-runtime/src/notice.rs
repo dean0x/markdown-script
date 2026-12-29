@@ -95,11 +95,15 @@ fn needs_answers(page: &str, questions: &[String]) -> String {
         }
         _ => format!("the question {}", names.concat()),
     };
-    format!(
-        "This page has {names}. This file holds no answer. Run this command to read one \
-         answer: `{}`",
-        command(page, questions)
-    )
+    let how = match command(page, questions) {
+        Some(command) => format!("Run this command to read one answer: `{command}`"),
+        None => format!(
+            "To read one answer, run `mds read` for the page {} with `--ask name=VALUE` for \
+             each question.",
+            safe_inline(format!("{page}.md"))
+        ),
+    };
+    format!("This page has {names}. This file holds no answer. {how}")
 }
 
 fn no_longer_listed(left: &Left) -> String {
@@ -371,4 +375,23 @@ pub(crate) fn last_line_template(text: &[u8]) -> Option<&[u8]> {
     let line = text.rsplit(|byte| *byte == b'\n').next()?;
     line.strip_prefix(LAST_LINE_START.as_bytes())?
         .strip_suffix(LAST_LINE_END.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_name_that_no_shell_can_quote_gets_no_command() {
+        let state = State::NeedsAnswers {
+            page: "a$b".to_owned(),
+            questions: vec!["env".to_owned()],
+            more: Body(String::new()),
+        };
+        assert_eq!(
+            notice(&state).0,
+            "This page has the question `env`. This file holds no answer. To read one answer, \
+             run `mds read` for the page a$b.md with `--ask name=VALUE` for each question."
+        );
+    }
 }

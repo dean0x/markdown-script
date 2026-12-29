@@ -8,7 +8,7 @@ mod net_listener;
 
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use live_support::{
     answers_from, outputs, remote, replies, server, started, stopped, until, Home, Run,
@@ -80,6 +80,71 @@ fn a_folder_that_this_computer_does_not_know_is_said_and_nothing_is_made() {
     assert_eq!((code, out.as_str()), (Some(2), ""), "{errors}");
     assert!(errors.contains("no folder at missing"), "{errors}");
     assert_eq!(home.files(), before);
+}
+
+/// The command between the backticks of `text`.
+#[track_caller]
+fn quoted_command(text: &str) -> &str {
+    let command = text.split('`').nth(1);
+    command.unwrap_or_else(|| panic!("no command in {text}"))
+}
+
+/// A real shell of this system reads the printed command from a script file, and the
+/// program that it starts finds the exact folder.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_script_of_this_system_gives_the_folder_of_the_printed_command_to_the_program() {
+    let name = "my it's notes";
+    let home = Home::new();
+    let templates = home.temp.path().join(name).join("_templates");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(templates.join("node.mds"), remote(1)).unwrap();
+    let said = status(&home, &[name]);
+    let line = quoted_command(&said);
+
+    let program = Path::new(env!("CARGO_BIN_EXE_mds"));
+    let path = program.parent().unwrap().display();
+    #[cfg(unix)]
+    let (file, script, mut shell) = (
+        "command.sh",
+        format!("PATH=\"{path}:$PATH\"\n{line}\n"),
+        Command::new("/bin/sh"),
+    );
+    #[cfg(windows)]
+    let (file, script, mut shell) = (
+        "command.cmd",
+        format!("@echo off\r\nset \"PATH={path};%PATH%\"\r\n{line}\r\n"),
+        Command::new("cmd.exe"),
+    );
+    let file = home.temp.path().join(file);
+    fs::write(&file, script).unwrap();
+    #[cfg(windows)]
+    shell.arg("/c");
+    shell.arg(&file).current_dir(home.temp.path());
+    for (name, value) in home.mds(&[]).get_envs() {
+        if let Some(value) = value {
+            shell.env(name, value);
+        }
+    }
+    let (code, _, errors) = outputs(shell);
+    // With no terminal, `start` asks for the folder by its name and starts nothing.
+    assert_eq!(code, Some(2), "{line}: {errors}");
+    assert!(
+        errors.starts_with("my it's notes has 1 template."),
+        "{line}: {errors}"
+    );
+}
+
+/// A shell reads `$` also in double quotes, so there is no ready command.
+#[test]
+fn a_folder_that_no_shell_can_quote_is_named_in_a_sentence() {
+    let home = Home::new();
+    fs::create_dir_all(home.temp.path().join("a$b")).unwrap();
+    assert_eq!(
+        status(&home, &["a$b"]),
+        "This computer does not know a$b as a live folder. `mds start` in the folder a$b \
+         makes it one.\n"
+    );
 }
 
 #[test]

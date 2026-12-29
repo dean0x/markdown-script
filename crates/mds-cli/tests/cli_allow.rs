@@ -214,6 +214,62 @@ fn remove_takes_the_yes_and_needs_no_terminal() {
 mod at_a_terminal {
     use super::*;
     use live_support::{outputs, stopped, until, On, Terminal};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    /// The printed `mds allow` of a folder that needs one quoted word, typed as `name`.
+    #[track_caller]
+    fn allow_line_of(name: &str) -> (Home, String) {
+        let home = Home::new();
+        let template = home.temp.path().join(name).join("_templates");
+        fs::create_dir_all(&template).unwrap();
+        fs::write(template.join("node.mds"), remote(1)).unwrap();
+        let mut terminal = Terminal::start(home.mds(&["start", name]), On::Both);
+        terminal.answer("n\n");
+        let text = terminal.run.wait("Ctrl-C stops it");
+        let line = text
+            .lines()
+            .find_map(|line| line.split_once("needs your yes. Run `"))
+            .and_then(|(_, rest)| rest.strip_suffix("`."))
+            .unwrap_or_else(|| panic!("no command in {text}"))
+            .to_owned();
+        let (code, stop) = live_support::run(home.mds(&["stop", name]));
+        assert_eq!(code, Some(0), "{stop}");
+        terminal.run.finish();
+        (home, line)
+    }
+
+    #[test]
+    fn the_printed_allow_command_of_a_folder_with_a_space_is_quoted() {
+        let (_, line) = allow_line_of("my notes");
+        assert_eq!(line, "mds allow \"my notes\"");
+    }
+
+    /// A real shell reads the printed command from a script, and the program that it
+    /// starts finds the exact folder.
+    #[test]
+    fn a_shell_gives_the_folder_of_the_printed_command_to_the_program() {
+        let (home, line) = allow_line_of("my it's notes");
+        let program = Path::new(env!("CARGO_BIN_EXE_mds"));
+        let script = home.temp.path().join("command.sh");
+        let path = program.parent().unwrap().display();
+        fs::write(&script, format!("PATH=\"{path}:$PATH\"\n{line}\n")).unwrap();
+        let mut shell = Command::new("/bin/sh");
+        shell.arg(&script).current_dir(home.temp.path());
+        for (name, value) in home.mds(&[]).get_envs() {
+            if let Some(value) = value {
+                shell.env(name, value);
+            }
+        }
+        let (code, _, errors) = outputs(shell);
+        // With no terminal, `allow` asks for one folder by its name and stores nothing.
+        assert_eq!(code, Some(2), "{line}: {errors}");
+        assert!(
+            errors.starts_with("my it's notes has 1 template."),
+            "{line}: {errors}"
+        );
+    }
 
     #[test]
     fn a_yes_stores_what_was_shown() {

@@ -185,9 +185,9 @@ impl Review {
                 LeftOut::OldSecret(refused) => {
                     ewriteln!("{}: {}", safe_inline(template), safe_inline(refused));
                     ewriteln!(
-                        "Run `mds allow {} --remove`, then `mds allow {}`.",
-                        safe_inline(folder.shown()),
-                        safe_inline(folder.shown())
+                        "Run {}, then {}.",
+                        safe_inline(folder.command("allow", " --remove")),
+                        safe_inline(folder.command("allow", ""))
                     );
                 }
             }

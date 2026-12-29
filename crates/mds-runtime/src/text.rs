@@ -1,6 +1,9 @@
 //! How a value from outside goes into one line of text: a path, an identifier and the
 //! cause of an I/O error, escaped or with its path dropped. The command line shows its
 //! status lines through these functions, and the writer words its errors through them.
+//! Also how a name goes into a command that a person copies.
+
+use std::borrow::Cow;
 
 /// Sanitize a filesystem path for terminal display (CWE-150 / CWE-117 guard).
 ///
@@ -85,6 +88,63 @@ pub fn safe_inline(value: impl std::fmt::Display) -> String {
     mds::sanitize_control_chars_wire(&value.to_string()).into_owned()
 }
 
+/// `text` as one word of a command that a person copies into sh, zsh, PowerShell or
+/// cmd.exe. `None`: no quoting works in all of them, so give no ready command.
+#[must_use]
+pub fn command_word(text: &str) -> Option<String> {
+    word_of(text, cfg!(windows))
+}
+
+/// [`command_word`] for a path.
+#[must_use]
+pub fn command_path(path: &std::path::Path) -> Option<String> {
+    command_word(mds::display_native_path(path).to_str()?)
+}
+
+/// `windows`: `\` is the separator of this system.
+fn word_of(text: &str, windows: bool) -> Option<String> {
+    // A name that a message shows in another way is not the real name.
+    if safe_file_display(text) != text {
+        return None;
+    }
+    // A leading `-` would make the word an option.
+    let text = if text.starts_with('-') {
+        Cow::Owned(format!("./{text}"))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let plain = |c: char| c.is_alphanumeric() || "-._/=".contains(c);
+    // zsh reads a leading `=` as the name of a program.
+    if !text.is_empty() && !text.starts_with('=') && text.chars().all(plain) {
+        return Some(text.into_owned());
+    }
+    // One of the shells still reads these in double quotes. PowerShell takes the three
+    // curly quotes for `"`.
+    let read_in_quotes = |c: char| {
+        matches!(
+            c,
+            '"' | '$' | '`' | '%' | '!' | '\u{201C}' | '\u{201D}' | '\u{201E}'
+        ) || c.is_control()
+            || (c == '\\' && !windows)
+    };
+    if text.chars().any(read_in_quotes) {
+        return None;
+    }
+    if !windows {
+        return Some(format!("\"{text}\""));
+    }
+    // A POSIX shell on Windows makes one `\` of the two that start a network path.
+    if text.starts_with(r"\\") {
+        return None;
+    }
+    // Windows reads `\"` as a quote, so no quoted text ends with `\`. A drive or a root
+    // needs its separator, and `/` is one too.
+    let cut = text.trim_end_matches('\\');
+    let root = cut.len() < text.len() && (cut.is_empty() || cut.ends_with(':'));
+    let slash = if root { "/" } else { "" };
+    Some(format!("\"{cut}{slash}\""))
+}
+
 /// The cause an [`std::io::Error`] gives, with any path it carries dropped (#390): what
 /// every message `mds` builds around an I/O error interpolates — through [`safe_inline`],
 /// like any other value a line interpolates.
@@ -107,6 +167,68 @@ pub fn io_cause(e: &std::io::Error) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    // ── A word of a printed command ──────────────────────────────────────────────
+
+    #[test]
+    fn a_word_of_a_printed_command_is_right_in_each_shell_or_is_not_there() {
+        // The text, the word on Unix and the word on Windows.
+        let table: &[(&str, Option<&str>, Option<&str>)] = &[
+            ("notes", Some("notes"), Some("notes")),
+            (
+                "./notes/ops/deploy.md",
+                Some("./notes/ops/deploy.md"),
+                Some("./notes/ops/deploy.md"),
+            ),
+            ("env=test", Some("env=test"), Some("env=test")),
+            (".", Some("."), Some(".")),
+            ("my notes", Some("\"my notes\""), Some("\"my notes\"")),
+            ("a&b", Some("\"a&b\""), Some("\"a&b\"")),
+            ("it's", Some("\"it's\""), Some("\"it's\"")),
+            ("a(1)", Some("\"a(1)\""), Some("\"a(1)\"")),
+            ("a;b|c>d^e", Some("\"a;b|c>d^e\""), Some("\"a;b|c>d^e\"")),
+            ("~/notes", Some("\"~/notes\""), Some("\"~/notes\"")),
+            ("", Some("\"\""), Some("\"\"")),
+            ("é", Some("é"), Some("é")),
+            ("été 2", Some("\"été 2\""), Some("\"été 2\"")),
+            ("-notes", Some("./-notes"), Some("./-notes")),
+            (
+                "--my notes",
+                Some("\"./--my notes\""),
+                Some("\"./--my notes\""),
+            ),
+            ("=ls", Some("\"=ls\""), Some("\"=ls\"")),
+            ("$HOME", None, None),
+            ("a`b", None, None),
+            ("50%", None, None),
+            ("now!", None, None),
+            ("say \"hi\"", None, None),
+            ("a\u{201C}b", None, None),
+            ("a\u{201D}b", None, None),
+            ("a\u{201E}b", None, None),
+            ("a\nb", None, None),
+            ("a\tb", None, None),
+            // A message shows these in another way, so it is not the name.
+            ("a\u{202E}b", None, None),
+            ("a\u{1b}b", None, None),
+            // `\` is the separator of Windows only. A quoted text does not end with it,
+            // and a text that starts with two of them loses one in a POSIX shell.
+            ("a\\b", None, Some("\"a\\b\"")),
+            ("C:\\my notes\\", None, Some("\"C:\\my notes\"")),
+            ("notes\\\\", None, Some("\"notes\"")),
+            ("C:\\", None, Some("\"C:/\"")),
+            ("\\", None, Some("\"/\"")),
+            ("\\\\server\\share", None, None),
+        ];
+        for (text, unix, windows) in table {
+            assert_eq!(word_of(text, false).as_deref(), *unix, "Unix: {text:?}");
+            assert_eq!(
+                word_of(text, true).as_deref(),
+                *windows,
+                "Windows: {text:?}"
+            );
+        }
+    }
 
     // ── safe_path: CWE-150 status-line guard (security-5/6) ──────────────────────
 

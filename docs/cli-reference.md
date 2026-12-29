@@ -446,6 +446,11 @@ mds allow ./notes
 mds stop ./notes
 ```
 
+In a message or in a page, a command of `mds` can name your folder or your page. It has double
+quotes where a shell needs them, so you can copy it into sh, zsh, PowerShell or cmd.exe. Some
+names have no form that all of them read, for example a name with `$` or `%`. Then `mds` gives
+the name in a sentence, with no ready command.
+
 The yes:
 
 - Before a template reads a network address, a person must say yes. The question shows the

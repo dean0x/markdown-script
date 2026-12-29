@@ -15,7 +15,7 @@ use mds_runtime::publish::kept_edits;
 use mds_runtime::state::{KnownFolder, LiveFolder, Owner, Starter, StateFolder};
 use mds_runtime::trust::Grant;
 
-use super::{argument, environment, failed, recorded_state, tell_other_version, Folder};
+use super::{environment, failed, recorded_state, tell_other_version, Folder};
 use crate::output::{safe_inline, safe_path, write_stdout};
 
 /// The longest wait for the answer of one folder of the list.
@@ -96,10 +96,10 @@ fn by(owner: Owner) -> String {
 
 fn one_folder(folder: &Folder) -> Result<i32, MdsError> {
     let mut report = Report::default();
-    let start = format!("mds start {}", argument(&folder.shown()));
+    let start = folder.command("start", "");
     let Some(live) = recorded_state(folder)? else {
         report.line(format_args!(
-            "This computer does not know {} as a live folder. `{start}` makes it one.",
+            "This computer does not know {} as a live folder. {start} makes it one.",
             folder.name()
         ));
         report.print()?;
@@ -110,7 +110,7 @@ fn one_folder(folder: &Folder) -> Result<i32, MdsError> {
     let mut code = 0;
     match asked {
         None | Some((_, Err(AskError::NoProgram))) => report.line(format_args!(
-            "{}: no program keeps it. Run `{start}` in a window of its own.",
+            "{}: no program keeps it. Run {start} in a window of its own.",
             folder.name()
         )),
         Some((owner, Ok(answer))) => running(&mut report, folder, owner, &answer),

@@ -772,6 +772,13 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
          verbatim prefix, then escapes every forbidden path character.",
     ),
     (
+        "text.rs",
+        "command_path",
+        1,
+        "`to_str` is the UTF-8 test of a path in a printed command. `command_word` gives no \
+         word for a text that the escape of `safe_path` would change.",
+    ),
+    (
         "output.rs",
         "reject_forbidden_output_path",
         1,

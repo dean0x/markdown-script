@@ -160,9 +160,9 @@ impl Lines<'_> {
                 safe_inline(&page)
             ),
             Standing::NeedsYes => ewriteln!(
-                "{}: needs your yes. Run `mds allow {}`.",
+                "{}: needs your yes. Run {}.",
                 safe_inline(&page),
-                safe_inline(self.folder.shown())
+                safe_inline(self.folder.command("allow", ""))
             ),
             Standing::NeedsValue => ewriteln!(
                 "{}: needs a value for a question. The page holds no answer.",

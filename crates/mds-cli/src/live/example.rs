@@ -66,9 +66,9 @@ pub(super) fn offer(
         }
         Answer::No => {
             ewriteln!(
-                "To make a page, put a template in {}/ and run `mds start {}` again.",
+                "To make a page, put a template in {}/ and run {} again.",
                 safe_inline(folder.file("_templates")),
-                safe_inline(folder.shown())
+                safe_inline(folder.command("start", ""))
             );
             Ok(Offered::No)
         }

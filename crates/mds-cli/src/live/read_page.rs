@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use mds_runtime::client;
 use mds_runtime::read::{holding_folder, ReadError};
+use mds_runtime::text::{command_path, command_word};
 
-use super::{argument, environment, tell_other_version, Folder};
+use super::{environment, tell_other_version, Folder};
 use crate::build::{emit_duplicate_answer_warnings, RuntimeInputs};
 use crate::output::{
     ewriteln, safe_inline, safe_path, write_stdout, NEEDS_VALUE_EXIT, NEEDS_YES_EXIT,
@@ -74,17 +75,15 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
     let shown = safe_path(page);
     // Only some messages name the folder, and it is looked for one time.
     let folder = || folder_of_page(page);
-    let command_folder = |folder: &Folder| argument(&folder.shown());
     match error {
         // The text of a stopped page can hold old values, so this arm comes without it.
         ReadError::NoProgram { .. } => {
             let folder = folder();
             ewriteln!(
-                "{}: no answer now, because no program keeps {}. Run `mds start {}` in a window \
-                 of its own.",
+                "{}: no answer now, because no program keeps {}. Run {} in a window of its own.",
                 safe_inline(&shown),
                 safe_inline(folder.name()),
-                safe_inline(command_folder(&folder))
+                safe_inline(folder.command("start", ""))
             );
             NO_ANSWER_EXIT
         }
@@ -98,9 +97,9 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
         }
         ReadError::NoAnswer { text: None } => {
             ewriteln!(
-                "{}: no answer now. Read it again in a short time, or run `mds status {}`.",
+                "{}: no answer now. Read it again in a short time, or run {}.",
                 safe_inline(&shown),
-                safe_inline(command_folder(&folder()))
+                safe_inline(folder().command("status", ""))
             );
             NO_ANSWER_EXIT
         }
@@ -109,11 +108,11 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             match program.as_deref().filter(|found| *found != client::PROGRAM) {
                 Some(version) => tell_other_version(version, &folder),
                 None => ewriteln!(
-                    "{}: no answer now: the program of this folder does not answer: {}. `mds \
-                     status {}` shows more.",
+                    "{}: no answer now: the program of this folder does not answer: {}. {} \
+                     shows more.",
                     safe_inline(&shown),
                     safe_inline(why),
-                    safe_inline(command_folder(&folder))
+                    safe_inline(folder.command("status", ""))
                 ),
             }
             NO_ANSWER_EXIT
@@ -128,10 +127,10 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
         }
         ReadError::NeedsYes { .. } => {
             ewriteln!(
-                "{}: needs a yes before it reads a network address. A person must run `mds allow \
-                 {}` in a terminal. A program must not do this for them.",
+                "{}: needs a yes before it reads a network address. A person must run {} in a \
+                 terminal. A program must not do this for them.",
                 safe_inline(&shown),
-                safe_inline(command_folder(&folder()))
+                safe_inline(folder().command("allow", ""))
             );
             NEEDS_YES_EXIT
         }
@@ -160,9 +159,9 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
         }
         ReadError::NoSuchPage => {
             ewriteln!(
-                "{}: the live folder has no page of this name. `mds status {}` shows its pages.",
+                "{}: the live folder has no page of this name. {} shows its pages.",
                 safe_inline(&shown),
-                safe_inline(command_folder(&folder()))
+                safe_inline(folder().command("status", ""))
             );
             1
         }
@@ -187,7 +186,8 @@ fn tell_questions(page: &Path, questions: &[String], why: Option<&str>, answers:
     let not_known = answers
         .iter()
         .any(|(name, _)| !questions.iter().any(|question| question == name));
-    let mut command = format!("mds read {}", argument(&safe_path(page)));
+    // Each word of the command; `None` when one of them can not be in a ready command.
+    let mut command = command_path(page).map(|page| format!("mds read {page}"));
     let mut open = 0;
     for question in questions {
         let given = answers.iter().find(|(name, _)| name == question);
@@ -212,13 +212,22 @@ fn tell_questions(page: &Path, questions: &[String], why: Option<&str>, answers:
                 safe_inline(problem)
             );
         }
-        let answer = format!("{}={}", safe_inline(question), safe_inline(value));
-        command.push_str(" --ask ");
-        command.push_str(&argument(&answer));
+        let answer = command_word(&format!("{question}={value}"));
+        command = command
+            .zip(answer)
+            .map(|(command, answer)| format!("{command} --ask {answer}"));
     }
     if let Some(why) = why.filter(|_| not_known || open == 0) {
         ewriteln!("  {}", safe_inline(why));
     }
+    let Some(command) = command else {
+        ewriteln!(
+            "To answer, run `mds read` for the page {} with `--ask name=VALUE` for each of: {}.",
+            safe_inline(safe_path(page)),
+            safe_inline(questions.join(", "))
+        );
+        return;
+    };
     if open == 0 {
         ewriteln!("To answer, run:");
     } else {

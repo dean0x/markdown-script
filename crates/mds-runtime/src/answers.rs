@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use crate::notice::{ended, notice};
 use crate::page::{safe_label, Good, State};
 use crate::snapshot::Shown;
-use crate::text::safe_inline;
+use crate::text::{command_word, safe_inline};
 
 /// The most pages of one folder, answer pages counted.
 pub const MAX_PAGES: usize = 2000;
@@ -258,23 +258,16 @@ pub fn list_text(page: &str, question: &str, lines: &[String]) -> String {
 }
 
 /// The command that reads one answer of the page `page` with the questions `questions`.
+/// `None`: a name of them can not be in a command that each shell reads.
 #[must_use]
-pub fn command(page: &str, questions: &[String]) -> String {
-    let file = safe_inline(format!("{page}.md"));
-    let plain = file
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c));
-    let file = if plain {
-        file
-    } else {
-        // For a shell, so that no part of a name runs.
-        format!("'{}'", file.replace('\'', "'\\''"))
-    };
-    let mut command = format!("mds read {file}");
+pub fn command(page: &str, questions: &[String]) -> Option<String> {
+    let mut command = format!("mds read {}", command_word(&format!("{page}.md"))?);
     for question in questions {
-        let _ = write!(command, " --ask {}=VALUE", safe_inline(question));
+        let answer = command_word(&format!("{question}=VALUE"))?;
+        // A write to a `String` does not fail.
+        let _ = write!(command, " --ask {answer}");
     }
-    command
+    Some(command)
 }
 
 /// What a list says of the answer page that shows `shown`, and until when that is so.

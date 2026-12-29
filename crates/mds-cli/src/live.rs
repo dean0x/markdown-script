@@ -21,6 +21,7 @@ use mds_runtime::client::{self, AskError, AskLimits};
 use mds_runtime::folder::{list_pages, scan};
 use mds_runtime::publisher::Guard;
 use mds_runtime::state::{LiveFolder, Relation, StateError, StateFolder};
+use mds_runtime::text::command_path;
 use mds_runtime::trust::{self, Grant, PersonAtTerminal};
 
 use self::ask_person::{Answer, Question, Review};
@@ -59,39 +60,24 @@ impl Folder {
         safe_path(name)
     }
 
-    /// The folder as typed, for a command that a person can run.
+    /// The folder as typed, for a sentence.
     fn shown(&self) -> String {
         safe_path(&self.typed)
+    }
+
+    /// `mds {verb}` with the folder and `options`, in backticks. With no ready command,
+    /// the command with no folder, and the folder in words.
+    fn command(&self, verb: &str, options: &str) -> String {
+        match command_path(&self.typed) {
+            Some(folder) => format!("`mds {verb} {folder}{options}`"),
+            None => format!("`mds {verb}{options}` in the folder {}", self.shown()),
+        }
     }
 
     /// The file `file` of the folder, as a message shows it.
     fn file(&self, file: &str) -> String {
         safe_path(&self.typed.join(file))
     }
-}
-
-/// `text` as one word of a command that a person copies, for a POSIX shell and for
-/// Windows.
-fn argument(text: &str) -> String {
-    let plain =
-        |c: char| c.is_alphanumeric() || "-._/:=+".contains(c) || (cfg!(windows) && c == '\\');
-    if !text.is_empty() && text.chars().all(plain) {
-        return text.to_owned();
-    }
-    // Both read a text in double quotes as one word. These signs still mean something in
-    // it, so a text with one of them gets the single quotes of a POSIX shell.
-    let special =
-        |c: char| matches!(c, '"' | '$' | '`' | '%' | '!') || (!cfg!(windows) && c == '\\');
-    if text.chars().any(special) {
-        return format!("'{}'", text.replace('\'', "'\\''"));
-    }
-    // Windows reads `\"` as a quote, so a quoted folder ends with no `\`.
-    let text = if cfg!(windows) {
-        text.trim_end_matches('\\')
-    } else {
-        text
-    };
-    format!("\"{text}\"")
 }
 
 /// An error of the runtime or of the system, which already shows no path of its cause.
@@ -139,11 +125,11 @@ fn kept_by_another_version(live: &LiveFolder, folder: &Folder) -> bool {
 fn tell_other_version(version: &str, folder: &Folder) {
     ewriteln!(
         "{} is kept by mds {}, and this is mds {}. Stop it with Ctrl-C in its window, then run \
-         `mds start {}` again.",
+         {} again.",
         safe_inline(folder.name()),
         safe_inline(version),
         safe_inline(client::PROGRAM),
-        safe_inline(argument(&folder.shown()))
+        safe_inline(folder.command("start", ""))
     );
 }
 
@@ -362,32 +348,4 @@ pub(crate) fn run_stop(folder: Option<PathBuf>, quiet: bool) -> Result<i32, MdsE
         safe_inline(folder.name())
     );
     Ok(2)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_word_of_a_printed_command_is_quoted_only_when_a_shell_needs_it() {
-        for plain in ["notes", "./notes/ops/deploy.md", "env=test", "who=é"] {
-            assert_eq!(argument(plain), plain);
-        }
-        for (text, word) in [
-            ("my notes", "\"my notes\""),
-            ("who=John Smith", "\"who=John Smith\""),
-            ("a; echo b", "\"a; echo b\""),
-            ("a,b", "\"a,b\""),
-            ("~/notes", "\"~/notes\""),
-            ("it's", "\"it's\""),
-            ("", "\"\""),
-            // A sign that a shell reads in double quotes too.
-            ("$(touch x)", "'$(touch x)'"),
-            ("a`b", "'a`b'"),
-            ("say \"hi\"", "'say \"hi\"'"),
-            ("it's $1", "'it'\\''s $1'"),
-        ] {
-            assert_eq!(argument(text), word, "{text}");
-        }
-    }
 }

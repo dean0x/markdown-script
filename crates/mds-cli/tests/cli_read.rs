@@ -322,6 +322,17 @@ fn the_printed_command_works_for_a_page_with_a_space_in_its_path() {
     );
     let page = answered(&home, &errors, &["test"]);
     assert!(page.contains("John Smith in test."), "{page}");
+
+    // A shell reads `$` also in double quotes, so there is no ready command.
+    let args = ["notes/ops/my page.md", "--ask", "who=$HOME"];
+    let errors = refused(&home, &args, 8);
+    let file = Path::new("notes/ops/my page.md").display();
+    let sentence = format!(
+        "\nTo answer, run `mds read` for the page {file} with `--ask name=VALUE` for each of: \
+         who, env.\n"
+    );
+    assert!(errors.ends_with(&sentence), "{errors}");
+    assert!(!errors.contains("$HOME"), "{errors}");
     stopped(&home, start);
 }
 
@@ -342,6 +353,12 @@ fn an_answer_that_left_its_list_names_the_page_of_the_list() {
     let errors = refused(&home, &["notes/deploy/service-search.md"], 8);
     // The page of the list is named below the folder as typed, as Windows joins it too.
     let list = Path::new("notes").join("deploy.md").display().to_string();
+    // A command quotes a path with the separator of Windows.
+    let list = if cfg!(windows) {
+        format!("\"{list}\"")
+    } else {
+        list
+    };
     assert!(
         errors.ends_with(&format!("\n  mds read {list} --ask service=VALUE\n")),
         "{errors}"
@@ -472,8 +489,17 @@ fn a_false_program_gets_no_line_of_its_own_and_no_old_values() {
     let questions = [forged, "a; echo b"];
     let body = page_answer("needs_value", "t", &questions, Some(forged));
     let errors = ask(body, 8);
-    // The first line, one line for each question, the line before the command, and it.
-    assert_eq!(errors.lines().count(), 5, "{errors:?}");
+    // The first line, one line for each question, and the sentence: a name that is shown
+    // in another way gets no ready command.
+    assert_eq!(errors.lines().count(), 4, "{errors:?}");
+    assert!(
+        errors.contains("To answer, run `mds read` for the page"),
+        "{errors:?}"
+    );
+    assert!(!errors.contains("\n  mds read"), "{errors:?}");
+
+    let body = page_answer("needs_value", "t", &["a; echo b"], None);
+    let errors = ask(body, 8);
     assert!(errors.contains("--ask \"a; echo b=VALUE\""), "{errors:?}");
 
     // A page that says it is good until a time that is over is not given.

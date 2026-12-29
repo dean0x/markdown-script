@@ -192,13 +192,14 @@ fn a_name_with_no_page_has_a_safe_line_and_no_link() {
 fn the_command_names_each_question_and_quotes_a_page_name() {
     let questions = ["service".to_owned(), "env".to_owned()];
     assert_eq!(
-        command("ops/deploy", &questions),
-        "mds read ops/deploy.md --ask service=VALUE --ask env=VALUE"
+        command("ops/deploy", &questions).as_deref(),
+        Some("mds read ops/deploy.md --ask service=VALUE --ask env=VALUE")
     );
     assert_eq!(
-        command("a $(x)'s", &questions[..1]),
-        "mds read 'a $(x)'\\''s.md' --ask service=VALUE"
+        command("my team's", &questions[..1]).as_deref(),
+        Some("mds read \"my team's.md\" --ask service=VALUE")
     );
+    assert_eq!(command("a $(x)", &questions[..1]), None);
 }
 
 #[test]
