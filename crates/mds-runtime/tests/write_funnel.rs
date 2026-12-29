@@ -73,7 +73,7 @@ const ALLOWED_RAW_WRITES: &[(&str, &str, usize, &str)] = &[
     (
         "write.rs",
         "openat(",
-        6,
+        7,
         "the primitive's unix walk: the anchor, and each directory below it without \
          following a symlink — one call each, made again once the directory is created, \
          or to read where a search-only open is refused — the directory a rewrite's \
@@ -82,7 +82,8 @@ const ALLOWED_RAW_WRITES: &[(&str, &str, usize, &str)] = &[
          a removal's proof, or a capped cache read, without following a symlink; also \
          the file a new file's commit writes in \
          place on a filesystem without hard links, created new without following one \
-         (#160)",
+         (#160); and the lock file of a folder, made for its owner alone without \
+         following a symlink",
     ),
     (
         "write.rs",

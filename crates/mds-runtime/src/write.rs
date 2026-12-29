@@ -848,6 +848,25 @@ pub fn replace_private(target: &WriteTarget, content: &[u8]) -> Result<(), Priva
     }
 }
 
+/// What [`try_lock_private`] found. It has no `Debug`: the one of a file shows its path.
+pub enum TryLock {
+    /// The lock is the caller's, until the file is dropped or the process ends.
+    Locked(std::fs::File),
+    /// Another open of the file holds the lock.
+    Held,
+    /// Nothing is there, and nothing was made.
+    Missing,
+}
+
+/// Take the lock of the file `target` below its anchor, and wait for nothing. `create`
+/// makes a missing file, owner-only, in a folder that is there. The file is never removed
+/// or written. The system frees the lock when the file is closed, also for a process that
+/// is killed: `flock` on unix, an open that shares with no other on Windows.
+pub fn try_lock_private(target: &WriteTarget, create: bool) -> Result<TryLock, PrivateIo> {
+    let below = Below::of(target).map_err(PrivateIo::Io)?;
+    imp::try_lock(&below, target.checked_anchor(), create).map_err(PrivateIo::from)
+}
+
 /// The result of a capped read of an existing file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CappedRead {
@@ -1697,12 +1716,12 @@ mod unix {
     use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::path::Path;
 
-    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, CWD};
+    use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, CWD};
     use rustix::io::Errno;
 
     use super::{
         prove_output, read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity,
-        Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX,
+        Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal, TryLock, TEMP_PREFIX,
         TEMP_RANDOM_LEN, TEMP_SUFFIX,
     };
 
@@ -2088,6 +2107,42 @@ mod unix {
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
         let private = owner_only(stat.st_uid, stat.st_mode & 0o077 != 0);
         Ok(Some(read_opened_capped(file, size, cap, private)?))
+    }
+
+    /// How a lock file is opened: never through a symlink, and not for a child program,
+    /// which would keep the lock.
+    const LOCK: OFlags = OFlags::RDWR
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK)
+        .union(OFlags::CLOEXEC);
+
+    pub(super) fn try_lock(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        create: bool,
+    ) -> Result<TryLock, Failure> {
+        let dir = match walk(below, anchor, Parents::Existing, Access::Private) {
+            Ok(dir) => dir,
+            Err(Failure::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TryLock::Missing)
+            }
+            Err(failure) => return Err(failure),
+        };
+        let flags = if create { LOCK | OFlags::CREATE } else { LOCK };
+        let file = match fs::openat(dir.as_fd(), below.name, flags, OWNER_ONLY) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) if !create => return Ok(TryLock::Missing),
+            Err(Errno::LOOP) => return Err(Failure::LinkAtTarget),
+            Err(e) => return Err(e.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(Failure::NotARegularFile);
+        }
+        match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(TryLock::Locked(file)),
+            Err(Errno::WOULDBLOCK) => Ok(TryLock::Held),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub(super) fn private_folder(
@@ -2755,6 +2810,7 @@ mod windows {
     use super::{
         create_temporary_file, prove_output, read_opened_capped, Access, Below, Beside, CappedRead,
         Commit, DirIdentity, Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal,
+        TryLock,
     };
 
     /// `ERROR_PATH_NOT_FOUND`: a directory that is not there, in the operating system's
@@ -2818,6 +2874,50 @@ mod windows {
             return Ok(None);
         };
         Ok(Some(read_opened_capped(file, meta.len(), cap, true)?))
+    }
+
+    pub(super) fn try_lock(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        create: bool,
+    ) -> Result<TryLock, Failure> {
+        use std::io::ErrorKind::NotFound;
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        /// `ERROR_SHARING_VIOLATION`: another open of the file is there.
+        const SHARING_VIOLATION: i32 = 32;
+
+        let dir = match walk(below, anchor, Parents::Existing) {
+            Ok(dir) => dir,
+            Err(Failure::Io(e)) if e.kind() == NotFound => return Ok(TryLock::Missing),
+            Err(failure) => return Err(failure),
+        };
+        // No share mode: while this handle is open, no other open for reading or writing
+        // passes, and the system closes the handle of a process that ends.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir.join(below.name));
+        match opened {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if meta.file_type().is_symlink() {
+                    return Err(Failure::LinkAtTarget);
+                }
+                if !meta.is_file() {
+                    return Err(Failure::NotARegularFile);
+                }
+                Ok(TryLock::Locked(file))
+            }
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(TryLock::Held),
+            Err(e) if e.kind() == NotFound && !create => Ok(TryLock::Missing),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn open_regular(target: &Path) -> Result<Option<(std::fs::File, std::fs::Metadata)>, Failure> {

@@ -4,8 +4,13 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Barrier, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mds_runtime::state::{user_base, StateError, StateFolder};
+use mds_runtime::state::{
+    user_base, FolderLock, Owner, Relation, Starter, StateError, StateFolder,
+};
 
 /// An environment where each variable of a base names `base`.
 fn env(base: &Path) -> impl FnMut(&str) -> Option<OsString> + '_ {
@@ -248,4 +253,311 @@ fn a_state_folder_that_is_not_private_is_refused() {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
         world.state();
     }
+}
+
+// ── The lock of a folder ────────────────────────────────────────────────────
+
+/// Until a new program has started its own image, it holds a copy of each open lock,
+/// on macOS also for a moment after `spawn` returns. So a test that frees a lock and
+/// takes it again must not run while a test starts a program.
+static STARTS_A_PROGRAM: RwLock<()> = RwLock::new(());
+
+fn no_program_starts() -> RwLockReadGuard<'static, ()> {
+    STARTS_A_PROGRAM.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn start(command: &mut Command) -> Child {
+    let _alone = STARTS_A_PROGRAM.write().unwrap_or_else(|e| e.into_inner());
+    let child = command.spawn().unwrap();
+    // A program that keeps a lock keeps it until it ends, long after this pause.
+    std::thread::sleep(Duration::from_millis(500));
+    child
+}
+
+fn lock(world: &World, folder: &Path, starter: Starter) -> Result<FolderLock, StateError> {
+    world.state().live(folder).unwrap().lock(starter)
+}
+
+/// The refusal of a start: how the held folder stands to the new one, and its owner.
+fn held(result: Result<FolderLock, StateError>) -> (Relation, Option<Owner>) {
+    match result {
+        Err(StateError::Held { relation, owner }) => (relation, owner),
+        other => panic!("expected a held folder, got {other:?}"),
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A folder has one owner. A second start gets the owner as data. A dropped lock is free.
+#[test]
+fn a_folder_has_one_owner() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    let notes = world.folder("notes");
+    let before = now();
+    let first = lock(&world, &notes, Starter::Window).unwrap();
+    let error = lock(&world, &notes, Starter::Autostart).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "this folder is in use by a window (process {})",
+            std::process::id()
+        )
+    );
+    let (relation, owner) = held(Err(error));
+    let owner = owner.unwrap();
+    assert_eq!(relation, Relation::Same);
+    assert_eq!(owner.starter, Starter::Window);
+    assert_eq!(owner.pid, std::process::id());
+    assert!((before..=now()).contains(&owner.started), "{owner:?}");
+    drop(first);
+    let _second = lock(&world, &notes, Starter::Autostart).unwrap();
+    let (_, owner) = held(lock(&world, &notes, Starter::Window));
+    assert_eq!(owner.unwrap().starter, Starter::Autostart);
+}
+
+/// A folder inside, around or equal to a held folder is refused, also through a link.
+/// Control: a folder beside it is not, and each passes after the lock is free.
+#[test]
+fn a_folder_that_meets_a_held_folder_is_refused() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    let (p, q) = (world.folder("p"), world.folder("p/q"));
+    let (r, beside) = (world.folder("p/q/r"), world.folder("p/s"));
+    let held_q = lock(&world, &q, Starter::Window).unwrap();
+    let mut cases = vec![(r.clone(), Relation::Inside), (p.clone(), Relation::Around)];
+    #[cfg(unix)]
+    for (name, target, relation) in [
+        ("to-r", &r, Relation::Inside),
+        ("to-p", &p, Relation::Around),
+        ("to-q", &q, Relation::Same),
+    ] {
+        let link = world.temp.path().join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        cases.push((link, relation));
+    }
+    for (folder, expected) in &cases {
+        let (relation, owner) = held(lock(&world, folder, Starter::Window));
+        assert_eq!(relation, *expected, "{}", folder.display());
+        assert_eq!(owner.unwrap().pid, std::process::id());
+    }
+    drop(lock(&world, &beside, Starter::Window).unwrap());
+    drop(held_q);
+    for folder in [&r, &p] {
+        drop(lock(&world, folder, Starter::Window).unwrap());
+    }
+}
+
+/// The one subfolder of a world with one live folder.
+fn only_subfolder(world: &World) -> PathBuf {
+    let subfolders = world.subfolders();
+    assert_eq!(subfolders.len(), 1, "{subfolders:?}");
+    subfolders[0].clone()
+}
+
+/// An owner file that can not be read gives no owner, never a free lock.
+#[test]
+fn an_owner_file_that_cannot_be_read_gives_no_owner_and_no_free_lock() {
+    let world = World::new();
+    let notes = world.folder("notes");
+    let _held = lock(&world, &notes, Starter::Window).unwrap();
+    let file = only_subfolder(&world).join("owner.json");
+    let good = fs::read_to_string(&file).unwrap();
+    let damaged = [
+        String::new(),
+        good[..good.len() / 2].to_owned(),
+        good.replace("\"version\":1", "\"version\":2"),
+        good.replace('{', "{\"more\":1,"),
+        format!("{good}{}", " ".repeat(1024)),
+    ];
+    let unknown = |case: &str| {
+        let result = lock(&world, &notes, Starter::Window);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.to_string() == "this folder is in use; the owner is not known"),
+            "{case}: {result:?}"
+        );
+        assert_eq!(held(result), (Relation::Same, None), "{case}");
+    };
+    for text in &damaged {
+        assert_ne!(*text, good);
+        fs::write(&file, text).unwrap();
+        unknown(text);
+    }
+    fs::remove_file(&file).unwrap();
+    unknown("no file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let other = world.temp.path().join("owner-copy");
+        fs::write(&other, &good).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        unknown("a link");
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, &good).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        unknown("mode 0644");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(&file, &good).unwrap();
+    let (_, owner) = held(lock(&world, &notes, Starter::Window));
+    assert!(owner.is_some(), "control: the good file is read");
+}
+
+/// A held folder whose record can not be read refuses each other folder: nothing shows
+/// that the two do not meet. Control: with the record, a folder beside it passes.
+#[test]
+fn a_held_folder_with_a_damaged_record_refuses_other_folders() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    let (notes, beside) = (world.folder("notes"), world.folder("beside"));
+    let _held = lock(&world, &notes, Starter::Window).unwrap();
+    let record = only_subfolder(&world).join("record.json");
+    let good = fs::read(&record).unwrap();
+    fs::write(&record, "{").unwrap();
+    let (relation, owner) = held(lock(&world, &beside, Starter::Window));
+    assert_eq!(relation, Relation::Unknown);
+    assert!(owner.is_some());
+    fs::write(&record, good).unwrap();
+    lock(&world, &beside, Starter::Window).unwrap();
+}
+
+/// A start waits for the one short lock of all starts, for a fixed time only.
+#[cfg(unix)]
+#[test]
+fn a_start_waits_for_the_starts_lock_with_a_limit() {
+    let _quiet = no_program_starts();
+    use std::os::fd::AsRawFd as _;
+
+    let world = World::new();
+    let notes = world.folder("notes");
+    let live = world.state().live(&notes).unwrap();
+    let starts = fs::File::create(world.root().join("live").join("starts")).unwrap();
+    // SAFETY: the descriptor is open for as long as `starts` lives.
+    assert_eq!(unsafe { libc::flock(starts.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let began = Instant::now();
+    let error = live.lock(Starter::Window).unwrap_err();
+    let waited = began.elapsed();
+    assert!(matches!(error, StateError::Busy), "{error:?}");
+    assert!(
+        (Duration::from_secs(4)..Duration::from_secs(30)).contains(&waited),
+        "{waited:?}"
+    );
+    drop(starts);
+    live.lock(Starter::Window).unwrap();
+}
+
+/// Two starts at the same time for folders that meet: exactly one passes.
+#[test]
+fn of_two_starts_at_one_time_exactly_one_passes() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    let folders = [world.folder("p"), world.folder("p/q")];
+    let state = world.state();
+    let live = folders.map(|folder| state.live(&folder).unwrap());
+    for round in 0..50 {
+        let start = Barrier::new(2);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads = live.each_ref().map(|live| {
+                scope.spawn(|| {
+                    start.wait();
+                    live.lock(Starter::Window)
+                })
+            });
+            threads.map(|thread| thread.join().unwrap()).into()
+        });
+        let passed = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(passed, 1, "round {round}: {results:?}");
+    }
+}
+
+const CHILD_BASE: &str = "MDS_TEST_CHILD_BASE";
+const CHILD_FOLDER: &str = "MDS_TEST_CHILD_FOLDER";
+
+/// The child of the kill test: it takes a lock and waits to be killed. Without the two
+/// variables it does nothing.
+#[test]
+fn child_that_holds_a_lock() {
+    let (Some(base), Some(folder)) = (std::env::var_os(CHILD_BASE), std::env::var_os(CHILD_FOLDER))
+    else {
+        return;
+    };
+    let base = PathBuf::from(base);
+    let state = StateFolder::open(env(&base)).unwrap();
+    let live = state.live(Path::new(&folder)).unwrap();
+    let _lock = live.lock(Starter::Autostart).unwrap();
+    fs::write(base.join("locked"), "").unwrap();
+    // The hard limit of the child, if the parent does not kill it.
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// The system frees the lock of a program that is killed.
+#[test]
+fn the_system_frees_the_lock_of_a_killed_program() {
+    let world = World::new();
+    let notes = world.folder("notes");
+    let mut child = start(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_that_holds_a_lock"])
+            .env(CHILD_BASE, world.base())
+            .env(CHILD_FOLDER, &notes)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    // The first start of a new program can stall on macOS.
+    let began = Instant::now();
+    let ready = || world.base().join("locked").exists();
+    while !ready() && began.elapsed() < Duration::from_secs(50) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ready = ready();
+    let while_alive = ready.then(|| lock(&world, &notes, Starter::Window));
+    // `kill` is SIGKILL on unix.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _quiet = no_program_starts();
+    let (relation, owner) = held(while_alive.expect("the child took the lock"));
+    assert_eq!(relation, Relation::Same);
+    let owner = owner.unwrap();
+    assert_eq!((owner.starter, owner.pid), (Starter::Autostart, child.id()));
+    lock(&world, &notes, Starter::Window).unwrap();
+}
+
+/// A child program does not keep the lock of its parent.
+#[cfg(unix)]
+#[test]
+fn a_child_program_does_not_keep_the_lock() {
+    let world = World::new();
+    let notes = world.folder("notes");
+    let held = lock(&world, &notes, Starter::Window).unwrap();
+    let mut child = start(Command::new("sleep").arg("30"));
+    let _quiet = no_program_starts();
+    drop(held);
+    let after = lock(&world, &notes, Starter::Window);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    after.unwrap();
+}
+
+/// A start reads at most 4,096 subfolders, and says so when there are more.
+#[test]
+fn too_many_subfolders_are_refused() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    let notes = world.folder("notes");
+    let live = world.state().live(&notes).unwrap();
+    let made = world.root().join("live");
+    for number in 1..4096 {
+        fs::create_dir(made.join(format!("{number:064x}"))).unwrap();
+    }
+    drop(live.lock(Starter::Window).unwrap());
+    fs::create_dir(made.join(format!("{:064x}", 4096))).unwrap();
+    let error = live.lock(Starter::Window).unwrap_err();
+    assert!(matches!(error, StateError::Full), "{error:?}");
 }
