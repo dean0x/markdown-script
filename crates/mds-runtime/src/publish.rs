@@ -461,7 +461,7 @@ impl Writer {
     }
 
     /// The pages that Git is not to report: each listed one and each with a record, but
-    /// never one whose file is a file of a person.
+    /// never one whose file is a file of a person with no last line of a live page.
     fn named_in_the_block(&self) -> BTreeSet<String> {
         let mut named: BTreeSet<String> = {
             let state = self.state();
@@ -472,7 +472,7 @@ impl Writer {
         named
     }
 
-    /// Whether something that is not ours is at the name of the page.
+    /// Whether something that is not ours, and no live page, is at the name of the page.
     fn has_a_file_of_a_person(&self, page: &str) -> bool {
         let (record, wrote) = {
             let state = self.state();
@@ -483,7 +483,10 @@ impl Writer {
         };
         match self.present(page) {
             Ok(None) => false,
-            Ok(Some(bytes)) => ownership(&bytes, record.as_ref(), wrote) == Ownership::Person,
+            Ok(Some(bytes)) => {
+                ownership(&bytes, record.as_ref(), wrote) == Ownership::Person
+                    && last_line_template(&bytes).is_none()
+            }
             // What can not be read is ours only with a record.
             Err(_) => record.is_none(),
         }
@@ -614,6 +617,12 @@ impl Writer {
         (template, list)
     }
 
+    /// Whether nothing is at the path of `template`, a path below the live folder.
+    fn template_gone(&self, template: &str) -> bool {
+        let looked = fs::symlink_metadata(self.root.join(template));
+        matches!(looked, Err(e) if e.kind() == ErrorKind::NotFound)
+    }
+
     fn keep(&self, page: &str, edit: &[u8]) -> Result<(), Failed> {
         self.fault(Point::Keep, page)
             .and_then(|()| Ok(self.kept.keep(page, edit)?))
@@ -635,6 +644,9 @@ impl Writer {
                 state.seen.contains_key(page),
             )
         };
+        let (template, list) = self.described(page, text);
+        // A person can move the template to the name of its page: that text is no edit.
+        let wrote = wrote && !self.template_gone(&template);
         let present = self.present(page)?;
         let hashes = before.as_ref().map(Record::hashes);
         let owner = present
@@ -642,7 +654,10 @@ impl Writer {
             .map(|bytes| ownership(bytes, hashes.as_ref(), wrote));
         // A file of a person gets no intent: an intent would make a record for it.
         if let (Some(bytes), Some(Ownership::Person)) = (&present, owner) {
-            self.gate.leave(page);
+            // Git must not report an old page, and with it its values.
+            if last_line_template(bytes).is_none() {
+                self.gate.leave(page);
+            }
             return Err(not_ours(bytes).into());
         }
         self.admitted(page)?;
@@ -651,7 +666,6 @@ impl Writer {
             (Some(bytes), Some(Ownership::Ours)) => Some(text_hash(bytes)),
             _ => before.as_ref().and_then(|record| record.text.clone()),
         };
-        let (template, list) = self.described(page, text);
         let next = Record {
             version: RECORD_VERSION,
             page: page.to_owned(),

@@ -325,6 +325,7 @@ When you start the command again, a page keeps its old line until `mds` can use 
 The records of the pages are in the state folder, not in the live folder. They belong to the path of the folder.
 After a move or a copy, and with a new state folder, `mds` has no record of the pages.
 `mds` then keeps each page file as it is, and writes none of them.
+Git still ignores these old pages while `mds` keeps the folder.
 `mds status ./notes` gives this reason for each one: `the file looks like a live page, but mds has no record of it. Delete the file, and mds makes it again`.
 
 Delete the page files. `mds` then makes each one again.
@@ -391,14 +392,6 @@ For the entry that `mds` adds to the system, and for the cases in which it adds 
 
 In a Git repository, `mds` writes the names of the live pages into the exclude file of the repository (`.git/info/exclude`).
 `mds` writes this file only in the repository of the folder.
-
-Some repositories keep their Git folder outside the project, after `git init --separate-git-dir` or with a `.git` that is a link.
-`mds` can not see that such a repository is of the folder, so `mds start` stops.
-To tell it, run this command in the top folder of the project, and start again:
-
-```console
-$ git config core.worktree "$PWD"
-```
 Git then reports only the templates and `LIVE.md` as new files:
 
 ```console
@@ -415,6 +408,14 @@ Each computer asks for its own yes.
 A stop removes `.ignore`. The names of the live pages stay in the exclude file, so a search tool that obeys Git then skips the pages.
 `mds stop` also removes from the exclude file each name whose file is not a live page now.
 It keeps the name of a file that it can not read.
+
+Some repositories keep their Git folder outside the project, after `git init --separate-git-dir` or with a `.git` that is a link.
+`mds` can not see that such a repository is of the folder, so `mds start` stops.
+To tell it, run this command in the top folder of the project, and start again:
+
+```console
+$ git config core.worktree "$PWD"
+```
 
 ## Limits
 

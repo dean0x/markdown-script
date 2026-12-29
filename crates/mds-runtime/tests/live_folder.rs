@@ -2246,6 +2246,47 @@ fn a_template_that_goes_with_no_other_change_takes_its_page() {
     running.stop();
 }
 
+#[test]
+fn a_page_with_no_record_is_refused_and_git_does_not_report_it() {
+    let live = InGit::new();
+    // As a move or a copy of the folder leaves it.
+    fs::write(live.pages.path("node.md"), node("old")).unwrap();
+    assert_eq!(live.status(), ["?? node.md"]);
+    let asking = live.asking();
+    asking.writer.set_pages(&[spec("node", "node")]);
+    asking.writer.prepare().unwrap();
+    live.until_status(&[]);
+    let why = asking.put("node", &node("new")).unwrap_err();
+    assert!(why.contains("no record"), "{why}");
+    // The names go to Git again with the next page.
+    asking.put("other", &text("other", "one")).unwrap();
+    assert!(live.status().is_empty(), "{:?}", live.status());
+    assert_eq!(live.pages.file("node.md"), node("old"));
+}
+
+#[test]
+fn a_write_does_not_take_a_template_that_was_moved_to_the_name_of_its_page() {
+    let pages = Pages::new();
+    let template = pages.path("_templates/node.mds");
+    fs::create_dir_all(template.parent().unwrap()).unwrap();
+    fs::write(&template, "my own words\n").unwrap();
+    let writer = pages.writer();
+    put(&writer, "node", &node("1"));
+    fs::remove_file(pages.path("node.md")).unwrap();
+
+    // While the template is there, a text with no last line is an edit of the page.
+    fs::write(pages.path("node.md"), "an edit\n").unwrap();
+    put(&writer, "node", &node("2"));
+    assert_eq!(pages.kept(), ["an edit\n"]);
+
+    fs::remove_file(pages.path("node.md")).unwrap();
+    fs::rename(&template, pages.path("node.md")).unwrap();
+    let why = why(writer.write("node", &node("3")));
+    assert!(why.contains("did not write"), "{why}");
+    assert_eq!(pages.file("node.md"), "my own words\n");
+    assert_eq!(pages.kept(), ["an edit\n"]);
+}
+
 // ── A folder that lost its records ──────────────────────────────────────────
 
 #[test]

@@ -3,10 +3,9 @@
 //! The block is between two marker lines that hold the ID of the folder. It names each
 //! page from the top of the work tree, `.ignore` of the live folder and the temporary
 //! files of the writer. A name stays in the block while its file is a live page, or can
-//! not be read. All text
-//! outside the block stays byte for byte, so two live folders, or a person, can share
-//! the file. The file is replaced only while it is unchanged since it was read. No link
-//! below the folder of the repository is followed on the way to it.
+//! not be read. All text outside the block stays byte for byte, so two live folders, or a
+//! person, can share the file. The file is replaced only while it is unchanged since it
+//! was read. No link below the folder of the repository is followed on the way to it.
 
 use std::collections::BTreeSet;
 use std::fs;
