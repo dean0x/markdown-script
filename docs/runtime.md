@@ -92,7 +92,8 @@ See [data sources](../spec.md#412-data-sources-data) for `data:` entries.
 A page name has letters, digits, spaces, `.`, `_` and `-`.
 A file in `_templates/` whose name starts with `_` is a part for imports, not a page.
 
-A live page is a read-only file. Do not edit it: change its template.
+Do not edit a live page: change its template.
+On macOS and Linux, a live page is a read-only file that only your account can read.
 If an editor replaces the page, `mds` keeps your text in its state folder and writes the page again.
 `mds status ./notes` shows where the kept text is.
 

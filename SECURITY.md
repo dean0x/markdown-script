@@ -627,6 +627,41 @@ and `mds lint` exit 101. `mds fmt` does not: when its safety gate's compile of t
 original source fails the check, the gate compares the tokens of the two sources. A live
 `mds watch` session keeps its exit code.
 
+## Live pages
+
+`mds start` keeps the pages of a folder current and can read network addresses for them.
+[Live pages](docs/runtime.md) describes their use. These controls apply.
+
+- **A private state folder.** The yes, the values, the kept texts and the address of a folder are in
+  the state folder of your account, not in your project. On macOS and Linux, `mds` uses it only if
+  your account owns it and no other user has a right to it. So another user can not read or change
+  what is in it. On Windows it is below `%LOCALAPPDATA%`, and `mds` does not read its access list.
+- **The yes.** Only a person at a terminal can give it, and no flag gives it. It names each origin
+  and each value that a request sends. It stores SHA-256 hashes of the fixed text of each request
+  (address, query, headers and body), not the text. A request that no yes covers is not sent, also
+  after an edit of a template. A redirect to an origin that the yes does not name for the same entry
+  is refused. Only `GET` and `HEAD` requests can get a yes.
+- **`--allow-net`.** It permits the named addresses for one run and stores nothing. A free text
+  answer never goes into a URL or a header in such a run.
+- **The address of a folder.** It listens on `127.0.0.1` only, on a random port, and each request
+  must name a random path. It takes only `GET` and `HEAD`, with a `Host` of exactly that address and
+  port, with no `Origin` and no `Sec-Fetch-` header. It only reads. So another computer can not
+  connect to it, and a web page in a browser can not read a page from it.
+- **Values from outside.** A value in a page is [one safe line](spec.md#the-safe-line). It can not
+  add a heading or a list to the page. Its words still reach a model that reads the page.
+- **Your files.** `mds` does not replace a file that it did not write. In a Git repository, Git does
+  not report a live page as a new file, and a page that Git tracks is not written. On macOS and
+  Linux, only your account can read a live page.
+- **Start by itself.** It is off until you turn it on for a folder. The entry of the system names
+  only a private copy of the program, and holds no address and no value. `mds` changes the entry
+  with `launchctl`, `systemctl` or `schtasks` only, with no shell, and does not change an entry that
+  it did not write. On macOS and Linux, it adds no entry if another user or a group can write a
+  folder above the copy. Linux permits your own group if only you are in it. The program that
+  starts by itself never asks and never stores a yes.
+
+These controls are no border inside your account: a program that runs as you can change the state
+folder.
+
 ## ⚠️ The `debug-panics` feature must never ship enabled
 
 The three binding crates — `mds-napi`, `mds-wasm` and `mds-python` — and `mds-cli`

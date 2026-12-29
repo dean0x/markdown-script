@@ -164,8 +164,18 @@ Put `{ "build": { "output_dir": ".claude/agents", "manifest": { "path": "ship.js
 
 Get the compiler with `npm install @mdscript/mds` (Node.js 22.12+ and the browser) or `pip install markdown-script` (Python 3.11+).
 
+## Keep a page current
+
+A live page is a Markdown file that `mds` keeps current. Your agents read it as each other file. Run this in the folder of your project, where `notes` is a folder with your pages:
+
+```bash
+npx @mdscript/mds start ./notes
+```
+
+In a folder with no template, `mds` offers an example page with the Node.js versions that get security fixes. It asks before it reads the network. Then `notes/node.md` stays current while the command runs. Each page says until when it is good, or on which day it was confirmed, so an old page does not look new. See [live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md).
+
 ## Go deeper
 
-[Language](https://github.com/dean0x/markdown-script/blob/main/spec.md) · [Commands](https://github.com/dean0x/markdown-script/blob/main/docs/cli-reference.md) · [Budgets, diffs and locks](https://github.com/dean0x/markdown-script/blob/main/docs/release-checks.md) · [Data and network access](https://github.com/dean0x/markdown-script/blob/main/docs/data.md) · [Libraries and bundlers](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md) · [Examples](https://github.com/dean0x/markdown-script/blob/main/examples/README.md) · [Security](https://github.com/dean0x/markdown-script/blob/main/SECURITY.md) · [Contributing](https://github.com/dean0x/markdown-script/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/dean0x/markdown-script/blob/main/CHANGELOG.md)
+[Language](https://github.com/dean0x/markdown-script/blob/main/spec.md) · [Commands](https://github.com/dean0x/markdown-script/blob/main/docs/cli-reference.md) · [Live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md) · [Budgets, diffs and locks](https://github.com/dean0x/markdown-script/blob/main/docs/release-checks.md) · [Data and network access](https://github.com/dean0x/markdown-script/blob/main/docs/data.md) · [Libraries and bundlers](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md) · [Examples](https://github.com/dean0x/markdown-script/blob/main/examples/README.md) · [Security](https://github.com/dean0x/markdown-script/blob/main/SECURITY.md) · [Contributing](https://github.com/dean0x/markdown-script/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/dean0x/markdown-script/blob/main/CHANGELOG.md)
 
 Built by [Dean Sharon](https://github.com/dean0x). It builds the prompts behind [Devflow](https://github.com/dean0x/devflow), the meta harness for Claude Code. Works great with [Skim](https://github.com/dean0x/skim), the context optimizer for coding agents.

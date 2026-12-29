@@ -507,8 +507,9 @@ mds start ./notes --allow-net endoflife.date
 ```
 
 Exit codes: `0` after a stop, or after a "no" to the example; `2` for a folder that another
-program keeps, a question with no terminal, or a fault; `101` after a panic. A second Ctrl-C
-ends the program at once with `1`, and pages can then lack the stop text.
+program keeps, a question with no terminal, or a fault; `101` after a panic. A second Ctrl-C,
+1 second or more after the first, ends the program at once with `1`, and pages can then lack the
+stop text.
 
 After its first pages, the command prints the command that turns on the start by itself. It does
 not print it with `--quiet` or `--allow-net`.

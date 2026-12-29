@@ -4335,14 +4335,17 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | Code | Command | Meaning | Test |
 |------|---------|---------|------|
 | `0` | `start` | A stop ended the run | `a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window` |
+| `0` | `start` | With `--autostart`: the folder starts by itself, also when it did before | `autostart_on_a_folder_that_starts_by_itself_says_so` |
 | `0` | `allow` | The yes is stored or removed, or nothing is new | `remove_takes_the_yes_and_needs_no_terminal` |
 | `0` | `stop` | The program stopped, or no program keeps the folder | `stop_with_no_program_says_so_and_makes_nothing` |
 | `0` | `status` | The status was read, also with a page that has an error or with no program | `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
 | `0` | `read` | The page is live or old, and its text is on standard output | `a_live_page_goes_to_standard_output_byte_for_byte_by_both_of_its_paths`, `an_old_page_is_given_with_exit_0` |
+| `1` | `start` | A second Ctrl-C at a terminal, 1 second or more after the first, ended the program at once; pages can then lack the stop text | `only_a_later_signal_at_a_terminal_ends_the_program_at_once` |
 | `1` | `allow` | A person said no | `each_other_answer_is_no` |
 | `1` | `read` | The template has an error, or the live folder has no such page | `a_template_with_an_error_exits_1` |
 | `2` | `start`, `allow` | A question with no terminal | `with_no_terminal_start_and_allow_print_the_question_and_change_nothing` |
 | `2` | `start`, `allow`, `stop` | A program of another version keeps the folder; for `start`, any program | `a_program_of_another_version_is_not_touched`, `a_second_start_names_the_first_and_changes_nothing` |
+| `2` | `start` | With `--autostart`: the folder does not start by itself, for example when a window keeps it or `--allow-net` is also given | `autostart_where_the_system_may_not_change_registers_nothing`, `a_window_keeps_the_folder_so_autostart_says_stop_it_first`, `autostart_with_a_list_of_addresses_is_wrong_use` |
 | `2` | `status` | The status could not be read | `a_program_of_another_version_is_shown_and_one_with_no_answer_exits_2` |
 | `2` | `read` | Wrong use, a path in no live folder, or a fault of the state folder | `wrong_use_and_a_path_in_no_live_folder_exit_2`, `a_fault_of_the_state_folder_exits_2` |
 | `6` | `read` | No answer now | `a_page_whose_source_gives_no_answer_exits_6`, `with_no_program_and_after_a_stop_read_exits_6_and_names_start` |
@@ -4789,6 +4792,70 @@ The integration tests are in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs) a
 [`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs). The Git unit tests are in [`git.rs`](crates/mds-cli/src/git.rs).
 The renderer and stream tests are in [`output.rs`](crates/mds-cli/src/output.rs).
 The shared compiler exit tests are in [`build.rs`](crates/mds-cli/src/build.rs).
+
+### 7.14 Live pages
+
+A live folder holds templates in `_templates/`. `mds start` keeps one page for each, in the folder,
+and `mds read` gives one page. [Live pages](docs/runtime.md) describes their use, and the
+[CLI reference](docs/cli-reference.md#live-pages) gives the flags. The exit codes are in §7.9.
+`mds` asks before a template reads a network address: see "Replay and network access" in §4.12.
+
+**Templates and pages.** A `.mds` file below `_templates` gives the page with the same path and the
+ending `.md`: `_templates/ops/deploy.mds` gives `ops/deploy.md`. A file whose name starts with `_`
+is a part for imports, as in `mds build`. No link is followed. A name that can not be a page is
+named with its reason (`a_name_that_can_not_be_a_page_is_refused_with_its_reason`). A template with
+one question and a list of choices gives a list page and one answer page for each choice, in a
+folder with the name of the page. A choice gets an answer page if it has 1 to 64 of `a-z`, `0-9`,
+`_` and `-`, and starts with a letter or a digit. Each other template with a question gives one file
+with no answer (`a_page_with_two_questions_or_free_text_is_one_file_with_no_answer`). A live page
+can not have an output of messages (`an_output_of_messages_is_refused`). A page that decides can not
+use `cache: forever`. A folder has at most 2,000 pages, answer pages included.
+
+**Files.** A page file holds the header of the template, a notice, the text and the last line
+`<!-- live page, made by mds start from <template> -->`
+(`the_notice_stands_after_the_header_under_the_first_heading_or_at_the_top`). `mds` does not
+replace a file of a person, and it keeps a copy of an edit of a live page
+(`an_edited_page_is_kept_and_written_again`). In a Git repository, it names its pages in the exclude
+file, and it does not write a page that Git tracks
+(`git_reports_only_live_md_and_the_templates_during_a_run_and_after_the_stop`,
+`a_tracked_page_is_refused_also_after_a_branch_switch_and_keeps_its_bytes`).
+
+**Time.** A page *decides* when it has a question, or when an `@if` or `@elseif` condition or an
+`@for` list reads data. A page that decides names an end time. The end is the first of: the end of
+the `cache` time of each value from an address; with no such value, 10 minutes after the last read
+of its files; the next midnight (UTC), if it reads `today`. Each other page names the day of its
+last good check. `mds` sees a change of a file in about 2 seconds or less.
+
+**Page texts.** A notice holds no text from a source. `<source>` names an entry and its origin, the
+local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
+
+| State | Notice |
+|---|---|
+| current, decides | `Valid until <time>. If it is later now, or you can not get the time (date -u), do not act on this page. Read it again; if it is still too old, tell a person that the MDS engine does not run.` |
+| current, does not decide | `Confirmed on <day> (UTC). If that is not today or yesterday, the MDS engine does not run and this page can be old. LIVE.md says how a person starts it.` |
+| old | `OLD: <source> gives no answer since <time>. The value below is from <time>.` |
+| no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
+| waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
+| template with an error | `No answer now. The template of this page has an error (<code>, line <n>), since <time>. Do not use an earlier copy. mds status shows the error.` |
+| needs a value | ``This page has the question `<name>`. This file holds no answer. Run this command to read one answer: `<command>` `` |
+| choice left the list | ``No answer now. `<choice>` is no longer in the list of `<question>`, since <time>. Do not use an earlier copy.`` |
+| stopped, keeps its text | `NOT LIVE since <time>: the engine stopped. This page can be old. LIVE.md says how a person starts it.` |
+| stopped, keeps no text | `No answer now. The engine stopped, since <time>. Do not use an earlier copy. LIVE.md says how a person starts it.` |
+
+The day line starts with `Values were at most <age> old at the last check.` when the page has a value
+from an address, and with `Some values are read one time and not checked again.` for
+`cache: forever`. A page that read `today` says `If that is not today`. A page that waits for a yes
+and keeps its text adds `OLD: The value below is from <time>. It gets no new value before the yes.`
+
+A page that does not decide keeps its last good text when a source gives no answer. A page that
+decides keeps none. `on_fault: old` or `on_fault: no_answer` changes this. A template with an error
+gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`).
+
+**Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
+stop texts. A kill, a crash or a loss of power writes none.
+
+**Address.** While a program keeps a folder, it listens on `127.0.0.1`, on a random port, with a
+random path. Both are in the state folder. It only reads. `mds read` and `mds status` use it.
 
 ---
 
