@@ -137,6 +137,10 @@ We meet on Monday. On call this week: Ana.
 The text of a template is MDS. Look for `{{` and for lines that start with `@` in the old text.
 `mds` never replaces a file that it did not write. If Git still tracks the file, the page is not written, and `mds status` says why.
 
+When you remove a template, `mds` removes its page.
+It removes only a page with the text that it wrote, or with the last line of a live page.
+It keeps a copy of an edit first. Each other file at that name stays, and Git reports it again.
+
 ## A page that asks a question
 
 A template can ask a question with `ask:`. Put this template in `notes/_templates/escalate.mds`:

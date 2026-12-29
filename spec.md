@@ -4815,7 +4815,11 @@ use `cache: forever`. A folder has at most 2,000 pages, answer pages included.
 `<!-- live page, made by mds start from <template> -->`
 (`the_notice_stands_after_the_header_under_the_first_heading_or_at_the_top`). `mds` does not
 replace a file of a person, and it keeps a copy of an edit of a live page
-(`an_edited_page_is_kept_and_written_again`). In a Git repository, it names its pages in the exclude
+(`an_edited_page_is_kept_and_written_again`). When a template goes, `mds` removes its page only
+while the file has the text that `mds` wrote or the last line of a live page; an edit is kept first.
+Each other file at that name stays, and its name leaves the exclude file
+(`a_template_that_a_person_moves_to_the_name_of_its_page_stays`,
+`a_file_that_a_person_gave_to_git_stays_and_leaves_the_block`). In a Git repository, it names its pages in the exclude
 file, and it does not write a page that Git tracks
 (`git_reports_only_live_md_and_the_templates_during_a_run_and_after_the_stop`,
 `a_tracked_page_is_refused_also_after_a_branch_switch_and_keeps_its_bytes`). It writes the exclude

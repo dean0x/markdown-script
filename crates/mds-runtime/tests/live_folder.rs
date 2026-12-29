@@ -2040,3 +2040,126 @@ fn a_template_that_uses_a_live_page_is_refused_and_names_it() {
     assert!(imports.lines().all(|line| line != "made"), "{imports}");
     running.stop();
 }
+
+// ── A removal in a folder that runs ─────────────────────────────────────────
+
+/// A live folder in a repository that runs, with the pages `other` and `team`.
+fn a_team_that_runs() -> (Folder, Running) {
+    let live = Folder::in_repository();
+    live.template("other", "other\n");
+    live.template("team", "my own words\n");
+    let running = live.start();
+    live.holds("other.md", "other");
+    live.holds("team.md", "my own words");
+    (live, running)
+}
+
+/// `mv <from> <to>` in the live folder, also over a page, which is read-only.
+fn move_over(live: &Folder, from: &str, to: &str) {
+    #[cfg(windows)]
+    fs::remove_file(live.path(to)).unwrap();
+    fs::rename(live.path(from), live.path(to)).unwrap();
+}
+
+/// Let the hold of a look end, wait until the writer has no record of `page`, and let two
+/// more looks pass.
+#[track_caller]
+fn until_forgotten(live: &Folder, running: &Running, page: &str) {
+    let recorded = || {
+        let files = live.world.state_files().into_iter();
+        files
+            .filter(|file| {
+                file.parent()
+                    .is_some_and(|folder| folder.ends_with("pages"))
+            })
+            .filter_map(|file| fs::read(file).ok())
+            .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .any(|record| record["page"] == page)
+    };
+    until(&format!("the record of {page} stays"), || {
+        // The hold of a file that went ends by the clock of the test.
+        live.clock.pass(2);
+        assert!(running.look_now(LIMIT));
+        (!recorded()).then_some(())
+    });
+    assert!(running.look_now(LIMIT) && running.look_now(LIMIT));
+}
+
+/// Wait until Git reports exactly `lines` of the repository of the live folder.
+#[track_caller]
+fn until_reported(live: &Folder, lines: &[&str]) {
+    let repo = live.world.temp.path().join("repo");
+    let end = Instant::now() + LIMIT;
+    while status(&live.home(), &repo) != lines {
+        assert!(Instant::now() < end, "{:?}", status(&live.home(), &repo));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn kept_texts(live: &Folder) -> Vec<String> {
+    let kept = kept_edits(&live.folder).unwrap().into_iter();
+    kept.map(|edit| fs::read_to_string(edit.file).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_template_that_a_person_moves_to_the_name_of_its_page_stays() {
+    let (live, running) = a_team_that_runs();
+    move_over(&live, "_templates/team.mds", "team.md");
+    until_forgotten(&live, &running, "team");
+    assert_eq!(live.read("team.md").as_deref(), Some("my own words\n"));
+    assert_eq!(kept_texts(&live), [""; 0]);
+    until_reported(
+        &live,
+        &[
+            "?? notes/LIVE.md",
+            "?? notes/_templates/other.mds",
+            "?? notes/team.md",
+        ],
+    );
+    running.stop();
+}
+
+#[test]
+fn a_file_with_the_last_line_is_kept_and_removed_with_its_template() {
+    let (live, running) = a_team_that_runs();
+    let mine = text("team", "mine");
+    fs::remove_file(live.path("_templates/team.mds")).unwrap();
+    fs::remove_file(live.path("team.md")).unwrap();
+    live.put("team.md", &mine);
+    until_forgotten(&live, &running, "team");
+    assert!(!live.exists("team.md"));
+    assert_eq!(kept_texts(&live), [mine]);
+    running.stop();
+}
+
+#[test]
+fn a_file_that_a_person_gave_to_git_stays_and_leaves_the_block() {
+    let (live, running) = a_team_that_runs();
+    let repo = live.world.temp.path().join("repo");
+    move_over(&live, "_templates/team.mds", "team.md");
+    git(&live.home(), &repo, &["add", "-f", "notes/team.md"]);
+    until_forgotten(&live, &running, "team");
+    assert_eq!(live.read("team.md").as_deref(), Some("my own words\n"));
+    assert_eq!(kept_texts(&live), [""; 0]);
+    let exclude = repo.join(".git/info/exclude");
+    until("the block keeps the name of the file", || {
+        let block = fs::read_to_string(&exclude).ok()?;
+        (block.contains("other.md") && !block.contains("team.md")).then_some(())
+    });
+    running.stop();
+}
+
+#[test]
+fn a_template_that_goes_with_no_other_change_takes_its_page() {
+    let (live, running) = a_team_that_runs();
+    fs::remove_file(live.path("_templates/team.mds")).unwrap();
+    until_forgotten(&live, &running, "team");
+    assert!(!live.exists("team.md"));
+    assert_eq!(kept_texts(&live), [""; 0]);
+    until_reported(
+        &live,
+        &["?? notes/LIVE.md", "?? notes/_templates/other.mds"],
+    );
+    running.stop();
+}

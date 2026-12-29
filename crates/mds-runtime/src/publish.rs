@@ -10,7 +10,8 @@
 //! of the two is ours, and the next start sets the record right.
 //!
 //! A text that a person wrote is never lost: a changed page is kept before it is written
-//! again, and each other file stays.
+//! again, and each other file stays. A removal takes only a page with our text or our last
+//! line.
 //!
 //! In a repository a page is written and removed only when Git ignores it and tracks no
 //! file of its name; until Git said so, the write is answered "later".
@@ -689,19 +690,24 @@ impl Writer {
         self.fault(Point::Recorded, page)
     }
 
-    /// Remove the file of the page while it is ours, and then its record.
+    /// Remove the file of the page while it is ours, and then its record. A file of a
+    /// person stays, and only the record goes.
     fn take_away(&self, page: &str) -> Result<(), Failed> {
         let target = self.target(page)?;
         let _claim = self.claim(page)?;
-        let (record, wrote) = {
-            let state = self.state();
-            (
-                state.records.get(page).cloned(),
-                state.seen.contains_key(page),
-            )
-        };
         // With no record, no file of the page is ours.
-        let Some(record) = record else { return Ok(()) };
+        let Some(record) = self.state().records.get(page).cloned() else {
+            return Ok(());
+        };
+        let hashes = record.hashes();
+        // A removal needs no name back, so that this run wrote the page does not count.
+        let owner = |bytes: &[u8]| ownership(bytes, Some(&hashes), false);
+        // Git is not needed to leave a file of a person, also one that Git tracks now.
+        if let Ok(Some(bytes)) = self.present(page) {
+            if owner(&bytes) == Ownership::Person {
+                return self.forget(page);
+            }
+        }
         // Git is asked only where there is something to remove.
         if !matches!(
             fs::symlink_metadata(&target.path),
@@ -709,7 +715,6 @@ impl Writer {
         ) {
             self.admitted(page)?;
         }
-        let hashes = record.hashes();
         let (mut person, mut failed) = (false, None);
         let removed = remove_proven(&target, |file| {
             let size = file.metadata()?.len();
@@ -718,7 +723,7 @@ impl Writer {
                 failed = Some(Failed::from(TOO_LARGE));
                 return Ok(false);
             }
-            Ok(match ownership(&bytes, Some(&hashes), wrote) {
+            Ok(match owner(&bytes) {
                 Ownership::Ours => true,
                 Ownership::Edit => self
                     .keep(page, &bytes)
