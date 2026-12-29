@@ -17,8 +17,8 @@ use mds::{CompiledOutput, Date, MdsError, OnFault, Origin};
 use crate::refresh::{Fault, ValueError};
 use crate::text::safe_inline;
 
-/// How long a page that decides is good after the last read of the local files, when no
-/// value from an address ends it.
+/// How long a page that decides is good after the last read of the local files, when
+/// they end it ([`local_files_end`]).
 const LOCAL_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// The new days of the pages are spread over this time after midnight.
@@ -27,6 +27,13 @@ const DAY_SPREAD_SECONDS: u64 = 60 * 60;
 const PANIC_CODE: &str = "mds::internal";
 /// The code of a page whose compile ended the program.
 pub(crate) const CRASH_CODE: &str = "mds::live_crash";
+
+/// Whether the last read of the local files ends a page that decides: it read one besides
+/// its template, or it has no value and no `today` to end it. Else a long `cache` would
+/// keep an old local answer good.
+pub(crate) fn local_files_end(read_local: bool, has_values: bool, read_today: bool) -> bool {
+    read_local || !has_values && !read_today
+}
 
 /// The entry of a value and the origin that it is from.
 #[derive(Clone, Debug)]
@@ -538,13 +545,12 @@ impl Compiled<'_> {
             let next = self.day.start().and_then(|start| start.checked_add(DAY));
             (next.unwrap_or(UNIX_EPOCH), "today")
         });
-        let local = (self.decides
-            && self.values.is_empty()
-            && (self.read_local || !self.read_today))
-            .then(|| {
-                let end = self.local_read.checked_add(LOCAL_LIFETIME);
-                (end.unwrap_or(UNIX_EPOCH), "local files")
-            });
+        let local_files =
+            local_files_end(self.read_local, !self.values.is_empty(), self.read_today);
+        let local = (self.decides && local_files).then(|| {
+            let end = self.local_read.checked_add(LOCAL_LIFETIME);
+            (end.unwrap_or(UNIX_EPOCH), "local files")
+        });
         midnight.into_iter().chain(local)
     }
 

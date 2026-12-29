@@ -1266,3 +1266,113 @@ fn a_template_with_an_error_keeps_its_list_and_answer_pages_for_one_second() {
         site.writer.wait_for(page, "an error");
     }
 }
+
+#[test]
+fn a_long_cache_does_not_keep_the_local_file_of_a_list_past_its_ten_minutes() {
+    let world = World::new();
+    let server = Server::scripted(|_| {
+        reply(
+            "200 OK",
+            &[("content-type", "application/json")],
+            r#"{"state":"open"}"#,
+        )
+    });
+    let site = Site::new(&world, "docs");
+    site.template(
+        "deploy",
+        &format!(
+            "---\nask:\n  service: {{from: catalog.services}}\ndata:\n  \
+             catalog: ./catalog.json\n  gate: {{url: '{}', cache: 24h}}\n---\n\
+             It is {{{{gate.state}}}} for {{{{ask.service}}}}.\n",
+            server.url("/gate")
+        ),
+    );
+    // A name with no page: the end of the list is its own, and not that of an answer.
+    site.put("_templates/catalog.json", r#"{"services": ["a/b"]}"#);
+    site.allow(&["deploy"]);
+    let publisher = site.start(&["deploy"]);
+    site.writer
+        .wait_for("deploy", "Valid until 2030-03-17T17:56:40Z");
+    settle(&publisher);
+
+    // The publisher is not told of this change.
+    site.put(
+        "_templates/catalog.json",
+        r#"{"services": ["a/b", "billing"]}"#,
+    );
+    pass(&site, &publisher, 8 * 60);
+
+    let list = site.writer.wait_for("deploy", "service-billing.md");
+    assert!(list.contains("Valid until 2030-03-17T18:04:40Z"), "{list}");
+    let answer = site.writer.wait_for("deploy/service-billing", "It is open");
+    assert!(
+        answer.contains("Valid until 2030-03-17T18:04:40Z"),
+        "{answer}"
+    );
+    assert_eq!(server.count(), 1);
+}
+
+#[test]
+fn a_list_from_an_address_with_a_local_file_ends_ten_minutes_after_the_last_read() {
+    let world = World::new();
+    // A name with no page: the end of the list is its own, and not that of an answer.
+    let server = Server::scripted(|_| {
+        reply(
+            "200 OK",
+            &[("content-type", "application/json")],
+            r#"["a/b"]"#,
+        )
+    });
+    let site = Site::new(&world, "docs");
+    site.template(
+        "deploy",
+        &format!(
+            "---\nask:\n  service: {{from: catalog}}\ndata:\n  \
+             catalog: {{url: '{}', cache: 24h}}\n---\n\
+             @import \"./words.mds\" as words\n\n{{{{words.note()}}}} {{{{ask.service}}}}.\n",
+            server.url("/list")
+        ),
+    );
+    site.put(
+        "_templates/words.mds",
+        "@define note():\nThe rules.\n@end\n",
+    );
+    site.allow(&["deploy"]);
+    let publisher = site.start(&["deploy"]);
+    site.writer
+        .wait_for("deploy", "Valid until 2030-03-17T17:56:40Z");
+    settle(&publisher);
+
+    pass(&site, &publisher, 8 * 60);
+
+    site.writer
+        .wait_for("deploy", "Valid until 2030-03-17T18:04:40Z");
+    assert_eq!((site.checks.of("deploy") > 2, server.count()), (true, 1));
+}
+
+#[test]
+fn a_list_from_an_address_with_only_its_template_keeps_the_end_of_the_address() {
+    let world = World::new();
+    let server = Server::scripted(|_| {
+        reply(
+            "200 OK",
+            &[("content-type", "application/json")],
+            r#"["a/b"]"#,
+        )
+    });
+    let site = Site::new(&world, "docs");
+    site.template(
+        "deploy",
+        &format!(
+            "---\nask:\n  service: {{from: catalog}}\ndata:\n  \
+             catalog: {{url: '{}', cache: 24h}}\n---\nFor {{{{ask.service}}}}.\n",
+            server.url("/list")
+        ),
+    );
+    site.allow(&["deploy"]);
+    let publisher = site.start(&["deploy"]);
+
+    site.writer
+        .wait_for("deploy", "Valid until 2030-03-18T17:46:40Z");
+    settle(&publisher);
+}

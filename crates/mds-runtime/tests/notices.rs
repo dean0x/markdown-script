@@ -74,7 +74,8 @@ fn state(body: &str, decides: bool, values: &[PageValue], now: u64) -> State {
         day: Date::parse("2026-12-28").unwrap(),
         on_fault: None,
         has_ask: false,
-        read_local: true,
+        // A page with values reads no local file, which would end it after 10 minutes.
+        read_local: values.is_empty(),
         local_read: at(0),
         values,
         shown_day: None,

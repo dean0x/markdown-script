@@ -209,10 +209,23 @@ fn a_page_with_only_local_data_ends_ten_minutes_after_the_last_read() {
     // A page with `ask:` and no value has this end too.
     page.read_local = false;
     assert_eq!(end(&page.state(2 * MINUTE)), at(11 * MINUTE));
-    // A value from an address has its own end.
+    // With only its template, a value from an address has its own end.
     page.values = vec![value("gate", 0, HOUR)];
-    page.read_local = true;
     assert_eq!(end(&page.state(2 * MINUTE)), at(HOUR));
+    // With a local file too, the earlier of the two ends counts.
+    page.read_local = true;
+    assert_eq!(end(&page.state(2 * MINUTE)), at(11 * MINUTE));
+    page.values = vec![value("gate", 0, 5 * MINUTE)];
+    assert_eq!(end(&page.state(2 * MINUTE)), at(5 * MINUTE));
+    // A page that does not decide has no end.
+    page.decides = false;
+    assert!(matches!(
+        page.state(2 * MINUTE),
+        State::Now {
+            good: Good::Confirmed(_),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -226,9 +239,11 @@ fn today_ends_at_the_next_utc_midnight() {
     assert_eq!(end(&page.state(0)), at(10 * MINUTE));
     page.local_read = TO_MIDNIGHT - MINUTE;
     assert_eq!(end(&page.state(TO_MIDNIGHT - MINUTE)), at(TO_MIDNIGHT));
-    // With a value: the local files do not count.
+    // With a value, the local files count too.
     page.local_read = 0;
     page.values = vec![value("gate", 0, 24 * HOUR)];
+    assert_eq!(end(&page.state(0)), at(10 * MINUTE));
+    page.read_local = false;
     assert_eq!(end(&page.state(0)), at(TO_MIDNIGHT));
     page.values = vec![value("gate", 0, HOUR)];
     assert_eq!(end(&page.state(0)), at(HOUR));
@@ -826,4 +841,70 @@ fn a_page_that_shows_today_is_compiled_again_at_midnight() {
 
     let text = site.writer.wait_for("dated", "\non 2030-03-18");
     assert!(text.contains("Confirmed on 2030-03-18"), "{text}");
+}
+
+#[test]
+fn a_long_cache_does_not_keep_a_local_file_past_its_ten_minutes() {
+    let world = World::new();
+    let server = telling(&Arc::new(Mutex::new("1".to_owned())));
+    let site = Site::new(&world, "docs");
+    let data = [("gate", server.url("/g"), "24h")];
+    let template = network(&data, "@if gate.id == \"1\":\n{{d.n}}\n@end")
+        .replace("data:\n", "data:\n  d: ./d.json\n");
+    site.template("p", &template);
+    site.put("_templates/d.json", r#"{"n": "one"}"#);
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer
+        .wait_for("p", "Valid until 2030-03-17T17:56:40Z");
+    settle(&publisher);
+
+    // The publisher is not told of this change.
+    site.put("_templates/d.json", r#"{"n": "two"}"#);
+    pass(&site, &publisher, 8 * 60);
+
+    let text = site.writer.wait_for("p", "two");
+    assert!(text.contains("Valid until 2030-03-17T18:04:40Z"), "{text}");
+    assert_eq!(server.count(), 1);
+}
+
+#[test]
+fn a_page_with_only_an_address_keeps_the_end_of_the_address() {
+    let world = World::new();
+    let server = telling(&Arc::new(Mutex::new("1".to_owned())));
+    let site = Site::new(&world, "docs");
+    let data = [("gate", server.url("/g"), "24h")];
+    site.template("p", &network(&data, "@if gate.id == \"1\":\nopen\n@end"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    let text = site
+        .writer
+        .wait_for("p", "Valid until 2030-03-18T17:46:40Z");
+    settle(&publisher);
+
+    pass(&site, &publisher, 11 * 60);
+
+    assert_eq!(site.writer.file("p").unwrap(), text);
+    assert_eq!((site.checks.of("p"), server.count()), (2, 1));
+}
+
+#[test]
+fn a_listed_folder_with_no_page_is_local_data_too() {
+    let world = World::new();
+    let server = telling(&Arc::new(Mutex::new("1".to_owned())));
+    let site = Site::new(&world, "docs");
+    std::fs::create_dir(site.path("_templates/freezes")).unwrap();
+    let data = [("gate", server.url("/g"), "24h")];
+    let template = network(
+        &data,
+        "@if gate.id == \"1\":\nopen\n@end\n{{ length(freezes) }}",
+    )
+    .replace("data:\n", "data:\n  freezes: {pages: ./freezes}\n");
+    site.template("p", &template);
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+
+    site.writer
+        .wait_for("p", "Valid until 2030-03-17T17:56:40Z");
+    settle(&publisher);
 }

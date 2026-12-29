@@ -299,10 +299,14 @@ A page decides when it has a question, or when an `@if` condition or an `@for` l
 A page that decides shows no old value. A page that does not decide keeps its last good text.
 A template can change this with `on_fault: old` or `on_fault: no_answer`.
 
-A page that decides has an exact end time. With no value from an address, it is good for 10 minutes after the last read of its files.
-A value from an address is good for the `cache` time of its entry, 10 minutes if it has none.
-A page that reads `today` ends at midnight (UTC) at the latest.
-`mds` reads each value again before its time ends, while the [limit of requests](#limits) permits.
+A page that decides has an exact end time. The earliest of these ends counts:
+
+- A value from an address is good for the `cache` time of its entry, 10 minutes if it has none.
+- A local file that the page reads, besides its template, is good for 10 minutes after the last read. A long `cache` time does not change this.
+- A page with no value from an address that does not read `today` is also good for 10 minutes after the last read of its files.
+- A page that reads `today` ends at midnight (UTC) at the latest.
+
+`mds` reads the local files and each value again before their time ends. For the values, the [limit of requests](#limits) must permit it.
 
 A page that waits for a yes keeps its last good values, with their time, under this line:
 `OLD: The value below is from <time>. It gets no new value before the yes.`

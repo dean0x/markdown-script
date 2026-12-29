@@ -4843,9 +4843,20 @@ the work tree (`a_git_folder_outside_the_project_is_accepted_once_it_names_the_w
 
 **Time.** A page *decides* when it has a question, or when an `@if` or `@elseif` condition or an
 `@for` list reads data. A page that decides names an end time. The end is the first of: the end of
-the `cache` time of each value from an address; with no such value, 10 minutes after the last read
-of its files; the next midnight (UTC), if it reads `today`. Each other page names the day of its
-last good check. `mds` sees a change of a file in about 2 seconds or less.
+the `cache` time of each value from an address; 10 minutes after the last read of its local files;
+the next midnight (UTC), if it reads `today`. The 10 minutes count when the page reads a local file
+or lists a folder besides its template. They also count when the page has no value from an address
+and does not read `today`. `mds` then makes the page again from its files after 8 minutes, which
+sends no request for a value that is still good. A list page and the pages of its answers follow
+the same rule. Each other page names the day of its last good check. `mds` sees a change of a file
+in about 2 seconds or less
+(`a_page_with_only_local_data_ends_ten_minutes_after_the_last_read`,
+`a_long_cache_does_not_keep_a_local_file_past_its_ten_minutes`,
+`a_page_with_only_an_address_keeps_the_end_of_the_address`,
+`a_listed_folder_with_no_page_is_local_data_too`,
+`a_long_cache_does_not_keep_the_local_file_of_a_list_past_its_ten_minutes`,
+`a_list_from_an_address_with_a_local_file_ends_ten_minutes_after_the_last_read`,
+`a_list_from_an_address_with_only_its_template_keeps_the_end_of_the_address`).
 
 **Page texts.** A notice holds no text from a source. `<source>` names an entry and its origin, the
 local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.

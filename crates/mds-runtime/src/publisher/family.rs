@@ -14,7 +14,7 @@ use super::{fixed, page_value, Basis, Core, Page, Used, LOCAL_LIFETIME};
 use crate::answers::{
     answer_page, answer_text, line, link, list_text, no_page, one_line, parts_of, NoPage, MAX_PAGES,
 };
-use crate::page::{Body, Compiled, Good, Left, PageValue, Refused, Source, State};
+use crate::page::{local_files_end, Body, Compiled, Good, Left, PageValue, Refused, Source, State};
 use crate::refresh::{Given, ValueError};
 use crate::snapshot::Files;
 use crate::text::safe_inline;
@@ -82,10 +82,20 @@ pub(super) struct Listing {
     pub(super) used: Vec<Used>,
     day: Date,
     pub(super) local_read: SystemTime,
+    /// The compile read local data besides its template.
+    read_local: bool,
     /// The files and folders that the compile read.
     pub(super) read: Vec<PathBuf>,
     /// They are read again for a new list.
     pub(super) read_again: bool,
+}
+
+impl Listing {
+    /// The last read of the local files ends the list, so they are read again before. A
+    /// list page decides and reads no `today`.
+    pub(super) fn ends_with_its_files(&self) -> bool {
+        local_files_end(self.read_local, !self.used.is_empty(), false)
+    }
 }
 
 /// A compile of a page with `ask:` that had no answer.
@@ -98,6 +108,8 @@ pub(super) struct Asked {
     /// The declared `cache` of each request of the rounds.
     pub(super) caches: HashMap<RequestId, DeclaredCache>,
     pub(super) read: Vec<String>,
+    /// Whether `read` has more than the template.
+    pub(super) read_local: bool,
     pub(super) list_entry: Option<String>,
     pub(super) questions: Vec<AskQuestion>,
 }
@@ -390,6 +402,7 @@ impl Core {
             values,
             caches,
             read,
+            read_local,
             list_entry,
             questions,
         } = asked;
@@ -467,6 +480,7 @@ impl Core {
             used,
             day,
             local_read,
+            read_local,
             read: read.iter().map(PathBuf::from).collect(),
             read_again: false,
         };
@@ -615,7 +629,7 @@ impl Core {
             day: listing.day,
             on_fault: None,
             has_ask: true,
-            read_local: true,
+            read_local: listing.read_local,
             local_read: listing.local_read,
             values: &values,
             shown_day: None,

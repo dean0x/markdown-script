@@ -52,8 +52,8 @@ use crate::jobs::{entry_of, Finished, Jobs, Round, Work};
 use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
 use crate::page::{
-    new_day_at, Body, Broken, Compiled, Good, Held, Kept as OldText, PageValue, Refused, Source,
-    State, CRASH_CODE,
+    local_files_end, new_day_at, Body, Broken, Compiled, Good, Held, Kept as OldText, PageValue,
+    Refused, Source, State, CRASH_CODE,
 };
 use crate::policy::folder_policy;
 use crate::refresh::{
@@ -240,16 +240,22 @@ impl Kept {
         })
     }
 
-    /// Only the local files and the day end this page.
+    /// The last read of the local files ends this page, so they are read again before.
     fn ends_with_its_files(&self) -> bool {
         self.result.decides
-            && self.used.is_empty()
-            && (read_local(&self.result) || !self.result.read_today)
+            && local_files_end(
+                read_local(&self.result),
+                !self.used.is_empty(),
+                self.result.read_today,
+            )
     }
 }
 
+/// Whether the compile read local data besides its template.
 fn read_local(result: &CompileResult) -> bool {
-    !result.dependencies.is_empty() || !result.pages.is_empty()
+    !result.dependencies.is_empty()
+        || !result.pages.is_empty()
+        || !result.dependency_dirs.is_empty()
 }
 
 /// A value that the page needs and that is not there.
@@ -1021,6 +1027,7 @@ impl Core {
                         day,
                         values,
                         caches: drive.caches,
+                        read_local: read.iter().any(|key| *key != template),
                         read,
                         list_entry,
                         questions,
@@ -1674,7 +1681,7 @@ impl Core {
                 kept.seen.iter().chain(&kept.folders).cloned().collect()
             }
             Basis::List(list)
-                if list.used.is_empty() && !list.read_again && due(list.local_read) =>
+                if list.ends_with_its_files() && !list.read_again && due(list.local_read) =>
             {
                 list.read_again = true;
                 list.read.clone()
@@ -1699,8 +1706,7 @@ impl Core {
             ),
             Basis::List(list) => (
                 &list.used,
-                list.used
-                    .is_empty()
+                list.ends_with_its_files()
                     .then_some((list.local_read, list.read_again)),
             ),
             _ => return None,
