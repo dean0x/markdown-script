@@ -1021,19 +1021,22 @@ fn a_request_of_a_new_list_that_an_older_compile_forgot_is_named_again() {
     });
     let world = World::new();
     let site = Site::new(&world, "docs");
-    let data = |path: &str| format!("data:\n  v: {{url: '{}/{path}'}}\n", server.url(""));
+    let data = |entry: &str, path: &str| {
+        format!("data:\n  {entry}: {{url: '{}/{path}'}}\n", server.url(""))
+    };
     let plain = |word: &str| {
-        let data = data("one");
-        format!("---\n{data}---\n{word} {{{{v.names}}}}\n")
+        let data = data("w", "one");
+        format!("---\n{data}---\n{word} {{{{w.names}}}}\n")
     };
     let list = format!(
         "---\nask:\n  s: {{from: v.names}}\n{}---\nfor {{{{ask.s}}}}\n",
-        data("two")
+        data("v", "two")
     );
-    // The yes is for both addresses.
+    // The yes is for both requests, each of its own entry.
     site.template("a", &list);
     site.allow(&["a"]);
     site.template("a", &plain("first"));
+    site.allow(&["a"]);
     let publisher = site.start(&["a"]);
     site.writer.wait_for("a", "first");
     settle(&publisher);

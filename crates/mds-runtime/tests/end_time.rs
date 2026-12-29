@@ -153,7 +153,7 @@ fn kind(state: &State) -> &'static str {
         State::Now { .. } => "now",
         State::Old { .. } => "old",
         State::NoAnswer { .. } => "no answer",
-        State::NeedsYes => "needs yes",
+        State::NeedsYes { .. } => "needs yes",
         State::Broken(_) => "broken",
         State::Stopped { .. } => "stopped",
         State::NeedsAnswers { .. } => "needs answers",
@@ -454,6 +454,10 @@ fn an_end_a_fault_a_stop_and_a_removed_yes_change_the_version() {
     let mut other = Page::new(vec![value("gate", 0, HOUR)]);
     other.output = CompiledOutput::Markdown("# Gate\n\nNo\n".to_owned());
     let broken = State::Broken(Broken::panicked(at(0)));
+    let State::Stopped { kept, .. } = quiet.state(0).stopped(at(0)) else {
+        panic!("a stopped page");
+    };
+    let waits = State::NeedsYes { kept };
     let pairs = [
         (
             "end of a deciding page",
@@ -472,7 +476,16 @@ fn an_end_a_fault_a_stop_and_a_removed_yes_change_the_version() {
             quiet.state(HOUR),
             quiet.state(HOUR).stopped(at(0)),
         ),
-        ("removed yes", quiet.state(0), State::NeedsYes),
+        (
+            "removed yes",
+            quiet.state(0),
+            State::NeedsYes { kept: None },
+        ),
+        (
+            "waits with its text",
+            State::NeedsYes { kept: None },
+            waits.clone(),
+        ),
         ("broken", quiet.state(0), broken),
         ("other text", quiet.state(0), other.state(0)),
     ];
@@ -494,14 +507,20 @@ fn a_stop_keeps_text_only_on_a_page_that_does_not_decide() {
     let text = "# Gate\n\nYes\n".to_owned();
     let quiet = Page::new(vec![value("gate", 0, HOUR)]);
     assert_eq!(kept(quiet.state(0)), Some((text.clone(), false)));
-    assert_eq!(kept(quiet.state(HOUR)), Some((text, true)));
+    assert_eq!(kept(quiet.state(HOUR)), Some((text.clone(), true)));
 
     let mut deciding = Page::deciding(vec![value("gate", 0, HOUR)]);
     assert_eq!(kept(deciding.state(0)), None);
     deciding.on_fault = Some(OnFault::Old);
     assert_eq!(kind(&deciding.state(HOUR)), "old");
     assert_eq!(kept(deciding.state(HOUR)), None);
-    assert_eq!(kept(State::NeedsYes), None);
+    assert_eq!(kept(State::NeedsYes { kept: None }), None);
+    // A page that waits with its text keeps it at a stop.
+    let State::Stopped { kept: of_old, .. } = quiet.state(HOUR).stopped(at(0)) else {
+        panic!("a stopped page");
+    };
+    let waits = State::NeedsYes { kept: of_old };
+    assert_eq!(kept(waits), Some((text.clone(), true)));
 
     // A second stop keeps the time of the first one.
     let twice = quiet.state(0).stopped(at(0)).stopped(at(MINUTE));

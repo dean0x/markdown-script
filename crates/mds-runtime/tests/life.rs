@@ -25,7 +25,7 @@ use mds_runtime::trust::{give, PersonAtTerminal};
 use support::live::page;
 use support::running::{until, Folder};
 use support::site::{Checks, LIMIT};
-use support::{git, Gate, Server};
+use support::{git, reply, Gate, Server};
 
 // ── What the tests share ────────────────────────────────────────────────────
 
@@ -404,7 +404,146 @@ fn a_yes_that_is_taken_away_stops_the_value() {
     looked(&running);
     mds_runtime::trust::remove(&live.folder).unwrap();
     looked(&running);
-    live.holds("node.md", "waits for a yes");
+    let waits = live.holds("node.md", "waits for a yes");
+    assert!(waits.contains(KEPT_FROM), "{waits}");
+    assert!(waits.contains("\nid 1\n"), "{waits}");
+}
+
+// ── A page that waits for a yes keeps its text ──────────────────────────────
+
+/// The line of a text that was good at the start of the clock of a test.
+const KEPT_FROM: &str = "OLD: The value below is from 2030-03-17T17:46:40Z. It gets no new value \
+                         before the yes.";
+
+/// A server whose value says which fixed text the request had.
+fn by_query() -> Server {
+    Server::scripted(|head| {
+        let value = if head.contains("x=other") {
+            "fresh"
+        } else {
+            "kept"
+        };
+        let body = format!(r#"{{"id":"{value}"}}"#);
+        reply("200 OK", &[("content-type", "application/json")], &body)
+    })
+}
+
+/// A template with the value of the query `x={query}`, with the lines `header` first.
+fn queried(server: &Server, query: &str, header: &str) -> String {
+    let url = server.url(&format!("/g?x={query}"));
+    format!("---\n{header}data:\n  g: {{url: '{url}', cache: 1h}}\n---\nid {{{{g.id}}}}\n")
+}
+
+/// The template changes while the page runs: it waits for a yes and keeps its last good
+/// text with the time of its value, also after a stop and a restart. The changed request
+/// does not leave. The new yes gives the new value.
+#[test]
+fn a_page_that_waits_for_a_new_yes_keeps_its_last_text() {
+    let server = by_query();
+    let live = Folder::new();
+    live.template("node", &queried(&server, "one", ""));
+    allow(&live, "node");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "id kept");
+    looked(&running);
+    live.clock.pass(60);
+    live.template("node", &queried(&server, "other", ""));
+    looked(&running);
+    let waits = live.holds("node.md", "waits for a yes");
+    assert!(waits.contains(KEPT_FROM), "{waits}");
+    assert!(waits.contains("\nid kept\n"), "{waits}");
+    drop(running);
+    let stopped = whole(&live, "node.md");
+    assert!(stopped.starts_with("NOT LIVE since "), "{stopped}");
+    assert!(
+        stopped.contains("\nOLD: The value below is from 2030-03-17T17:46:40Z.\n"),
+        "{stopped}"
+    );
+    assert!(stopped.contains("\nid kept\n"), "{stopped}");
+
+    let running = live.start_with(still(&live));
+    looked(&running);
+    let again = live.holds("node.md", "waits for a yes");
+    assert!(again.contains(KEPT_FROM), "{again}");
+    assert!(again.contains("\nid kept\n"), "{again}");
+    assert_eq!(server.count(), 1, "{:?}", server.heads());
+
+    allow(&live, "node");
+    looked(&running);
+    let fresh = live.holds("node.md", "id fresh");
+    assert!(!fresh.contains("waits for a yes"), "{fresh}");
+    assert!(!fresh.contains("OLD"), "{fresh}");
+    assert_eq!(server.count(), 2);
+}
+
+/// The template changes while no program runs: the page that starts waits for a yes and
+/// keeps the text of the run before. A page that is removed leaves no copy of it.
+#[test]
+fn a_change_while_nothing_runs_keeps_the_last_text() {
+    let server = by_query();
+    let live = Folder::new();
+    live.template("node", &queried(&server, "one", ""));
+    allow(&live, "node");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "id kept");
+    looked(&running);
+    drop(running);
+    live.template("node", &queried(&server, "other", ""));
+    let running = live.start_with(still(&live));
+    looked(&running);
+    let waits = live.holds("node.md", "waits for a yes");
+    assert!(waits.contains(KEPT_FROM), "{waits}");
+    assert!(waits.contains("\nid kept\n"), "{waits}");
+    assert_eq!(server.count(), 1, "{:?}", server.heads());
+
+    let copies = || {
+        let files = live.world.state_files().into_iter();
+        let texts = files.filter_map(|file| fs::read_to_string(file).ok());
+        texts.filter(|text| text.contains("id kept")).count()
+    };
+    assert_eq!(copies(), 1, "control");
+    fs::remove_file(live.path("_templates/node.mds")).unwrap();
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    live.gone("node.md");
+    assert_eq!(copies(), 0);
+}
+
+/// A page that decides, and a template that asks for no answer, show only that they wait.
+#[test]
+fn a_page_that_asks_for_no_old_text_shows_only_that_it_waits() {
+    let server = by_query();
+    let deciding = |query: &str| {
+        let url = server.url(&format!("/g?x={query}"));
+        page(
+            &[format!("g: {{url: '{url}', cache: 1h}}")],
+            "@if g.id == \"kept\":\nid kept\n@end",
+        )
+    };
+    let no_answer = |query: &str| queried(&server, query, "on_fault: no_answer\n");
+    let added = |query: &str| {
+        let header = if query == "one" {
+            ""
+        } else {
+            "on_fault: no_answer\n"
+        };
+        queried(&server, query, header)
+    };
+    let cases: [&dyn Fn(&str) -> String; 3] = [&deciding, &no_answer, &added];
+    for (number, template) in cases.into_iter().enumerate() {
+        let live = Folder::new();
+        live.template("node", &template("one"));
+        allow(&live, "node");
+        let running = live.start_with(still(&live));
+        live.holds("node.md", "id kept");
+        looked(&running);
+        live.template("node", &template("other"));
+        looked(&running);
+        let waits = live.holds("node.md", "waits for a yes");
+        assert!(!waits.contains("id kept"), "{number}: {waits}");
+        assert!(!waits.contains("OLD"), "{number}: {waits}");
+    }
 }
 
 #[test]

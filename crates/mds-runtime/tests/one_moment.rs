@@ -145,7 +145,7 @@ fn a_file_over_the_limit_of_the_kept_bytes_is_refused_before_it_is_read() {
 // ── What a reader sees ──────────────────────────────────────────────────────
 
 fn view(name: &str, text: &str, revision: u64) -> PageView {
-    let state = State::NeedsYes;
+    let state = State::NeedsYes { kept: None };
     PageView {
         name: name.to_owned(),
         shown: Some(Shown {

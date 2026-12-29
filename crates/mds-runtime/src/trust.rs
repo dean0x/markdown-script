@@ -6,12 +6,16 @@
 //! changes and writes the file under a lock. An origin list of `--allow-net` is a yes
 //! for one run; it is never stored.
 //!
+//! A yes is for the fixed text of each request too: a program that can edit a template
+//! must not be able to send other text with an old yes. A record holds hashes of that
+//! text, never the text.
+//!
 //! No error and no `Debug` shows a secret value, an answer, a header value or the path
-//! or query of a URL: a record holds names and origins only.
+//! or query of a URL: a record holds names, origins and hashes only.
 
 use std::fmt;
 
-use mds::{AllowItem, CheckedUrl, EntrySends, Method, Origin, SentSource};
+use mds::{AllowItem, CheckedUrl, EntrySends, FixedText, Method, Origin, SentSource};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::is_own_address;
@@ -103,6 +107,24 @@ pub enum Check {
     Refused(Refused),
 }
 
+/// A part of the fixed text of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextPart {
+    Address,
+    Query,
+    Headers,
+    Body,
+}
+
+/// How a record differs from the stored yes of its entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SinceYes {
+    /// The yes was for this other origin.
+    Origin(Origin),
+    /// The yes was for this origin, with other text in these parts.
+    Text(Vec<TextPart>),
+}
+
 /// Why a yes was not changed.
 #[derive(Debug)]
 pub enum TrustError {
@@ -116,7 +138,8 @@ pub enum TrustError {
         limit: usize,
         what: &'static str,
     },
-    /// A record holds a kind of source that this version can not store.
+    /// A record holds a kind of source that this version can not store, or no hashes of
+    /// its fixed text.
     Unknown,
 }
 
@@ -127,7 +150,7 @@ impl fmt::Display for TrustError {
             Self::Refused(refused) => refused.fmt(f),
             Self::Changed => f.write_str("the folder is not the folder of the question"),
             Self::TooMany { limit, what } => write!(f, "more than {limit} {what}"),
-            Self::Unknown => f.write_str("this version can not store a source of a request"),
+            Self::Unknown => f.write_str("this version can not store a record of a request"),
         }
     }
 }
@@ -201,8 +224,31 @@ impl Grant {
             .find_map(|record| never(record, &both))
     }
 
+    /// What `record` changes against the stored yes of its entry. `None` when the entry
+    /// has no yes, or when its yes has the origin and the fixed text of the record.
+    #[must_use]
+    pub fn since_yes(&self, record: &EntrySends) -> Option<SinceYes> {
+        let mut of_entry = self
+            .records
+            .iter()
+            .filter(|yes| yes.module == record.module && yes.entry == record.entry)
+            .peekable();
+        let other = of_entry.peek()?.origin.clone();
+        // Of several yes of the origin, the one that is nearest says what changed.
+        let parts = of_entry
+            .filter(|yes| yes.origin == record.origin)
+            .map(|yes| other_parts(yes.fixed_text, record.fixed_text))
+            .min_by_key(Vec::len);
+        match parts {
+            None => Some(SinceYes::Origin(other)),
+            Some(parts) => (!parts.is_empty()).then_some(SinceYes::Text(parts)),
+        }
+    }
+
     /// The yes of one run with `--allow-net`: the records of the start list `start`
-    /// whose origin is in `items`, with no free answer. The stored yes is not read.
+    /// whose origin is in `items`, with no free answer. A run names origins, not texts,
+    /// so its records cover each fixed text of a listed origin. The stored yes is not
+    /// read.
     ///
     /// # Errors
     ///
@@ -214,13 +260,15 @@ impl Grant {
         let mut records: Vec<EntrySends> = Vec::new();
         for record in start {
             let listed = items.iter().any(|item| item.origin() == record.origin);
-            if !listed || free_question(record).is_some() || records.contains(record) {
+            let mut any_text = record.clone();
+            any_text.fixed_text = None;
+            if !listed || free_question(record).is_some() || records.contains(&any_text) {
                 continue;
             }
             if records.len() == MAX_RECORDS {
                 return Err(too_many_records());
             }
-            records.push(record.clone());
+            records.push(any_text);
         }
         Ok(Self {
             records,
@@ -293,7 +341,9 @@ impl Grant {
 }
 
 /// Add the records `seen`, those that the person saw, to the yes of `folder`. `seen`
-/// names each origin of an entry that it holds: an older origin of that entry is removed.
+/// names each origin of an entry that it holds: an older origin of that entry is removed,
+/// and so is an older fixed text. Each record has the hashes of its fixed text, as the
+/// list functions give it.
 ///
 /// # Errors
 ///
@@ -324,7 +374,11 @@ pub fn give(
     records.retain(|old| {
         let mut named = seen.iter().filter(|new| same_entry(old, new)).peekable();
         named.peek().is_none()
-            || named.any(|new| new.origin == old.origin && new.method == old.method)
+            || named.any(|new| {
+                new.origin == old.origin
+                    && new.method == old.method
+                    && new.fixed_text == old.fixed_text
+            })
     });
     for new in seen {
         if !records.iter().any(|old| old.covers(new)) {
@@ -369,6 +423,22 @@ fn too_many_origins() -> TrustError {
         limit: MAX_ORIGINS,
         what: "origins",
     }
+}
+
+/// The parts in which the fixed text of a record differs from that of its yes.
+fn other_parts(yes: Option<FixedText>, record: Option<FixedText>) -> Vec<TextPart> {
+    let Some((yes, record)) = yes.zip(record) else {
+        return Vec::new();
+    };
+    [
+        (TextPart::Address, yes.address != record.address),
+        (TextPart::Query, yes.query != record.query),
+        (TextPart::Headers, yes.headers != record.headers),
+        (TextPart::Body, yes.body != record.body),
+    ]
+    .into_iter()
+    .filter_map(|(part, other)| other.then_some(part))
+    .collect()
 }
 
 /// The question whose free answer `record` takes.
@@ -430,6 +500,18 @@ struct StoredRecord {
     method: String,
     secrets: Vec<String>,
     sources: Vec<StoredSource>,
+    /// Required: a file without it is no yes.
+    fixed_text: StoredText,
+}
+
+/// The hashes of the fixed text, each as 64 hex digits.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredText {
+    address: String,
+    query: String,
+    headers: String,
+    body: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -503,7 +585,22 @@ fn parsed(text: &str) -> Option<Origin> {
     (written(&origin) == text).then_some(origin)
 }
 
+fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The hash of the text of the file, only in the form that [`hex`] gives.
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    let mut hash = [0; 32];
+    for (byte, pair) in hash.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    (hex(&hash) == text).then_some(hash)
+}
+
 fn stored(record: &EntrySends) -> Option<StoredRecord> {
+    // A record with no hashes covers each fixed text: no yes of a person is that wide.
+    let fixed = record.fixed_text?;
     let sources = record
         .sources
         .iter()
@@ -536,6 +633,12 @@ fn stored(record: &EntrySends) -> Option<StoredRecord> {
         method: record.method.as_str().to_owned(),
         secrets: record.secrets.clone(),
         sources,
+        fixed_text: StoredText {
+            address: hex(&fixed.address),
+            query: hex(&fixed.query),
+            headers: hex(&fixed.headers),
+            body: hex(&fixed.body),
+        },
     })
 }
 
@@ -566,9 +669,17 @@ fn loaded(record: StoredRecord) -> Option<EntrySends> {
             })
         })
         .collect::<Option<_>>()?;
+    let text = record.fixed_text;
+    let fixed = FixedText::new(
+        unhex(&text.address)?,
+        unhex(&text.query)?,
+        unhex(&text.headers)?,
+        unhex(&text.body)?,
+    );
     Some(
         EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)
             .with_secrets(record.secrets)
-            .with_sources(sources),
+            .with_sources(sources)
+            .with_fixed_text(fixed),
     )
 }

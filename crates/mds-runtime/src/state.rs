@@ -481,6 +481,11 @@ impl LiveFolder {
         self.state.child("pages")
     }
 
+    /// The folder of the texts that pages keep for a later run, made when it is missing.
+    pub(crate) fn texts_folder(&self) -> Result<Dir, StateError> {
+        self.state.child("texts")
+    }
+
     /// The folder of the kept edits, made when it is missing.
     pub(crate) fn edits_folder(&self) -> Result<Dir, StateError> {
         self.state.child("edits")

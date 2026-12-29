@@ -427,7 +427,7 @@ fn with_the_envelope_an_error_status_is_a_value_and_a_429_or_503_still_stops_the
         server.url("/a")
     );
     let enveloped = page(&[entry], "{{u.status}}");
-    let other = one(&server.url("/b"));
+    let other = two(&server.url("/b"));
     let mut live = Live::open(&world, "folder", &clock);
     live.allow(&enveloped);
     live.allow(&other);

@@ -171,6 +171,37 @@ fn the_header_still_parses_to_the_same_values() {
     assert_eq!(page[..header], body[..header]);
 }
 
+/// A page that waits for a yes says so, and then gives its earlier text with the time
+/// of its values. The stop of such a page says that the text is old.
+#[test]
+fn a_page_that_waits_with_its_text_says_the_time_of_its_values() {
+    let good = state("Yes\n", false, &[value("gate")], 0);
+    let State::Stopped {
+        kept: Some(mut kept),
+        ..
+    } = good.stopped(at(0))
+    else {
+        panic!("a stop keeps the text");
+    };
+    kept.old = Some((None, at(HOUR)));
+    let waits = State::NeedsYes { kept: Some(kept) };
+    assert_eq!(
+        page_text(&waits, TEMPLATE),
+        format!(
+            "{YES}\nOLD: The value below is from 2026-12-28T13:00:00Z. It gets no new value \
+             before the yes.\n\nYes\n\n{FOOTER}\n"
+        )
+    );
+    assert_eq!(
+        page_text(&waits.stopped(at(2 * HOUR)), TEMPLATE),
+        format!(
+            "NOT LIVE since 2026-12-28T14:00:00Z: the engine stopped. This page can be old. \
+             LIVE.md says how a person starts it.\nOLD: The value below is from \
+             2026-12-28T13:00:00Z.\n\nYes\n\n{FOOTER}\n"
+        )
+    );
+}
+
 #[test]
 fn a_page_that_decides_names_its_end() {
     let page = page_text(&state("Yes\n", true, &[value("gate")], 0), TEMPLATE);
@@ -278,7 +309,10 @@ fn each_state_with_no_old_text_has_its_exact_words() {
              2026-12-28T13:00:00Z. Do not use an earlier copy."
         )
     );
-    assert_eq!(page_text(&State::NeedsYes, TEMPLATE), only(YES));
+    assert_eq!(
+        page_text(&State::NeedsYes { kept: None }, TEMPLATE),
+        only(YES)
+    );
     let broken = |line| {
         State::Broken(Broken {
             code: "mds::undefined_var".to_owned(),
@@ -483,7 +517,7 @@ fn the_text_of_an_error_does_not_reach_a_page() {
 
 #[test]
 fn the_path_of_a_template_can_not_close_the_last_line() {
-    let page = page_text(&State::NeedsYes, "a--><b>\nx.mds");
+    let page = page_text(&State::NeedsYes { kept: None }, "a--><b>\nx.mds");
     let last = page.lines().last().unwrap();
     assert!(last.ends_with("x.mds -->"), "{page}");
     assert_eq!(page.matches("-->").count(), 1, "{page}");
@@ -509,7 +543,7 @@ fn a_state_with_no_old_text_holds_no_word_of_the_old_page() {
     assert!(!format!("{current:?}").contains("Otterbody"));
     let cases = [
         ("no answer", state(body, true, &gate, HOUR)),
-        ("needs a yes", State::NeedsYes),
+        ("needs a yes", State::NeedsYes { kept: None }),
         ("broken", State::Broken(Broken::panicked(at(0)))),
         ("stopped", current.clone().stopped(at(0))),
     ];

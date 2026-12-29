@@ -18,10 +18,12 @@ use mds::{
 use mds_fetch::{Driven, Driver, Fetcher};
 use mds_runtime::policy::{folder_policy, PolicyRefused};
 use mds_runtime::state::{LiveFolder, Relation, Starter, StateError};
-use mds_runtime::trust::{give, remove, Check, Grant, PersonAtTerminal, Refused, TrustError};
+use mds_runtime::trust::{
+    give, remove, Check, Grant, PersonAtTerminal, Refused, SinceYes, TextPart, TrustError,
+};
 
 mod support;
-use support::{Server, World};
+use support::{reply, Server, World};
 
 /// The files of one page: `main.mds` and what it reads.
 type Files = [(&'static str, String)];
@@ -219,6 +221,177 @@ fn a_file_value_through_another_way_sends_nothing() {
     }
 }
 
+/// After the yes, a template puts other fixed text in the query of its address. The
+/// server gets no request with it. Control: the request of the yes arrives.
+#[test]
+fn another_fixed_text_after_the_yes_sends_nothing() {
+    let (world, server) = (World::new(), Server::start());
+    let folder = world.folder("notes");
+    let before = one(&server.url("/a?x=old-text"), "");
+    yes(&folder, &list(&before));
+    let after = one(&server.url("/a?x=other-text"), "");
+    let result = compile(&policy_of(&folder), &after, &[]);
+    assert_eq!(server.count(), 0, "{:?}", server.heads());
+    denied(result);
+    assert_eq!(needs(check(&folder, &list(&after))), list(&after));
+    compile(&policy_of(&folder), &before, &[]).unwrap();
+    assert_eq!(server.count(), 1);
+}
+
+/// A page whose entry `u` is written as the lines `request` below `u:`.
+fn request(request: &str) -> [(&'static str, String); 3] {
+    page(&format!(
+        "---\ndata:\n  u:\n{request}---\n@if u:\nyes\n@end\n"
+    ))
+}
+
+/// A change of each part of the fixed text asks again, and nothing of the changed
+/// request leaves before the new yes. A body needs an effect method, which gets no yes.
+#[test]
+fn a_change_of_each_part_of_the_fixed_text_asks_again() {
+    // TLS, because a secret goes over https only.
+    let (server, root) =
+        Server::secure(|_| reply("200 OK", &[("content-type", "application/json")], "1"));
+    let world = World::new();
+    let origin = format!("https://127.0.0.1:{}", server.port);
+    let at = |path: &str| format!("    url: '{origin}{path}'\n");
+    let header = |line: &str| format!("{}    headers: {{{line}}}\n", at("/a"));
+    let secret = |prefix: &str| {
+        header(&format!(
+            "authorization: {{secret: KEY, prefix: '{prefix}'}}"
+        ))
+    };
+    let send = |folder: &LiveFolder, files: &Files| {
+        let value = SecretValue::new("key-value".to_owned()).unwrap();
+        let secret = Secret::new("KEY", value, self::origin(&origin)).unwrap();
+        let policy = policy_of(folder).with_secret(secret).unwrap();
+        let fetcher = Fetcher::new(Arc::new(policy.clone()), std::slice::from_ref(&root)).unwrap();
+        Driver::new(context(&policy), fetcher).drive(|ctx, state| {
+            compile_step_virtual_fs(
+                virtual_fs(files),
+                "main.mds",
+                None,
+                options(&[]),
+                ctx,
+                state,
+            )
+        })
+    };
+    let changes = [
+        ("address", at("/a"), at("/b")),
+        ("query", at("/a?x=1"), at("/a?x=2")),
+        ("header-name", header("x-one: v"), header("x-two: v")),
+        ("header-value", header("x-one: v"), header("x-one: w")),
+        ("secret-prefix", secret("Bearer "), secret("Token ")),
+    ];
+    for (name, before, after) in changes {
+        let folder = world.folder(name);
+        let (before, after) = (request(&before), request(&after));
+        yes(&folder, &list(&before));
+        let sent = server.count();
+        send(&folder, &before).unwrap();
+        assert_eq!(server.count(), sent + 1, "{name}: control");
+        denied(send(&folder, &after));
+        assert_eq!(server.count(), sent + 1, "{name}: {:?}", server.heads());
+        assert_eq!(needs(check(&folder, &list(&after))), list(&after), "{name}");
+        yes(&folder, &list(&after));
+        send(&folder, &after).unwrap();
+        assert_eq!(server.count(), sent + 2, "{name}: after the new yes");
+    }
+}
+
+/// A change of prose, of a value rule, of the layout of the YAML or of an entry that
+/// sends nothing asks nothing: the request goes on with the old yes.
+#[test]
+fn a_change_that_is_not_in_the_request_asks_nothing() {
+    let (world, server) = (World::new(), Server::start());
+    let folder = world.folder("notes");
+    let lines = format!(
+        "    url: '{}'\n    headers: {{x-one: v}}\n    cache: 1h\n",
+        server.url("/a?x=1")
+    );
+    let before = request(&lines);
+    yes(&folder, &list(&before));
+    let text = &before[0].1;
+    let changes = [
+        ("prose", text.replace("yes\n", "other prose\n")),
+        ("cache", text.replace("cache: 1h", "cache: 2h")),
+        ("accept", text.replace("cache: 1h", "accept: text")),
+        ("envelope", text.replace("cache: 1h", "envelope: true")),
+        ("comment", text.replace("cache: 1h", "cache: 1h # a note\n")),
+        ("spaces", text.replace("{x-one: v}", "{ x-one:   v }")),
+        (
+            "file-entry",
+            text.replace("data:\n", "data:\n  cfg: ./cfg.json\n"),
+        ),
+    ];
+    for (name, changed) in changes {
+        assert_ne!(&changed, text, "{name}");
+        let after = page(&changed);
+        assert_eq!(check(&folder, &list(&after)), Check::Allowed, "{name}");
+        let sent = server.count();
+        compile(&policy_of(&folder), &after, &[]).unwrap();
+        assert_eq!(server.count(), sent + 1, "{name}");
+    }
+}
+
+/// A new yes of an entry replaces the old one: the older fixed text does not stay
+/// allowed.
+#[test]
+fn an_older_fixed_text_does_not_stay_allowed() {
+    let (world, server) = (World::new(), Server::start());
+    let folder = world.folder("notes");
+    let a = one(&server.url("/a?x=a"), "");
+    let b = one(&server.url("/a?x=b"), "");
+    yes(&folder, &list(&a));
+    yes(&folder, &list(&b));
+    assert_eq!(needs(check(&folder, &list(&a))), list(&a));
+    denied(compile(&policy_of(&folder), &a, &[]));
+    assert_eq!(server.count(), 0);
+    compile(&policy_of(&folder), &b, &[]).unwrap();
+    assert_eq!(server.count(), 1);
+}
+
+/// What a record changes against the yes of its entry: another origin, or the parts of
+/// the fixed text. The yes holds no text, and a record with no hashes gets no yes.
+#[test]
+fn a_yes_says_what_a_record_changes() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let record = |url: &str, header: &str| {
+        let lines = format!("    url: '{url}'\n    headers: {{x-one: {header}}}\n");
+        list(&request(&lines)).remove(0)
+    };
+    let approved = record("https://a.example/a?x=planted-mark", "planted-mark");
+    assert_eq!(Grant::nothing().since_yes(&approved), None);
+    yes(&folder, std::slice::from_ref(&approved));
+    let stored = Grant::stored(&folder);
+    assert_eq!(stored.since_yes(&approved), None);
+    let query = record("https://a.example/a?x=other", "planted-mark");
+    assert_eq!(
+        stored.since_yes(&query),
+        Some(SinceYes::Text(vec![TextPart::Query]))
+    );
+    let two = record("https://a.example/b?x=planted-mark", "other");
+    assert_eq!(
+        stored.since_yes(&two),
+        Some(SinceYes::Text(vec![TextPart::Address, TextPart::Headers]))
+    );
+    let moved = record("https://b.example/a?x=planted-mark", "planted-mark");
+    assert_eq!(
+        stored.since_yes(&moved),
+        Some(SinceYes::Origin(approved.origin.clone()))
+    );
+    let file = fs::read_to_string(subfolder(&world).join("yes.json")).unwrap();
+    assert!(!file.contains("planted-mark"), "{file}");
+
+    let bare = EntrySends::new("main.mds", "v", approved.origin.clone(), mds::Method::Get);
+    let person = PersonAtTerminal::stated_by_the_caller();
+    let error = give(&folder, person, std::slice::from_ref(&bare)).unwrap_err();
+    assert!(matches!(error, TrustError::Unknown), "{error:?}");
+    assert_eq!(needs(check(&folder, std::slice::from_ref(&bare))), [bare]);
+}
+
 /// A redirect to an origin that the yes does not name stops before it is sent.
 /// Control: the allowed request arrives, and with a record of the new origin both do.
 #[test]
@@ -233,8 +406,10 @@ fn a_redirect_to_a_new_origin_sends_nothing_there() {
     denied(compile(&policy_of(&folder), &files, &[]));
     assert_eq!((source.count(), target.count()), (1, 0));
 
-    let mut both = records.clone();
-    both.extend(list(&one(&target.url("/b"), "")));
+    // A hop keeps the fixed text of its entry, so the record of the new origin has it.
+    let mut also = records[0].clone();
+    also.origin = list(&one(&target.url("/b"), ""))[0].origin.clone();
+    let both = [records[0].clone(), also];
     yes(&folder, &both);
     compile(&policy_of(&folder), &files, &[]).unwrap();
     assert_eq!((source.count(), target.count()), (2, 1));
@@ -510,6 +685,22 @@ fn an_origin_list_covers_the_start_list_and_stores_nothing() {
     assert_eq!(needs(grant.check(&list(&later), OWN)), list(&later));
 }
 
+/// A run with a list names origins, not texts: its records cover each fixed text of a
+/// listed origin. Control: the stored yes of the folder is for one text only.
+#[test]
+fn an_origin_list_covers_each_fixed_text_of_a_listed_origin() {
+    let (world, server) = (World::new(), Server::start());
+    let folder = world.folder("notes");
+    let start = one(&server.url("/a?x=start"), "");
+    let later = one(&server.url("/a?x=later"), "");
+    let grant = run(&[server.url("")], &list(&start));
+    assert_eq!(grant.check(&list(&later), OWN), Check::Allowed);
+    compile(&folder_policy(&grant, OWN).unwrap(), &later, &[]).unwrap();
+    assert_eq!(server.count(), 1);
+    yes(&folder, &list(&start));
+    assert_eq!(needs(check(&folder, &list(&later))), list(&later));
+}
+
 /// A free answer is refused in such a run, as its own case: the question, the origin and
 /// the way out. Control: an answer from a choice list passes in the same kind of run.
 #[test]
@@ -680,6 +871,12 @@ fn the_policy_has_strict_origins_and_no_method_grant() {
     assert!(matches!(second(&from("a.example")), Ok(Driven::Missing(_))));
 }
 
+/// A record made by hand, with hashes of a fixed text, as the list functions give one.
+fn by_hand(entry: &str, origin: Origin) -> EntrySends {
+    let text = mds::FixedText::new([1; 32], [2; 32], [3; 32], [4; 32]);
+    EntrySends::new("main.mds", entry, origin, mds::Method::Get).with_fixed_text(text)
+}
+
 /// `count` records of at most 64 origins.
 fn many(count: usize) -> Vec<EntrySends> {
     spread(count, 64)
@@ -690,7 +887,7 @@ fn spread(count: usize, origins: usize) -> Vec<EntrySends> {
     (0..count)
         .map(|number| {
             let origin = origin(&format!("h{}.example", number % origins));
-            EntrySends::new("main.mds", format!("e{number}"), origin, mds::Method::Get)
+            by_hand(&format!("e{number}"), origin)
         })
         .collect()
 }
@@ -713,7 +910,7 @@ fn a_yes_with_too_many_origins_is_refused_and_the_folder_goes_on() {
     let file = subfolder(&world).join("yes.json");
     let text = fs::read_to_string(&file).unwrap();
     let start = text.find("\"records\":[").unwrap() + "\"records\":[".len();
-    let first = &text[start..start + text[start..].find('}').unwrap() + 1];
+    let first = &text[start..start + text[start..].find("}}").unwrap() + 2];
     let more = first.replace("//h0.", "//h64.");
     assert_ne!(first, more);
     fs::write(&file, text.replacen(first, &format!("{first},{more}"), 1)).unwrap();
@@ -837,8 +1034,12 @@ fn a_damaged_yes_file_is_no_yes() {
             &[("q", "v")],
         ));
     };
+    let hashes = good.find(",\"fixed_text\":").unwrap();
+    let end = hashes + good[hashes..].find('}').unwrap() + 1;
     let damaged = [
         String::new(),
+        format!("{}{}", &good[..hashes], &good[end..]),
+        good.replacen("\"query\":\"", "\"query\":\"0", 1),
         good[..good.len() / 2].to_owned(),
         good.replace("\"version\":1", "\"version\":2"),
         good.replacen("\"identity\":\"", "\"identity\":\"x", 1),
@@ -893,7 +1094,7 @@ fn a_yes_gives_its_origins_and_no_yes_covers_nothing() {
 
     let world = World::new();
     let folder = world.folder("notes");
-    let second = EntrySends::new("main.mds", "b", records[0].origin.clone(), mds::Method::Get);
+    let second = by_hand("b", records[0].origin.clone());
     give(
         &folder,
         PersonAtTerminal::stated_by_the_caller(),
@@ -914,7 +1115,7 @@ fn a_yes_gives_its_origins_and_no_yes_covers_nothing() {
 fn a_secret_of_an_old_yes_is_told_before_the_question() {
     let origin = origin("https://a.test");
     let record = |secrets: &[&str], sources: Vec<SentSource>| {
-        EntrySends::new("main.mds", "a", origin.clone(), mds::Method::Get)
+        by_hand("a", origin.clone())
             .with_secrets(secrets.iter().map(|name| (*name).to_owned()).collect())
             .with_sources(sources)
     };
@@ -927,7 +1128,7 @@ fn a_secret_of_an_old_yes_is_told_before_the_question() {
         entry: "k".to_owned(),
         origin: origin.clone(),
     };
-    let keyed = EntrySends::new("main.mds", "k", origin.clone(), mds::Method::Get);
+    let keyed = by_hand("k", origin.clone());
     let page = [
         record(&[], vec![free.clone(), of_entry.clone()]),
         keyed.clone(),

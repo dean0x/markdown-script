@@ -40,8 +40,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use mds::{
-    CompileResult, CompiledOutput, Date, DeclaredCache, EntrySends, MdsError, Request, RequestId,
-    RuntimeHeader,
+    CompileResult, CompiledOutput, Date, DeclaredCache, EntrySends, MdsError, OnFault, Request,
+    RequestId, RuntimeHeader,
 };
 use mds_fetch::Driver;
 
@@ -49,7 +49,8 @@ use crate::jobs::{entry_of, Finished, Jobs, Round, Work};
 use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
 use crate::page::{
-    new_day_at, Broken, Compiled, Good, Held, PageValue, Refused, Source, State, CRASH_CODE,
+    new_day_at, Body, Broken, Compiled, Good, Held, Kept as OldText, PageValue, Refused, Source,
+    State, CRASH_CODE,
 };
 use crate::policy::folder_policy;
 use crate::refresh::{same, Change, Clock, Given, Mark, Outcome, StartError, ValueError, Values};
@@ -121,6 +122,15 @@ pub trait PageWriter: Send + Sync + 'static {
     /// Whether the folder holds a file of the page that this program wrote, also in an
     /// earlier run.
     fn holds(&self, page: &str) -> bool;
+
+    /// Keep, for a later run, the text that the page shows when it has to wait for a
+    /// yes, with the time of its values; `None` forgets it.
+    fn set_last_text(&self, _page: &str, _text: Option<(&str, SystemTime)>) {}
+
+    /// The text that an earlier run kept for the page.
+    fn last_text(&self, _page: &str) -> Option<(String, SystemTime)> {
+        None
+    }
 
     /// The names of the answer pages of the page `page` that the folder holds, also from
     /// an earlier run. Only answer pages: not another page whose name is below `page`.
@@ -306,6 +316,11 @@ struct Page {
     /// When the state can change with no word from anywhere.
     next: Option<SystemTime>,
     sends: Vec<EntrySends>,
+    /// The text that the page shows when it has to wait for a yes, with the time of its
+    /// values.
+    last: Option<(Body, SystemTime)>,
+    /// The time of that text as the writer has it for a later run.
+    saved: Option<SystemTime>,
     /// Since when each value was not there.
     missing: HashMap<RequestId, SystemTime>,
     /// The values that the last compile got when it ended with an error: a new answer
@@ -345,6 +360,8 @@ impl Page {
             later: false,
             next: None,
             sends: Vec::new(),
+            last: None,
+            saved: None,
             missing: HashMap::new(),
             failed_with: HashSet::new(),
             checked: HashSet::new(),
@@ -591,8 +608,11 @@ impl Core {
         for spec in specs {
             if !self.pages.contains_key(&spec.name) {
                 // A page that comes back takes no result of the one that left.
+                let kept = self.host.writer.last_text(&spec.name);
                 let page = Page {
                     landed: self.revision,
+                    saved: kept.as_ref().map(|(_, from)| *from),
+                    last: kept.map(|(text, from)| (Body(text), from)),
                     ..Page::new(spec.template.clone())
                 };
                 self.pages.insert(spec.name.clone(), page);
@@ -930,7 +950,16 @@ impl Core {
                     result,
                 })
             }
-            Round::NeedsYes(needs) => needs_yes(&needs),
+            Round::NeedsYes(needs) => {
+                if !may_wait_with_text(header) {
+                    self.set_text(name, None);
+                }
+                // A page that waits asks for none of its earlier values.
+                if let Err(ValueError::Stale) = self.values.set_uses(mark, name, &[]) {
+                    self.stale = true;
+                }
+                needs_yes(&needs)
+            }
             Round::Refused(refused) => not_sendable(&refused, now),
             Round::Failed(ref error @ MdsError::Ask { ref questions, .. })
                 if page.demand.is_some() && !questions.is_empty() =>
@@ -1237,6 +1266,12 @@ impl Core {
         let state = match &page.basis {
             Basis::Nothing => return None,
             Basis::List(listing) => return Some(self.list_state(name, listing, now)),
+            Basis::Fixed(State::NeedsYes { .. }) => Ok(State::NeedsYes {
+                kept: page.last.as_ref().map(|(body, from)| OldText {
+                    body: body.clone(),
+                    old: Some((None, *from)),
+                }),
+            }),
             Basis::Fixed(state) => Ok(state.clone()),
             Basis::Missing(absent, header) => {
                 let values: Vec<PageValue> = absent
@@ -1288,6 +1323,77 @@ impl Core {
         Some(state.map(|state| self.with_left(name, state)))
     }
 
+    /// Note the text that the page keeps when it has to wait for a yes: the text that a
+    /// stop would keep, of a template that does not ask for no answer.
+    fn note_text(&mut self, name: &str, now: SystemTime) {
+        let Some(page) = self.pages.get(name) else {
+            return;
+        };
+        match page.state {
+            Some(State::NeedsYes { .. }) => return self.save_newer_text(name),
+            // A page that stopped shows the text of before.
+            Some(State::Stopped { .. }) | None => return,
+            _ => {}
+        }
+        let text = self.text_to_keep(page, now);
+        self.set_text(name, text);
+    }
+
+    fn text_to_keep(&self, page: &Page, now: SystemTime) -> Option<(Body, SystemTime)> {
+        let Basis::Compiled(kept) = &page.basis else {
+            return None;
+        };
+        if page.demand.is_some() || page.of_a_list() || !may_wait_with_text(kept.header) {
+            return None;
+        }
+        let State::Stopped {
+            kept: Some(text), ..
+        } = page.state.clone()?.stopped(now)
+        else {
+            return None;
+        };
+        let from = match text.old {
+            Some((_, from)) => from,
+            None => {
+                let checks = kept.used.iter().map(|used| self.shows(used).checked);
+                checks.min().unwrap_or(kept.local_read)
+            }
+        };
+        Some((text.body, from))
+    }
+
+    fn set_text(&mut self, name: &str, text: Option<(Body, SystemTime)>) {
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        let other = page.last.as_ref().map(|(body, _)| body) != text.as_ref().map(|(body, _)| body);
+        page.last = text;
+        // A new time of the same text is saved only when the page waits or stops.
+        if other {
+            self.save_text(name);
+        }
+    }
+
+    /// Give the writer the text of the page for a later run.
+    fn save_text(&mut self, name: &str) {
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        page.saved = page.last.as_ref().map(|(_, from)| *from);
+        let text = page.last.as_ref().map(|(body, from)| (body.text(), *from));
+        self.host.writer.set_last_text(name, text);
+    }
+
+    fn save_newer_text(&mut self, name: &str) {
+        let newer = self
+            .pages
+            .get(name)
+            .is_some_and(|page| page.saved != page.last.as_ref().map(|(_, from)| *from));
+        if newer {
+            self.save_text(name);
+        }
+    }
+
     /// Say what the page says now, and write it. A page with answer pages does so at
     /// the end of the round, after them.
     fn render(&mut self, name: &str) {
@@ -1331,6 +1437,7 @@ impl Core {
         let state = keep_since(page.state.as_ref(), state);
         let state = keep_day(page.shown.as_ref(), state, page.name_of(name), now);
         page.state = Some(state);
+        self.note_text(name, now);
         let next = self
             .pages
             .get(name)
@@ -1612,6 +1719,7 @@ impl Core {
         order.sort();
         let mut refused = Vec::new();
         for (_, name) in order {
+            self.save_newer_text(&name);
             let Some(page) = self.pages.get_mut(&name) else {
                 continue;
             };
@@ -1755,6 +1863,12 @@ fn fixed(code: &str, since: SystemTime) -> State {
     })
 }
 
+/// Whether a page of this header can show its earlier text while it waits for a yes. A
+/// question or `on_fault: no_answer` asks for no old text.
+fn may_wait_with_text(header: RuntimeHeader) -> bool {
+    !header.has_ask && header.on_fault != Some(OnFault::NoAnswer)
+}
+
 fn needs_yes(needs: &[EntrySends]) -> (State, String) {
     let mut origins: Vec<String> = needs
         .iter()
@@ -1762,7 +1876,7 @@ fn needs_yes(needs: &[EntrySends]) -> (State, String) {
         .collect();
     origins.dedup();
     let error = format!("the page needs a yes for {}", origins.join(", "));
-    (State::NeedsYes, error)
+    (State::NeedsYes { kept: None }, error)
 }
 
 fn not_sendable(refused: &trust::Refused, now: SystemTime) -> (State, String) {

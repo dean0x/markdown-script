@@ -35,7 +35,18 @@ pub(crate) fn notice(state: &State) -> (String, Option<&Body>) {
             body, cause, from, ..
         } => (old(cause, *from), Some(body)),
         State::NoAnswer { cause } => (no_answer(cause), None),
-        State::NeedsYes => (NEEDS_YES.to_owned(), None),
+        State::NeedsYes { kept: None } => (NEEDS_YES.to_owned(), None),
+        State::NeedsYes { kept: Some(kept) } => {
+            let mut notice = NEEDS_YES.to_owned();
+            if let Some((_, from)) = kept.old {
+                notice = format!(
+                    "{notice}\nOLD: The value below is from {}. It gets no new value before \
+                     the yes.",
+                    utc(from)
+                );
+            }
+            (notice, Some(&kept.body))
+        }
         State::Broken(error) => (broken(error), None),
         State::Stopped { since, kept } => match kept {
             Some(Kept { body, old: fault }) => {
@@ -44,7 +55,11 @@ pub(crate) fn notice(state: &State) -> (String, Option<&Body>) {
                     utc(*since)
                 );
                 if let Some((cause, from)) = fault {
-                    notice = format!("{notice}\n{}", old(cause, *from));
+                    let line = match cause {
+                        Some(cause) => old(cause, *from),
+                        None => format!("OLD: The value below is from {}.", utc(*from)),
+                    };
+                    notice = format!("{notice}\n{line}");
                 }
                 (notice, Some(body))
             }

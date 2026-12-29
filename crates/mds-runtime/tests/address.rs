@@ -232,7 +232,7 @@ fn view(name: &str, text: &str) -> PageView {
         name: name.to_owned(),
         shown: Some(Shown {
             text: text.into(),
-            state: State::NeedsYes,
+            state: State::NeedsYes { kept: None },
             end: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000)),
             version: "ab".repeat(32),
             revision: 7,

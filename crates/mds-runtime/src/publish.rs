@@ -25,7 +25,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,7 @@ use crate::answers::parts_of;
 use crate::notice::{last_line_template, template_in_last_line};
 use crate::publisher::{PageSpec, PageWriter, Ready, WriteRefused};
 use crate::repo::{FileStamp, GitProgram};
-use crate::state::{read_private, Dir, LiveFolder, StateError};
+use crate::state::{read_private, write_json, Dir, LiveFolder, StateError};
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
     read_capped, remove_proven, write_live_page, write_private, CappedRead, DirIdentity,
@@ -355,6 +355,10 @@ pub struct Writer {
     root: PathBuf,
     identity: DirIdentity,
     records: Dir,
+    /// The text that each page keeps for a later run, in its own file.
+    texts: Dir,
+    /// The record of the identity of the folder, which a kept text names.
+    of: String,
     kept: Kept,
     faults: Arc<dyn Faults>,
     state: Mutex<State>,
@@ -387,6 +391,8 @@ impl Writer {
             root,
             identity,
             records: folder.pages_folder()?,
+            texts: folder.texts_folder()?,
+            of: folder.identity().to_owned(),
             kept: Kept::in_state(&folder)?,
             faults: options.faults,
             state: Mutex::default(),
@@ -964,7 +970,52 @@ fn not_written(error: LiveNotWritten) -> Failed {
     })
 }
 
+/// The text that a page shows when it has to wait for a yes, with the time of its
+/// values.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LastText {
+    version: u32,
+    identity: String,
+    page: String,
+    /// Seconds since 1970.
+    from: u64,
+    text: String,
+}
+
 impl PageWriter for Writer {
+    fn set_last_text(&self, page: &str, text: Option<(&str, SystemTime)>) {
+        let target = self.texts.file(record_name(page));
+        let saved = text.is_some_and(|(text, from)| {
+            let kept = LastText {
+                version: RECORD_VERSION,
+                identity: self.of.clone(),
+                page: page.to_owned(),
+                from: from
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs()),
+                text: text.to_owned(),
+            };
+            write_json(&target, &kept, MAX_LOOK_BYTES).is_ok()
+        });
+        // A text that is not the one of now must not come back.
+        if !saved {
+            let _ = remove_proven(&target, |_| Ok(true));
+        }
+    }
+
+    fn last_text(&self, page: &str) -> Option<(String, SystemTime)> {
+        // Only for a page whose file is still there.
+        if !self.holds(page) {
+            return None;
+        }
+        let bytes = read_private(&self.texts.file(record_name(page)), MAX_LOOK_BYTES)?;
+        let kept: LastText = serde_json::from_slice(&bytes).ok()?;
+        let ours = kept.version == RECORD_VERSION && kept.identity == self.of && kept.page == page;
+        let from = UNIX_EPOCH.checked_add(Duration::from_secs(kept.from))?;
+        ours.then_some((kept.text, from))
+    }
+
     fn write(&self, page: &str, text: &str) -> Result<(), WriteRefused> {
         match self.publish(page, text) {
             Ok(()) => {
@@ -1000,6 +1051,7 @@ impl PageWriter for Writer {
     }
 
     fn remove(&self, page: &str) -> Result<(), WriteRefused> {
+        self.set_last_text(page, None);
         let removed = self.take_away(page);
         if removed.is_ok() {
             self.gate.leave(page);

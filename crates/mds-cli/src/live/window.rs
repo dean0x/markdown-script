@@ -103,7 +103,7 @@ fn standing(view: Option<&PageView>, not_written: Option<&String>) -> Standing {
     let why = || view.error.clone().unwrap_or_default();
     match view.shown.as_ref().map(|shown| &shown.state) {
         Some(State::Now { .. } | State::Old { .. }) => Standing::Live,
-        Some(State::NeedsYes) => Standing::NeedsYes,
+        Some(State::NeedsYes { .. }) => Standing::NeedsYes,
         Some(State::NeedsAnswers { .. }) => Standing::NeedsValue,
         Some(State::NoAnswer { .. }) => Standing::NoAnswer(why()),
         Some(State::Broken(_)) => Standing::Broken(why()),

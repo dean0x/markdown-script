@@ -33,7 +33,7 @@ impl Kind {
             State::Now { .. } => Self::Now,
             State::Old { .. } => Self::Old,
             State::NoAnswer { .. } => Self::NoAnswer,
-            State::NeedsYes => Self::NeedsYes,
+            State::NeedsYes { .. } => Self::NeedsYes,
             State::NeedsAnswers { .. } => Self::NeedsValue,
             State::Broken(_) => Self::Error,
             State::Stopped { .. } => Self::Stopped,

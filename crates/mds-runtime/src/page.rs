@@ -242,12 +242,13 @@ pub struct Confirmed {
     pub once: bool,
 }
 
-/// The old text that a stopped page keeps.
+/// The old text that a stopped page, or a page that waits for a yes, keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
     pub body: Body,
-    /// The fault of an old page and the time of its value.
-    pub old: Option<(Cause, SystemTime)>,
+    /// The time of the value of a text that is old, with the fault of an old page. A
+    /// text of a page that waited for a yes has no fault.
+    pub old: Option<(Option<Cause>, SystemTime)>,
 }
 
 /// An answer page whose name is not in its list now. Its `Debug` shows no name: the
@@ -286,7 +287,11 @@ pub enum State {
     NoAnswer {
         cause: Cause,
     },
-    NeedsYes,
+    /// The request of the page has no yes. A page that had a good text, and that does
+    /// not decide, keeps it with the time of its values.
+    NeedsYes {
+        kept: Option<Kept>,
+    },
     Broken(Broken),
     Stopped {
         since: SystemTime,
@@ -311,17 +316,17 @@ impl State {
         fn text(body: &Body) -> Cow<'_, [u8]> {
             Cow::Borrowed(body.text().as_bytes())
         }
+        fn kept_text(kept: &Option<Kept>) -> Cow<'_, [u8]> {
+            kept.as_ref()
+                .map_or_else(Cow::default, |kept| text(&kept.body))
+        }
         let (kind, content) = match self {
             Self::Now { body, .. } => (1, text(body)),
             Self::Old { body, .. } => (2, text(body)),
             Self::NoAnswer { .. } => (3, Cow::default()),
-            Self::NeedsYes => (4, Cow::default()),
+            Self::NeedsYes { kept } => (4, kept_text(kept)),
             Self::Broken(_) => (5, Cow::default()),
-            Self::Stopped { kept, .. } => (
-                6,
-                kept.as_ref()
-                    .map_or_else(Cow::default, |kept| text(&kept.body)),
-            ),
+            Self::Stopped { kept, .. } => (6, kept_text(kept)),
             Self::NeedsAnswers {
                 questions, more, ..
             } => (
@@ -369,8 +374,9 @@ impl State {
                 decides: false,
             } => Some(Kept {
                 body,
-                old: Some((cause, from)),
+                old: Some((Some(cause), from)),
             }),
+            Self::NeedsYes { kept } => kept,
             stopped @ Self::Stopped { .. } => return stopped,
             _ => None,
         };
