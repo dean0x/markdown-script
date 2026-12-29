@@ -1084,6 +1084,12 @@ const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
         "A ReadError names no path: it keeps a cause of the state folder without its path.",
     ),
     (
+        "refresh.rs",
+        "fault",
+        1,
+        "A Fault of a value: fixed texts, a status number and the limits of the folder.",
+    ),
+    (
         "publisher.rs",
         "error.serialize().code",
         1,
