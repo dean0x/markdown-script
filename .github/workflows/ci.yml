@@ -136,6 +136,40 @@ jobs:
       # --no-deps excludes dependency crates; -p mds-core scopes the check to mds-core.
       - name: Rustdoc (warnings are errors)
         run: RUSTDOCFLAGS="-D warnings" cargo doc -p mds-core --no-deps
+      # `mds start --autostart` with the real systemd: the one test that may register a
+      # start by itself. It runs on a runner of GitHub only.
+      - name: Ready the systemd manager of the runner's user
+        run: |
+          set -euo pipefail
+          uid=$(id -u)
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for _ in $(seq 1 30); do
+            systemctl --user show-environment >/dev/null 2>&1 && break
+            sleep 1
+          done
+          if ! systemctl --user show-environment >/dev/null; then
+            echo 'No systemd manager for the user of the runner: the start by itself can not be tested.' >&2
+            exit 1
+          fi
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+          # mds registers nothing below a folder that another user can write.
+          mkdir -p "$HOME/.local/state"
+          stat -c '%A %U %n' /home "$HOME" "$HOME/.local" "$HOME/.local/state"
+          chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/state"
+      - name: Start by itself, with the real systemd
+        timeout-minutes: 15
+        run: cargo test -p mds-cli --test cli_service -- --ignored --test-threads=1
+      - name: Remove what the start by itself test registered
+        if: always()
+        run: |
+          systemctl --user status mds-autostart.service --no-pager || true
+          journalctl --user -u mds-autostart.service --no-pager -n 50 || true
+          systemctl --user disable --now mds-autostart.service || true
+          rm -f "$HOME/.config/systemd/user/mds-autostart.service"
+          systemctl --user daemon-reload || true
 
   # ---------------------------------------------------------------------------
   # #147: Windows Rust CI leg. The `rust` job above only ever runs on
@@ -198,6 +232,19 @@ jobs:
       - name: Test (includes doctests)
         # The workspace run includes cli_diff_rev and its partial clone test.
         run: cargo test --workspace --no-fail-fast
+      # `mds start --autostart` with the real Task Scheduler: the one test that may
+      # register a start by itself. It runs on a runner of GitHub only.
+      - name: Start by itself, with the real Task Scheduler
+        timeout-minutes: 15
+        run: cargo test -p mds-cli --test cli_service -- --ignored --test-threads=1
+      - name: Remove what the start by itself test registered
+        if: always()
+        shell: pwsh
+        run: |
+          schtasks /Query /TN "mds-autostart-$env:USERNAME" /V /FO LIST
+          schtasks /End /TN "mds-autostart-$env:USERNAME"
+          schtasks /Delete /TN "mds-autostart-$env:USERNAME" /F
+          exit 0
 
   # ---------------------------------------------------------------------------
   # Rust tests on macOS (arm64). `mds watch` gets its events from FSEvents there,
@@ -215,8 +262,19 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - name: Test the core and the CLI (includes doctests)
-        run: cargo test -p mds-core -p mds-cli --no-fail-fast
+      - name: Test the core, the CLI and the runtime (includes doctests)
+        run: cargo test -p mds-core -p mds-cli -p mds-runtime --no-fail-fast
+      # `mds start --autostart` with the real launchd: the one test that may register a
+      # start by itself. It runs on a runner of GitHub only.
+      - name: Start by itself, with the real launchd
+        timeout-minutes: 15
+        run: cargo test -p mds-cli --test cli_service -- --ignored --test-threads=1
+      - name: Remove what the start by itself test registered
+        if: always()
+        run: |
+          launchctl list | grep mdscript || true
+          launchctl bootout "gui/$(id -u)/dev.mdscript.autostart" || true
+          rm -f "$HOME/Library/LaunchAgents/dev.mdscript.autostart.plist"
 
   msrv:
     name: MSRV (Rust 1.88)
