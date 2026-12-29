@@ -24,7 +24,7 @@ use crate::base::absolute_base;
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
     private_folder, read_capped, replace_private, try_lock_private, CappedRead, DirIdentity,
-    PrivateIo, TryLock, WriteTarget,
+    Locked, PrivateIo, TryLock, WriteTarget,
 };
 
 /// The format of the record of a live folder.
@@ -415,7 +415,7 @@ impl LiveFolder {
 
 /// The one ownership of a live folder. A drop frees it.
 pub struct FolderLock {
-    _file: fs::File,
+    _file: Locked,
 }
 
 impl fmt::Debug for FolderLock {
@@ -455,7 +455,7 @@ fn missing() -> StateError {
 }
 
 /// The lock of the file `target`, waited for a fixed time.
-pub(crate) fn wait_for_lock(target: &WriteTarget) -> Result<fs::File, StateError> {
+pub(crate) fn wait_for_lock(target: &WriteTarget) -> Result<Locked, StateError> {
     for attempt in 0..LOCK_TRIES {
         if attempt > 0 {
             std::thread::sleep(LOCK_PAUSE);

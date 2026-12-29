@@ -1001,10 +1001,21 @@ pub fn replace_private(target: &WriteTarget, content: &[u8]) -> Result<(), Priva
     }
 }
 
+/// A held lock of a file.
+pub struct Locked(std::fs::File);
+
+impl Drop for Locked {
+    /// Freed by name, not only by the close: a child that another thread starts holds a
+    /// copy of the open file until it runs its program.
+    fn drop(&mut self) {
+        imp::unlock(&self.0);
+    }
+}
+
 /// What [`try_lock_private`] found. It has no `Debug`: the one of a file shows its path.
 pub enum TryLock {
-    /// The lock is the caller's, until the file is dropped or the process ends.
-    Locked(std::fs::File),
+    /// The lock is the caller's, until this is dropped or the process ends.
+    Locked(Locked),
     /// Another open of the file holds the lock.
     Held,
     /// Nothing is there, and nothing was made.
@@ -2332,6 +2343,11 @@ mod unix {
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
 
+    pub(super) fn unlock(file: &File) {
+        // The close frees it too.
+        let _ = fs::flock(file, FlockOperation::Unlock);
+    }
+
     pub(super) fn try_lock(
         below: &Below<'_>,
         anchor: Option<DirIdentity>,
@@ -2355,7 +2371,7 @@ mod unix {
             return Err(Failure::NotARegularFile);
         }
         match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(TryLock::Locked(file)),
+            Ok(()) => Ok(TryLock::Locked(super::Locked(file))),
             Err(Errno::WOULDBLOCK) => Ok(TryLock::Held),
             Err(e) => Err(e.into()),
         }
@@ -3145,6 +3161,9 @@ mod windows {
         Ok(Some(read_opened_capped(file, meta.len(), cap, true)?))
     }
 
+    /// The close of the handle frees it: no child is given one.
+    pub(super) fn unlock(_: &std::fs::File) {}
+
     pub(super) fn try_lock(
         below: &Below<'_>,
         anchor: Option<DirIdentity>,
@@ -3181,7 +3200,7 @@ mod windows {
                 if !meta.is_file() {
                     return Err(Failure::NotARegularFile);
                 }
-                Ok(TryLock::Locked(file))
+                Ok(TryLock::Locked(super::Locked(file)))
             }
             Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(TryLock::Held),
             Err(e) if e.kind() == NotFound && !create => Ok(TryLock::Missing),
@@ -3772,6 +3791,24 @@ pub mod sync_probe {
 
 #[cfg(test)]
 mod tests {
+    /// A child that another thread starts holds each open file until it runs its
+    /// program: a dropped lock must be free all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_lock_is_free_while_its_file_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("lock");
+        let target = super::WriteTarget::new(path, std::path::PathBuf::from("lock"));
+        let take = || super::try_lock_private(&target, true).unwrap();
+        let super::TryLock::Locked(held) = take() else {
+            panic!("a new lock is free");
+        };
+        let _still_open = held.0.try_clone().unwrap();
+        assert!(matches!(take(), super::TryLock::Held));
+        drop(held);
+        assert!(matches!(take(), super::TryLock::Locked(_)));
+    }
+
     use super::*;
 
     /// The cause of a write refused for an MDS module, as a user reads it: the refusal, and
