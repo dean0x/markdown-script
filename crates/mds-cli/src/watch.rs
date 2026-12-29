@@ -59,7 +59,8 @@
 //! - All status / warnings / errors → stderr (pipe-safe).
 //! - `--quiet` suppresses status + warnings but NOT compile errors.
 //! - Exit 0 on clean Ctrl+C, or 101 if a compile panicked during the session, which
-//!   keeps watching until it is stopped; a panic anywhere else ends the session with
+//!   keeps watching until it is stopped. Terminate and hang-up end it as Ctrl+C does,
+//!   and each "Ctrl+C" in this file stands for the three; a panic anywhere else ends the session with
 //!   101 (#389). Otherwise non-zero only on startup failure.
 //! - Streams (#157): with `-o -`, stdout's reader going away ends the session with
 //!   `Stopped watching (stdout closed).` and verdict 0, since nothing can receive its
@@ -2002,9 +2003,9 @@ mod live {
     fn go_live(tx: &mpsc::Sender<Msg>) {
         // ── Ctrl+C: install LAST, immediately before the loop that can service it ──
         //
-        // Installing a handler converts SIGINT from "terminate now" into "enqueue
-        // `Msg::Interrupt`", and that message is only ever read by the watch loop. So
-        // every instruction between `set_handler` and the loop is a stretch of startup
+        // Installing a handler converts SIGINT, SIGTERM and SIGHUP from "end now" into
+        // "enqueue `Msg::Interrupt`", and that message is only ever read by the watch loop.
+        // So every instruction between `set_handler` and the loop is a stretch of startup
         // during which Ctrl+C does nothing at all — the process keeps compiling and keeps
         // writing output, then exits 0 as if the user had never pressed it. Repeat
         // presses do not help; only SIGKILL does. The cost scales with the size of the

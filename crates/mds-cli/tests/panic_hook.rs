@@ -2908,6 +2908,8 @@ const COMPILE_CATCHES: &[(&str, &str)] = &[
     ("fmt.rs", "format_one_file"),
     ("lint.rs", "lint_dir_entry"),
     ("lint.rs", "lint_input"),
+    // The guard of each compile of a live folder, which `mds-runtime` calls.
+    ("live.rs", "run"),
     ("main.rs", "run_check_directory"),
     ("watch.rs", "compile_caught"),
 ];
@@ -2927,6 +2929,8 @@ const COMPILE_CALLS: &[(&str, Option<&str>)] = &[
     ("format_source_named", Some("fmt.rs")),
     ("mds::lint_native_fs", None),
     ("run_fix_pipeline", Some("lint.rs")),
+    // One round of a live page: `mds-runtime` compiles it and writes no page there.
+    ("live_round", None),
 ];
 
 /// What a compile a catch wraps must never reach, through the functions of mds-cli it
@@ -2991,6 +2995,8 @@ const STATE_CHANGES: &[&str] = &[
 
 /// Where mds-cli calls `catch_panic` outside its test modules, as (file, function).
 const PANIC_CATCHES: &[(&str, &str)] = &[
+    // A connection of the address of a live folder, which is no page.
+    ("live.rs", "run"),
     ("main.rs", "main"),
     ("output.rs", "catch_compile"),
     READ_SET_CATCHES[0].0,

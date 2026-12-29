@@ -527,6 +527,59 @@ fn init_with_stderr_closed_exits_0_and_writes_the_file() {
     );
 }
 
+// ── The commands of a live folder ────────────────────────────────────────────
+//
+// Each row names a folder that is not there, so no run looks at a state folder.
+// `tests/cli_live.rs` closes the error output of a folder that runs.
+
+#[test]
+fn start_with_stdout_closed_exits_2() {
+    assert_closing_an_unused_stream_changes_nothing(&["start", "missing"], 2, Stream::Stdout);
+}
+
+#[test]
+fn start_with_stderr_closed_exits_2() {
+    assert_closing_keeps_the_verdict(&Row {
+        args: &["start", "missing"],
+        stdin: "",
+        verdict: 2,
+        closed: Stream::Stderr,
+        open_contains: "no folder at missing",
+    });
+}
+
+#[test]
+fn allow_with_stdout_closed_exits_2() {
+    assert_closing_an_unused_stream_changes_nothing(&["allow", "missing"], 2, Stream::Stdout);
+}
+
+#[test]
+fn allow_with_stderr_closed_exits_2() {
+    assert_closing_keeps_the_verdict(&Row {
+        args: &["allow", "missing"],
+        stdin: "",
+        verdict: 2,
+        closed: Stream::Stderr,
+        open_contains: "no folder at missing",
+    });
+}
+
+#[test]
+fn stop_with_stdout_closed_exits_2() {
+    assert_closing_an_unused_stream_changes_nothing(&["stop", "missing"], 2, Stream::Stdout);
+}
+
+#[test]
+fn stop_with_stderr_closed_exits_2() {
+    assert_closing_keeps_the_verdict(&Row {
+        args: &["stop", "missing"],
+        stdin: "",
+        verdict: 2,
+        closed: Stream::Stderr,
+        open_contains: "no folder at missing",
+    });
+}
+
 /// `mds check` reports on stderr only; closing its stdout changes nothing.
 #[test]
 fn check_a_file_with_stdout_closed_exits_0() {
@@ -1000,6 +1053,42 @@ struct Cell {
 /// with the other watch tests: stdout closed ends its session with exit 0, stderr closed
 /// leaves it watching.
 const TABLE: &[Cell] = &[
+    Cell {
+        subcommand: "start",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "start_with_stdout_closed_exits_2",
+    },
+    Cell {
+        subcommand: "start",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "start_with_stderr_closed_exits_2",
+    },
+    Cell {
+        subcommand: "allow",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "allow_with_stdout_closed_exits_2",
+    },
+    Cell {
+        subcommand: "allow",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "allow_with_stderr_closed_exits_2",
+    },
+    Cell {
+        subcommand: "stop",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "stop_with_stdout_closed_exits_2",
+    },
+    Cell {
+        subcommand: "stop",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "stop_with_stderr_closed_exits_2",
+    },
     Cell {
         subcommand: "cache",
         stream: Stream::Stdout,

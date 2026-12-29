@@ -336,6 +336,11 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("git.rs", 0),
     ("lint.rs", 1),
     ("lint_sink.rs", 12),
+    // The commands of a live folder.
+    ("ask_person.rs", 17),
+    ("example.rs", 6),
+    ("live.rs", 14),
+    ("window.rs", 23),
     ("main.rs", 11),
     // 4 since the write primitive and its tests moved out of `output.rs` (#160).
     ("output.rs", 4),
@@ -717,9 +722,16 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "jobs.rs",
-        "compile",
+        "entry_text",
         1,
         "The core takes the path of a template as text. The path is not shown.",
+    ),
+    (
+        "folder.rs",
+        "label",
+        1,
+        "The label of a template, compared with the labels of its records. A question shows \
+         it through `safe_inline`.",
     ),
     (
         "pages.rs",

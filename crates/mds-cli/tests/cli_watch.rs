@@ -2069,6 +2069,36 @@ fn watch_quiet_keeps_errors_visible() {
     drop(child);
 }
 
+/// Terminate and hang-up end a session by the way of Ctrl+C: the line, and exit 0.
+#[test]
+#[cfg(unix)]
+fn watch_ends_on_terminate_and_hang_up_as_on_ctrl_c() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("hello.mds");
+        std::fs::write(&src, "Hello\n").unwrap();
+        let (mut guard, stderr_tap) = spawn_ready(
+            mds_bin()
+                .args(["watch", src.to_str().unwrap()])
+                .stdout(Stdio::null()),
+        );
+        // SAFETY: a signal to the child that this test started and has not reaped.
+        assert_eq!(unsafe { libc::kill(guard.id() as libc::pid_t, signal) }, 0);
+        let deadline = Instant::now() + TIMEOUT;
+        while guard.0.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "{signal}: the watcher did not end"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = guard.wait_status();
+        assert_eq!(status.code(), Some(0), "{signal}: {status:?}");
+        let stderr = stderr_tap.finish_text(&mut guard);
+        assert!(stderr.contains("Stopped watching."), "{signal}: {stderr}");
+    }
+}
+
 // ── AC-F9: "Stopped watching." message on clean Ctrl+C ────────────────────
 
 /// On SIGINT the watcher must print "Stopped watching." to stderr (non-quiet).

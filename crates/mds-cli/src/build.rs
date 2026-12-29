@@ -40,7 +40,7 @@ pub(crate) use config::{
 };
 pub(crate) use entry::{auto_detect_mds_file, resolve_input};
 pub(crate) use manifest::check_relative_key;
-pub(crate) use net::{NetFlags, NetRun};
+pub(crate) use net::{parse_allow_items, NetFlags, NetRun};
 pub(crate) use out_paths::{
     reject_forbidden_output_flags, resolve_output_path_for_kind, OutputKind,
 };

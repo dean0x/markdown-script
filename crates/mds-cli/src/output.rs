@@ -62,6 +62,16 @@ macro_rules! ewriteln {
 
 pub(crate) use ewriteln;
 
+/// [`ewriteln!`] with no line end, for a question that the answer follows. The print
+/// guard scans its arguments the same way.
+macro_rules! ewrite {
+    ($($arg:tt)+) => {
+        $crate::output::write_stderr_fmt(::std::format_args!($($arg)+))
+    };
+}
+
+pub(crate) use ewrite;
+
 /// Sticky facts about the CLI's output streams, read when the process exits.
 ///
 /// Each fact is one bit, set with `fetch_or`, so a fact recorded on any thread is still

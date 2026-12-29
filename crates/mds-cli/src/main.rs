@@ -12,6 +12,7 @@ mod git;
 mod input;
 mod lint;
 mod lint_sink;
+mod live;
 mod output;
 mod watch;
 use mds_runtime::write;
@@ -379,6 +380,33 @@ enum Commands {
         /// Non-zero values are clamped to a 50ms minimum.
         #[arg(long = "poll-interval", value_name = "MS", default_value = "1000")]
         poll_interval: u64,
+    },
+    /// Keep the pages of a folder current in this window until Ctrl-C
+    ///
+    /// The folder holds templates in `_templates/`, and `mds` keeps one page for each.
+    /// A person must say yes, at a terminal, before a template reads a network address.
+    #[command(
+        after_help = "Examples:\n  mds start                                Keep the pages of the current folder\n  mds start notes                          Keep the pages of notes/\n  mds start notes --allow-net api.example  Allow one address for this run; ask and store nothing"
+    )]
+    Start {
+        /// The folder to keep [default: .]
+        folder: Option<PathBuf>,
+        /// Allow these addresses for this run only. Nothing is asked and nothing is stored.
+        #[arg(long = "allow-net", value_name = "ORIGINS", value_delimiter = ',')]
+        allow_net: Vec<String>,
+    },
+    /// Say yes to the network addresses that the templates of a folder read
+    Allow {
+        /// The folder of the pages [default: .]
+        folder: Option<PathBuf>,
+        /// Take the yes away for the whole folder
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Stop the program that keeps a folder, from another window
+    Stop {
+        /// The folder of the pages [default: .]
+        folder: Option<PathBuf>,
     },
 }
 
@@ -864,6 +892,11 @@ fn run(cli: Cli) -> Result<()> {
             quiet,
             poll_interval,
         }),
+        Commands::Start { folder, allow_net } => {
+            output::exit(live::run_start(folder, &allow_net, quiet)?)
+        }
+        Commands::Allow { folder, remove } => output::exit(live::run_allow(folder, remove, quiet)?),
+        Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
     }
 }
 
