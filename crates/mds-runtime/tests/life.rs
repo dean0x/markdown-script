@@ -427,6 +427,28 @@ fn a_live_folder_that_is_another_one_gets_no_write_and_goes_on_when_it_is_back()
     assert!(!running.status().gone);
 }
 
+#[test]
+fn a_live_folder_that_is_gone_sends_nothing_until_it_is_back() {
+    let server = Server::start();
+    let live = Folder::new();
+    live.template("node", &remote(&server));
+    allow(&live, "node");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "id 1");
+    let notes = live.folder.path().to_owned();
+    let away = notes.with_extension("away");
+    fs::rename(&notes, &away).unwrap();
+    looked(&running);
+    // The value is due: a publisher that went on would send now.
+    live.clock.pass(2 * 3600);
+    looked(&running);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(server.count(), 1);
+    fs::rename(&away, &notes).unwrap();
+    looked(&running);
+    server.wait_for(2);
+}
+
 // ── An idle folder ──────────────────────────────────────────────────────────
 
 /// The size and time of each file below `folder`, of a folder of a test.
@@ -641,6 +663,9 @@ fn a_watcher_that_hangs_stops_neither_the_look_nor_the_stop() {
     looked(&running);
     live.holds("node.md", "B\n");
     live.clock.pass(3600);
+    // Another folder of templates asks for a new watcher.
+    fs::rename(live.path("_templates"), live.path("_old")).unwrap();
+    live.template("node", "B\n");
     looked(&running);
     assert_eq!(
         running.counts().watchers,
