@@ -1189,14 +1189,26 @@ fn a_page_whose_name_left_is_not_made_again() {
     assert!(site.writer.file(&billing).unwrap().contains(LEFT));
 }
 
-/// End `publisher` as a process that dies now does: its notes stay.
+/// End `publisher` as a process that dies now does, while one compile hangs: the note of
+/// that compile stays. The other compiles end first, and take their notes away.
 fn die(world: &World, publisher: Publisher) {
-    let notes: Vec<_> = world
-        .state_files()
-        .into_iter()
-        .filter(|file| file.parent().and_then(Path::file_name) == Some("notes".as_ref()))
-        .collect();
-    assert!(!notes.is_empty(), "no compile runs");
+    let end = Instant::now() + LIMIT;
+    let notes: Vec<_> = loop {
+        let notes: Vec<_> = world
+            .state_files()
+            .into_iter()
+            .filter(|file| file.parent().and_then(Path::file_name) == Some("notes".as_ref()))
+            .collect();
+        if notes.len() == 1 {
+            break notes;
+        }
+        assert!(
+            Instant::now() < end,
+            "{} compiles run, not one",
+            notes.len()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let aside = world.temp.path().join("aside");
     std::fs::create_dir_all(&aside).unwrap();
     for (number, note) in notes.iter().enumerate() {
