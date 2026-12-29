@@ -211,6 +211,11 @@ fn a_page_that_the_writer_refuses_stays_and_is_tried_later() {
 
     pass(&site, &publisher, 4);
     assert_eq!(tries(), 1);
+    // A new text does not try before the time either.
+    site.template("b", "new text b\n");
+    publisher.files_changed(vec![site.path("_templates/b.mds")]);
+    settle(&publisher);
+    assert_eq!(tries(), 1);
     pass(&site, &publisher, 1);
     assert_eq!(tries(), 2);
     pass(&site, &publisher, 9);
@@ -325,10 +330,23 @@ fn a_yes_that_goes_away_while_a_compile_runs_takes_the_text_at_once() {
     let server = Server::start();
     let site = Site::new(&world, "docs");
     site.template("p", &deciding(&server.url("/g"), "1h"));
+    site.template("q", "text q\n");
+    site.template("r", "text r\n");
     site.allow(&["p"]);
-    let publisher = site.start(&["p"]);
+    let publisher = site.start(&["p", "q", "r"]);
     site.writer.wait_for("p", "open");
     settle(&publisher);
+    // The other two threads of the folder are busy too, so no compile can start.
+    let others: Vec<_> = ["q", "r"]
+        .iter()
+        .map(|page| {
+            let hold = site.checks.hold_after(page);
+            site.template(page, "another text\n");
+            publisher.files_changed(vec![site.path(&format!("_templates/{page}.mds"))]);
+            hold.entered();
+            hold
+        })
+        .collect();
     let held = site.checks.hold_after("p");
     site.put("_templates/p.mds", &deciding(&server.url("/g"), "2h"));
     publisher.files_changed(vec![site.path("_templates/p.mds")]);
@@ -340,6 +358,7 @@ fn a_yes_that_goes_away_while_a_compile_runs_takes_the_text_at_once() {
     let text = site.writer.wait_for("p", "waits for a yes");
     assert!(!text.contains("open"), "{text}");
     held.open();
+    others.iter().for_each(|hold| hold.open());
     settle(&publisher);
 
     assert!(site.writer.file("p").unwrap().contains("waits for a yes"));

@@ -702,6 +702,30 @@ fn a_new_day_needs_a_compile_only_for_a_page_that_read_today() {
 }
 
 #[test]
+fn a_page_that_decides_and_read_today_is_compiled_again_at_midnight() {
+    let world = World::new();
+    let server = Server::replying(json("1"));
+    let site = Site::new(&world, "docs");
+    let data = [("a", server.url("/a"), "12h")];
+    site.template(
+        "due",
+        &network(&data, "@if a.id == \"1\":\nopen\n@end\non {{today}}"),
+    );
+    site.allow(&["due"]);
+    let publisher = site.start(&["due"]);
+    let first = site
+        .writer
+        .wait_for("due", "Valid until 2030-03-18T00:00:00Z");
+    assert!(first.contains("on 2030-03-17"), "{first}");
+    settle(&publisher);
+
+    // It is 17:46:40 now.
+    pass(&site, &publisher, 6 * 3600 + 13 * 60 + 21);
+
+    site.writer.wait_for("due", "on 2030-03-18");
+}
+
+#[test]
 fn a_page_of_local_data_that_decides_reads_it_again_before_its_end() {
     let world = World::new();
     let site = Site::new(&world, "docs");
