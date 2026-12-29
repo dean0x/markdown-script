@@ -226,11 +226,34 @@ fn a_link_a_folder_and_a_page_folder_that_is_a_link_are_never_written_through() 
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
+/// Give the folder a creation time of its own. Windows can give a new folder the creation
+/// time of the one that had its name some seconds before, and it tells two folders apart
+/// by this time alone.
+#[cfg(windows)]
+fn created_at_another_time(folder: &Path) {
+    use std::os::windows::fs::{FileTimesExt as _, OpenOptionsExt as _};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    // Without this flag Windows opens no folder.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let another = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_created(another))
+        .unwrap();
+}
+
 #[test]
 fn a_live_folder_replaced_by_another_one_takes_no_write() {
     let root = Root::new();
     fs::rename(&root.path, root.path.with_extension("old")).unwrap();
     fs::create_dir(&root.path).unwrap();
+    #[cfg(windows)]
+    created_at_another_time(&root.path);
     let refused = root
         .write("node.md", "page", &mut Steps::accepting(true))
         .unwrap_err();
