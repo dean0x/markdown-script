@@ -15,7 +15,6 @@
 //!
 //! No `Debug`, error or log shows the random part, the text of a page or a value.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -75,6 +74,8 @@ const LINGER: Duration = Duration::from_secs(1);
 const MAX_LINGER_BYTES: usize = 64 * 1024;
 /// How long a stop lets the open connections end, before and after it closes them.
 const STOP_GRACE: Duration = Duration::from_secs(1);
+/// The longest sleep of a connection before it tries again to read or to write.
+const LONGEST_PAUSE: Duration = Duration::from_millis(20);
 /// The tries, and the time of each, to end the thread that accepts.
 const WAKE_TRIES: u32 = 20;
 const WAKE_TIME: Duration = Duration::from_millis(100);
@@ -260,6 +261,7 @@ impl Address {
             limits,
             stopping: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
+            cut: AtomicBool::new(false),
             open: Mutex::default(),
             closed: Condvar::new(),
         });
@@ -271,15 +273,13 @@ impl Address {
                 // Its drop says that the listener is closed.
                 let _over = over;
                 let mut threads = Vec::new();
-                let mut next = 0;
                 accept_loop(
                     || listener.accept().map(|(stream, _)| stream),
                     &serving.stopping,
                     || thread::sleep(ACCEPT_PAUSE),
                     |stream| {
                         threads.retain(|thread: &JoinHandle<()>| !thread.is_finished());
-                        next += 1;
-                        threads.extend(seat(&serving, next, stream));
+                        threads.extend(seat(&serving, stream));
                     },
                 );
                 threads
@@ -319,38 +319,36 @@ struct Shared {
     limits: Limits,
     stopping: AtomicBool,
     waiting: AtomicUsize,
-    /// A second handle of each open connection, with which a stop closes it.
-    open: Mutex<BTreeMap<u64, TcpStream>>,
+    /// The connections of the stop that waited long enough: each of them ends now.
+    cut: AtomicBool,
+    /// The open connections.
+    open: Mutex<usize>,
     closed: Condvar,
 }
 
 /// The place of one connection; its drop frees it, also after a panic.
 struct Slot {
     shared: Arc<Shared>,
-    id: u64,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let second = held(&self.shared.open).remove(&self.id);
-        drop(second);
+        *held(&self.shared.open) -= 1;
         self.shared.closed.notify_all();
     }
 }
 
 /// Serve `stream` on a thread of its own, if there is a place for it; else it is closed.
-fn seat(shared: &Arc<Shared>, id: u64, stream: TcpStream) -> Option<JoinHandle<()>> {
-    let second = stream.try_clone().ok()?;
+fn seat(shared: &Arc<Shared>, stream: TcpStream) -> Option<JoinHandle<()>> {
     {
         let mut open = held(&shared.open);
-        if open.len() >= shared.limits.connections {
+        if *open >= shared.limits.connections {
             return None;
         }
-        open.insert(id, second);
+        *open += 1;
     }
     let slot = Slot {
         shared: Arc::clone(shared),
-        id,
     };
     // A thread that does not start drops the slot and the stream.
     thread::Builder::new()
@@ -398,7 +396,7 @@ impl Server {
     #[must_use]
     pub fn load(&self) -> Load {
         Load {
-            connections: held(&self.shared.open).len(),
+            connections: *held(&self.shared.open),
             waiting: self.shared.waiting.load(Ordering::SeqCst),
         }
     }
@@ -423,13 +421,10 @@ impl Server {
             }
         }
         if !self.all_closed() {
-            for stream in held(&self.shared.open).values() {
-                // One that is closed already is closed.
-                let _ = stream.shutdown(Shutdown::Both);
-            }
+            self.shared.cut.store(true, Ordering::SeqCst);
             let _ = self.all_closed();
         }
-        let done = held(&self.shared.open).is_empty();
+        let done = *held(&self.shared.open) == 0;
         // A thread that is not done after the two waits is left to end on its own.
         for thread in threads {
             if done || thread.is_finished() {
@@ -441,12 +436,12 @@ impl Server {
     /// Wait at most [`STOP_GRACE`] until no connection is open.
     fn all_closed(&self) -> bool {
         let open = held(&self.shared.open);
-        self.shared
+        let (open, _) = self
+            .shared
             .closed
-            .wait_timeout_while(open, STOP_GRACE, |open| !open.is_empty())
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .is_empty()
+            .wait_timeout_while(open, STOP_GRACE, |open| *open > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *open == 0
     }
 }
 
@@ -468,7 +463,31 @@ enum Head {
     Gone,
 }
 
-fn read_head(stream: &mut TcpStream, limits: &Limits) -> Head {
+/// Do `io` on a connection that does not block until it is done, its time ends, or the
+/// stop cuts the connection. No call waits in the system: on Windows a shutdown does not
+/// end a call that waits on another thread.
+fn within<T>(
+    deadline: Instant,
+    cut: &AtomicBool,
+    mut io: impl FnMut() -> std::io::Result<T>,
+) -> Option<T> {
+    let mut pause = Duration::from_millis(1);
+    // Each pass ends, sleeps or is interrupted, and the deadline ends the loop.
+    while !cut.load(Ordering::SeqCst) && Instant::now() < deadline {
+        match io() {
+            Ok(done) => return Some(done),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(pause);
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn read_head(stream: &mut TcpStream, limits: &Limits, cut: &AtomicBool) -> Head {
     let deadline = Instant::now() + limits.header_time;
     let mut head = Vec::new();
     let mut chunk = [0; 1024];
@@ -482,17 +501,11 @@ fn read_head(stream: &mut TcpStream, limits: &Limits) -> Head {
         if room == 0 {
             return Head::TooLarge(head);
         }
-        // The time is for all reads together.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return Head::Gone;
-        }
         let room = room.min(chunk.len());
-        match stream.read(&mut chunk[..room]) {
-            Ok(0) => return Head::Gone,
-            Ok(read) => head.extend_from_slice(&chunk[..read]),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return Head::Gone,
+        // The time is for all reads together.
+        match within(deadline, cut, || stream.read(&mut chunk[..room])) {
+            Some(0) | None => return Head::Gone,
+            Some(read) => head.extend_from_slice(&chunk[..read]),
         }
     }
 }
@@ -721,7 +734,10 @@ impl From<Refused> for Answer {
 fn connection(shared: &Shared, mut stream: TcpStream) {
     // The head and the body are two writes.
     let _ = stream.set_nodelay(true);
-    let (answer, head_only) = match read_head(&mut stream, &shared.limits) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let (answer, head_only) = match read_head(&mut stream, &shared.limits, &shared.cut) {
         Head::Gone => return,
         Head::TooLarge(head) => match after_secret(&head, &shared.secret) {
             Some(_) => (Answer::empty("431 Request Header Fields Too Large"), false),
@@ -760,44 +776,37 @@ fn connection(shared: &Shared, mut stream: TcpStream) {
     };
     let deadline = Instant::now() + shared.limits.answer_time;
     let body: &[u8] = if head_only { &[] } else { &answer.body };
-    if send(&mut stream, answer.head().as_bytes(), deadline) && send(&mut stream, body, deadline) {
-        linger(&mut stream);
+    let cut = &shared.cut;
+    if send(&mut stream, answer.head().as_bytes(), deadline, cut)
+        && send(&mut stream, body, deadline, cut)
+    {
+        linger(&mut stream, cut);
     }
 }
 
 /// Write `bytes` before `deadline`. `false`: the reader did not take them.
-fn send(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> bool {
+fn send(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant, cut: &AtomicBool) -> bool {
     // Each pass writes a byte or ends.
     while !bytes.is_empty() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
-            return false;
-        }
-        match stream.write(bytes) {
-            Ok(0) => return false,
-            Ok(written) => bytes = &bytes[written..],
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return false,
+        match within(deadline, cut, || stream.write(bytes)) {
+            Some(0) | None => return false,
+            Some(written) => bytes = &bytes[written..],
         }
     }
     true
 }
 
 /// End the answer, and read what the client still sends, for a short time.
-fn linger(stream: &mut TcpStream) {
+fn linger(stream: &mut TcpStream, cut: &AtomicBool) {
     let _ = stream.shutdown(Shutdown::Write);
     let deadline = Instant::now() + LINGER;
     let mut scratch = [0; 1024];
     let mut dropped = 0;
     // Each pass reads a byte or ends.
     while dropped < MAX_LINGER_BYTES {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return;
-        }
-        match stream.read(&mut scratch) {
-            Ok(0) | Err(_) => return,
-            Ok(read) => dropped += read,
+        match within(deadline, cut, || stream.read(&mut scratch)) {
+            Some(0) | None => return,
+            Some(read) => dropped += read,
         }
     }
 }
@@ -805,14 +814,7 @@ fn linger(stream: &mut TcpStream) {
 /// Whether the client of a wait closed its side. What it sends after its request is
 /// dropped, at most [`MAX_LINGER_BYTES`] in all.
 fn gone(stream: &mut TcpStream, dropped: &mut usize) -> bool {
-    if stream.set_nonblocking(true).is_err() {
-        return true;
-    }
-    let read = stream.read(&mut [0; 1024]);
-    if stream.set_nonblocking(false).is_err() {
-        return true;
-    }
-    match read {
+    match stream.read(&mut [0; 1024]) {
         Ok(0) => true,
         Ok(read) => {
             *dropped += read;
