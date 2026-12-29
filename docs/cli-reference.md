@@ -539,7 +539,7 @@ the computer. Before that, it does not run. This is off for each folder until yo
 
 | System | Entry | If the program ends |
 |--------|-------|---------------------|
-| macOS | the agent `~/Library/LaunchAgents/dev.mdscript.autostart.plist` | The system starts it again after a short pause. |
+| macOS | the agent `~/Library/LaunchAgents/io.github.dean0x.mdscript.autostart.plist` | The system starts it again after a short pause. |
 | Linux | the systemd user unit `mds-autostart` | The system starts it again after 5 seconds. |
 | Windows | the task `mds-autostart-<account name>` of the Task Scheduler | The system starts it again within about a minute. |
 

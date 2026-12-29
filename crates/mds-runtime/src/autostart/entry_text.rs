@@ -10,7 +10,7 @@ use super::AutostartError;
 /// The hidden command that the entry runs. The state folder follows it.
 pub const COMMAND: &str = "autostart-run";
 /// The label of the launchd agent.
-pub const LABEL: &str = "dev.mdscript.autostart";
+pub const LABEL: &str = "io.github.dean0x.mdscript.autostart";
 /// The name of the systemd user unit.
 pub const UNIT: &str = "mds-autostart.service";
 /// The word before the version of an entry, by which its text is known again.

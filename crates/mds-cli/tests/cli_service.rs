@@ -209,7 +209,7 @@ fn the_launchd_agent_escapes_each_value_as_xml() {
         "{text}"
     );
     for part in [
-        "<string>dev.mdscript.autostart</string>",
+        "<string>io.github.dean0x.mdscript.autostart</string>",
         "<key>RunAtLoad</key>\n  <true/>",
         "<key>KeepAlive</key>\n  <true/>",
         "<key>ThrottleInterval</key>\n  <integer>10</integer>",
@@ -370,11 +370,13 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
         let task = base.join("mds").join("autostart").join("task.xml");
         let expected: Vec<String> = match os {
             Os::Macos => vec![
-                "enable gui/501/dev.mdscript.autostart".to_owned(),
-                "bootout gui/501/dev.mdscript.autostart".to_owned(),
+                "enable gui/501/io.github.dean0x.mdscript.autostart".to_owned(),
+                "bootout gui/501/io.github.dean0x.mdscript.autostart".to_owned(),
                 format!(
                     "bootstrap gui/501 {}",
-                    entries.join("dev.mdscript.autostart.plist").display()
+                    entries
+                        .join("io.github.dean0x.mdscript.autostart.plist")
+                        .display()
                 ),
             ],
             Os::Linux => [
@@ -424,7 +426,7 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
         // A second folder: the entry is the same, so nothing is replaced.
         autostart::turn_on(&system, &state, &two, BYTES, VERSION).unwrap();
         let second: Vec<String> = match os {
-            Os::Macos => vec!["print gui/501/dev.mdscript.autostart".to_owned()],
+            Os::Macos => vec!["print gui/501/io.github.dean0x.mdscript.autostart".to_owned()],
             Os::Linux => [
                 "--user show-environment",
                 "--user enable mds-autostart.service",
@@ -455,7 +457,7 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
         assert!(matches!(gone.entry, Found::Ours { .. }), "{gone:?}");
         assert!(gone.left.is_empty(), "{gone:?}");
         let last: Vec<String> = match os {
-            Os::Macos => vec!["bootout gui/501/dev.mdscript.autostart".to_owned()],
+            Os::Macos => vec!["bootout gui/501/io.github.dean0x.mdscript.autostart".to_owned()],
             Os::Linux => [
                 "--user disable --now mds-autostart.service",
                 "--user daemon-reload",

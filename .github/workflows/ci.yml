@@ -273,8 +273,8 @@ jobs:
         if: always()
         run: |
           launchctl list | grep mdscript || true
-          launchctl bootout "gui/$(id -u)/dev.mdscript.autostart" || true
-          rm -f "$HOME/Library/LaunchAgents/dev.mdscript.autostart.plist"
+          launchctl bootout "gui/$(id -u)/io.github.dean0x.mdscript.autostart" || true
+          rm -f "$HOME/Library/LaunchAgents/io.github.dean0x.mdscript.autostart.plist"
 
   msrv:
     name: MSRV (Rust 1.88)
