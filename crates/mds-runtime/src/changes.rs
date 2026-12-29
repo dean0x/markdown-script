@@ -174,7 +174,11 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn new(watchers: Option<Box<dyn Watchers>>, wake: SyncSender<Message>, now: Instant) -> Self {
+    fn for_looks(
+        watchers: Option<Box<dyn Watchers>>,
+        wake: SyncSender<Message>,
+        now: Instant,
+    ) -> Self {
         let off = |why: &str| Watching::Off(why.to_owned());
         let asked = watchers.is_some();
         let state = Arc::new(Mutex::new(off("the watch is switched off")));
@@ -570,7 +574,7 @@ impl Turns {
     }
 
     /// Look until the order to stop.
-    fn work(mut self, orders: &Receiver<Message>) {
+    fn take_turns(mut self, orders: &Receiver<Message>) {
         self.watcher.arm(
             &self.looker.root.path,
             self.looker.clock.mono(),
@@ -618,14 +622,14 @@ impl Changes {
     /// # Errors
     ///
     /// The thread of the looks can not start.
-    pub(crate) fn start(
+    pub(crate) fn begin_looks(
         looker: Looker,
         every: Duration,
         watchers: Option<Box<dyn Watchers>>,
     ) -> std::io::Result<Self> {
         let (orders, inbox) = sync_channel(1);
         let now = looker.clock.mono();
-        let watcher = Watcher::new(watchers, orders.clone(), now);
+        let watcher = Watcher::for_looks(watchers, orders.clone(), now);
         let watching = Arc::clone(&watcher.state);
         let tally: Arc<Tally> = Arc::default();
         let watched = looker.publisher.watched();
@@ -647,7 +651,7 @@ impl Changes {
         };
         let thread = thread::Builder::new()
             .name("mds-look".to_owned())
-            .spawn(move || turns.work(&inbox))?;
+            .spawn(move || turns.take_turns(&inbox))?;
         Ok(Self {
             orders,
             thread: Mutex::new(Some(thread)),

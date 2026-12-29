@@ -692,6 +692,24 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
         "`to_str` is the UTF-8 test of the folder of a Git pattern; the text is not shown.",
     ),
     (
+        "folder.rs",
+        "walk_templates",
+        3,
+        "The name of a template is the name of its page. A refused one is escaped by `scan`.",
+    ),
+    (
+        "snapshot.rs",
+        "live_page",
+        1,
+        "The page name of a file of the folder, to find it in the list; escaped when shown.",
+    ),
+    (
+        "snapshot.rs",
+        "live_page_below",
+        1,
+        "Two paths are compared in small letters. The text is not shown.",
+    ),
+    (
         "jobs.rs",
         "compile",
         1,

@@ -102,7 +102,7 @@ impl Folder {
     }
 
     pub fn try_start(&self, setup: Setup) -> Result<Running, FolderError> {
-        Running::start(Arc::clone(&self.folder), setup)
+        Running::start_folder(Arc::clone(&self.folder), setup)
     }
 
     #[track_caller]

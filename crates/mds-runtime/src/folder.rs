@@ -90,7 +90,7 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Why the page `name` can not be a page.
-fn refusal(name: &str) -> Option<&'static str> {
+fn why_no_page(name: &str) -> Option<&'static str> {
     if name.len() > MAX_NAME_BYTES {
         return Some(TOO_LONG);
     }
@@ -128,7 +128,7 @@ pub fn select(
     let mut refused = Vec::new();
     let mut alike: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in names {
-        match refusal(&name) {
+        match why_no_page(&name) {
             Some(why) => refused.push((name, why)),
             None => alike.entry(name.to_lowercase()).or_default().push(name),
         }
@@ -183,7 +183,7 @@ struct Walk {
     limit: Option<&'static str>,
 }
 
-fn walk(templates: &Path) -> Walk {
+fn walk_templates(templates: &Path) -> Walk {
     let mut found = Walk {
         names: Vec::new(),
         refused: Vec::new(),
@@ -249,7 +249,7 @@ fn template_of(name: &str) -> String {
 pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
     let templates = root.join(TEMPLATES);
     let walk = match fs::symlink_metadata(&templates) {
-        Ok(meta) if meta.is_dir() => walk(&templates),
+        Ok(meta) if meta.is_dir() => walk_templates(&templates),
         other => Walk {
             names: Vec::new(),
             refused: match &other {
@@ -613,7 +613,7 @@ impl Running {
     /// # Errors
     ///
     /// [`FolderError`]; then no page was made.
-    pub fn start(folder: Arc<LiveFolder>, setup: Setup) -> Result<Self, FolderError> {
+    pub fn start_folder(folder: Arc<LiveFolder>, setup: Setup) -> Result<Self, FolderError> {
         let lock = folder.claim(setup.starter)?;
         let root = Root::of(&folder)?;
         let writer = Arc::new(Writer::open(Arc::clone(&folder), setup.writer)?);
@@ -669,7 +669,7 @@ impl Running {
             yes,
             ignored,
         };
-        let changes = Changes::start(looker, setup.look_every, setup.watchers)
+        let changes = Changes::begin_looks(looker, setup.look_every, setup.watchers)
             .map_err(|error| FolderError::Values(StartError::Thread(error)))?;
         Ok(Self {
             folder,

@@ -395,15 +395,15 @@ impl PageFiles {
         refused(self.files.live_page(path))
     }
 
-    /// Run `look`, and note `path` when it fails: it can be there later.
+    /// Run `find_key`, and note `path` when it fails: it can be there later.
     fn looked_for(
         &self,
         path: &Path,
-        look: impl FnOnce() -> Result<String, MdsError>,
+        find_key: impl FnOnce() -> Result<String, MdsError>,
     ) -> Result<String, MdsError> {
         let path = lexical(path);
         let stamp = FileStamp::of(&path);
-        look().inspect_err(|_| self.files.0.watched.note(&path, stamp))
+        find_key().inspect_err(|_| self.files.0.watched.note(&path, stamp))
     }
 
     fn note(&self, key: &str) {
