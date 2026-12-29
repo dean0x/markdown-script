@@ -20,6 +20,14 @@ fn env(base: &Path) -> impl FnMut(&str) -> Option<OsString> + '_ {
     }
 }
 
+/// Windows tells two folders apart by their creation time alone, and two folders of one
+/// clock tick have the same. So a test waits before and after it makes a folder.
+fn settle() {
+    if cfg!(windows) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 struct World {
     temp: tempfile::TempDir,
 }
@@ -28,6 +36,7 @@ impl World {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir(temp.path().join("base")).unwrap();
+        settle();
         Self { temp }
     }
 
@@ -46,7 +55,9 @@ impl World {
 
     fn folder(&self, name: &str) -> PathBuf {
         let path = self.temp.path().join(name);
+        settle();
         fs::create_dir_all(&path).unwrap();
+        settle();
         path
     }
 
