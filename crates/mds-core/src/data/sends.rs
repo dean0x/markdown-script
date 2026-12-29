@@ -33,8 +33,10 @@ pub enum SentSource {
         entry: String,
         origin: Origin,
     },
-    /// The answer to a question of `ask:`.
-    Question { name: String },
+    /// The answer to a question of `ask:`. `free` says that the answer is free text: the
+    /// question has no choice list and no `from:`. A record of a question with choices
+    /// does not cover free text.
+    Question { name: String, free: bool },
     /// A runtime value of the host.
     RuntimeValue { name: String },
     /// A frontmatter value and a file that declares it.
@@ -172,14 +174,17 @@ pub(crate) fn entry_sends<'g>(
             let mut root = segments.next().unwrap_or_default();
             if root == crate::ask::NAME {
                 let name = segments.next().unwrap_or_default();
-                let Some(from) = scope
+                let Some((questions, from)) = scope
                     .questions
                     .filter(|questions| questions.entry == node.position.0)
-                    .and_then(|questions| questions.source(name))
+                    .and_then(|questions| Some((questions, questions.source(name)?)))
                 else {
                     return Ok(None);
                 };
-                let question = SentSource::Question { name: name.into() };
+                let question = SentSource::Question {
+                    name: name.into(),
+                    free: questions.is_free(name),
+                };
                 push(&mut sends.sources, question, name.len(), mem)?;
                 let Some(from) = from else { continue };
                 root = from;

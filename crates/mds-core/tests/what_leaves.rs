@@ -171,21 +171,49 @@ fn a_frontmatter_value_of_a_base_names_its_files() {
     );
 }
 
-/// An answer lists its question. A question with a list from data lists that data too:
-/// the answer is a copy of one of its values.
+/// An answer lists its question, and says if it is free text. A question with a list from
+/// data lists that data too: the answer is a copy of one of its values.
 #[test]
 fn a_question_lists_the_source_of_its_choices() {
     let list = list(&[
         ("names.json", r#"["a"]"#),
         (
             "main.mds",
-            "---\ndata:\n  names: ./names.json\n  u: https://a.example/{{ask.free}}\n  v: https://a.example/{{ask.picked}}\nask:\n  free: text\n  picked: {from: names}\n---\n{{u}}{{v}}\n",
+            "---\ndata:\n  names: ./names.json\n  u: https://a.example/{{ask.free}}\n  v: https://a.example/{{ask.picked}}\n  w: https://a.example/{{ask.listed}}\nask:\n  free: text\n  picked: {from: names}\n  listed: [a, b]\n---\n{{u}}{{v}}{{w}}\n",
         ),
     ])
     .unwrap();
-    let question = |name: &str| SentSource::Question { name: name.into() };
-    assert_sources(entry(&list, "u"), &[question("free")]);
-    assert_sources(entry(&list, "v"), &[question("picked"), file("names.json")]);
+    assert_sources(entry(&list, "u"), &[question("free", true)]);
+    assert_sources(
+        entry(&list, "v"),
+        &[question("picked", false), file("names.json")],
+    );
+    assert_sources(entry(&list, "w"), &[question("listed", false)]);
+}
+
+fn question(name: &str, free: bool) -> SentSource {
+    SentSource::Question {
+        name: name.into(),
+        free,
+    }
+}
+
+/// A question that changes from a choice list to free text is something new: the record of
+/// the list does not cover it, and a closed list with that record refuses the request.
+/// Control: the record of the same template covers it.
+#[test]
+fn a_choice_list_record_does_not_cover_free_text() {
+    let template = |rule: &str| {
+        format!(
+            "---\ndata:\n  u: https://a.example/{{{{ask.q}}}}\nask:\n  q: {rule}\n---\n{{{{u}}}}\n"
+        )
+    };
+    let (listed_form, free_form) = (template("[a, b]"), template("text"));
+    let listed_record = listed(&listed_form);
+    let free_record = listed(&free_form);
+    assert!(listed_record[0].covers(&listed_record[0]));
+    assert!(free_record[0].covers(&free_record[0]));
+    assert!(!listed_record[0].covers(&free_record[0]));
 }
 
 /// A reference that names no source gives no list.

@@ -207,6 +207,14 @@ impl<'a> Questions<'a> {
         Some(source_path(self.rules.get(name)?).map(root))
     }
 
+    /// The question has no choice list and no `from:`, so the reader writes the answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_free(self, name: &str) -> bool {
+        self.rules
+            .get(name)
+            .is_some_and(|rule| rule.as_sequence().is_none() && source_path(rule).is_none())
+    }
+
     pub(crate) fn sources(self) -> impl Iterator<Item = &'a str> {
         self.rules.values().filter_map(source_path).map(root)
     }

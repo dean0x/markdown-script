@@ -1774,7 +1774,8 @@ host secrets. The core checks each request against it before the request leaves 
   each URL entry sends, with no request: the declaring file, the entry, the origin, the method,
   the secret names, and the source of each value in the URL, the headers and the body. A source
   is a data file, a page collection, another URL entry, a question, a runtime value or a
-  frontmatter value with its file. A value counts with each source that it comes from, also
+  frontmatter value with its file. A question says if its answer is free text (no choice list
+  and no `from:`), so a record of a question with choices does not cover free text. A value counts with each source that it comes from, also
   through other entries. A policy with a closed list of these records
   (`NetworkPolicy::with_closed_list`) refuses a request that no record covers with
   `mds::network_denied` (`closed-list`), before any send and before a stored response is used.
