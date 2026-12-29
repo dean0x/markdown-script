@@ -204,3 +204,15 @@ fn a_joined_request_holds_what_each_entry_reads() {
     other.join(&first_request(JSON, &listed));
     assert_eq!(other.sends().len(), 1);
 }
+
+/// A host builds its policy again and keeps the ID of a request with a secret.
+#[test]
+fn a_context_with_another_policy_keeps_the_ids() {
+    let entry = "{url: 'https://a.example/', headers: {authorization: {secret: KEY, prefix: ''}}}";
+    let first = context(None);
+    let again = first.with_policy(first.policy().clone());
+    let id = |ctx: &FetchContext| first_request(entry, ctx).id();
+    assert_eq!(id(&first), id(&again));
+    let other = FetchContext::new(first.policy().clone(), RunKey::from_bytes([2; 32]));
+    assert_ne!(id(&first), id(&other), "control: the ID does hold the key");
+}

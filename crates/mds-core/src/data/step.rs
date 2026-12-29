@@ -280,6 +280,16 @@ impl FetchContext {
         }
     }
 
+    /// A context of `policy` with the run key of this one, so a request keeps its ID
+    /// when a host builds its policy again.
+    #[must_use]
+    pub fn with_policy(&self, policy: NetworkPolicy) -> Self {
+        Self {
+            policy: Arc::new(policy),
+            key: Arc::clone(&self.key),
+        }
+    }
+
     /// The policy, for the address check of a sender.
     #[must_use]
     pub fn policy(&self) -> &NetworkPolicy {
