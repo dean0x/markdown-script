@@ -20,7 +20,7 @@ use mds_fetch::{Driven, Driver};
 use crate::notes::Notes;
 use crate::page::Source;
 use crate::refresh::{Given, Mark};
-use crate::snapshot::Files;
+use crate::snapshot::{Files, Noted};
 use crate::trust::{self, Check, Grant};
 
 /// The most compiles of the program at one time.
@@ -113,6 +113,8 @@ pub(crate) struct Work {
     pub(crate) alone: bool,
     /// The values that the rounds before this one asked for.
     pub(crate) values: HashMap<RequestId, (Source, Given)>,
+    /// The question and the answer of a page for one answer.
+    pub(crate) answer: Option<(String, String)>,
 }
 
 impl Work {
@@ -121,6 +123,12 @@ impl Work {
     pub(crate) fn noted(mut self, read: &[String], alone: bool) -> Self {
         self.read.extend_from_slice(read);
         self.alone = alone;
+        self
+    }
+
+    /// The round with the answer that its compile gets.
+    pub(crate) fn answering(mut self, answer: Option<(String, String)>) -> Self {
+        self.answer = answer;
         self
     }
 }
@@ -145,6 +153,10 @@ pub(crate) struct Finished {
     /// The module key of the template; empty when it was not found.
     pub(crate) template: String,
     pub(crate) header: RuntimeHeader,
+    /// The data entry that gives the list of the only question of the template.
+    pub(crate) list_entry: Option<String>,
+    /// The files and folders that the round read.
+    pub(crate) read: Vec<String>,
     pub(crate) sends: Option<Vec<EntrySends>>,
     pub(crate) round: Round,
 }
@@ -315,6 +327,8 @@ fn unfinished(work: &Work) -> Finished {
         values: work.values.clone(),
         template: String::new(),
         header: RuntimeHeader::default(),
+        list_entry: None,
+        read: Vec::new(),
         sends: None,
         round: Round::Panicked,
     }
@@ -331,9 +345,16 @@ fn unmade(work: &Work, message: String) -> Finished {
 fn run(work: Work, guard: &dyn Guard) -> Finished {
     let mut finished = unfinished(&work);
     let mut round = None;
+    let noted = Noted::default();
     let panicked = guard.run(&work.page, &mut || {
-        round = Some(compile(&work, &mut finished).unwrap_or_else(Round::Failed));
+        round = Some(compile(&work, &mut finished, &noted).unwrap_or_else(Round::Failed));
     });
+    finished.read = noted
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect();
     if let Some(round) = round.filter(|_| !panicked) {
         finished.round = round;
     }
@@ -341,15 +362,19 @@ fn run(work: Work, guard: &dyn Guard) -> Finished {
 }
 
 /// Ask what the page sends, check the yes, and only then compile it.
-fn compile(work: &Work, finished: &mut Finished) -> Result<Round, MdsError> {
+fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round, MdsError> {
     let entry = work.entry.to_str().ok_or_else(|| MdsError::Io {
         message: "the path of the template is not text".to_owned(),
     })?;
-    let files = work.files.page(&work.entry)?;
+    let files = work.files.page_noting(&work.entry, noted)?;
     finished.template = files.resolve_entry(entry)?;
-    finished.header = inspect_runtime_header(&files.read(&finished.template)?)?;
+    let template = files.read(&finished.template)?;
+    finished.header = inspect_runtime_header(&template)?;
+    if finished.header.has_ask && work.answer.is_none() {
+        finished.list_entry = mds::ask_list_entry(&template)?;
+    }
 
-    let sends = list_sends_virtual_fs(work.files.page(&work.entry)?, entry, None)?;
+    let sends = list_sends_virtual_fs(work.files.page_noting(&work.entry, noted)?, entry, None)?;
     finished.sends = Some(sends.clone());
     match work.grant.check(&sends, work.own_port) {
         Check::Allowed => {}
@@ -359,13 +384,16 @@ fn compile(work: &Work, finished: &mut Finished) -> Result<Round, MdsError> {
 
     let mut options = CompileOptions::default();
     options.today = Some(work.day);
+    if let Some((question, choice)) = &work.answer {
+        options = options.with_answers(HashMap::from([(question.clone(), choice.clone())]));
+    }
     let answers = work
         .values
         .iter()
         .map(|(id, (_, given))| (*id, given.response.clone()))
         .collect();
     let driven = work.driver.drive_from(&answers, |context, state| {
-        let files = work.files.page(&work.entry)?;
+        let files = work.files.page_noting(&work.entry, noted)?;
         compile_step_virtual_fs(files, entry, None, options.clone(), context, state)
     })?;
     Ok(match driven {

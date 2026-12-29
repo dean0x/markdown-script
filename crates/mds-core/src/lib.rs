@@ -186,6 +186,18 @@ pub fn header_end(source: &str) -> Option<usize> {
     lexer::header_end(source)
 }
 
+/// The `data:` entry that gives the list of the only question of the header of `source`;
+/// `None` with another number of questions or with a list in the header. For a Rust host
+/// that keeps a page for each answer: the lifetime of that entry is that of the list.
+///
+/// # Errors
+/// Returns an error if the source is too large or its header is invalid.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ask_list_entry(source: &str) -> Result<Option<String>, MdsError> {
+    ask::list_entry(source)
+}
+
 /// The output of a compiled MDS template — either Markdown or structured messages.
 ///
 /// Shape is intrinsic to the template: any `@message` block → Messages, otherwise Markdown.

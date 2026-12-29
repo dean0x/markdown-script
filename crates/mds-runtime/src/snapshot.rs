@@ -13,7 +13,7 @@
 //!
 //! No `Debug` shows the text of a file or of a page.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -134,7 +134,16 @@ impl Files {
         Ok(PageFiles {
             files: self.clone(),
             realm,
+            noted: None,
         })
+    }
+
+    /// [`Files::page`], which also puts into `noted` each file and folder that the page
+    /// reads.
+    pub(crate) fn page_noting(&self, entry: &Path, noted: &Noted) -> Result<PageFiles, MdsError> {
+        let mut page = self.page(entry)?;
+        page.noted = Some(Arc::clone(noted));
+        Ok(page)
     }
 
     /// The next files: all that was read, but not the files `changed`, the files below
@@ -233,9 +242,21 @@ impl Files {
 }
 
 /// The file system of one page: the rules of [`NativeFs`], the bytes of [`Files`].
+/// The keys of the files and folders that a compile read.
+pub(crate) type Noted = Arc<Mutex<BTreeSet<String>>>;
+
 pub struct PageFiles {
     files: Files,
     realm: Arc<Realm>,
+    noted: Option<Noted>,
+}
+
+impl PageFiles {
+    fn note(&self, key: &str) {
+        if let Some(noted) = &self.noted {
+            held(noted).insert(key.to_owned());
+        }
+    }
 }
 
 impl FileSystem for PageFiles {
@@ -252,11 +273,13 @@ impl FileSystem for PageFiles {
     }
 
     fn read(&self, key: &str) -> Result<String, MdsError> {
+        self.note(key);
         self.files
             .text(Kind::Module, key, || self.realm.fs.read(key))
     }
 
     fn read_data(&self, key: &str) -> Result<String, MdsError> {
+        self.note(key);
         self.files
             .text(Kind::Data, key, || self.realm.fs.read_data(key))
     }
@@ -270,6 +293,7 @@ impl FileSystem for PageFiles {
     }
 
     fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
+        self.note(dir);
         let listed_here = held(&self.realm.listed).contains(dir);
         let kept = held(&self.files.0.map).lists.get(dir).cloned();
         if let Some(list) = kept.filter(|list| listed_here && list.len() <= max_entries) {
@@ -294,6 +318,7 @@ impl FileSystem for PageFiles {
         let file = (dir.to_owned(), name.to_owned());
         let known = held(&self.files.0.map).listed.get(&file).cloned();
         if let Some(key) = known {
+            self.note(&key);
             let text = self.files.text(Kind::Module, &key, || {
                 self.realm.fs.read_listed(dir, name).map(|(_, text)| text)
             })?;
@@ -301,6 +326,7 @@ impl FileSystem for PageFiles {
         }
         let (key, text) = self.realm.fs.read_listed(dir, name)?;
         let text = self.files.text(Kind::Module, &key, || Ok(text))?;
+        self.note(&key);
         held(&self.files.0.map).listed.insert(file, key.clone());
         Ok((key, text))
     }

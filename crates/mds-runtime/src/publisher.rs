@@ -11,6 +11,8 @@
 //!
 //! The order of a publish: make the text, drop a result that is older than the newest
 //! one of its page, give the text to the writer, switch the snapshot, wake the waiters.
+//! A page with one question has a page for each answer and a list page (`family`):
+//! those are shown together at the end of a round.
 //!
 //! A bad page harms no other one. A panic, caught by the [`Guard`] of the host, breaks
 //! that page only. A compile that ends the whole program leaves a note on disk, so the
@@ -23,7 +25,7 @@
 //!
 //! No error and no `Debug` shows the text of a page or a value.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -31,7 +33,10 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
-use mds::{CompileResult, CompiledOutput, Date, EntrySends, Request, RequestId, RuntimeHeader};
+use mds::{
+    CompileResult, CompiledOutput, Date, DeclaredCache, EntrySends, MdsError, Request, RequestId,
+    RuntimeHeader,
+};
 use mds_fetch::Driver;
 
 use crate::jobs::{Finished, Jobs, Round, Work};
@@ -46,6 +51,10 @@ use crate::snapshot::{Files, PageView, Published, Shown, Snapshot};
 use crate::state::LiveFolder;
 use crate::text::safe_inline;
 use crate::trust::{self, Check, Grant};
+
+mod family;
+
+use self::family::{AnswerOf, Asked, Family, Listing};
 
 pub use crate::jobs::{Guard, Permits, MAX_COMPILES, MAX_COMPILES_OF_FOLDER};
 
@@ -87,6 +96,10 @@ pub trait PageWriter: Send + Sync + 'static {
     /// Whether the folder holds a file of the page that this program wrote, also in an
     /// earlier run.
     fn holds(&self, page: &str) -> bool;
+
+    /// The names of the answer pages of the page `page` that the folder holds, also from
+    /// an earlier run. Only answer pages: not another page whose name is below `page`.
+    fn answers_of(&self, page: &str) -> Vec<String>;
 
     /// The folder has the page no more.
     ///
@@ -190,8 +203,10 @@ enum Basis {
     Nothing,
     Compiled(Box<Kept>),
     Missing(Vec<Absent>, RuntimeHeader),
-    /// A page that needs a yes, or has an error.
+    /// A page that needs a yes or answers, has an error, or whose name left its list.
     Fixed(State),
+    /// A page with one question: the list of its answer pages.
+    List(Box<Listing>),
 }
 
 /// The rounds of one compile.
@@ -202,6 +217,8 @@ struct Drive {
     header: RuntimeHeader,
     /// The requests of the last round.
     requests: Vec<Request>,
+    /// The declared `cache` of each request of all rounds.
+    caches: HashMap<RequestId, DeclaredCache>,
     values: HashMap<RequestId, (Source, Given)>,
     /// The values whose send this page waits for.
     waiting: HashSet<RequestId>,
@@ -244,6 +261,10 @@ struct Page {
     failed_with: HashSet<RequestId>,
     /// The values that this run checked before the first text.
     checked: HashSet<RequestId>,
+    /// The page is the page of one answer.
+    answer: Option<AnswerOf>,
+    /// The page has a list, or had one and its answer pages are still there.
+    family: Option<Family>,
 }
 
 impl Page {
@@ -268,6 +289,8 @@ impl Page {
             missing: HashMap::new(),
             failed_with: HashSet::new(),
             checked: HashSet::new(),
+            answer: None,
+            family: None,
         }
     }
 
@@ -279,8 +302,14 @@ impl Page {
         }
     }
 
+    /// An answer page and a list page stop as each page that decides.
+    fn of_a_list(&self) -> bool {
+        self.answer.is_some() || self.family.is_some()
+    }
+
     fn decides(&self) -> bool {
-        matches!(&self.basis, Basis::Compiled(kept) if kept.result.decides)
+        self.of_a_list()
+            || matches!(&self.basis, Basis::Compiled(kept) if kept.result.decides)
             || self.shown.as_ref().is_some_and(|shown| shown.end.is_some())
     }
 
@@ -338,6 +367,10 @@ struct Core {
     notes: Arc<Notes>,
     /// What earlier runs say about pages that are not listed yet.
     earlier: HashMap<String, Earlier>,
+    /// The list pages that this round makes.
+    relist: BTreeSet<String>,
+    /// The pages whose show waits for the end of the round.
+    unshown: BTreeSet<String>,
     /// The rounds that are queued or run.
     outstanding: usize,
     settles: Vec<Sender<()>>,
@@ -380,6 +413,7 @@ impl Core {
                 self.regrant(Grant::stored(&self.folder));
             }
             self.dispatch();
+            self.flush();
             if self.outstanding == 0 {
                 for settle in self.settles.drain(..) {
                     let _ = settle.send(());
@@ -404,68 +438,49 @@ impl Core {
     fn list(&mut self, specs: Vec<PageSpec>) {
         self.listed = true;
         let names: HashSet<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
-        let gone: Vec<String> = self
-            .pages
-            .keys()
-            .filter(|name| !names.contains(name.as_str()))
-            .cloned()
-            .collect();
-        for name in gone {
-            self.pages.remove(&name);
-            self.views.remove(&name);
-            self.values.drop_user(&name);
-            if self.jobs.remove(&name) {
-                self.outstanding -= 1;
-            }
-            // A file that can not be removed is the work of the writer.
-            if self.host.writer.holds(&name) {
-                let _ = self.host.writer.remove(&name);
-            }
+        for name in self.gone(&names) {
+            self.remove_page(&name);
         }
-        let mut crashed = Vec::new();
+        let (mut crashed, mut new) = (Vec::new(), Vec::new());
         for spec in specs {
-            let earlier = self.earlier.remove(&spec.name);
-            let now = self.now();
-            let page = self
-                .pages
-                .entry(spec.name.clone())
+            if !self.pages.contains_key(&spec.name) {
                 // A page that comes back takes no result of the one that left.
-                .or_insert_with(|| Page {
+                let page = Page {
                     landed: self.revision,
                     ..Page::new(spec.template.clone())
-                });
-            match earlier {
-                Some(Earlier::Blocked(files)) => {
-                    let same = files.iter().any(|(file, _)| *file == spec.template);
-                    if same && !self.notes.changed(&files) {
-                        page.blocked = Some(files);
-                        page.basis = Basis::Fixed(fixed(CRASH_CODE, now));
-                        page.error = Some(CRASHED.to_owned());
-                        crashed.push(spec.name.clone());
-                    } else {
-                        self.notes.release(&spec.name);
-                    }
-                }
-                Some(Earlier::Suspect(files)) => {
-                    page.suspect = true;
-                    page.read = files
-                        .into_iter()
-                        .map(|(file, _)| file)
-                        .filter(|file| *file != spec.template)
-                        .collect();
-                }
-                None => {}
+                };
+                self.pages.insert(spec.name.clone(), page);
+                new.push(spec.name.clone());
             }
-            if page.template != spec.template {
+            let Some(page) = self.pages.get_mut(&spec.name) else {
+                continue;
+            };
+            let moved = page.template != spec.template;
+            if moved {
                 if page.blocked.take().is_some() {
                     self.notes.release(&spec.name);
                 }
-                page.template = spec.template;
+                page.template.clone_from(&spec.template);
                 // No result of the old template comes back.
                 (page.drive, page.dirty, page.landed) = (None, true, self.revision);
+                self.retemplate(&spec.name, &spec.template);
             }
-            self.views
-                .insert(spec.name.clone(), Arc::new(page.view(&spec.name)));
+            if self.adopt_note(&spec.name) {
+                crashed.push(spec.name.clone());
+            }
+            if let Some(page) = self.pages.get(&spec.name) {
+                self.views
+                    .insert(spec.name.clone(), Arc::new(page.view(&spec.name)));
+            }
+        }
+        // After all pages are there: an answer page never takes the name of one.
+        for name in new {
+            self.adopt_written(&name);
+        }
+        // A name of an answer page can be free or taken now.
+        for name in self.lists() {
+            self.sync_family(&name);
+            self.relist.insert(name);
         }
         self.switch();
         for name in crashed {
@@ -473,9 +488,44 @@ impl Core {
         }
     }
 
+    /// Take what the notes of earlier runs say about the page `name`. `true`: its
+    /// compile ended the program, and it says so.
+    fn adopt_note(&mut self, name: &str) -> bool {
+        let earlier = self.earlier.remove(name);
+        let now = self.now();
+        let Some(page) = self.pages.get_mut(name) else {
+            return false;
+        };
+        match earlier {
+            Some(Earlier::Blocked(files)) => {
+                let same = files.iter().any(|(file, _)| *file == page.template);
+                if same && !self.notes.changed(&files) {
+                    page.blocked = Some(files);
+                    page.basis = Basis::Fixed(fixed(CRASH_CODE, now));
+                    page.error = Some(CRASHED.to_owned());
+                    return true;
+                }
+                self.notes.release(name);
+            }
+            Some(Earlier::Suspect(files)) => {
+                page.suspect = true;
+                page.read = files
+                    .into_iter()
+                    .map(|(file, _)| file)
+                    .filter(|file| *file != page.template)
+                    .collect();
+            }
+            None => {}
+        }
+        false
+    }
+
     fn changed_files(&mut self, changed: &[PathBuf]) {
         self.files = self.files.without(changed);
         for (name, page) in &mut self.pages {
+            if let Some(answer) = &mut page.answer {
+                answer.asked_again = false;
+            }
             if let Some(files) = &page.blocked {
                 if self.notes.changed(files) {
                     (page.blocked, page.dirty) = (None, true);
@@ -507,6 +557,14 @@ impl Core {
             let Some(page) = self.pages.get_mut(&name) else {
                 continue;
             };
+            // A name that left shows no value, so no yes is for it.
+            if page
+                .answer
+                .as_ref()
+                .is_some_and(|answer| answer.left.is_some())
+            {
+                continue;
+            }
             page.drive = None;
             page.checks.clear();
             page.checked.clear();
@@ -529,6 +587,11 @@ impl Core {
             .pages
             .iter_mut()
             .filter(|(_, page)| page.dirty && page.checks.is_empty() && page.blocked.is_none())
+            .filter(|(_, page)| {
+                page.answer
+                    .as_ref()
+                    .is_none_or(|answer| answer.left.is_none())
+            })
             .collect();
         // A suspect is queued before the others, which then wait for it.
         due.sort_by_key(|(_, page)| !page.suspect);
@@ -540,6 +603,7 @@ impl Core {
                 day,
                 header: RuntimeHeader::default(),
                 requests: Vec::new(),
+                caches: HashMap::new(),
                 values: HashMap::new(),
                 waiting: HashSet::new(),
             };
@@ -551,7 +615,8 @@ impl Core {
                 &self.folder,
                 self.host.own_port,
             )
-            .noted(&page.read, page.suspect);
+            .noted(&page.read, page.suspect)
+            .answering(page.answer.as_ref().map(AnswerOf::answer));
             page.drive = Some(drive);
             if self.jobs.push(work) {
                 self.outstanding += 1;
@@ -638,7 +703,8 @@ impl Core {
                 &self.folder,
                 self.host.own_port,
             )
-            .noted(&page.read, page.suspect);
+            .noted(&page.read, page.suspect)
+            .answering(page.answer.as_ref().map(AnswerOf::answer));
             if self.jobs.push(work) {
                 self.outstanding += 1;
             }
@@ -657,6 +723,8 @@ impl Core {
             values,
             template,
             header,
+            list_entry,
+            read,
             sends,
             round,
         } = finished;
@@ -685,6 +753,10 @@ impl Core {
             Round::Missing(requests) => {
                 if let Some(drive) = page.drive.as_mut().filter(|_| current) {
                     drive.header = header;
+                    let caches = requests
+                        .iter()
+                        .map(|request| (request.id(), request.declared_cache()));
+                    drive.caches.extend(caches);
                     drive.requests = requests;
                     self.ask(name);
                 }
@@ -704,7 +776,34 @@ impl Core {
             }
             Round::NeedsYes(needs) => needs_yes(&needs),
             Round::Refused(refused) => not_sendable(&refused, now),
+            Round::Failed(MdsError::Ask { questions, .. })
+                if page.answer.is_none() && !questions.is_empty() =>
+            {
+                // A newer compile of the page is on its way.
+                if let Some(drive) = page.drive.take_if(|_| current) {
+                    self.asked(Asked {
+                        name: name.to_owned(),
+                        revision,
+                        files,
+                        day,
+                        values,
+                        caches: drive.caches,
+                        read,
+                        list_entry,
+                        questions,
+                    });
+                }
+                return;
+            }
+            Round::Failed(error)
+                if matches!(error, MdsError::Ask { .. }) && self.answer_refused(name) =>
+            {
+                return;
+            }
             Round::Failed(error) => {
+                let Some(page) = self.pages.get_mut(name) else {
+                    return;
+                };
                 // An answer that came while the compile ran is not in its error.
                 page.dirty |= values.iter().any(|(&id, (_, given))| {
                     has_changed(&self.values, self.rights.mark, id, given)
@@ -812,6 +911,10 @@ impl Core {
         // A value or the day of `today` changed while the compile ran.
         page.dirty |=
             !changed.is_empty() || kept.result.read_today && Date::of_time(now) != Some(kept.day);
+        match &mut page.answer {
+            Some(answer) => answer.asked_again = false,
+            None => self.no_list(name),
+        }
         self.land(name, done.revision, Basis::Compiled(Box::new(kept)), None);
     }
 
@@ -856,6 +959,9 @@ impl Core {
                 continue;
             };
             page.checks.remove(&id);
+            if let Some(answer) = &mut page.answer {
+                answer.asked_again = false;
+            }
             let waited = page
                 .drive
                 .as_mut()
@@ -892,6 +998,15 @@ impl Core {
                     page.dirty |= new && page.failed_with.contains(&id);
                     false
                 }
+                Basis::List(listing) => match listing.used.iter().find(|used| used.id == id) {
+                    Some(used) => {
+                        if new && has_changed(&self.values, self.rights.mark, id, &used.given) {
+                            (page.dirty, page.drive) = (true, None);
+                        }
+                        true
+                    }
+                    None => false,
+                },
                 Basis::Nothing => false,
             };
             if waited {
@@ -918,8 +1033,9 @@ impl Core {
         let today = self.today()?;
         let page = self.pages.get(name)?;
         let shown_day = page.shown_day();
-        Some(match &page.basis {
+        let state = match &page.basis {
             Basis::Nothing => return None,
+            Basis::List(listing) => return Some(self.list_state(name, listing, now)),
             Basis::Fixed(state) => Ok(state.clone()),
             Basis::Missing(absent, header) => {
                 let values: Vec<PageValue> = absent
@@ -967,11 +1083,25 @@ impl Core {
                 }
                 .state(now)
             }
-        })
+        };
+        Some(state.map(|state| self.with_left(name, state)))
     }
 
-    /// Say what the page says now, and write it.
+    /// Say what the page says now, and write it. A page with answer pages does so at
+    /// the end of the round, after them.
     fn render(&mut self, name: &str) {
+        if self
+            .pages
+            .get(name)
+            .is_some_and(|page| page.family.is_some())
+        {
+            self.relist.insert(name.to_owned());
+        } else {
+            self.render_now(name);
+        }
+    }
+
+    fn render_now(&mut self, name: &str) {
         let now = self.now();
         let state = self.state_of(name, now);
         let Some(page) = self.pages.get_mut(name) else {
@@ -1065,6 +1195,14 @@ impl Core {
         let Some(page) = self.pages.get(name) else {
             return;
         };
+        if let Some(answer) = &page.answer {
+            self.relist.insert(answer.list.clone());
+        }
+        // An answer page and its line are seen in one snapshot.
+        if page.of_a_list() || !self.unshown.is_empty() {
+            self.unshown.insert(name.to_owned());
+            return;
+        }
         self.views
             .insert(name.to_owned(), Arc::new(page.view(name)));
         self.switch();
@@ -1101,6 +1239,7 @@ impl Core {
                 self.stale = true;
             }
         }
+        self.expire(now);
         let due: Vec<String> = self
             .pages
             .iter()
@@ -1121,28 +1260,47 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
-        let Basis::Compiled(kept) = &mut page.basis else {
-            return;
+        let due = |local_read| after(local_read, LOCAL_AGAIN).is_some_and(|at| at <= now);
+        let read: Vec<PathBuf> = match &mut page.basis {
+            Basis::Compiled(kept)
+                if kept.ends_with_its_files() && !kept.read_again && due(kept.local_read) =>
+            {
+                kept.read_again = true;
+                kept.seen.iter().chain(&kept.folders).cloned().collect()
+            }
+            Basis::List(list)
+                if list.used.is_empty() && !list.read_again && due(list.local_read) =>
+            {
+                list.read_again = true;
+                list.read.clone()
+            }
+            _ => return,
         };
-        let old_files = kept.ends_with_its_files()
-            && !kept.read_again
-            && after(kept.local_read, LOCAL_AGAIN).is_some_and(|at| at <= now);
-        if old_files {
-            kept.read_again = true;
-            let read: Vec<PathBuf> = kept.seen.iter().chain(&kept.folders).cloned().collect();
-            self.files = self.files.without(&read);
-        }
-        page.dirty |= old_files;
+        self.files = self.files.without(&read);
+        page.dirty = true;
     }
 
     /// The first moment after `now` at which the state of the page can change by the
     /// clock.
     fn next_change(&self, name: &str, page: &Page, now: SystemTime) -> Option<SystemTime> {
-        let Basis::Compiled(kept) = &page.basis else {
-            return None;
+        if let Some(left) = page.answer.as_ref().and_then(|answer| answer.left) {
+            return Some(left.until).filter(|at| *at > now);
+        }
+        let (used, local) = match &page.basis {
+            Basis::Compiled(kept) => (
+                &kept.used,
+                kept.ends_with_its_files()
+                    .then_some((kept.local_read, kept.read_again)),
+            ),
+            Basis::List(list) => (
+                &list.used,
+                list.used
+                    .is_empty()
+                    .then_some((list.local_read, list.read_again)),
+            ),
+            _ => return None,
         };
-        let mut moments: Vec<SystemTime> = kept
-            .used
+        let mut moments: Vec<SystemTime> = used
             .iter()
             .filter_map(|used| self.shows(used).end)
             .collect();
@@ -1153,13 +1311,13 @@ impl Core {
         {
             moments.push(*end);
         }
-        if kept.ends_with_its_files() {
-            moments.extend(after(kept.local_read, LOCAL_LIFETIME));
-            if !kept.read_again {
-                moments.extend(after(kept.local_read, LOCAL_AGAIN));
+        if let Some((local_read, read_again)) = local {
+            moments.extend(after(local_read, LOCAL_LIFETIME));
+            if !read_again {
+                moments.extend(after(local_read, LOCAL_AGAIN));
             }
         }
-        if !kept.result.decides {
+        if matches!(&page.basis, Basis::Compiled(kept) if !kept.result.decides) {
             let today = Date::of_time(now)?;
             let tomorrow = today.start().and_then(|start| start.checked_add(DAY))?;
             moments.extend(new_day_at(today, name));
@@ -1206,9 +1364,11 @@ impl Core {
                 continue;
             }
             // Of a file of an earlier run that was not checked, no text stays.
+            let listed = page.of_a_list();
             let state = page
                 .state
                 .take()
+                .filter(|_| !listed)
                 .map_or(State::Stopped { since, kept: None }, |state| {
                     state.stopped(since)
                 });
@@ -1223,6 +1383,8 @@ impl Core {
                 failed.push(name);
             }
         }
+        self.relist.clear();
+        self.show_held();
         self.published.end();
         failed
     }
@@ -1265,6 +1427,7 @@ fn work_of(
         own_port,
         day: drive.day,
         values: drive.values.clone(),
+        answer: None,
     }
 }
 
@@ -1436,6 +1599,8 @@ impl Publisher {
             outstanding: 0,
             settles: Vec::new(),
             stale: false,
+            relist: BTreeSet::new(),
+            unshown: BTreeSet::new(),
         };
         for _ in 0..MAX_COMPILES_OF_FOLDER {
             let (jobs, done) = (Arc::clone(&jobs), events.clone());

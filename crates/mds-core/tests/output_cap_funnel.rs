@@ -340,6 +340,7 @@ fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
                     "pub use data::step::{BadAnswer, UsedRequest};",
                     "pub fn safe_line(value: &str) -> Result<String, MdsError> {",
                     "pub fn header_end(source: &str) -> Option<usize> {",
+                    "pub fn ask_list_entry(source: &str) -> Result<Option<String>, MdsError> {",
                     "pub decides: bool,",
                     "pub read_today: bool,",
                     "pub used_requests: Vec<UsedRequest>,",

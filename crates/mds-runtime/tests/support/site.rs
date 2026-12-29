@@ -171,6 +171,17 @@ impl PageWriter for Writer {
         self.written.lock().unwrap().files.contains_key(page)
     }
 
+    fn answers_of(&self, page: &str) -> Vec<String> {
+        let written = self.written.lock().unwrap();
+        let below = |name: &&String| {
+            let file = name
+                .strip_prefix(page)
+                .and_then(|rest| rest.strip_prefix('/'));
+            file.is_some_and(|file| !file.contains('/') && file.contains('-'))
+        };
+        written.files.keys().filter(below).cloned().collect()
+    }
+
     fn remove(&self, page: &str) -> Result<(), WriteRefused> {
         let mut written = self.written.lock().unwrap();
         written.files.remove(page);

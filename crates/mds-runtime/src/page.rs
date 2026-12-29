@@ -336,6 +336,24 @@ impl State {
         mds::sha256_hex(&[b"mds page 1\0", &[kind], &content])
     }
 
+    /// The page with `lines` below its text. A page that shows no text stays.
+    #[must_use]
+    pub(crate) fn with_lines(mut self, lines: &str) -> Self {
+        if let Self::Now { body, .. }
+        | Self::Old { body, .. }
+        | Self::NeedsAnswers { more: body, .. } = &mut self
+        {
+            if !body.0.is_empty() {
+                if !body.0.ends_with('\n') {
+                    body.0.push('\n');
+                }
+                body.0.push('\n');
+            }
+            body.0.push_str(lines);
+        }
+        self
+    }
+
     /// The page after the engine stopped at `since`. A page that decides keeps no text.
     #[must_use]
     pub fn stopped(self, since: SystemTime) -> Self {

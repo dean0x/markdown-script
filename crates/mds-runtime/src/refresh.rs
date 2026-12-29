@@ -12,8 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use mds::{
-    AllowItem, BadAnswer, FetchContext, HeaderValue, NetworkPolicy, Origin, PolicyError, Request,
-    RequestId, Response, TransportFailure, UsedRequest,
+    AllowItem, BadAnswer, DeclaredCache, FetchContext, HeaderValue, NetworkPolicy, Origin,
+    PolicyError, Request, RequestId, Response, TransportFailure, UsedRequest,
 };
 use mds_fetch::{run_key, Conditional, Driver, Fetcher, SetupError};
 
@@ -519,16 +519,32 @@ impl Values {
     ///
     /// [`ValueError`]; the uses then stay as they were.
     pub fn set_uses(&self, mark: Mark, user: &str, used: &[UsedRequest]) -> Result<(), ValueError> {
+        let used: Vec<_> = used.iter().map(|used| (used.id, used.cache)).collect();
+        self.set_uses_of(mark, user, &used)
+    }
+
+    /// [`Values::set_uses`] with the request and the declared `cache` of each value, for
+    /// a compile that gives no result.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError`]; the uses then stay as they were.
+    pub(crate) fn set_uses_of(
+        &self,
+        mark: Mark,
+        user: &str,
+        used: &[(RequestId, DeclaredCache)],
+    ) -> Result<(), ValueError> {
         let mut state = self.shared.held();
         self.shared.current(&mut state, mark)?;
         let mut uses = Vec::with_capacity(used.len());
-        for request in used {
-            let named = state.named.get(&request.id).ok_or(ValueError::NotNamed)?;
-            let lifetime = store::lifetime(request.cache).map_err(|rule| ValueError::Cache {
+        for &(id, cache) in used {
+            let named = state.named.get(&id).ok_or(ValueError::NotNamed)?;
+            let lifetime = store::lifetime(cache).map_err(|rule| ValueError::Cache {
                 origin: named.url().origin(),
                 rule,
             })?;
-            uses.push((request.id, lifetime));
+            uses.push((id, lifetime));
         }
         state.store.set_uses(user, &uses).map_err(ValueError::Full)
     }
