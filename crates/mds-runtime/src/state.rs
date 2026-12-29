@@ -335,6 +335,31 @@ impl LiveFolder {
         read_owner(&self.state.file("owner.json"))
     }
 
+    /// The run that holds the folder now; `None` when no program does. The lock of the
+    /// folder is taken for the look alone, under the lock of the starts, so a look makes no
+    /// start fail.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::Busy`] and [`StateError::State`], also for a held folder whose owner
+    /// can not be read.
+    pub fn owner_now(&self) -> Result<Option<Owner>, StateError> {
+        // With no lock of the starts no program ever held a folder. The look does not make
+        // the file: a start that makes it at the same moment could fail.
+        let Some(_starts) = waited_lock(&self.all.file("starts"), false)? else {
+            return Ok(None);
+        };
+        let own = try_lock(&self.state.file("lock"), false)?;
+        let held = matches!(own, TryLock::Held);
+        // Freed before the lock of the starts, which a start waits for.
+        drop(own);
+        if !held {
+            return Ok(None);
+        }
+        let unknown = || StateError::State("the owner of the folder is not known".to_owned());
+        self.recorded_owner().map(Some).ok_or_else(unknown)
+    }
+
     /// Become the one owner of the folder, until the lock is dropped or the process
     /// ends.
     ///
@@ -461,14 +486,20 @@ fn missing() -> StateError {
 
 /// The lock of the file `target`, waited for a fixed time.
 pub(crate) fn wait_for_lock(target: &WriteTarget) -> Result<Locked, StateError> {
+    waited_lock(target, true)?.ok_or_else(missing)
+}
+
+/// [`wait_for_lock`], which makes the file only when `create` is set. `None`: nothing is
+/// there.
+fn waited_lock(target: &WriteTarget, create: bool) -> Result<Option<Locked>, StateError> {
     for attempt in 0..LOCK_TRIES {
         if attempt > 0 {
             std::thread::sleep(LOCK_PAUSE);
         }
-        match try_lock(target, true)? {
-            TryLock::Locked(file) => return Ok(file),
+        match try_lock(target, create)? {
+            TryLock::Locked(file) => return Ok(Some(file)),
             TryLock::Held => {}
-            TryLock::Missing => return Err(missing()),
+            TryLock::Missing => return Ok(None),
         }
     }
     Err(StateError::Busy)

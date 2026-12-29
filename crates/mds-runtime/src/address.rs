@@ -31,7 +31,7 @@ use crate::notice::utc;
 use crate::page::State;
 use crate::publisher::Guard;
 use crate::snapshot::{PageView, Published, Waited};
-use crate::state::{read_private, write_json, FolderLock, LiveFolder};
+use crate::state::{read_private, write_json, FolderLock, LiveFolder, Owner};
 use crate::wire::{
     FolderAnswer, KeptText, Kind, PageAnswer, PageStatus, RefusedPage, ShownPage, PROGRAM,
 };
@@ -132,6 +132,14 @@ pub(crate) struct AddressFile {
 
 fn is_secret(text: &str) -> bool {
     text.len() == 2 * SECRET_BYTES && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl AddressFile {
+    /// Whether the run `owner` wrote the file. An older file can name a port that another
+    /// program has now.
+    pub(crate) fn is_of(&self, owner: &Owner) -> bool {
+        (self.pid, self.started) == (owner.pid, owner.started)
+    }
 }
 
 /// The address file of `folder`; `None` when there is none that can be trusted.
@@ -253,7 +261,7 @@ impl Address {
                     |stream| {
                         threads.retain(|thread: &JoinHandle<()>| !thread.is_finished());
                         next += 1;
-                        threads.extend(take(&serving, next, stream));
+                        threads.extend(seat(&serving, next, stream));
                     },
                 );
                 threads
@@ -266,18 +274,18 @@ impl Address {
     }
 }
 
-/// Give each connection of `accept` to `take`, until `stopping` is set and one more call
+/// Give each connection of `accept` to `give`, until `stopping` is set and one more call
 /// of `accept` returns. A failed call is followed by `pause`, so none makes a busy loop.
 fn accept_loop(
     mut accept: impl FnMut() -> std::io::Result<TcpStream>,
     stopping: &AtomicBool,
     mut pause: impl FnMut(),
-    mut take: impl FnMut(TcpStream),
+    mut give: impl FnMut(TcpStream),
 ) {
     // Each pass waits in `accept` or in `pause`, and the stop ends the loop.
     while !stopping.load(Ordering::SeqCst) {
         match accept() {
-            Ok(stream) if !stopping.load(Ordering::SeqCst) => take(stream),
+            Ok(stream) if !stopping.load(Ordering::SeqCst) => give(stream),
             Ok(_) => break,
             Err(_) => pause(),
         }
@@ -313,7 +321,7 @@ impl Drop for Slot {
 }
 
 /// Serve `stream` on a thread of its own, if there is a place for it; else it is closed.
-fn take(shared: &Arc<Shared>, id: u64, stream: TcpStream) -> Option<JoinHandle<()>> {
+fn seat(shared: &Arc<Shared>, id: u64, stream: TcpStream) -> Option<JoinHandle<()>> {
     let second = stream.try_clone().ok()?;
     {
         let mut open = held(&shared.open);
@@ -898,7 +906,7 @@ fn folder_answer(shared: &Shared) -> FolderAnswer {
             .into_iter()
             .map(|kept| KeptText {
                 page: kept.page,
-                file: kept.file.to_string_lossy().into_owned(),
+                file: Some(kept.file).filter(|file| serde_json::to_value(file).is_ok()),
                 at: utc(kept.at),
                 bytes: kept.bytes,
             })

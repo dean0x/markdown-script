@@ -2,8 +2,9 @@
 //! line.
 //!
 //! This crate is the file writer of the `mds` program, and the private state that the
-//! program keeps for a folder, with the values of a live folder. It has no public API:
-//! each module is hidden, and it can change in any release. It writes to no standard
+//! program keeps for a folder, with the values of a live folder, the address that gives its
+//! pages to other programs of this computer and the client of that address. It has no public
+//! API: each module is hidden, and it can change in any release. It writes to no standard
 //! stream.
 
 #[doc(hidden)]
@@ -16,6 +17,8 @@ pub mod base;
 pub mod burst;
 #[doc(hidden)]
 pub mod changes;
+#[doc(hidden)]
+pub mod client;
 #[doc(hidden)]
 pub mod exclude;
 #[doc(hidden)]

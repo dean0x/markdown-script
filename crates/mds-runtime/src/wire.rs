@@ -4,6 +4,7 @@
 //! No `Debug` shows the text of a page, its questions or an error.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -155,8 +156,9 @@ pub struct RefusedPage {
 #[serde(deny_unknown_fields)]
 pub struct KeptText {
     pub page: String,
-    /// The private file that holds the text.
-    pub file: String,
+    /// The private file that holds the text; `None` for a path that JSON can not hold.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub file: Option<PathBuf>,
     pub at: String,
     pub bytes: u64,
 }

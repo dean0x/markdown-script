@@ -13,6 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use mds::list_sends_virtual_fs;
@@ -21,10 +22,11 @@ use mds_runtime::address::{
     MAX_REQUEST_BYTES, MAX_WAIT, MAX_WAITERS,
 };
 use mds_runtime::changes::Watching;
+use mds_runtime::client::{self, AskError, AskLimits, Kind, PageAnswer, MAX_ANSWER_BYTES};
 use mds_runtime::folder::{FolderError, Running, Setup, Status};
 use mds_runtime::page::State;
 use mds_runtime::snapshot::{Files, PageView, Published, Shown, Snapshot};
-use mds_runtime::state::{FolderLock, Starter};
+use mds_runtime::state::{FolderLock, LiveFolder, Starter};
 use mds_runtime::trust::{give, PersonAtTerminal};
 use serde_json::Value;
 use support::live::page;
@@ -1155,4 +1157,422 @@ fn a_folder_with_no_address_does_not_start_and_makes_no_page() {
     fs::remove_dir(&file).unwrap();
     let _running = live.start_with(still(&live));
     live.holds("a.md", "one");
+}
+
+// ── The client ──────────────────────────────────────────────────────────────
+
+/// The limits of a test whose program does not answer.
+fn short() -> AskLimits {
+    AskLimits {
+        read: Duration::from_millis(500),
+        ..AskLimits::default()
+    }
+}
+
+#[test]
+fn the_client_reads_a_page_waits_for_it_and_reads_the_status() {
+    let (live, running) = one_page();
+    let limits = AskLimits::default();
+    live.template("ops/to do", "x\n");
+    looked(&running);
+    live.holds("ops/to do.md", "x\n");
+
+    let page = client::page(&live.folder, "a", &limits).unwrap();
+
+    assert_eq!(page.program, env!("CARGO_PKG_VERSION"));
+    let shown = page.shown.unwrap();
+    assert_eq!(shown.state, Kind::Now);
+    assert_eq!(shown.text, live.read("a.md").unwrap());
+    let other = client::page(&live.folder, "ops/to do", &limits).unwrap();
+    assert_eq!(other.page, "ops/to do");
+
+    let (folder, seen) = (Arc::clone(&live.folder), shown.version.clone());
+    let waits = thread::spawn(move || {
+        client::wait_page(&folder, "a", Some(&seen), MAX_WAIT, &AskLimits::default())
+    });
+    until("the reader does not wait", || {
+        (running.address_load().waiting == 1).then_some(())
+    });
+    rewrite(&live, &running, "two");
+    let changed = waits.join().unwrap().unwrap().shown.unwrap();
+    assert_ne!(changed.version, shown.version);
+    assert_eq!(changed.text, live.read("a.md").unwrap());
+
+    let status = client::status(&live.folder, &limits).unwrap();
+    assert_eq!(status.program, env!("CARGO_PKG_VERSION"));
+    let names: Vec<&str> = status.pages.iter().map(|page| page.page.as_str()).collect();
+    assert_eq!(names, ["a", "ops/to do"]);
+
+    // An edit of a page is kept, and the status names the file that has it.
+    fs::remove_file(live.path("a.md")).unwrap();
+    live.put("a.md", "mine\n");
+    looked(&running);
+    live.holds("a.md", "two");
+    let kept = client::status(&live.folder, &limits).unwrap().kept;
+    assert_eq!(kept[0].page, "a");
+    let file = kept[0].file.as_ref().expect("the path is text");
+    assert_eq!(fs::read_to_string(file).unwrap(), "mine\n");
+}
+
+#[test]
+fn a_wait_of_the_client_gets_its_own_time() {
+    let (live, _running) = one_page();
+    let version = client::page(&live.folder, "a", &AskLimits::default())
+        .unwrap()
+        .shown
+        .unwrap()
+        .version;
+
+    // Longer than the time of the read, which alone would end the call.
+    let wait = Duration::from_secs(1);
+    let same = client::wait_page(&live.folder, "a", Some(&version), wait, &short()).unwrap();
+
+    assert_eq!(same.shown.unwrap().version, version);
+}
+
+#[test]
+fn a_missing_page_and_too_many_readers_are_their_own_errors() {
+    let (live, _running) = one_page_with(Limits {
+        waiters: 0,
+        ..Limits::default()
+    });
+    let limits = AskLimits::default();
+
+    let missing = client::page(&live.folder, "none", &limits).unwrap_err();
+    assert!(matches!(missing, AskError::NoSuchPage), "{missing:?}");
+
+    let version = client::page(&live.folder, "a", &limits)
+        .unwrap()
+        .shown
+        .unwrap()
+        .version;
+    let full = client::wait_page(&live.folder, "a", Some(&version), MAX_WAIT, &limits);
+    let full = full.unwrap_err();
+    assert!(matches!(full, AskError::TooManyReaders), "{full:?}");
+}
+
+/// Whether no connection waits at `listener`.
+fn got_nothing(listener: &TcpListener) -> bool {
+    listener.set_nonblocking(true).unwrap();
+    let got = listener.accept();
+    listener.set_nonblocking(false).unwrap();
+    matches!(got, Err(error) if error.kind() == ErrorKind::WouldBlock)
+}
+
+#[test]
+fn with_no_program_the_client_sends_nothing() {
+    let live = Folder::new();
+    let never = client::page(&live.folder, "a", &short()).unwrap_err();
+    assert!(matches!(never, AskError::NoProgram), "{never:?}");
+
+    let (live, running) = one_page();
+    let (port, _) = address(&live.world);
+    drop(running);
+    // Another program has the port of the old address file.
+    let foreign = TcpListener::bind(("127.0.0.1", port)).unwrap();
+
+    let gone = client::page(&live.folder, "a", &short()).unwrap_err();
+
+    assert!(matches!(gone, AskError::NoProgram), "{gone:?}");
+    let status = client::status(&live.folder, &short()).unwrap_err();
+    assert!(matches!(status, AskError::NoProgram), "{status:?}");
+    assert!(got_nothing(&foreign));
+}
+
+/// Give the address file the value `value` for `field`.
+fn set_field(world: &World, field: &str, value: Value) {
+    let file = address_file(world);
+    let mut kept: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    kept[field] = value;
+    fs::write(file, serde_json::to_vec(&kept).unwrap()).unwrap();
+}
+
+#[test]
+fn a_file_of_another_run_is_not_asked() {
+    let (live, running) = one_page();
+    drop(running);
+    let foreign = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = foreign.local_addr().unwrap().port();
+    set_field(&live.world, "port", port.into());
+    // A run that holds the folder and did not write its address yet.
+    let _own = live.folder.claim(Starter::Window).unwrap();
+    let owner = live
+        .folder
+        .owner_now()
+        .unwrap()
+        .expect("the folder is held");
+    let (pid, started) = (u64::from(owner.pid), owner.started);
+
+    for (other_pid, other_start) in [(pid + 1, started), (pid, started + 1)] {
+        set_field(&live.world, "pid", other_pid.into());
+        set_field(&live.world, "started", other_start.into());
+        let early = client::page(&live.folder, "a", &short()).unwrap_err();
+        assert!(matches!(early, AskError::NoAnswer { .. }), "{early:?}");
+        assert!(got_nothing(&foreign));
+    }
+
+    // The control: with the file of this run the client connects.
+    set_field(&live.world, "pid", pid.into());
+    set_field(&live.world, "started", started.into());
+    let _ = client::page(&live.folder, "a", &short());
+    assert!(!got_nothing(&foreign));
+}
+
+/// A folder that is held, whose address file a test points where it likes.
+struct Held {
+    world: World,
+    folder: Arc<LiveFolder>,
+    _own: FolderLock,
+}
+
+fn held_folder() -> Held {
+    let world = World::new();
+    let folder = Arc::new(world.folder("notes"));
+    let own = folder.claim(Starter::Window).unwrap();
+    drop(Address::open(&folder, &own).unwrap());
+    Held {
+        world,
+        folder,
+        _own: own,
+    }
+}
+
+impl Held {
+    /// What the client gets for the page `a` from a program that answers `answer`.
+    fn asked(&self, answer: &str) -> Result<PageAnswer, AskError> {
+        let server = Server::replying(answer.to_owned());
+        set_field(&self.world, "port", server.port.into());
+        let limits = AskLimits {
+            answer_bytes: 4096,
+            ..short()
+        };
+        client::page(&self.folder, "a", &limits)
+    }
+}
+
+#[test]
+fn a_program_that_hangs_gives_no_answer_in_time() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let own = folder.claim(Starter::Window).unwrap();
+    // The address is open, and nothing takes its connections.
+    let _hangs = Address::open(&folder, &own).unwrap();
+    let began = Instant::now();
+
+    let error = client::page(&folder, "a", &short()).unwrap_err();
+
+    assert!(matches!(error, AskError::NoAnswer { .. }), "{error:?}");
+    assert!(error.to_string().contains("does not answer"), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+fn ok(body: &str) -> String {
+    reply("200 OK", &[("content-type", "application/json")], body)
+}
+
+#[test]
+fn an_answer_that_is_not_right_is_no_answer() {
+    let held = held_folder();
+    let shown = format!(
+        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","questions":[]}}"#,
+        "a".repeat(64)
+    );
+    let body = format!(r#"{{"program":"1.2.3","page":"a","shown":{shown},"error":null}}"#);
+    // The control: the right answer.
+    assert_eq!(held.asked(&ok(&body)).unwrap().shown.unwrap().text, "t");
+
+    let elsewhere = Server::start();
+    let location = elsewhere.url("/x");
+    let change = |from: &str, to: &str| {
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body, "{from}");
+        ok(&changed)
+    };
+    let rows = [
+        ("damaged", ok("{\"program\":")),
+        ("another field", change("\"page\"", "\"more\":1,\"page\"")),
+        ("a field is missing", change(",\"error\":null", "")),
+        ("an end is missing", change("\"end\":null,", "")),
+        ("another page", change("\"page\":\"a\"", "\"page\":\"b\"")),
+        ("another state", change("\"now\"", "\"later\"")),
+        ("a version that is none", change(&"a".repeat(64), "a b")),
+        (
+            "an end that is no time",
+            change("\"end\":null", "\"end\":\"soon\""),
+        ),
+        ("questions of a page with none", change("[]", "[\"q\"]")),
+        (
+            "too large",
+            change("\"t\"", &format!("\"{}\"", "t".repeat(5000))),
+        ),
+        (
+            "stops in the middle",
+            "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"program\"".to_owned(),
+        ),
+        ("more than its length", ok(&body) + " "),
+        ("no length", "HTTP/1.1 200 OK\r\n\r\n{}".to_owned()),
+        ("no head", "x".repeat(20_000)),
+        (
+            "a redirect",
+            reply("302 Found", &[("location", &location)], ""),
+        ),
+        ("an empty 404", reply("404 Not Found", &[], "")),
+        ("another code", reply("500 Internal Server Error", &[], "")),
+    ];
+    for (fault, answer) in rows {
+        let got = held.asked(&answer);
+        assert!(
+            matches!(got, Err(AskError::NoAnswer { .. })),
+            "{fault}: {got:?}"
+        );
+    }
+    assert_eq!(elsewhere.count(), 0, "a redirect was followed");
+
+    // The version of another program is given, also when the rest has another form.
+    let newer = held.asked(&ok(r#"{"program":"9.0.0","new":1}"#));
+    let Err(AskError::NoAnswer { program, .. }) = newer else {
+        panic!("{newer:?}");
+    };
+    assert_eq!(program.as_deref(), Some("9.0.0"));
+    let odd = held.asked(&ok(r#"{"program":"\u001b[2J","new":1}"#));
+    assert!(
+        matches!(odd, Err(AskError::NoAnswer { program: None, .. })),
+        "{odd:?}"
+    );
+}
+
+#[test]
+fn an_address_that_changed_after_the_look_is_read_one_time_again() {
+    let held = held_folder();
+    let body = r#"{"program":"1.2.3","page":"a","shown":null,"error":null}"#;
+    let next = Server::replying(ok(body));
+    let file = address_file(&held.world);
+    let next_port = next.port;
+    // The first program moves to another port while it is asked.
+    let first = Server::scripted(move |_| {
+        let mut kept: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        kept["port"] = next_port.into();
+        fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
+        reply("404 Not Found", &[], "")
+    });
+    set_field(&held.world, "port", first.port.into());
+
+    let got = client::page(&held.folder, "a", &short()).unwrap();
+
+    assert_eq!(got.page, "a");
+    assert_eq!((first.count(), next.count()), (1, 1));
+
+    // An address that stays is asked one time.
+    let same = Server::replying(reply("404 Not Found", &[], ""));
+    set_field(&held.world, "port", same.port.into());
+    assert!(client::page(&held.folder, "a", &short()).is_err());
+    assert_eq!(same.count(), 1);
+}
+
+#[test]
+fn a_look_makes_no_start_fail() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let looks = scope.spawn(|| {
+            let mut looks = 0_u32;
+            // The other thread ends the loop.
+            while !over.load(Ordering::SeqCst) {
+                // Its result is not the point here: the starts are.
+                let _ = folder.owner_now();
+                looks += 1;
+                // Leave the lock of the starts free for a moment.
+                thread::sleep(Duration::from_micros(100));
+            }
+            looks
+        });
+        let failed = (0..300).find_map(|round| {
+            folder
+                .claim(Starter::Window)
+                .err()
+                .map(|why| (round, why.to_string()))
+        });
+        over.store(true, Ordering::SeqCst);
+        assert!(looks.join().unwrap() > 0);
+        assert_eq!(failed, None);
+    });
+}
+
+#[test]
+fn a_look_says_whether_a_program_runs() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    assert_eq!(folder.owner_now().unwrap(), None);
+    let own = folder.claim(Starter::Autostart).unwrap();
+    let owner = folder.owner_now().unwrap().expect("the folder is held");
+    assert_eq!(owner.starter, Starter::Autostart);
+    assert_eq!(owner.pid, std::process::id());
+    drop(own);
+    assert_eq!(folder.owner_now().unwrap(), None);
+}
+
+#[test]
+fn the_largest_page_fits_into_the_answer() {
+    // The most bytes of a page file that the writer looks at, each with the longest form
+    // that JSON has for a byte.
+    let largest = 64 * 1024 * 1024;
+    let text = "\u{1}".repeat(largest);
+    assert!(MAX_ANSWER_BYTES > 6 * largest as u64);
+    let alone = alone(Limits::default(), vec![view("a", &text)]);
+    let folder = alone.world.folder("notes");
+    let limits = AskLimits {
+        read: Duration::from_secs(60),
+        ..AskLimits::default()
+    };
+
+    let page = client::page(&folder, "a", &limits).unwrap();
+
+    let got = page.shown.unwrap().text;
+    assert!(got == text, "{} bytes of {}", got.len(), text.len());
+}
+
+#[test]
+fn the_random_part_and_the_text_are_in_no_other_output() {
+    let (live, running) = one_page();
+    let (_, secret) = address(&live.world);
+    let limits = AskLimits::default();
+    live.template("a", "---\ndata:\n  d: ./d.json\n---\n{{d.n}} PAGETEXT\n");
+    looked(&running);
+    live.holds("a.md", "PAGETEXT");
+    live.template("broken", "@if nothing:\ny\n");
+    looked(&running);
+    live.holds("broken.md", "has an error");
+    assert!(running.settle(LIMIT));
+
+    let page = client::page(&live.folder, "a", &limits).unwrap();
+    let status = client::status(&live.folder, &limits).unwrap();
+    let missing = client::page(&live.folder, "none", &limits).unwrap_err();
+    let mut outputs = vec![
+        format!("{running:?} {page:?} {status:?} {missing:?} {missing}"),
+        format!("{:?} {:?}", running.published(), running.status()),
+        get(&live.world, "/status").body,
+        get(&live.world, "/page/a").body,
+        get(&live.world, "/page/none").head,
+    ];
+    assert!(!outputs[0].contains("PAGETEXT"), "{}", outputs[0]);
+    assert!(outputs[3].contains("PAGETEXT"));
+
+    running.stop();
+    let refused = client::page(&live.folder, "a", &short()).unwrap_err();
+    outputs.push(format!("{refused:?} {refused}"));
+    let mut files = live.world.state_files();
+    files.retain(|path| path.file_name().is_some_and(|name| name != "address.json"));
+    for entry in fs::read_dir(live.folder.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    for file in files {
+        outputs.push(String::from_utf8_lossy(&fs::read(file).unwrap()).into_owned());
+    }
+    for output in outputs {
+        assert!(!output.contains(&secret), "{output}");
+    }
 }
