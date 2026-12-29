@@ -99,7 +99,10 @@ fn an_old_page_is_given_with_exit_0() {
     assert!(out.contains("id seven") && !out.contains("OLD:"), "{out}");
 
     fails.store(true, Ordering::SeqCst);
-    until("the page is not old", || home.page("in").contains("OLD:"));
+    // The file is written first, and then the program shows the page.
+    until("the page is not old", || {
+        read(&home, &["notes/in.md"]).1.contains("OLD:")
+    });
     let (code, out, errors) = read(&home, &["notes/in.md"]);
     assert_eq!((code, errors.as_str()), (Some(0), ""), "{out}");
     assert!(out.contains("OLD:") && out.contains("id seven"), "{out}");
@@ -332,7 +335,7 @@ fn an_answer_that_left_its_list_names_the_page_of_the_list() {
     });
     home.template("deploy", &one.replace(", search", ""));
     until("the answer page stays", || {
-        home.page("deploy/service-search").contains("no longer")
+        read(&home, &["notes/deploy/service-search.md"]).0 == Some(8)
     });
 
     let errors = refused(&home, &["notes/deploy/service-search.md"], 8);
