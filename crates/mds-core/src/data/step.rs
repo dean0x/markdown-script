@@ -237,13 +237,24 @@ impl fmt::Debug for RemoteInput {
 /// A request whose response a step compile read, and what its entries declare with
 /// `cache`. A redirect hop is a request of its own.
 ///
+/// Its `Debug` shows the declared rule only: a compile result shows no request ID.
+///
 /// This type is `#[non_exhaustive]`: obtain values from [`CompileResult::used_requests`].
 #[cfg(not(target_arch = "wasm32"))]
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UsedRequest {
     pub id: RequestId,
     pub cache: DeclaredCache,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Debug for UsedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UsedRequest")
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The network grant of one run of step compiles: the policy and the per-run key.

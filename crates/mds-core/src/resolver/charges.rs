@@ -159,10 +159,15 @@ impl ModuleCache {
             self.keep(tree);
         }
         let module = parse_with_ctx(&tokens, ctx.file_str, ctx.source)?;
+        // What the conditions of the file read lasts as long as the module entry.
         #[cfg(not(target_arch = "wasm32"))]
-        self.data
-            .conditions
-            .read_body(&module.body, &mut self.budget.mem)?;
+        {
+            let before = self.budget.mem.buffers;
+            self.data
+                .conditions
+                .read_body(&module.body, &mut self.budget.mem)?;
+            self.kept += self.budget.mem.buffers - before;
+        }
         Ok(module)
     }
 
