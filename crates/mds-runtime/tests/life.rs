@@ -680,3 +680,98 @@ fn a_stop_does_not_wait_for_a_question_to_git_that_hangs() {
     assert!(looking.unwrap(), "the look waits for Git");
     stops_in_time(&running);
 }
+
+// ── What an idle folder costs ───────────────────────────────────────────────
+
+/// The processor time of this program so far, user and system, as `ps` gives it.
+fn processor_time() -> Duration {
+    let pid = std::process::id().to_string();
+    let said = output("ps", &["-o", "time=", "-p", &pid]);
+    let seconds = said.trim().split(':').fold(0.0, |total, part| {
+        total * 60.0 + part.parse::<f64>().expect("a time of ps")
+    });
+    Duration::from_secs_f64(seconds)
+}
+
+fn output(program: &str, args: &[&str]) -> String {
+    let output = Command::new(program).args(args).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |text| text.parse().expect("a number"))
+}
+
+/// Print what an idle folder costs. `MDS_PAGES` gives the number of pages and
+/// `MDS_LOOK_SECONDS` the time between two looks. Run it in a release build.
+#[test]
+#[ignore = "a measurement, which takes some minutes"]
+fn the_processor_time_of_an_idle_folder() {
+    let pages = number("MDS_PAGES", 1000);
+    let look = Duration::from_secs(number("MDS_LOOK_SECONDS", 2));
+    let live = Folder::in_repository();
+    live.put("shared.mds", "@define word():\none\n@end\n\n@export word\n");
+    live.put("data.json", r#"{"n": "two"}"#);
+    for page in 0..pages {
+        let text = format!(
+            "---\ndata:\n  d: ../data.json\n---\n@import \"../shared.mds\"\n\n\
+             {{{{word()}}}} {{{{d.n}}}} {page}\n"
+        );
+        live.template(&format!("p{page}"), &text);
+    }
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (home, count) = (live.home(), Arc::clone(&asked));
+    let mut setup = live.setup();
+    // The clock of the computer, and not that of the test.
+    setup.clock = Setup::new(
+        mds_runtime::state::Starter::Window,
+        live.checks.clone(),
+        mds_runtime::publisher::Permits::new(),
+        Box::new(|policy| mds_fetch::Fetcher::new(policy, &[])),
+    )
+    .clock;
+    setup.look_every = look;
+    setup.writer.git = GitProgram::default().set_up(move |command: &mut Command| {
+        count.fetch_add(1, Ordering::SeqCst);
+        git::settings(command, &home);
+    });
+    let began = Instant::now();
+    let running = live.start_with(setup);
+    let end = Instant::now() + Duration::from_secs(600);
+    for page in 0..pages {
+        let file = format!("p{page}.md");
+        let wanted = format!("one two {page}\n");
+        while !live.read(&file).is_some_and(|text| text.contains(&wanted)) {
+            assert!(Instant::now() < end, "{file} is not written");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    println!("{pages} pages written in {:?}", began.elapsed());
+    // Quiet: what the writes started is over.
+    thread::sleep(Duration::from_secs(20));
+
+    let (before, git_before) = (running.counts(), asked.load(Ordering::SeqCst));
+    let (cpu, wall) = (processor_time(), Instant::now());
+    thread::sleep(Duration::from_secs(60));
+    let (cpu, wall) = (processor_time() - cpu, wall.elapsed());
+    let after = running.counts();
+    let looks = after.looks - before.looks;
+    let spent = after.look_time - before.look_time;
+    println!(
+        "look each {look:?}, watch {:?}: {:.3} % of one core ({cpu:?} in {wall:?})",
+        running.status().watching,
+        100.0 * cpu.as_secs_f64() / wall.as_secs_f64(),
+    );
+    if looks > 0 {
+        let each = spent / u32::try_from(looks).unwrap();
+        println!("{looks} looks, {each:?} each by the steady clock");
+    }
+    println!(
+        "told {}, reads {}, Git {}, new watchers {}",
+        after.told - before.told,
+        after.reads - before.reads,
+        asked.load(Ordering::SeqCst) - git_before,
+        after.watchers - before.watchers,
+    );
+    println!("{}", output("uptime", &[]).trim());
+}
