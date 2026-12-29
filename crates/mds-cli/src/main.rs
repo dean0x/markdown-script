@@ -386,7 +386,7 @@ enum Commands {
     /// The folder holds templates in `_templates/`, and `mds` keeps one page for each.
     /// A person must say yes, at a terminal, before a template reads a network address.
     #[command(
-        after_help = "Examples:\n  mds start                                Keep the pages of the current folder\n  mds start notes                          Keep the pages of notes/\n  mds start notes --allow-net api.example  Allow one address for this run; ask and store nothing"
+        after_help = "Examples:\n  mds start                                Keep the pages of the current folder\n  mds start notes                          Keep the pages of notes/\n  mds start notes --allow-net api.example  Allow one address for this run; ask and store nothing\n  mds start notes --autostart              Start notes/ by itself after you restart the computer"
     )]
     Start {
         /// The folder to keep [default: .]
@@ -394,6 +394,10 @@ enum Commands {
         /// Allow these addresses for this run only. Nothing is asked and nothing is stored.
         #[arg(long = "allow-net", value_name = "ORIGINS", value_delimiter = ',')]
         allow_net: Vec<String>,
+        /// Start this folder by itself after you restart the computer. No window is
+        /// necessary then. `mds stop` turns it off.
+        #[arg(long, conflicts_with = "allow_net")]
+        autostart: bool,
     },
     /// Say yes to the network addresses that the templates of a folder read
     Allow {
@@ -403,7 +407,7 @@ enum Commands {
         #[arg(long)]
         remove: bool,
     },
-    /// Stop the program that keeps a folder, from another window
+    /// Stop the program that keeps a folder, and turn its start by itself off
     Stop {
         /// The folder of the pages [default: .]
         folder: Option<PathBuf>,
@@ -429,6 +433,12 @@ enum Commands {
         /// Give a text answer (repeatable). If a name repeats, the last answer wins.
         #[arg(long = "ask", value_name = "NAME=VALUE")]
         answers: Vec<String>,
+    },
+    /// Keep each folder that starts by itself: the program of the entry of the system.
+    #[command(name = mds_runtime::autostart::entry_text::COMMAND, hide = true)]
+    AutostartRun {
+        /// The state folder that holds this program
+        state: PathBuf,
     },
 }
 
@@ -914,13 +924,16 @@ fn run(cli: Cli) -> Result<()> {
             quiet,
             poll_interval,
         }),
-        Commands::Start { folder, allow_net } => {
-            output::exit(live::run_start(folder, &allow_net, quiet)?)
-        }
+        Commands::Start {
+            folder,
+            allow_net,
+            autostart,
+        } => output::exit(live::run_start(folder, &allow_net, autostart, quiet)?),
         Commands::Allow { folder, remove } => output::exit(live::run_allow(folder, remove, quiet)?),
         Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
         Commands::Status { folder } => output::exit(live::run_status(folder)?),
         Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
+        Commands::AutostartRun { state } => output::exit(live::run_autostart(&state)?),
     }
 }
 

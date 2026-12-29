@@ -338,9 +338,11 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("lint_sink.rs", 12),
     // The commands of a live folder.
     ("ask_person.rs", 17),
+    ("background.rs", 1),
     ("example.rs", 6),
     ("live.rs", 14),
     ("read_page.rs", 16),
+    ("service.rs", 11),
     ("window.rs", 23),
     ("main.rs", 11),
     // 4 since the write primitive and its tests moved out of `output.rs` (#160).
@@ -772,6 +774,30 @@ const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
          verbatim prefix, then escapes every forbidden path character.",
     ),
     (
+        "autostart.rs",
+        "as_text",
+        1,
+        "`to_str` is the UTF-8 test of a path that an entry or the list of folders holds.",
+    ),
+    (
+        "autostart.rs",
+        "plain_path",
+        1,
+        "Takes the verbatim prefix of Windows from a path that an entry names; no message.",
+    ),
+    (
+        "system.rs",
+        "must",
+        1,
+        "The verb of a call of a program of the system, for its failure; no path.",
+    ),
+    (
+        "system.rs",
+        "standing_entry",
+        1,
+        "`to_str` is the UTF-8 test of the path of the copy that an older entry names.",
+    ),
+    (
         "text.rs",
         "command_path",
         1,
@@ -1003,6 +1029,42 @@ const MESSAGE_FIELD: &str = "message";
 /// [`messages_interpolate_an_error_only_as_its_cause`] fails on a count that differs, in
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
+    (
+        "system.rs",
+        "why",
+        2,
+        "The reason of a runner or of `base::absolute_base`: a fixed text, or an io cause.",
+    ),
+    (
+        "service.rs",
+        "safe_inline(held)",
+        1,
+        "A StateError names no path: its cause of the state folder is kept without one.",
+    ),
+    (
+        "service.rs",
+        "safe_inline(error)",
+        1,
+        "An AutostartError names a path only where a person must repair it, through `safe_path`.",
+    ),
+    (
+        "service.rs",
+        "safe_inline(why)",
+        2,
+        "The reason of a page or of a start by itself: a fixed text or an escaped cause.",
+    ),
+    (
+        "service.rs",
+        "why",
+        1,
+        "The reason of the page writer: a fixed text, or an escaped cause with no path.",
+    ),
+    (
+        "background.rs",
+        "safe_inline(&why)",
+        1,
+        "The text of a FolderError or a StateError, whose causes are kept without a path.",
+    ),
     (
         "status.rs",
         "safe_inline(error)",

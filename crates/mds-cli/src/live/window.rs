@@ -17,7 +17,7 @@ use mds_runtime::snapshot::PageView;
 use mds_runtime::state::{LiveFolder, Starter};
 use mds_runtime::trust::Grant;
 
-use super::{failed, Folder, PageGuard};
+use super::{failed, service, Folder, PageGuard};
 use crate::output::{ewriteln, exit, note_watch_session_live, panic_in_handler, safe_inline};
 
 /// The longest wait for the first pages.
@@ -79,7 +79,7 @@ fn stop_within(signals: &Receiver<()>, step: Duration, running: &Running) -> Opt
 
 /// How a page of a template stands.
 #[derive(Debug)]
-enum Standing {
+pub(super) enum Standing {
     /// Not made yet in this run.
     Pending,
     /// The page holds a value: a new one, or one that it says is old.
@@ -131,11 +131,11 @@ fn standings(running: &Running, status: Status) -> BTreeMap<String, Standing> {
 }
 
 /// What the lines of a run are printed with.
-struct Lines<'a> {
-    folder: &'a Folder,
+pub(super) struct Lines<'a> {
+    pub(super) folder: &'a Folder,
     /// A run with a list of addresses: no `mds allow` helps it.
-    listed: bool,
-    quiet: bool,
+    pub(super) listed: bool,
+    pub(super) quiet: bool,
 }
 
 impl Lines<'_> {
@@ -183,7 +183,7 @@ impl Lines<'_> {
     }
 
     /// The first report: the live pages, then each other page with its state.
-    fn report(&self, pages: &BTreeMap<String, Standing>) {
+    pub(super) fn report(&self, pages: &BTreeMap<String, Standing>) {
         let live: Vec<&String> = pages
             .iter()
             .filter(|(_, standing)| matches!(standing, Standing::Live))
@@ -235,6 +235,10 @@ impl Lines<'_> {
             _ => ewriteln!(
                 "This window keeps them fresh. Ctrl-C stops it, and then the pages say so."
             ),
+        }
+        // A list of addresses holds for one run alone, so no start by itself takes it.
+        if !self.listed {
+            ewriteln!("{}", safe_inline(service::hint(self.folder)));
         }
     }
 }

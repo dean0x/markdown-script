@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use mds::MdsError;
 use mds_runtime::answers::MAX_PAGES;
+use mds_runtime::autostart;
 use mds_runtime::changes::LOOK_EVERY;
 use mds_runtime::client::{self, AskError, AskLimits, FolderAnswer, Kind, PageStatus};
 use mds_runtime::notice::utc;
@@ -15,7 +16,7 @@ use mds_runtime::publish::kept_edits;
 use mds_runtime::state::{KnownFolder, LiveFolder, Owner, Starter, StateFolder};
 use mds_runtime::trust::Grant;
 
-use super::{environment, failed, recorded_state, tell_other_version, Folder};
+use super::{environment, failed, recorded_state, service, tell_other_version, Folder};
 use crate::output::{safe_inline, safe_path, write_stdout};
 
 /// The longest wait for the answer of one folder of the list.
@@ -87,7 +88,7 @@ fn state_words(state: Option<Kind>) -> &'static str {
 fn by(owner: Owner) -> String {
     let which = match owner.starter {
         Starter::Window => "a window",
-        Starter::Autostart => "a program",
+        Starter::Autostart => "the program that starts by itself",
     };
     format!("{which} (process {})", owner.pid)
 }
@@ -132,9 +133,30 @@ fn one_folder(folder: &Folder) -> Result<i32, MdsError> {
             }
         }
     }
+    by_itself(&mut report, folder)?;
     kept_and_allowed(&mut report, folder, &live)?;
     report.print()?;
     Ok(code)
+}
+
+/// The folders that start by themselves.
+fn listed_folders(state: &StateFolder) -> Result<Vec<PathBuf>, MdsError> {
+    let listed = autostart::listed(state).map_err(failed)?;
+    Ok(listed
+        .into_iter()
+        .map(|listed| PathBuf::from(listed.path))
+        .collect())
+}
+
+/// Whether the folder starts by itself, and why its last start failed.
+fn by_itself(report: &mut Report, folder: &Folder) -> Result<(), MdsError> {
+    if let Some(state) = StateFolder::look(environment).map_err(failed)? {
+        let words = service::status_words(&state, &listed_folders(&state)?, &folder.path);
+        if !words.is_empty() {
+            report.line(words.trim_start());
+        }
+    }
+    Ok(())
 }
 
 /// What the program of the folder says about it.
@@ -246,22 +268,25 @@ fn each_folder() -> Result<i32, MdsError> {
     let mut report = Report::default();
     let state = StateFolder::look(environment).map_err(failed)?;
     let known = state
-        .map(|state| state.known())
+        .map(|state| state.known().map(|known| (state, known)))
         .transpose()
         .map_err(failed)?;
-    let Some(known) = known.filter(|known| !known.folders.is_empty() || !known.damaged.is_empty())
+    let Some((state, known)) =
+        known.filter(|(_, known)| !known.folders.is_empty() || !known.damaged.is_empty())
     else {
         report.line("This computer knows no live folder. `mds start <folder>` makes one.");
         report.print()?;
         return Ok(0);
     };
+    let listed = listed_folders(&state)?;
     // One line for each, printed as it is known: an answer can take its time.
     for folder in &known.folders {
         let mut line = Report::default();
         line.line(format_args!(
-            "{}: {}",
+            "{}: {}{}",
             safe_path(folder.folder.path()),
-            how_it_stands(folder)
+            how_it_stands(folder),
+            service::status_words(&state, &listed, folder.folder.path())
         ));
         line.print()?;
     }

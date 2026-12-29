@@ -1,12 +1,14 @@
 //! `mds start`, `mds allow`, `mds stop`, `mds read` and `mds status`: the commands of a
-//! live folder. `mds-runtime` keeps the pages; these ask a person, take the signals and
+//! live folder, and the hidden command of the program that starts by itself. `mds-runtime` keeps the pages; these ask a person, take the signals and
 //! say what happens.
 
 mod ask_person;
+mod background;
 #[cfg(windows)]
 mod console_close;
 mod example;
 mod read_page;
+mod service;
 mod status;
 mod window;
 
@@ -18,15 +20,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mds::MdsError;
+use mds::{AllowItem, MdsError};
 use mds_runtime::client::{self, AskError, AskLimits};
 use mds_runtime::folder::{list_pages, scan};
 use mds_runtime::publisher::Guard;
-use mds_runtime::state::{LiveFolder, Relation, StateError, StateFolder};
+use mds_runtime::state::{LiveFolder, Owner, Relation, Starter, StateError, StateFolder};
 use mds_runtime::text::command_path;
 use mds_runtime::trust::{self, Grant, PersonAtTerminal};
 
 use self::ask_person::{Answer, Question, Review};
+pub(crate) use self::background::run_autostart;
 pub(crate) use self::read_page::run_read;
 pub(crate) use self::status::run_status;
 use crate::build::parse_allow_items;
@@ -125,13 +128,22 @@ fn kept_by_another_version(live: &LiveFolder, folder: &Folder) -> bool {
 }
 
 fn tell_other_version(version: &str, folder: &Folder) {
+    let owner = recorded_state(folder)
+        .ok()
+        .flatten()
+        .and_then(|live| live.owner_now().ok().flatten());
+    // The program that starts by itself has no window: a new start replaces it.
+    let (first, options) = match owner.map(|owner| owner.starter) {
+        Some(Starter::Autostart) => ("Run", " --autostart"),
+        _ => ("Stop it with Ctrl-C in its window, then run", ""),
+    };
     ewriteln!(
-        "{} is kept by mds {}, and this is mds {}. Stop it with Ctrl-C in its window, then run \
-         {} again.",
+        "{} is kept by mds {}, and this is mds {}. {} {} again.",
         safe_inline(folder.name()),
         safe_inline(version),
         safe_inline(client::PROGRAM),
-        safe_inline(folder.command("start", ""))
+        safe_inline(first),
+        safe_inline(folder.command("start", options))
     );
 }
 
@@ -152,14 +164,19 @@ impl Guard for PageGuard {
 
 // ── mds start ───────────────────────────────────────────────────────────────
 
-/// `mds start`: keep the pages of the folder current in this window until a stop.
+/// `mds start`: keep the pages of the folder current in this window until a stop. With
+/// `autostart` the system starts the folder instead, and the command ends.
 pub(crate) fn run_start(
     folder: Option<PathBuf>,
     allow_net: &[String],
+    autostart: bool,
     quiet: bool,
 ) -> Result<i32, MdsError> {
     let items = parse_allow_items(allow_net)?;
     let folder = Folder::open(folder)?;
+    if autostart {
+        return service::turn_on(&folder, quiet);
+    }
     if let Some(state) = StateFolder::look(environment).map_err(failed)? {
         match state.held_against(&folder.path) {
             Ok(()) => {}
@@ -177,36 +194,60 @@ pub(crate) fn run_start(
         }
     }
 
+    let (refused, grant) = match ask_to_start(&folder, &items, quiet)? {
+        Asked::End(code) => return Ok(code),
+        Asked::Start { refused, grant } => (refused, grant),
+    };
+    let live = Arc::new(open_state(&folder, environment)?);
+    window::keep_current(&folder, live, grant, &refused, quiet)
+}
+
+/// How the question of a start ends.
+enum Asked {
+    /// Nothing is started, and the command ends with this code.
+    End(i32),
+    Start {
+        /// The templates that are no page, each with its reason.
+        refused: Vec<(String, String)>,
+        /// The yes of a run with a list of addresses.
+        grant: Option<Grant>,
+    },
+}
+
+/// Offer the example for a folder with no template, and ask for the addresses that the
+/// stored yes does not cover. `items` is the list of `--allow-net`.
+fn ask_to_start(folder: &Folder, items: &[AllowItem], quiet: bool) -> Result<Asked, MdsError> {
     let mut scanned = scan(&folder.path, &BTreeSet::new());
     if scanned.pages.is_empty() && items.is_empty() {
-        match example::offer(&folder, example::ORIGIN, ask_person::ask, environment)? {
+        match example::offer(folder, example::ORIGIN, ask_person::ask, environment)? {
             example::Offered::Added => scanned = scan(&folder.path, &BTreeSet::new()),
-            example::Offered::No => return Ok(0),
-            example::Offered::NotATerminal => return Ok(2),
+            example::Offered::No => return Ok(Asked::End(0)),
+            example::Offered::NotATerminal => return Ok(Asked::End(2)),
         }
     }
 
     let listed = list_pages(&folder.path, &scanned.pages, &PageGuard);
     let grant = if items.is_empty() {
         let stored =
-            recorded_state(&folder)?.map_or_else(Grant::nothing, |live| Grant::stored(&live));
+            recorded_state(folder)?.map_or_else(Grant::nothing, |live| Grant::stored(&live));
         let review = Review::against(listed, &stored);
-        review.tell_left_out(&folder);
+        review.tell_left_out(folder);
         if review.asks() {
-            review.show(&folder, &stored);
+            review.show(folder, &stored);
             match ask_person::ask(Question::Folder) {
-                Answer::Yes => allow(&folder, &review, quiet)?,
+                Answer::Yes => allow(folder, &review, quiet)?,
                 Answer::No => tell_nothing_stored(quiet),
-                Answer::NotATerminal => return Ok(2),
+                Answer::NotATerminal => return Ok(Asked::End(2)),
             }
         }
         None
     } else {
-        Some(ask_person::grant_of_run(&items, &listed).map_err(failed)?)
+        Some(ask_person::grant_of_run(items, &listed).map_err(failed)?)
     };
-
-    let live = Arc::new(open_state(&folder, environment)?);
-    window::keep_current(&folder, live, grant, &scanned.refused, quiet)
+    Ok(Asked::Start {
+        refused: scanned.refused,
+        grant,
+    })
 }
 
 /// The state of the folder, made when it is missing.
@@ -310,44 +351,84 @@ fn tell_allowed(folder: &Folder, stored: &Grant) {
 
 // ── mds stop ────────────────────────────────────────────────────────────────
 
-/// `mds stop`: ask the program that keeps the folder to stop, and wait until the folder
-/// is free. No signal is sent and no process is ended.
+/// `mds stop`: ask the program that keeps the folder to stop, wait until the folder is
+/// free, and turn its start by itself off. No signal is sent and no process is ended by
+/// this command.
 pub(crate) fn run_stop(folder: Option<PathBuf>, quiet: bool) -> Result<i32, MdsError> {
-    let folder = Folder::open(folder)?;
+    let folder = match service::gone(folder.as_ref()) {
+        Some(gone) => gone,
+        None => Folder::open(folder)?,
+    };
     let live = recorded_state(&folder)?;
     let owner = match &live {
         Some(live) => live.owner_now().map_err(failed)?,
         None => None,
     };
-    let (Some(live), Some(owner)) = (live, owner) else {
-        if !quiet {
-            ewriteln!("No program keeps {}.", safe_inline(folder.name()));
-        }
-        return Ok(0);
-    };
-    if kept_by_another_version(&live, &folder) {
+    if owner.is_some()
+        && live
+            .as_ref()
+            .is_some_and(|live| kept_by_another_version(live, &folder))
+    {
         return Ok(2);
     }
+    // The list first: the program of the entry must not start the folder again.
+    let unlisted = service::unlist(&folder)?;
+    let was = unlisted.as_ref().is_some_and(|(_, removed)| removed.was);
+    let off = if was {
+        " It does not start by itself any more."
+    } else {
+        ""
+    };
+
+    let code = match (&live, owner) {
+        (Some(live), Some(owner)) => {
+            if stop_owner(live, owner)? {
+                if !quiet {
+                    ewriteln!(
+                        "Stopped. No program keeps {} now.{}",
+                        safe_inline(folder.name()),
+                        safe_inline(off)
+                    );
+                }
+                0
+            } else {
+                ewriteln!(
+                    "The program (process {}) did not stop in {} seconds. It still keeps {}.",
+                    safe_inline(owner.pid),
+                    safe_inline(STOP_WAIT.as_secs()),
+                    safe_inline(folder.name())
+                );
+                2
+            }
+        }
+        _ => {
+            if !quiet {
+                ewriteln!(
+                    "No program keeps {}.{}",
+                    safe_inline(folder.name()),
+                    safe_inline(off)
+                );
+            }
+            0
+        }
+    };
+    if let Some((state, removed)) = unlisted {
+        service::take_down(&state, removed, was)?;
+    }
+    Ok(code)
+}
+
+/// Ask the run `owner` to stop, and wait until it no longer holds the folder. `false`: not
+/// within [`STOP_WAIT`].
+fn stop_owner(live: &LiveFolder, owner: Owner) -> Result<bool, MdsError> {
     live.ask_to_stop(&owner).map_err(failed)?;
     let end = Instant::now() + STOP_WAIT;
     while Instant::now() < end {
         thread::sleep(STOP_STEP);
         // A look that fails says nothing about the owner.
         if live.owner_now().is_ok_and(|now| now != Some(owner)) {
-            if !quiet {
-                ewriteln!(
-                    "Stopped. No program keeps {} now.",
-                    safe_inline(folder.name())
-                );
-            }
-            return Ok(0);
+            return Ok(true);
         }
     }
-    ewriteln!(
-        "The program (process {}) did not stop in {} seconds. It still keeps {}.",
-        safe_inline(owner.pid),
-        safe_inline(STOP_WAIT.as_secs()),
-        safe_inline(folder.name())
-    );
-    Ok(2)
+    Ok(false)
 }

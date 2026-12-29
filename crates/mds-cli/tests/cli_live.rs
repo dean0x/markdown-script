@@ -48,7 +48,8 @@ fn a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window() {
     let text = start.text();
     let report = format!(
         "1 page is live: {}. To make your own, read {}, or tell your agent to read it.\n\
-         {RUNS} Ctrl-C stops it, and then the page says so.\n",
+         {RUNS} Ctrl-C stops it, and then the page says so.\n\
+         To start it by itself after you restart the computer: mds start notes --autostart\n",
         shown("plain.md"),
         shown("LIVE.md")
     );
