@@ -3,6 +3,8 @@
 //! has named, and one send answers all who ask for it at one time. A fixed number of
 //! threads sends, at most one request at a time to each origin.
 
+use std::cell::{Cell, OnceCell};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -25,6 +27,8 @@ use crate::store::{self, Answer, CacheRefused, Full, Keep, Store, Trouble};
 use crate::text::safe_inline;
 use crate::trust::{Grant, OnDisk};
 
+mod turns;
+
 pub use crate::store::Fault;
 
 /// The most requests of one folder in each [`WINDOW`].
@@ -32,8 +36,6 @@ pub const MAX_REQUESTS: usize = 600;
 pub const WINDOW: Duration = Duration::from_secs(10 * 60);
 /// The most sends in [`WINDOW`] for values that only answers on demand use.
 pub const MAX_DEMAND_SENDS: usize = 200;
-/// The redirects that one entry follows, as the core counts them.
-const MAX_HOPS: usize = 5;
 /// The longest `etag` that is kept and sent back.
 const MAX_ETAG_BYTES: usize = 1024;
 /// How long no send goes after the yes could not be read.
@@ -287,6 +289,11 @@ struct State {
     unread_until: Option<Instant>,
     /// When each send for an answer on demand of the last [`WINDOW`] went.
     demand_sends: VecDeque<Instant>,
+    /// For each value below a redirect that turned, the latest turn. It goes with each
+    /// change of the named requests and of the target of a redirect.
+    turns: OnceCell<HashMap<RequestId, u64>>,
+    /// How often the turns were computed.
+    computed: Cell<u64>,
     stopping: bool,
 }
 
@@ -362,6 +369,8 @@ impl Values {
                 unread_until: None,
                 unplaced: 0,
                 demand_sends: VecDeque::new(),
+                turns: OnceCell::new(),
+                computed: Cell::new(0),
                 stopping: false,
             }),
             changed: Condvar::new(),
@@ -463,11 +472,7 @@ impl Values {
             .store
             .add_use(user, id, lifetime)
             .map_err(ValueError::Full)?;
-        state
-            .named
-            .entry(id)
-            .and_modify(|known| known.join(request))
-            .or_insert_with(|| request.clone());
+        state.name(id, request);
         match state.given(id, self.shared.clock.wall()) {
             Some(given) => Ok(Ok(given)),
             None => self.shared.send(&mut state, mark, id).map(Err),
@@ -595,6 +600,12 @@ impl Values {
         state.forget_unused(&before);
     }
 
+    /// How often the turns of the redirects were computed, for the tests.
+    #[must_use]
+    pub fn turns_computed(&self) -> u64 {
+        self.shared.held().computed.get()
+    }
+
     /// How many requests the folder has named.
     #[must_use]
     pub fn named_count(&self) -> usize {
@@ -691,6 +702,7 @@ impl State {
     fn forget(&mut self) {
         self.current = None;
         self.named.clear();
+        self.turns.take();
         self.flights.clear();
     }
 
@@ -719,12 +731,25 @@ impl State {
         );
     }
 
+    /// Keep `request`, which a compile named, as the request of the value `id`.
+    fn name(&mut self, id: RequestId, request: &Request) {
+        match self.named.entry(id) {
+            // The same ID has the same method and address, so no turn changes.
+            Entry::Occupied(mut known) => known.get_mut().join(request),
+            Entry::Vacant(free) => {
+                free.insert(request.clone());
+                self.turns.take();
+            }
+        }
+    }
+
     /// Forget the request of each value of `ids` that no page uses and no send gets: a
     /// free answer in a URL gives a new request each time, and none of them stays.
     fn forget_unused(&mut self, ids: &[RequestId]) {
         for id in ids {
-            if !self.store.used(*id) && !self.flights.contains_key(id) {
-                self.named.remove(id);
+            let unused = !self.store.used(*id) && !self.flights.contains_key(id);
+            if unused && self.named.remove(id).is_some() {
+                self.turns.take();
             }
         }
     }
@@ -752,41 +777,38 @@ impl State {
     /// and a new chain.
     fn usable(&self, id: RequestId) -> Option<&Answer> {
         let answer = self.store.answer(id)?;
-        (answer.order >= self.turned_above(id)).then_some(answer)
+        let turned_above = self.turns().get(&id).copied().unwrap_or(0);
+        (answer.order >= turned_above).then_some(answer)
     }
 
-    /// The latest turn of a redirect whose chain holds `id`.
-    fn turned_above(&self, id: RequestId) -> u64 {
-        let mut latest = 0;
-        for (from, request) in &self.named {
-            let Some(answer) = self.store.answer(*from) else {
-                continue;
+    /// The latest turn above each value, computed at the first look after a change of
+    /// the named requests or of the target of a redirect.
+    fn turns(&self) -> &HashMap<RequestId, u64> {
+        self.turns.get_or_init(|| {
+            let turned = |id| {
+                self.store
+                    .answer(id)
+                    .is_some_and(|answer| answer.turned > 0)
             };
-            if answer.turned <= latest {
-                continue;
+            if !self.named.keys().any(|&id| turned(id)) {
+                return HashMap::new();
             }
-            let mut next = request.redirect_target(&answer.response);
-            for _ in 0..MAX_HOPS {
-                let Some(url) = next.take().map(|url| url.to_text()) else {
-                    break;
-                };
-                for (to, hop) in &self.named {
-                    if hop.url().to_text() != url {
-                        continue;
+            self.computed.set(self.computed.get() + 1);
+            let hops: Vec<_> = self
+                .named
+                .iter()
+                .map(|(&id, request)| {
+                    let answer = self.store.answer(id);
+                    turns::Hop {
+                        id,
+                        url: request.url().to_text(),
+                        target: answer.and_then(|answer| target(request, &answer.response)),
+                        turned: answer.map_or(0, |answer| answer.turned),
                     }
-                    if *to == id {
-                        latest = answer.turned;
-                    }
-                    if next.is_none() {
-                        next = self
-                            .store
-                            .answer(*to)
-                            .and_then(|held| hop.redirect_target(&held.response));
-                    }
-                }
-            }
-        }
-        latest
+                })
+                .collect();
+            turns::latest(&hops)
+        })
     }
 
     fn given(&self, id: RequestId, now: SystemTime) -> Option<Given> {
@@ -1082,10 +1104,7 @@ impl Shared {
                 let health = asked(&response, sent).map_or(Health::Good, Health::Asked);
                 let (response, etag) = kept(response);
                 let turned = before.as_ref().map_or(0, |old| {
-                    let target = |answer: &Response| {
-                        request.redirect_target(answer).map(|url| url.to_text())
-                    };
-                    if target(&old.response) == target(&response) {
+                    if target(&request, &old.response) == target(&request, &response) {
                         old.turned
                     } else {
                         order
@@ -1107,9 +1126,20 @@ impl Shared {
             let same = before
                 .as_ref()
                 .is_some_and(|old| same(&old.response, &answer.response));
+            let goes_to = |answer: &Answer| target(&request, &answer.response);
+            let moved = before.as_ref().and_then(goes_to) != goes_to(&answer);
             match state.store.put(id, answer, keep) {
-                Ok(()) if same => Ok((health, Change::Unchanged)),
-                Ok(()) => Ok((health, Change::Changed)),
+                Ok(()) => {
+                    if moved {
+                        state.turns.take();
+                    }
+                    let change = if same {
+                        Change::Unchanged
+                    } else {
+                        Change::Changed
+                    };
+                    Ok((health, change))
+                }
                 Err(full) => Err((Fault::Full(full), Health::Neutral)),
             }
         });
@@ -1138,6 +1168,11 @@ impl Shared {
             }
         }
     }
+}
+
+/// The text of the address that `response` redirects `request` to.
+fn target(request: &Request, response: &Response) -> Option<String> {
+    request.redirect_target(response).map(|url| url.to_text())
 }
 
 /// The time that an error answer asks for. Only a status of a server that is busy or

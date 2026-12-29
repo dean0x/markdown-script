@@ -865,3 +865,92 @@ fn the_value_whose_turn_came_first_is_due_first() {
     let order: Vec<_> = [3, 4, 2, 5, 1, 6].into_iter().map(id).collect();
     assert_eq!(found.now, order);
 }
+
+/// The look for due values computes the turns of the redirects only when they can
+/// change: never with no redirect that turned, and one time for one that did.
+#[test]
+fn the_turns_of_the_redirects_are_computed_only_when_a_target_changes() {
+    let (world, clock) = (World::new(), Hands::new());
+    let target = Arc::new(Mutex::new("/h1"));
+    let now = Arc::clone(&target);
+    let server = Server::scripted(move |head| {
+        if head.starts_with("get /a ") {
+            reply("302 Found", &[("location", *now.lock().unwrap())], "")
+        } else {
+            json("1", &[("cache-control", "no-store")])
+        }
+    });
+    let entry = |name: String, path: &str| format!("{name}: {{url: '{}'}}", server.url(path));
+    // 500 values: 99 pages with five, and one with a redirect, its target and three.
+    let mut pages: Vec<String> = (0..99)
+        .map(|part| {
+            let entries: Vec<String> = (part * 5..(part + 1) * 5)
+                .map(|n| entry(format!("u{n}"), &format!("/{n}")))
+                .collect();
+            page(&entries, "text")
+        })
+        .collect();
+    let mut last: Vec<String> = (0..3)
+        .map(|n| entry(format!("t{n}"), &format!("/t{n}")))
+        .collect();
+    last.push(entry("a".to_owned(), "/a"));
+    pages.push(page(&last, "text"));
+    let mut live = Live::open(&world, "folder", &clock);
+    live.run_for(&server.url(""), &pages);
+    for (part, many) in pages.iter().enumerate() {
+        live.compile(&format!("{part}.mds"), many).unwrap();
+    }
+    assert_eq!(live.values.named_count(), 500);
+
+    for _ in 0..3 {
+        clock.pass(1);
+        let _ = live.values.due();
+    }
+    assert_eq!(live.values.turns_computed(), 0, "no redirect turned");
+
+    *target.lock().unwrap() = "/h2";
+    let redirect = live
+        .requests(&pages[99])
+        .into_iter()
+        .find(|request| request.url().to_text().ends_with("/a"))
+        .unwrap();
+    live.values.refresh(live.mark, redirect.id()).unwrap();
+    for _ in 0..3 {
+        clock.pass(1);
+        let _ = live.values.due();
+        live.values.peek(live.mark, redirect.id()).unwrap();
+    }
+    assert_eq!(live.values.turns_computed(), 1, "one redirect turned");
+}
+
+/// The target of the redirect can be a value that another page shows already. Its answer
+/// from before the turn goes at the turn, and comes back when the redirect goes.
+#[test]
+fn a_redirect_that_turns_to_a_value_of_another_page_makes_its_answer_old() {
+    let (world, clock) = (World::new(), Hands::new());
+    let target = Arc::new(Mutex::new("/h1"));
+    let now = Arc::clone(&target);
+    let server = Server::scripted(move |head| {
+        if head.starts_with("get /a ") {
+            reply("302 Found", &[("location", *now.lock().unwrap())], "")
+        } else {
+            json("1", &[])
+        }
+    });
+    let pages = [one(&server.url("/a")), two(&server.url("/h2"))];
+    let mut live = Live::open(&world, "folder", &clock);
+    live.run_for(&server.url(""), &pages);
+    live.compile("a.mds", &pages[0]).unwrap();
+    live.compile("h.mds", &pages[1]).unwrap();
+    let [a, h2] = pages.each_ref().map(|page| live.requests(page)[0].id());
+    let shown = || live.values.peek(live.mark, h2).unwrap().is_some();
+    assert!(shown());
+
+    *target.lock().unwrap() = "/h2";
+    clock.pass(100);
+    live.values.refresh(live.mark, a).unwrap();
+    assert!(!shown(), "an answer from before the turn");
+
+    live.values.drop_user("a.mds");
+    assert!(shown(), "no redirect leads to it now");
+}

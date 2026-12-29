@@ -529,8 +529,9 @@ impl Core {
                 }
                 self.apply(event);
             }
+            let mut next_due = None;
             if !self.paused {
-                self.timers();
+                next_due = self.timers();
                 if std::mem::take(&mut self.stale) {
                     self.take_grant_again();
                 }
@@ -547,7 +548,7 @@ impl Core {
                     let _ = settle.send(());
                 }
             }
-            nap = if self.paused { NAP } else { self.nap() };
+            nap = if self.paused { NAP } else { self.nap(next_due) };
         }
     }
 
@@ -1597,12 +1598,14 @@ impl Core {
         }
     }
 
-    /// All that is due by the clock.
-    fn timers(&mut self) {
+    /// All that is due by the clock. Returns when the next value is due: the values are
+    /// asked one time in each turn, also for the sleep after it. A send that starts in
+    /// between is for a value that is due already, so it does not change that moment.
+    fn timers(&mut self) -> Option<SystemTime> {
         // The yes can go with no word, and the values then know no page any more.
         self.stale |= !self.values.holds_mark(self.rights.mark);
         let now = self.now();
-        let Some(today) = self.today() else { return };
+        let today = self.today()?;
         if self.day != Some(today) {
             let first = self.day.replace(today).is_none();
             for page in self.pages.values_mut() {
@@ -1614,7 +1617,8 @@ impl Core {
             }
             self.switch();
         }
-        for id in self.values.due().now {
+        let values = self.values.due();
+        for id in values.now {
             self.start_refresh(id);
         }
         let too_many = self.values.needs_too_many();
@@ -1636,6 +1640,7 @@ impl Core {
             self.read_again(&name, now);
             self.render(&name);
         }
+        values.next
     }
 
     /// Queue the compile of a page whose local files are read again by the clock.
@@ -1709,15 +1714,15 @@ impl Core {
         moments.into_iter().filter(|at| *at > now).min()
     }
 
-    /// How long the publisher may sleep.
-    fn nap(&self) -> Duration {
+    /// How long the publisher may sleep, with the next value that is due.
+    fn nap(&self, next_due: Option<SystemTime>) -> Duration {
         let now = self.now();
         let pages = self.pages.values().flat_map(|page| {
             let retry = page.retry.as_ref().map(|retry| retry.at);
             let unsaid = page.unsaid.as_ref().map(|unsaid| unsaid.at);
             page.next.into_iter().chain(retry).chain(unsaid)
         });
-        let by_wall = pages.chain(self.values.due().next).min().map_or(NAP, |at| {
+        let by_wall = pages.chain(next_due).min().map_or(NAP, |at| {
             at.duration_since(now)
                 .unwrap_or_default()
                 .clamp(SHORTEST_NAP, NAP)
