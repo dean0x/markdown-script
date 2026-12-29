@@ -3,7 +3,7 @@
 //! has named, and one send answers all who ask for it at one time. A fixed number of
 //! threads sends, at most one request at a time to each origin.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -28,6 +28,8 @@ pub use crate::store::Fault;
 /// The most requests of one folder in each [`WINDOW`].
 pub const MAX_REQUESTS: usize = 600;
 pub const WINDOW: Duration = Duration::from_secs(10 * 60);
+/// The most sends in [`WINDOW`] for values that only answers on demand use.
+pub const MAX_DEMAND_SENDS: usize = 200;
 /// The redirects that one entry follows, as the core counts them.
 const MAX_HOPS: usize = 5;
 /// The longest `etag` that is kept and sent back.
@@ -108,6 +110,10 @@ pub enum ValueError {
     Window {
         free_in: Option<Duration>,
     },
+    /// The answers on demand caused [`MAX_DEMAND_SENDS`] sends in [`WINDOW`].
+    AnswersWindow {
+        free_in: Duration,
+    },
     /// The send gave no answer, and the value has none.
     Fault {
         origin: Origin,
@@ -141,6 +147,13 @@ impl fmt::Display for ValueError {
             Self::Fault { origin, fault } => {
                 write!(f, "no value from {}: {fault}", shown(origin))
             }
+            Self::AnswersWindow { free_in } => write!(
+                f,
+                "the answers on demand of this folder sent {MAX_DEMAND_SENDS} requests in {} \
+                 minutes; the next one can go in {} s",
+                WINDOW.as_secs() / 60,
+                free_in.as_secs()
+            ),
             Self::Stopped => f.write_str("the program stops"),
         }
     }
@@ -254,12 +267,15 @@ struct State {
     store: Store,
     current: Option<Arc<Current>>,
     marks: u64,
-    /// The requests that a compile under the policy of now named.
+    /// The requests that a compile under the policy of now named, while a page uses
+    /// their value or a send of it runs.
     named: HashMap<RequestId, Request>,
     flights: HashMap<RequestId, Arc<Flight>>,
     queue: OriginQueue<Job>,
     /// When the budget of the folder has room again.
     window_until: Option<Instant>,
+    /// When each send for an answer on demand of the last [`WINDOW`] went.
+    demand_sends: VecDeque<Instant>,
     stopping: bool,
 }
 
@@ -332,6 +348,7 @@ impl Values {
                 flights: HashMap::new(),
                 queue: OriginQueue::default(),
                 window_until: None,
+                demand_sends: VecDeque::new(),
                 stopping: false,
             }),
             changed: Condvar::new(),
@@ -537,6 +554,7 @@ impl Values {
     ) -> Result<(), ValueError> {
         let mut state = self.shared.held();
         self.shared.current(&mut state, mark)?;
+        let before = state.store.ids_of(user);
         let mut uses = Vec::with_capacity(used.len());
         for &(id, cache) in used {
             let named = state.named.get(&id).ok_or(ValueError::NotNamed)?;
@@ -546,12 +564,23 @@ impl Values {
             })?;
             uses.push((id, lifetime));
         }
-        state.store.set_uses(user, &uses).map_err(ValueError::Full)
+        let result = state.store.set_uses(user, &uses).map_err(ValueError::Full);
+        state.forget_unused(&before);
+        result
     }
 
     /// The page `user` is gone.
     pub fn drop_user(&self, user: &str) {
-        self.shared.held().store.drop_user(user);
+        let mut state = self.shared.held();
+        let before = state.store.ids_of(user);
+        state.store.drop_user(user);
+        state.forget_unused(&before);
+    }
+
+    /// How many requests the folder has named.
+    #[must_use]
+    pub fn named_count(&self) -> usize {
+        self.shared.held().named.len()
     }
 
     /// Each value that a page of the folder named.
@@ -618,6 +647,16 @@ impl State {
         self.current = None;
         self.named.clear();
         self.flights.clear();
+    }
+
+    /// Forget the request of each value of `ids` that no page uses and no send gets: a
+    /// free answer in a URL gives a new request each time, and none of them stays.
+    fn forget_unused(&mut self, ids: &[RequestId]) {
+        for id in ids {
+            if !self.store.used(*id) && !self.flights.contains_key(id) {
+                self.named.remove(id);
+            }
+        }
     }
 
     /// The longest of the waits of the value, of its origin and of the folder.
@@ -695,6 +734,7 @@ impl State {
             self.flights.remove(&job.id);
         }
         self.store.unpin(job.id);
+        self.forget_unused(&[job.id]);
         job.flight.land(result);
     }
 }
@@ -746,6 +786,21 @@ impl Shared {
             None => {}
         }
         let request = request.clone();
+        let demanded = state.store.only_demanded(id);
+        if demanded {
+            let now = self.clock.mono();
+            // At most `MAX_DEMAND_SENDS` moments are kept.
+            while let Some(&first) = state.demand_sends.front() {
+                let free_in = (first + WINDOW).saturating_duration_since(now);
+                if !free_in.is_zero() {
+                    if state.demand_sends.len() >= MAX_DEMAND_SENDS {
+                        return Err(ValueError::AnswersWindow { free_in });
+                    }
+                    break;
+                }
+                state.demand_sends.pop_front();
+            }
+        }
         state.store.pin(id).map_err(ValueError::Full)?;
         let flight = Arc::new(Flight::default());
         state.flights.insert(id, Arc::clone(&flight));
@@ -756,6 +811,10 @@ impl Shared {
             flight: Arc::clone(&flight),
         };
         state.queue.push(origin, job);
+        if demanded {
+            let now = self.clock.mono();
+            state.demand_sends.push_back(now);
+        }
         self.changed.notify_all();
         Ok(Pending(flight))
     }

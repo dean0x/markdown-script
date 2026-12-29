@@ -14,7 +14,8 @@
 //! A writer that can not take a page yet answers "later": the page shows what its file
 //! has, and the writer says when it can take it.
 //! A page with one question has a page for each answer and a list page (`family`):
-//! those are shown together at the end of a round.
+//! those are shown together at the end of a round. A reader can ask for a page with its
+//! answers, which is made on demand and written to no file (`demand`).
 //!
 //! A template with an error keeps its last good page for one second: a person or an
 //! agent often saves a file in two steps.
@@ -36,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use mds::{
     CompileResult, CompiledOutput, Date, DeclaredCache, EntrySends, MdsError, Request, RequestId,
@@ -54,14 +55,18 @@ use crate::policy::folder_policy;
 use crate::refresh::{same, Change, Clock, Given, Mark, Outcome, StartError, ValueError, Values};
 use crate::snapshot::{Files, PageView, Published, Shown, Snapshot, Watched};
 use crate::state::LiveFolder;
+use crate::store::is_demand;
 use crate::text::safe_inline;
 use crate::trust::{self, Check, Grant};
 
+mod demand;
 mod family;
 
+use self::demand::{Demand, Shelf, Wanted};
 use self::family::{AnswerOf, Asked, Family, Listing};
 
-pub use crate::jobs::{Guard, Permits, MAX_COMPILES, MAX_COMPILES_OF_FOLDER};
+pub use self::demand::{Answered, Unanswered, LEASE_AFTER, MAX_ON_DEMAND};
+pub use crate::jobs::{Guard, Permits, MAX_COMPILES, MAX_COMPILES_OF_FOLDER, MAX_DEMAND_COMPILES};
 
 /// The error of a page whose compile ended the program.
 const CRASHED: &str = "The program stopped while it made this page. The page waits until its \
@@ -168,6 +173,9 @@ enum Event {
     Landed(RequestId, Result<Outcome, ValueError>),
     Compiled(Box<Finished>),
     Settle(Sender<()>),
+    Ask(Box<Wanted>),
+    /// A reader of an answer on demand left, at this moment of the monotonic clock.
+    Released(String, Instant),
     Stop(Sender<Vec<String>>),
 }
 
@@ -309,6 +317,10 @@ struct Page {
     answer: Option<AnswerOf>,
     /// The page has a list, or had one and its answer pages are still there.
     family: Option<Family>,
+    /// The page is an answer on demand.
+    demand: Option<Demand>,
+    /// The template had a question at its last compile; `None` before the first one.
+    has_ask: Option<bool>,
 }
 
 impl Page {
@@ -338,7 +350,22 @@ impl Page {
             checked: HashSet::new(),
             answer: None,
             family: None,
+            demand: None,
+            has_ask: None,
         }
+    }
+
+    /// The answers that its compile gets.
+    fn answers(&self) -> Vec<(String, String)> {
+        match (&self.demand, &self.answer) {
+            (Some(demand), _) => demand.answers.clone(),
+            (None, answer) => answer.iter().map(AnswerOf::answer).collect(),
+        }
+    }
+
+    /// The name under which a reader knows the page with the key `key`.
+    fn name_of<'a>(&'a self, key: &'a str) -> &'a str {
+        self.demand.as_ref().map_or(key, |demand| &demand.of)
     }
 
     fn view(&self, name: &str) -> PageView {
@@ -432,6 +459,7 @@ struct Core {
     relist: BTreeSet<String>,
     /// The pages whose show waits for the end of the round.
     unshown: BTreeSet<String>,
+    shelf: Shelf,
     /// The pages changed since the files last learned them.
     relive: bool,
     /// The rounds that are queued or run.
@@ -481,6 +509,11 @@ impl Core {
                 self.dispatch();
                 self.flush();
             }
+            // After the lists of this round; a new answer is compiled at once.
+            if self.resolve() && !self.paused {
+                self.dispatch();
+                self.flush();
+            }
             if self.outstanding == 0 {
                 for settle in self.settles.drain(..) {
                     let _ = settle.send(());
@@ -506,6 +539,8 @@ impl Core {
             Event::Landed(id, result) => self.landed(id, &result),
             Event::Compiled(finished) => self.compiled(*finished),
             Event::Settle(reply) => self.settles.push(reply),
+            Event::Ask(wanted) => self.want(*wanted),
+            Event::Released(key, at) => self.released(&key, at),
         }
     }
 
@@ -543,9 +578,11 @@ impl Core {
         }
     }
 
-    fn list(&mut self, specs: Vec<PageSpec>) {
+    fn list(&mut self, mut specs: Vec<PageSpec>) {
         self.listed = true;
         self.relive = true;
+        // No page takes the key of an answer on demand.
+        specs.retain(|spec| !is_demand(&spec.name));
         let names: HashSet<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
         for name in self.gone(&names) {
             self.remove_page(&name);
@@ -572,16 +609,13 @@ impl Core {
                 page.template.clone_from(&spec.template);
                 // No result of the old template comes back.
                 (page.drive, page.dirty, page.landed) = (None, true, self.revision);
-                page.unsaid = None;
+                (page.unsaid, page.has_ask) = (None, None);
                 self.retemplate(&spec.name, &spec.template);
             }
             if self.adopt_note(&spec.name) {
                 crashed.push(spec.name.clone());
             }
-            if let Some(page) = self.pages.get(&spec.name) {
-                self.views
-                    .insert(spec.name.clone(), Arc::new(page.view(&spec.name)));
-            }
+            self.keep_view(&spec.name);
         }
         // After all pages are there: an answer page never takes the name of one.
         for name in new {
@@ -702,7 +736,8 @@ impl Core {
     fn dispatch(&mut self) {
         // Before the first compile that could read the file of a new page.
         if std::mem::take(&mut self.relive) {
-            self.files.set_live(self.pages.keys());
+            let files = self.pages.iter().filter(|(_, page)| page.demand.is_none());
+            self.files.set_live(files.map(|(name, _)| name));
         }
         let Some(day) = self.today() else { return };
         let mut due: Vec<(&String, &mut Page)> = self
@@ -731,14 +766,12 @@ impl Core {
             };
             let work = work_of(
                 name,
-                &page.template,
+                page,
                 &drive,
                 &self.rights,
                 &self.folder,
                 self.host.own_port,
-            )
-            .noted(&page.read, page.suspect)
-            .answering(page.answer.as_ref().map(AnswerOf::answer));
+            );
             page.drive = Some(drive);
             if self.jobs.push(work) {
                 self.outstanding += 1;
@@ -816,17 +849,15 @@ impl Core {
             let broken = fixed("mds::resource_limit", now);
             let error = "the page asks for too many values".to_owned();
             self.land(name, revision, Basis::Fixed(broken), Some(error));
-        } else {
+        } else if let Some(drive) = &page.drive {
             let work = work_of(
                 name,
-                &page.template,
+                page,
                 drive,
                 &self.rights,
                 &self.folder,
                 self.host.own_port,
-            )
-            .noted(&page.read, page.suspect)
-            .answering(page.answer.as_ref().map(AnswerOf::answer));
+            );
             if self.jobs.push(work) {
                 self.outstanding += 1;
             }
@@ -863,6 +894,10 @@ impl Core {
         if mark != self.rights.mark || revision < page.landed {
             return;
         }
+        // A compile that panicked read no header.
+        if !matches!(round, Round::Panicked) {
+            page.has_ask = Some(header.has_ask);
+        }
         if let Some(sends) = sends {
             page.sends = sends;
         }
@@ -897,6 +932,12 @@ impl Core {
             }
             Round::NeedsYes(needs) => needs_yes(&needs),
             Round::Refused(refused) => not_sendable(&refused, now),
+            Round::Failed(ref error @ MdsError::Ask { ref questions, .. })
+                if page.demand.is_some() && !questions.is_empty() =>
+            {
+                let failed_with = values.into_keys().collect();
+                return self.not_answered(name, revision, error, questions, failed_with);
+            }
             Round::Failed(MdsError::Ask { questions, .. })
                 if page.answer.is_none() && !questions.is_empty() =>
             {
@@ -930,8 +971,15 @@ impl Core {
                     has_changed(&self.values, self.rights.mark, id, given)
                 });
                 let state = State::Broken(Broken::error(&error, &template, now));
+                // The message of an error can hold an answer: of an answer on demand
+                // only the code is said.
+                let said = if page.demand.is_some() {
+                    format!("the template has an error: {}", error.serialize().code)
+                } else {
+                    safe_inline(&error)
+                };
                 let failed_with = values.into_keys().collect();
-                return self.failed(name, revision, state, safe_inline(&error), failed_with);
+                return self.failed(name, revision, state, said, failed_with);
             }
             Round::Panicked => (
                 State::Broken(Broken::panicked(now)),
@@ -992,6 +1040,13 @@ impl Core {
             Ok(()) => {}
             Err(ValueError::Stale) => {
                 self.stale = true;
+                return;
+            }
+            // Its request was forgotten: a new compile names it again.
+            Err(ValueError::NotNamed) => {
+                if let Some(page) = self.pages.get_mut(name) {
+                    (page.drive, page.dirty) = (None, true);
+                }
                 return;
             }
             Err(error) => {
@@ -1258,8 +1313,9 @@ impl Core {
             Ok(state) => state,
             Err(refused) => {
                 page.error = Some(safe_inline(&refused));
-                // A page that was never written gets no file.
-                if page.shown.is_none() && !self.host.writer.holds(name) {
+                // A page that was never written gets no file. An answer on demand has
+                // none, and says why.
+                if page.shown.is_none() && page.demand.is_none() && !self.host.writer.holds(name) {
                     (page.state, page.next, page.retry) = (None, None, None);
                     return self.show(name);
                 }
@@ -1273,7 +1329,7 @@ impl Core {
             }
         };
         let state = keep_since(page.state.as_ref(), state);
-        let state = keep_day(page.shown.as_ref(), state, name, now);
+        let state = keep_day(page.shown.as_ref(), state, page.name_of(name), now);
         page.state = Some(state);
         let next = self
             .pages
@@ -1316,6 +1372,7 @@ impl Core {
             return self.show(name);
         }
         let text = page_text(&state, &page.template);
+        let on_demand = page.demand.is_some();
         let same_text = page
             .shown
             .as_ref()
@@ -1324,7 +1381,13 @@ impl Core {
             page.retry = None;
             page.refused = None;
         } else {
-            match self.host.writer.write(name, &text) {
+            // An answer on demand is in no file.
+            let written = if on_demand {
+                Ok(())
+            } else {
+                self.host.writer.write(name, &text)
+            };
+            match written {
                 Ok(()) => {
                     // A text that is written again is shown as it was.
                     if !same_text {
@@ -1385,16 +1448,16 @@ impl Core {
             self.unshown.insert(name.to_owned());
             return;
         }
-        self.views
-            .insert(name.to_owned(), Arc::new(page.view(name)));
+        self.keep_view(name);
         self.switch();
     }
 
     fn switch(&self) {
         // Before the first list a waiter does not know that its page is not there.
         if self.listed {
+            let (pages, answers) = (self.views.clone(), self.shelf.views.clone());
             self.published
-                .switch(Snapshot::of(self.revision, self.day, self.views.clone()));
+                .switch(Snapshot::of(self.revision, self.day, pages, answers));
         }
     }
 
@@ -1422,6 +1485,7 @@ impl Core {
             }
         }
         self.expire(now);
+        self.expire_demands();
         let due: Vec<String> = self
             .pages
             .iter()
@@ -1504,8 +1568,8 @@ impl Core {
         if matches!(&page.basis, Basis::Compiled(kept) if !kept.result.decides) {
             let today = Date::of_time(now)?;
             let tomorrow = today.start().and_then(|start| start.checked_add(DAY))?;
-            moments.extend(new_day_at(today, name));
-            moments.extend(new_day_at(Date::of_time(tomorrow)?, name));
+            moments.extend(new_day_at(today, page.name_of(name)));
+            moments.extend(new_day_at(Date::of_time(tomorrow)?, page.name_of(name)));
         }
         moments.into_iter().filter(|at| *at > now).min()
     }
@@ -1518,10 +1582,14 @@ impl Core {
             let unsaid = page.unsaid.as_ref().map(|unsaid| unsaid.at);
             page.next.into_iter().chain(retry).chain(unsaid)
         });
-        pages.chain(self.values.due().next).min().map_or(NAP, |at| {
+        let by_wall = pages.chain(self.values.due().next).min().map_or(NAP, |at| {
             at.duration_since(now)
                 .unwrap_or_default()
                 .clamp(SHORTEST_NAP, NAP)
+        });
+        self.next_expiry().map_or(by_wall, |at| {
+            let left = at.saturating_duration_since(self.host.clock.mono());
+            by_wall.min(left.max(SHORTEST_NAP))
         })
     }
 
@@ -1533,6 +1601,8 @@ impl Core {
         self.notes.end_all();
         self.host.permits.wake();
         self.values.stop();
+        // Each reader that waits for a list hears of the stop.
+        self.shelf.wanted.clear();
         let since = self.now();
         let mut order: Vec<(bool, String)> = self
             .pages
@@ -1545,8 +1615,9 @@ impl Core {
             let Some(page) = self.pages.get_mut(&name) else {
                 continue;
             };
-            // A page with no file of any run gets none now.
-            if page.shown.is_none() && !self.host.writer.holds(&name) {
+            // A page with no file of any run gets none now. An answer on demand has a
+            // reader.
+            if page.shown.is_none() && page.demand.is_none() && !self.host.writer.holds(&name) {
                 continue;
             }
             // Of a file of an earlier run that was not checked, no text stays.
@@ -1601,21 +1672,25 @@ struct Done {
     result: Box<CompileResult>,
 }
 
+/// The next round of the page with the key `name`.
 fn work_of(
     name: &str,
-    template: &str,
+    page: &Page,
     drive: &Drive,
     rights: &Rights,
     folder: &LiveFolder,
     own_port: u16,
 ) -> Work {
+    let mut read = vec![page.template.clone()];
+    read.extend_from_slice(&page.read);
     Work {
         page: name.to_owned(),
         revision: drive.revision,
         mark: rights.mark,
-        read: vec![template.to_owned()],
-        alone: false,
-        entry: template
+        read,
+        alone: page.suspect,
+        entry: page
+            .template
             .split('/')
             .fold(folder.path().to_owned(), |path: PathBuf, part| {
                 path.join(Path::new(part))
@@ -1626,7 +1701,8 @@ fn work_of(
         own_port,
         day: drive.day,
         values: drive.values.clone(),
-        answer: None,
+        answers: page.answers(),
+        of: page.demand.as_ref().map(|demand| demand.of.clone()),
     }
 }
 
@@ -1810,6 +1886,7 @@ impl Publisher {
             relist: BTreeSet::new(),
             unshown: BTreeSet::new(),
             relive: false,
+            shelf: Shelf::default(),
         };
         for _ in 0..MAX_COMPILES_OF_FOLDER {
             let (jobs, done) = (Arc::clone(&jobs), events.clone());
@@ -1901,6 +1978,40 @@ impl Publisher {
         let (reply, settled) = channel();
         self.post(Event::Settle(reply));
         settled.recv_timeout(limit).is_ok()
+    }
+
+    /// What a reader of the page `page` with `answers` reads: the page itself, the page
+    /// of that answer, or an answer on demand.
+    ///
+    /// # Errors
+    ///
+    /// [`Unanswered`], at `until` at the latest.
+    pub fn ask_answer(
+        &self,
+        page: &str,
+        answers: &[(String, String)],
+        until: Instant,
+    ) -> Result<Answered, Unanswered> {
+        if self.stopped.get().is_some() {
+            return Err(Unanswered::Stopped);
+        }
+        let (reply, answered) = channel();
+        let mut answers = answers.to_vec();
+        answers.sort();
+        self.post(Event::Ask(Box::new(Wanted {
+            page: page.to_owned(),
+            answers,
+            reply,
+            events: self.events.clone(),
+            until,
+        })));
+        let left = until.saturating_duration_since(Instant::now());
+        answered.recv_timeout(left).unwrap_or_else(|error| {
+            Err(match error {
+                RecvTimeoutError::Timeout => Unanswered::Silent,
+                RecvTimeoutError::Disconnected => Unanswered::Stopped,
+            })
+        })
     }
 
     /// End new work, write the stop texts and wake each waiter. Returns the pages that

@@ -13,7 +13,7 @@
 //!
 //! No error and no `Debug` shows a body, a header value, an `etag` or a request identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,6 +34,15 @@ pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 pub const MIN_LIFETIME: Duration = Duration::from_secs(5);
 /// The most users of the values of a folder.
 pub const MAX_USERS: usize = 4096;
+/// The most values that all answers on demand of one folder use.
+pub const MAX_DEMAND_VALUES: usize = 100;
+/// The first character of the user of an answer on demand. No page name has it.
+pub(crate) const DEMAND_MARK: char = '?';
+
+/// Whether `user` is an answer on demand, and not a page of a file.
+pub(crate) fn is_demand(user: &str) -> bool {
+    user.starts_with(DEMAND_MARK)
+}
 
 /// The format of the file of a value.
 const VERSION: u32 = 1;
@@ -96,6 +105,8 @@ pub enum Full {
     Bytes,
     /// [`MAX_USERS`].
     Users,
+    /// [`MAX_DEMAND_VALUES`], in use by answers on demand.
+    Answers,
 }
 
 impl fmt::Display for Full {
@@ -108,6 +119,10 @@ impl fmt::Display for Full {
                 MAX_VALUE_BYTES / 1024 / 1024
             ),
             Self::Users => write!(f, "More than {MAX_USERS} pages use values."),
+            Self::Answers => write!(
+                f,
+                "The answers on demand of this folder use {MAX_DEMAND_VALUES} values."
+            ),
         }
     }
 }
@@ -320,6 +335,9 @@ impl Store {
         if !self.users.contains_key(user) && self.users.len() >= MAX_USERS {
             return Err(Full::Users);
         }
+        if is_demand(user) && !self.demanded(id) && self.demand_values() >= MAX_DEMAND_VALUES {
+            return Err(Full::Answers);
+        }
         self.make_room(id)?;
         let entry = self.values.entry(id).or_default();
         // `None` has no end, so a written lifetime is shorter.
@@ -361,6 +379,33 @@ impl Store {
             }
         }
         result
+    }
+
+    /// The values that `user` uses.
+    pub(crate) fn ids_of(&self, user: &str) -> Vec<RequestId> {
+        self.users.get(user).cloned().unwrap_or_default()
+    }
+
+    /// Whether an answer on demand uses the value `id`.
+    fn demanded(&self, id: RequestId) -> bool {
+        let entry = self.values.get(&id);
+        entry.is_some_and(|entry| entry.uses.keys().any(|user| is_demand(user)))
+    }
+
+    /// Whether only answers on demand use the value `id`.
+    pub(crate) fn only_demanded(&self, id: RequestId) -> bool {
+        self.values.get(&id).is_some_and(|entry| {
+            !entry.uses.is_empty() && entry.uses.keys().all(|user| is_demand(user))
+        })
+    }
+
+    /// How many values the answers on demand use.
+    fn demand_values(&self) -> usize {
+        let demands = self.users.iter().filter(|(user, _)| is_demand(user));
+        demands
+            .flat_map(|(_, ids)| ids)
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// `user` uses no value any more.

@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mds::{AskChoices, AskQuestion, CompiledOutput, Date, DeclaredCache, RequestId};
@@ -114,6 +113,8 @@ impl Core {
         let taken: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
         self.pages
             .iter()
+            // An answer on demand leaves with its page, not by a list of names.
+            .filter(|(_, page)| page.demand.is_none())
             .filter(|(name, page)| match &page.answer {
                 None => !names.contains(name.as_str()),
                 Some(answer) => {
@@ -133,6 +134,15 @@ impl Core {
         self.values.drop_user(name);
         if self.jobs.remove(name) {
             self.outstanding -= 1;
+        }
+        // An answer on demand has no file and no line.
+        if page.demand.is_some() {
+            self.shelf.keys.retain(|_, key| key != name);
+            self.shelf.views.remove(name);
+            return;
+        }
+        for key in self.demands_of(name) {
+            self.remove_page(&key);
         }
         // Also with no file: the writer still has its record. A file that can not be
         // removed is the work of the writer.
@@ -166,6 +176,13 @@ impl Core {
     /// The template of the page `name` is another one now, and so is that of its answer
     /// pages.
     pub(super) fn retemplate(&mut self, name: &str, template: &str) {
+        for key in self.demands_of(name) {
+            if let Some(page) = self.pages.get_mut(&key) {
+                template.clone_into(&mut page.template);
+                (page.drive, page.landed) = (None, self.revision);
+                (page.dirty, page.blocked, page.unsaid) = (true, None, None);
+            }
+        }
         let Some(family) = self.pages.get(name).and_then(|page| page.family.as_ref()) else {
             return;
         };
@@ -187,7 +204,7 @@ impl Core {
             let Some((question, choice)) = parts_of(name, &child) else {
                 continue;
             };
-            if self.pages.len() >= MAX_PAGES || !taken.insert(child.to_lowercase()) {
+            if !self.room_for_a_page() || !taken.insert(child.to_lowercase()) {
                 continue;
             }
             if let Some(page) = self.pages.get_mut(name) {
@@ -261,7 +278,7 @@ impl Core {
                 self.remove_page(old);
                 taken.remove(&old.to_lowercase());
             }
-            if self.pages.len() < MAX_PAGES && taken.insert(child.to_lowercase()) {
+            if self.room_for_a_page() && taken.insert(child.to_lowercase()) {
                 self.add_answer(name, child, &question, choice);
             }
         }
@@ -489,6 +506,24 @@ impl Core {
         self.sync_family(name);
     }
 
+    /// The answer page of `choice` for `question` of the page `name`, when it has a file.
+    pub(super) fn file_of(&self, name: &str, question: &str, choice: &str) -> Option<String> {
+        let family = self.pages.get(name)?.family.as_ref()?;
+        let listed = family.known
+            && family.question == question
+            && family.choices.iter().any(|known| known == choice);
+        let child = answer_page(name, question, choice).ok()?;
+        if !listed || !family.children.contains(&child) {
+            return None;
+        }
+        let page = self.pages.get(&child)?;
+        let in_list = page
+            .answer
+            .as_ref()
+            .is_some_and(|answer| answer.left.is_none());
+        (in_list && page.refused.is_none()).then_some(child)
+    }
+
     /// The lines of the answer pages of `name` whose name left.
     fn left_lines(&self, name: &str) -> Vec<String> {
         let Some(family) = self.pages.get(name).and_then(|page| page.family.as_ref()) else {
@@ -653,15 +688,7 @@ impl Core {
             return;
         }
         for name in std::mem::take(&mut self.unshown) {
-            match self.pages.get(&name) {
-                Some(page) => {
-                    let view = Arc::new(page.view(&name));
-                    self.views.insert(name, view);
-                }
-                None => {
-                    self.views.remove(&name);
-                }
-            }
+            self.keep_view(&name);
         }
         self.switch();
     }

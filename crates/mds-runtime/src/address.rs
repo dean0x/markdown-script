@@ -6,6 +6,9 @@
 //! private file of the state folder, and both stay over a restart. A request without the
 //! part gets an empty answer, so it learns nothing.
 //!
+//! A request for a page can give answers, `ask.<name>=<value>`: the publisher then says
+//! which page to read, and can make one for these answers alone.
+//!
 //! One thread takes the connections, and each connection has a thread of its own. Each
 //! buffer, list and wait has a limit ([`Limits`]). No lock is held during a call of a
 //! socket.
@@ -29,7 +32,7 @@ use crate::changes::Watching;
 use crate::folder::Status;
 use crate::notice::utc;
 use crate::page::State;
-use crate::publisher::Guard;
+use crate::publisher::{Answered, Guard, Unanswered};
 use crate::snapshot::{PageView, Published, Waited};
 use crate::state::{read_private, write_json, FolderLock, LiveFolder, Owner};
 use crate::wire::{
@@ -48,6 +51,13 @@ pub const HEADER_TIME: Duration = Duration::from_secs(5);
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
 /// The time for a whole answer to a reader that takes it slowly.
 pub const ANSWER_TIME: Duration = Duration::from_secs(10);
+/// How long a request with answers waits for the first text of its page, when its `wait`
+/// is shorter.
+pub const FIRST_TEXT: Duration = Duration::from_secs(8);
+/// The most answers of one request.
+pub const MAX_ASKED: usize = 8;
+/// The error of an answer whose page has no text yet.
+const NOT_READY: &str = "the answer is not ready";
 
 /// The bytes of the random part, which is written with two signs for each.
 const SECRET_BYTES: usize = 32;
@@ -85,6 +95,7 @@ pub struct Limits {
     pub header_time: Duration,
     pub wait: Duration,
     pub answer_time: Duration,
+    pub first_text: Duration,
 }
 
 impl Default for Limits {
@@ -96,6 +107,7 @@ impl Default for Limits {
             header_time: HEADER_TIME,
             wait: MAX_WAIT,
             answer_time: ANSWER_TIME,
+            first_text: FIRST_TEXT,
         }
     }
 }
@@ -179,11 +191,17 @@ impl fmt::Debug for Address {
     }
 }
 
+type AskPublisher =
+    dyn Fn(&str, &[(String, String)], Instant) -> Result<Answered, Unanswered> + Send + Sync;
+
 /// What a server reads.
 pub struct Sources {
     pub published: Arc<Published>,
     /// The data of the status of the folder.
     pub status: Box<dyn Fn() -> Status + Send + Sync>,
+    /// Ask the publisher what a reader of a page with answers reads, until a moment
+    /// ([`crate::publisher::Publisher::ask_answer`]).
+    pub answers: Box<AskPublisher>,
     /// The catch of the host around each connection, which has the page name ``.
     pub guard: Arc<dyn Guard>,
 }
@@ -483,6 +501,8 @@ fn read_head(stream: &mut TcpStream, limits: &Limits) -> Head {
 enum Route {
     Page {
         name: String,
+        /// Each the name of a question and its value.
+        answers: Vec<(String, String)>,
         seen: Option<String>,
         wait: Duration,
     },
@@ -598,9 +618,18 @@ fn route(after: &[u8], limits: &Limits) -> Result<Route, Refused> {
     let after = std::str::from_utf8(after).map_err(|_| Refused::Bad)?;
     let (path, query) = after.split_once('?').unwrap_or((after, ""));
     let (mut seen, mut wait) = (None, None);
+    let mut answers: Vec<(String, String)> = Vec::new();
     // The request limit bounds the pairs.
     for pair in query.split('&').filter(|_| !query.is_empty()) {
         match pair.split_once('=') {
+            Some((key, value)) if key.starts_with("ask.") => {
+                let name = decoded(&key["ask.".len()..])?;
+                let twice = answers.iter().any(|(known, _)| *known == name);
+                if name.is_empty() || twice || answers.len() >= MAX_ASKED {
+                    return Err(Refused::Bad);
+                }
+                answers.push((name, decoded(value)?));
+            }
             Some(("seen", value)) if seen.is_none() => seen = Some(decoded(value)?),
             Some(("wait", value))
                 if wait.is_none() && value.bytes().all(|b| b.is_ascii_digit()) =>
@@ -612,7 +641,7 @@ fn route(after: &[u8], limits: &Limits) -> Result<Route, Refused> {
     }
     if path == "/status" {
         return match (seen, wait) {
-            (None, None) => Ok(Route::Status),
+            (None, None) if answers.is_empty() => Ok(Route::Status),
             _ => Err(Refused::Bad),
         };
     }
@@ -622,6 +651,7 @@ fn route(after: &[u8], limits: &Limits) -> Result<Route, Refused> {
         .ok_or(Refused::NoRoute)?;
     Ok(Route::Page {
         name: decoded(name)?,
+        answers,
         seen,
         wait: Duration::from_secs(wait.unwrap_or(0)).min(limits.wait),
     })
@@ -707,8 +737,18 @@ fn connection(shared: &Shared, mut stream: TcpStream) {
                 });
             let answer = match asked {
                 Ok(Route::Status) => Answer::json(&folder_answer(shared)),
-                Ok(Route::Page { name, seen, wait }) => {
-                    page_answer(shared, &mut stream, &name, seen.as_deref(), wait)
+                Ok(Route::Page {
+                    name,
+                    answers,
+                    seen,
+                    wait,
+                }) => {
+                    let seen = seen.as_deref();
+                    if answers.is_empty() {
+                        page_answer(shared, &mut stream, &name, seen, wait)
+                    } else {
+                        answered_page(shared, &mut stream, &name, &answers, seen, wait)
+                    }
                 }
                 Err(refused) => Some(refused.into()),
             };
@@ -811,15 +851,8 @@ fn page_answer(
     seen: Option<&str>,
     wait: Duration,
 ) -> Option<Answer> {
-    let published = &shared.sources.published;
-    // Before the first list of pages no page is known to be missing.
-    if published.snapshot().revision() == 0 {
-        let _ = published.wait_listed(Instant::now() + shared.limits.header_time);
-    }
-    let now = || match published.snapshot().page(name) {
-        Some(view) => Answer::json(&of_view(view)),
-        None => Some(Answer::no_such_page()),
-    };
+    let published = listed(shared);
+    let now = || page_now(published, name);
     let other = |waited| match waited {
         Waited::Changed(view) => Answer::json(&of_view(&view)),
         Waited::Gone => Some(Answer::no_such_page()),
@@ -837,19 +870,109 @@ fn page_answer(
         return Some(Answer::empty("503 Service Unavailable"));
     };
     let deadline = Instant::now() + wait;
+    let waited = wait_until(shared, stream, deadline, |slice| {
+        published.wait(name, seen, slice)
+    })?;
+    other(waited)
+}
+
+/// The snapshot switch, after the first list of pages: before it no page is known to be
+/// missing.
+fn listed(shared: &Shared) -> &Published {
+    let published = &shared.sources.published;
+    if published.snapshot().revision() == 0 {
+        let _ = published.wait_listed(Instant::now() + shared.limits.header_time);
+    }
+    published
+}
+
+/// The page `name` as it is now.
+fn page_now(published: &Published, name: &str) -> Option<Answer> {
+    match published.snapshot().page(name) {
+        Some(view) => Answer::json(&of_view(view)),
+        None => Some(Answer::no_such_page()),
+    }
+}
+
+/// Wait with `wait_for` while it says "no change", at most until `deadline` or the stop of
+/// the server. `None`: the client went away.
+fn wait_until(
+    shared: &Shared,
+    stream: &mut TcpStream,
+    deadline: Instant,
+    wait_for: impl Fn(Instant) -> Waited,
+) -> Option<Waited> {
     let mut dropped = 0;
     // Each pass waits a slice, and the deadline ends the loop.
     loop {
         let slice = deadline.min(Instant::now() + WAIT_SLICE);
-        match published.wait(name, seen, slice) {
+        match wait_for(slice) {
             Waited::Same if slice < deadline && !shared.stopping.load(Ordering::SeqCst) => {
                 if gone(stream, &mut dropped) {
                     return None;
                 }
             }
-            waited => return other(waited),
+            waited => return Some(waited),
         }
     }
+}
+
+/// The answer for the page `name` with `answers`: the page itself, the page of that answer
+/// or an answer on demand. No text yet is no change: the first text is waited for, at most
+/// the longer of `wait` and [`Limits::first_text`]. `None`: the client went away.
+fn answered_page(
+    shared: &Shared,
+    stream: &mut TcpStream,
+    name: &str,
+    answers: &[(String, String)],
+    seen: Option<&str>,
+    wait: Duration,
+) -> Option<Answer> {
+    let published = listed(shared);
+    if published.snapshot().page(name).is_none() {
+        return Some(Answer::no_such_page());
+    }
+    // The place is taken before the publisher is asked, so of the answers on demand one
+    // always has no reader and can go.
+    let Some(_place) = place(shared) else {
+        return Some(Answer::empty("503 Service Unavailable"));
+    };
+    let start = Instant::now();
+    let first = start + wait.max(shared.limits.first_text);
+    let answered = match (shared.sources.answers)(name, answers, first) {
+        Ok(answered) => answered,
+        Err(Unanswered::NoSuchPage) => return Some(Answer::no_such_page()),
+        Err(Unanswered::NoPlace) => return Some(Answer::empty("503 Service Unavailable")),
+        // The page says that the program stopped.
+        Err(Unanswered::Stopped) => return page_now(published, name),
+        Err(Unanswered::Silent) => {
+            return Answer::json(&PageAnswer {
+                program: PROGRAM.to_owned(),
+                page: name.to_owned(),
+                shown: None,
+                error: Some(NOT_READY.to_owned()),
+            })
+        }
+    };
+    let text = wait_until(shared, stream, first, |slice| {
+        published.wait_answer(&answered, None, slice)
+    })?;
+    // A reader that saw this text waits for the next one.
+    if matches!(&text, Waited::Changed(view) if !wait.is_zero() && view.version() == seen) {
+        wait_until(shared, stream, start + wait, |slice| {
+            published.wait_answer(&answered, seen, slice)
+        })?;
+    }
+    let snapshot = published.snapshot();
+    let Some(view) = snapshot.answered(&answered) else {
+        return Some(Answer::no_such_page());
+    };
+    let mut answer = of_view(view);
+    name.clone_into(&mut answer.page);
+    if answer.shown.is_none() {
+        answer.error.get_or_insert_with(|| NOT_READY.to_owned());
+    }
+    Answer::json(&answer)
 }
 
 fn of_view(view: &PageView) -> PageAnswer {

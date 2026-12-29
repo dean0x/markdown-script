@@ -23,6 +23,7 @@ use std::time::{Instant, SystemTime};
 use mds::{Date, DirEntry, FileSystem, MdsError, NativeFs};
 
 use crate::page::State;
+use crate::publisher::Answered;
 use crate::refresh::Clock;
 use crate::repo::FileStamp;
 use crate::text::safe_inline;
@@ -594,6 +595,9 @@ pub struct Snapshot {
     revision: u64,
     day: Option<Date>,
     pages: BTreeMap<String, Arc<PageView>>,
+    /// The answers on demand, by their keys. They are in no list of pages, and each
+    /// view has the name of the page that was asked.
+    answers: BTreeMap<String, Arc<PageView>>,
 }
 
 impl Snapshot {
@@ -611,6 +615,7 @@ impl Snapshot {
                 .into_iter()
                 .map(|page| (page.name.clone(), Arc::new(page)))
                 .collect(),
+            BTreeMap::new(),
         )
     }
 
@@ -618,11 +623,13 @@ impl Snapshot {
         revision: u64,
         day: Option<Date>,
         pages: BTreeMap<String, Arc<PageView>>,
+        answers: BTreeMap<String, Arc<PageView>>,
     ) -> Self {
         Self {
             revision,
             day,
             pages,
+            answers,
         }
     }
 
@@ -640,6 +647,22 @@ impl Snapshot {
     #[must_use]
     pub fn page(&self, name: &str) -> Option<&Arc<PageView>> {
         self.pages.get(name)
+    }
+
+    /// The answer on demand with the key `key`.
+    #[must_use]
+    pub fn answer(&self, key: &str) -> Option<&Arc<PageView>> {
+        self.answers.get(key)
+    }
+
+    /// The view of what the publisher answered to a reader.
+    #[must_use]
+    pub fn answered(&self, answered: &Answered) -> Option<&Arc<PageView>> {
+        if answered.is_on_demand() {
+            self.answer(answered.name())
+        } else {
+            self.page(answered.name())
+        }
     }
 
     /// The pages in the order of their names.
@@ -689,7 +712,7 @@ impl Published {
     pub fn new() -> Self {
         Self {
             switch: Mutex::new(Switch {
-                snapshot: Arc::new(Snapshot::of(0, None, BTreeMap::new())),
+                snapshot: Arc::new(Snapshot::new(0, None, [])),
                 ended: false,
             }),
             switched: Condvar::new(),
@@ -733,10 +756,30 @@ impl Published {
     /// start of the wait are under the lock of the switch, so no wake is lost.
     #[must_use]
     pub fn wait(&self, page: &str, seen: Option<&str>, deadline: Instant) -> Waited {
+        self.wait_for(|snapshot| snapshot.page(page), seen, deadline)
+    }
+
+    /// [`Published::wait`] for what the publisher answered to a reader.
+    #[must_use]
+    pub fn wait_answer(
+        &self,
+        answered: &Answered,
+        seen: Option<&str>,
+        deadline: Instant,
+    ) -> Waited {
+        self.wait_for(|snapshot| snapshot.answered(answered), seen, deadline)
+    }
+
+    fn wait_for(
+        &self,
+        view_of: impl for<'a> Fn(&'a Snapshot) -> Option<&'a Arc<PageView>>,
+        seen: Option<&str>,
+        deadline: Instant,
+    ) -> Waited {
         let mut switch = held(&self.switch);
         // Each pass waits for a switch or ends; the deadline ends the loop.
         loop {
-            match switch.snapshot.page(page) {
+            match view_of(&switch.snapshot) {
                 Some(view) if view.version() != seen => return Waited::Changed(Arc::clone(view)),
                 None if switch.snapshot.revision > 0 => return Waited::Gone,
                 _ => {}

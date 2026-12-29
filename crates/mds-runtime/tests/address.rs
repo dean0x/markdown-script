@@ -18,13 +18,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mds::list_sends_virtual_fs;
 use mds_runtime::address::{
-    Address, Limits, Server as AddressServer, Sources, ANSWER_TIME, HEADER_TIME, MAX_CONNECTIONS,
-    MAX_REQUEST_BYTES, MAX_WAIT, MAX_WAITERS,
+    Address, Limits, Server as AddressServer, Sources, ANSWER_TIME, FIRST_TEXT, HEADER_TIME,
+    MAX_CONNECTIONS, MAX_REQUEST_BYTES, MAX_WAIT, MAX_WAITERS,
 };
 use mds_runtime::changes::Watching;
 use mds_runtime::client::{self, AskError, AskLimits, Kind, PageAnswer, MAX_ANSWER_BYTES};
 use mds_runtime::folder::{FolderError, Running, Setup, Status};
 use mds_runtime::page::State;
+use mds_runtime::publisher::Unanswered;
 use mds_runtime::snapshot::{Files, PageView, Published, Shown, Snapshot};
 use mds_runtime::state::{FolderLock, LiveFolder, Starter};
 use mds_runtime::trust::{give, PersonAtTerminal};
@@ -274,6 +275,7 @@ fn alone_unlisted(limits: Limits) -> Alone {
     let sources = Sources {
         published: Arc::clone(&published),
         status: no_status(&fails),
+        answers: Box::new(|_, _, _| Err(Unanswered::Stopped)),
         guard: checks.clone(),
     };
     let server = Address::open(&folder, &own)
@@ -300,6 +302,7 @@ fn the_limits_are_the_stated_numbers() {
     assert_eq!(HEADER_TIME, Duration::from_secs(5));
     assert_eq!(MAX_WAIT, Duration::from_secs(60));
     assert_eq!(ANSWER_TIME, Duration::from_secs(10));
+    assert_eq!(FIRST_TEXT, Duration::from_secs(8));
     let limits = Limits {
         connections: MAX_CONNECTIONS,
         waiters: MAX_WAITERS,
@@ -307,6 +310,7 @@ fn the_limits_are_the_stated_numbers() {
         header_time: HEADER_TIME,
         wait: MAX_WAIT,
         answer_time: ANSWER_TIME,
+        first_text: FIRST_TEXT,
     };
     assert_eq!(Limits::default(), limits);
 }
@@ -1575,4 +1579,92 @@ fn the_random_part_and_the_text_are_in_no_other_output() {
     for output in outputs {
         assert!(!output.contains(&secret), "{output}");
     }
+}
+
+// ── Answers in the query ────────────────────────────────────────────────────
+
+/// `ask.<name>=<value>`: decoded strictly, each name one time, at most 8, only for a page.
+#[test]
+fn the_answers_of_a_query_are_decoded_strictly_and_at_most_8() {
+    let (live, _running) = one_page();
+    let get = |path: &str| get(&live.world, path);
+    let many = |count: usize| -> String {
+        let pairs: Vec<String> = (0..count).map(|n| format!("ask.q{n}=v")).collect();
+        format!("/page/a?{}", pairs.join("&"))
+    };
+    // The controls. The page has no question, so it is as it is.
+    for path in [
+        "/page/a?ask.q=",
+        "/page/a?ask.q=%20x%26y&ask.r=2&wait=0",
+        "/page/a?ask.%71=1&seen=x",
+        &many(8),
+    ] {
+        let got = get(path);
+        assert_eq!(got.status, 200, "{path}: {}", got.head);
+        assert_eq!(got.json()["page"], "a", "{path}");
+    }
+    for (fault, path) in [
+        ("a name two times", "/page/a?ask.q=1&ask.q=2"),
+        ("a name two times, one encoded", "/page/a?ask.q=1&ask.%71=2"),
+        ("no name", "/page/a?ask.=1"),
+        ("no value", "/page/a?ask.q"),
+        ("a bad code in the value", "/page/a?ask.q=%zz"),
+        ("a bad code in the name", "/page/a?ask.%z=1"),
+        ("a short code", "/page/a?ask.q=%2"),
+        ("a value that is not UTF-8", "/page/a?ask.q=%ff"),
+        ("another key", "/page/a?asks.q=1"),
+        ("9 answers", many(9).as_str()),
+        ("an answer of the status", "/status?ask.q=1"),
+    ] {
+        let got = get(path);
+        assert_eq!(got.status, 400, "{fault}: {}", got.head);
+        assert_eq!(got.body, "", "{fault}");
+    }
+}
+
+/// The keys of the answers on demand are no page names: no request of a page reaches one.
+#[test]
+fn a_page_name_with_the_mark_of_an_answer_finds_no_page() {
+    let (live, _running) = one_page();
+    let got = get(&live.world, "/page/%3F1");
+    assert_eq!(got.status, 404, "{}", got.head);
+    assert_eq!(got.json()["error"], "no_such_page");
+}
+
+/// The answers that the server does not take are refused before a connection.
+#[test]
+fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
+    let held = held_folder();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    set_field(&held.world, "port", port.into());
+    let limits = AskLimits::default();
+    let long = "é".repeat(200);
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let large: Vec<(&str, &str)> = names.iter().map(|name| (*name, long.as_str())).collect();
+    let many: Vec<(&str, &str)> = names
+        .iter()
+        .chain(&["i"])
+        .map(|name| (*name, "v"))
+        .collect();
+    let ask = |answers: &[(&str, &str)]| {
+        client::ask_page(&held.folder, "a", answers, None, Duration::ZERO, &limits).unwrap_err()
+    };
+
+    let error = ask(&large);
+    assert!(matches!(error, AskError::AnswersTooLarge), "{error:?}");
+    assert!(!format!("{error:?} {error}").contains("é"), "{error:?}");
+    for bad in [&many[..], &[("", "v")], &[("a", "1"), ("a", "2")]] {
+        let error = ask(bad);
+        assert!(matches!(error, AskError::BadAnswers), "{error:?}");
+    }
+    assert!(got_nothing(&listener));
+    // The control: a small request arrives.
+    let small = thread::scope(|scope| {
+        let asking = scope.spawn(|| ask(&[("a", "v")]));
+        let (stream, _) = listener.accept().unwrap();
+        drop(stream);
+        asking.join().unwrap()
+    });
+    assert!(matches!(small, AskError::NoAnswer { .. }), "{small:?}");
 }

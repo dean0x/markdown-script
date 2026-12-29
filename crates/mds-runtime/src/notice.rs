@@ -215,6 +215,7 @@ fn of_full(full: Full) -> &'static str {
         Full::Values => "the folder has too many values",
         Full::Bytes => "the values of the folder are too large",
         Full::Users => "too many pages use values",
+        Full::Answers => "the answers on demand use too many values",
     }
 }
 
@@ -233,6 +234,7 @@ fn of_error(error: &ValueError) -> String {
         ValueError::Full(full) => of_full(*full),
         ValueError::Wait { .. } => "the engine waits before the next request",
         ValueError::Window { .. } => "the folder sent too many requests",
+        ValueError::AnswersWindow { .. } => "the answers on demand sent too many requests",
         ValueError::Fault { fault, .. } => return of_fault(*fault),
         ValueError::Stopped => "the engine stopped",
     };

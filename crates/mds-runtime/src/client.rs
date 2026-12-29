@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::address::{read_file, AddressFile, MAX_WAIT, NO_SUCH_PAGE};
+use crate::address::{
+    read_file, AddressFile, FIRST_TEXT, MAX_ASKED, MAX_REQUEST_BYTES, MAX_WAIT, NO_SUCH_PAGE,
+};
 use crate::publish::MAX_LOOK_BYTES;
 use crate::state::{LiveFolder, StateError};
 pub use crate::wire::{
@@ -68,6 +70,10 @@ pub enum AskError {
     NoSuchPage,
     /// The program has no place for one more reader that waits.
     TooManyReaders,
+    /// More than 8 answers, a name of none or a name two times.
+    BadAnswers,
+    /// The request with these answers is larger than the server takes.
+    AnswersTooLarge,
     /// The state folder can not be read.
     State(StateError),
 }
@@ -81,6 +87,11 @@ impl fmt::Display for AskError {
             }
             Self::NoSuchPage => f.write_str("the folder has no page of this name"),
             Self::TooManyReaders => f.write_str("too many readers wait for this folder"),
+            Self::BadAnswers => write!(
+                f,
+                "give at most {MAX_ASKED} answers, each with a name, and each name one time"
+            ),
+            Self::AnswersTooLarge => f.write_str("the answers are too large for one request"),
             Self::State(error) => error.fmt(f),
         }
     }
@@ -115,16 +126,54 @@ pub fn wait_page(
     wait: Duration,
     limits: &AskLimits,
 ) -> Result<PageAnswer, AskError> {
+    ask_page(folder, name, &[], seen, wait, limits)
+}
+
+/// [`wait_page`] for the page with `answers`, each the name of a question and its value.
+/// The program can make the page for these answers alone, and it then waits for the first
+/// text for up to [`FIRST_TEXT`], also with a shorter `wait`.
+///
+/// # Errors
+///
+/// [`AskError`]; no error shows an answer.
+pub fn ask_page(
+    folder: &LiveFolder,
+    name: &str,
+    answers: &[(&str, &str)],
+    seen: Option<&str>,
+    wait: Duration,
+    limits: &AskLimits,
+) -> Result<PageAnswer, AskError> {
+    let twice = |at: usize, name: &str| answers[..at].iter().any(|(known, _)| *known == name);
+    let bad = answers
+        .iter()
+        .enumerate()
+        .any(|(at, (name, _))| name.is_empty() || twice(at, name));
+    if bad || answers.len() > MAX_ASKED {
+        return Err(AskError::BadAnswers);
+    }
     let wait = wait.min(MAX_WAIT);
-    let mut path = format!("/page/{}", encoded(name));
+    let mut query: Vec<String> = answers
+        .iter()
+        .map(|(name, value)| format!("ask.{}={}", encoded(name), encoded(value)))
+        .collect();
     if !wait.is_zero() {
         let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-        path.push_str(&format!("?wait={seconds}"));
+        query.push(format!("wait={seconds}"));
         if let Some(seen) = seen {
-            path.push_str(&format!("&seen={}", encoded(seen)));
+            query.push(format!("seen={}", encoded(seen)));
         }
     }
-    let answer: PageAnswer = ask(folder, &path, wait, limits)?;
+    let mut path = format!("/page/{}", encoded(name));
+    if !query.is_empty() {
+        path = format!("{path}?{}", query.join("&"));
+    }
+    let longest = if answers.is_empty() {
+        wait
+    } else {
+        wait.max(FIRST_TEXT)
+    };
+    let answer: PageAnswer = ask(folder, &path, longest, limits)?;
     if answer.page != name || !is_right(&answer) {
         return Err(silent("its answer is not right"));
     }
@@ -232,13 +281,17 @@ fn call<T: DeserializeOwned>(
     wait: Duration,
     limits: &AskLimits,
 ) -> Result<T, AskError> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, file.port));
-    let mut stream = TcpStream::connect_timeout(&address, limits.connect)
-        .map_err(|_| silent("it takes no connection"))?;
     let request = format!(
         "GET /{}{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
         file.secret, file.port
     );
+    // Only answers make a request so large, and the server takes no part of it.
+    if request.len() > MAX_REQUEST_BYTES {
+        return Err(AskError::AnswersTooLarge);
+    }
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, file.port));
+    let mut stream = TcpStream::connect_timeout(&address, limits.connect)
+        .map_err(|_| silent("it takes no connection"))?;
     stream
         .set_write_timeout(Some(limits.write))
         .and_then(|()| stream.write_all(request.as_bytes()))

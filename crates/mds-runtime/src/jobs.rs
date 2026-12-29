@@ -28,6 +28,9 @@ pub const MAX_COMPILES: usize = 4;
 /// The most compiles of one folder at one time: less than all, so a folder whose
 /// compiles do not end leaves room for another one.
 pub const MAX_COMPILES_OF_FOLDER: usize = 3;
+/// The most compiles of one folder at one time for answers on demand, so that the page
+/// of a file never waits behind a row of them.
+pub const MAX_DEMAND_COMPILES: usize = 1;
 /// The most compiles of one page at one time: a new one can start while an old one runs.
 const MAX_RUNS_OF_PAGE: usize = 2;
 
@@ -114,23 +117,18 @@ pub(crate) struct Work {
     pub(crate) alone: bool,
     /// The values that the rounds before this one asked for.
     pub(crate) values: HashMap<RequestId, (Source, Given)>,
-    /// The question and the answer of a page for one answer.
-    pub(crate) answer: Option<(String, String)>,
+    /// The answers that the compile gets: that of an answer page, or those of an answer
+    /// on demand.
+    pub(crate) answers: Vec<(String, String)>,
+    /// The page that was asked, for a round of an answer on demand. `page` is then a
+    /// key of the publisher: no note and no guard gets it.
+    pub(crate) of: Option<String>,
 }
 
 impl Work {
-    /// The round with what its note names besides the template, and whether it runs
-    /// alone.
-    pub(crate) fn noted(mut self, read: &[String], alone: bool) -> Self {
-        self.read.extend_from_slice(read);
-        self.alone = alone;
-        self
-    }
-
-    /// The round with the answer that its compile gets.
-    pub(crate) fn answering(mut self, answer: Option<(String, String)>) -> Self {
-        self.answer = answer;
-        self
+    /// The name of the page of the folder that the round makes.
+    fn name(&self) -> &str {
+        self.of.as_deref().unwrap_or(&self.page)
     }
 }
 
@@ -169,6 +167,8 @@ struct Queue {
     running: HashMap<String, usize>,
     /// The round that runs is one that runs alone.
     alone_runs: bool,
+    /// The rounds of answers on demand that run.
+    demanded: usize,
 }
 
 impl Queue {
@@ -177,26 +177,30 @@ impl Queue {
         let waiting = self
             .waiting
             .iter()
-            .map(|work| (work.page.as_str(), work.alone));
-        first_to_start(waiting, &self.running, self.alone_runs)
+            .map(|work| (work.page.as_str(), work.alone, work.of.is_some()));
+        let demand_is_free = self.demanded < MAX_DEMAND_COMPILES;
+        first_to_start(waiting, &self.running, self.alone_runs, demand_is_free)
     }
 }
 
-/// The place in `waiting`, each a page and whether it runs alone, of the first round
-/// that may start. A round that runs alone comes before all others, once nothing else
-/// runs.
+/// The place in `waiting`, each a page, whether it runs alone and whether it is of an
+/// answer on demand, of the first round that may start. A round that runs alone comes
+/// before all others, once nothing else runs.
 fn first_to_start<'a>(
-    mut waiting: impl Iterator<Item = (&'a str, bool)> + Clone,
+    mut waiting: impl Iterator<Item = (&'a str, bool, bool)> + Clone,
     running: &HashMap<String, usize>,
     alone_runs: bool,
+    demand_is_free: bool,
 ) -> Option<usize> {
-    if let Some(alone) = waiting.clone().position(|(_, alone)| alone) {
+    if let Some(alone) = waiting.clone().position(|(_, alone, _)| alone) {
         return running.is_empty().then_some(alone);
     }
     if alone_runs {
         return None;
     }
-    waiting.position(|(page, _)| running.get(page) < Some(&MAX_RUNS_OF_PAGE))
+    waiting.position(|(page, _, demanded)| {
+        running.get(page) < Some(&MAX_RUNS_OF_PAGE) && (!demanded || demand_is_free)
+    })
 }
 
 #[derive(Default)]
@@ -262,11 +266,13 @@ impl Jobs {
         let work = queue.waiting.remove(index);
         *queue.running.entry(work.page.clone()).or_default() += 1;
         queue.alone_runs |= work.alone;
+        queue.demanded += usize::from(work.of.is_some());
         Some(work)
     }
 
-    fn finished(&self, page: &str) {
+    fn finished(&self, page: &str, demanded: bool) {
         let mut queue = held(&self.queue);
+        queue.demanded = queue.demanded.saturating_sub(usize::from(demanded));
         // A round that runs alone is the only one that runs.
         queue.alone_runs = false;
         if let Some(count) = queue.running.get_mut(page) {
@@ -293,8 +299,8 @@ impl Jobs {
             let Some(work) = self.next_work() else {
                 continue;
             };
-            let page = work.page.clone();
-            let finished = match notes.begin(&page, &work.read) {
+            let (page, demanded) = (work.page.clone(), work.of.is_some());
+            let finished = match notes.begin(work.name(), &work.read) {
                 // A stop that came now removes the note, or this does.
                 Ok(note) if self.stopping.load(Ordering::SeqCst) => {
                     notes.end(&note);
@@ -309,7 +315,7 @@ impl Jobs {
                 Err(error) => unmade(&work, error.to_string()),
             };
             drop(permit);
-            self.finished(&page);
+            self.finished(&page, demanded);
             if done.send(finished.into()).is_err() {
                 break;
             }
@@ -347,7 +353,7 @@ fn run(work: Work, guard: &dyn Guard) -> Finished {
     let mut finished = unfinished(&work);
     let mut round = None;
     let noted = Noted::default();
-    let panicked = guard.run(&work.page, &mut || {
+    let panicked = guard.run(work.name(), &mut || {
         round = Some(compile(&work, &mut finished, &noted).unwrap_or_else(Round::Failed));
     });
     finished.read = noted
@@ -371,7 +377,7 @@ fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round,
     finished.template = files.resolve_entry(entry)?;
     let template = files.read(&finished.template)?;
     finished.header = inspect_runtime_header(&template)?;
-    if finished.header.has_ask && work.answer.is_none() {
+    if finished.header.has_ask && work.answers.is_empty() {
         finished.list_entry = mds::ask_list_entry(&template)?;
     }
 
@@ -385,8 +391,9 @@ fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round,
 
     let mut options = CompileOptions::default();
     options.today = Some(work.day);
-    if let Some((question, choice)) = &work.answer {
-        options = options.with_answers(HashMap::from([(question.clone(), choice.clone())]));
+    // An answer on demand for a page that lost its question is the page as it is now.
+    if !work.answers.is_empty() && (work.of.is_none() || finished.header.has_ask) {
+        options = options.with_answers(work.answers.iter().cloned().collect());
     }
     let answers = work
         .values
@@ -418,7 +425,8 @@ mod tests {
             .iter()
             .map(|(page, count)| ((*page).to_owned(), *count))
             .collect();
-        first_to_start(waiting.iter().copied(), &running, alone_runs)
+        let waiting = waiting.iter().map(|&(page, alone)| (page, alone, false));
+        first_to_start(waiting, &running, alone_runs, false)
     }
 
     #[test]
@@ -435,5 +443,13 @@ mod tests {
         let waiting = [("a", false), ("b", false)];
         assert_eq!(start(&waiting, &[("a", 1)], false), Some(0));
         assert_eq!(start(&waiting, &[("a", 2)], false), Some(1));
+    }
+
+    #[test]
+    fn a_second_answer_on_demand_waits_and_a_page_of_a_file_passes_it() {
+        let waiting = [("?2", false, true), ("a", false, false)];
+        let first = |free| first_to_start(waiting.into_iter(), &HashMap::new(), false, free);
+        assert_eq!(first(true), Some(0));
+        assert_eq!(first(false), Some(1));
     }
 }

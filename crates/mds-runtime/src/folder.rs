@@ -747,10 +747,12 @@ impl Running {
             watching: changes.watching_now(),
         };
         let status = report.clone();
+        let asked = Arc::clone(&publisher);
         // The publisher is there, so the address takes connections from now on.
         let sources = Sources {
             published: publisher.published(),
             status: Box::new(move || status.status()),
+            answers: Box::new(move |page, answers, until| asked.ask_answer(page, answers, until)),
             guard: setup.guard,
         };
         let server = address
