@@ -140,6 +140,9 @@ pub(crate) enum Round {
     Done(Box<CompileResult>),
     Failed(MdsError),
     Panicked,
+    /// No compile was made, because its note can not be written: a fault of the state
+    /// folder, and not of the template.
+    Unstarted(String),
 }
 
 pub(crate) struct Finished {
@@ -341,9 +344,9 @@ fn unfinished(work: &Work) -> Finished {
     }
 }
 
-fn unmade(work: &Work, message: String) -> Finished {
+fn unmade(work: &Work, why: String) -> Finished {
     Finished {
-        round: Round::Failed(MdsError::Io { message }),
+        round: Round::Unstarted(why),
         ..unfinished(work)
     }
 }

@@ -6,7 +6,8 @@
 //! the notes. Exactly one note of a compile that ran names the bad page: it is not
 //! compiled until one of its files changes. Of more than one, no note does: each of
 //! those pages is a suspect, compiled alone and before the others, so that a program
-//! that dies again leaves one note.
+//! that dies again leaves one note. A compile whose note can not be written is not made:
+//! the publisher tries again after a wait.
 //!
 //! A note is for a program that died, not for a computer that lost its power, so it is
 //! not synced. A note that is damaged, or that this version did not write, counts as
@@ -90,7 +91,11 @@ impl Notes {
             .iter()
             .map(|file| (file.clone(), self.file_sha(file)))
             .collect();
-        self.write(&name, page, Kind::Running, files)?;
+        self.write(&name, page, Kind::Running, files)
+            // No compile is made, and the next try has another name.
+            .inspect_err(|_| {
+                self.running().remove(&name);
+            })?;
         Ok(name)
     }
 

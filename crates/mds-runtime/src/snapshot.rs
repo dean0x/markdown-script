@@ -756,10 +756,12 @@ impl Published {
     /// start of the wait are under the lock of the switch, so no wake is lost.
     #[must_use]
     pub fn wait(&self, page: &str, seen: Option<&str>, deadline: Instant) -> Waited {
-        self.wait_for(|snapshot| snapshot.page(page), seen, deadline)
+        self.wait_for(|snapshot| snapshot.page(page), |_| false, seen, deadline)
     }
 
-    /// [`Published::wait`] for what the publisher answered to a reader.
+    /// [`Published::wait`] for what the publisher answered to a reader. An answer on
+    /// demand with an error and no text is given at once: its compile can not start, so
+    /// no text comes while the reader waits.
     #[must_use]
     pub fn wait_answer(
         &self,
@@ -767,12 +769,19 @@ impl Published {
         seen: Option<&str>,
         deadline: Instant,
     ) -> Waited {
-        self.wait_for(|snapshot| snapshot.answered(answered), seen, deadline)
+        let on_demand = answered.is_on_demand();
+        self.wait_for(
+            |snapshot| snapshot.answered(answered),
+            |view| on_demand && view.shown.is_none() && view.error.is_some(),
+            seen,
+            deadline,
+        )
     }
 
     fn wait_for(
         &self,
         view_of: impl for<'a> Fn(&'a Snapshot) -> Option<&'a Arc<PageView>>,
+        is_final: impl Fn(&PageView) -> bool,
         seen: Option<&str>,
         deadline: Instant,
     ) -> Waited {
@@ -780,7 +789,9 @@ impl Published {
         // Each pass waits for a switch or ends; the deadline ends the loop.
         loop {
             match view_of(&switch.snapshot) {
-                Some(view) if view.version() != seen => return Waited::Changed(Arc::clone(view)),
+                Some(view) if view.version() != seen || is_final(view) => {
+                    return Waited::Changed(Arc::clone(view));
+                }
                 None if switch.snapshot.revision > 0 => return Waited::Gone,
                 _ => {}
             }

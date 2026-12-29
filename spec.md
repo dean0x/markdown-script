@@ -4925,6 +4925,22 @@ gives no answer (`a_page_whose_values_ended_with_no_room_says_so`). While the va
 need more requests than the limit permits, `mds status` says so, and that a longer `cache:` helps
 (`the_status_says_that_the_values_need_more_requests_than_the_limit`).
 
+**A compile that can not start.** Before each compile, `mds` writes a private note of it. When it
+can not write the note, for example on a full disk, it makes no compile, and this is no error of the
+template. The page keeps its text and its end. Its error in the status says why, and that `mds`
+tries again; an error that the page had stays. `mds` tries again after 5 seconds, then after two
+times as long each time, at most 5 minutes. A change of a file, of a value or of the yes tries
+again before that. The new try reads the files again. While the page waits, it gets no new day. A
+reader of an answer on demand gets the reason at once
+(`a_page_whose_compile_can_not_start_keeps_its_text_and_is_made_later`,
+`the_wait_for_a_compile_that_can_not_start_grows_to_five_minutes`,
+`a_change_of_a_file_tries_a_compile_that_could_not_start`,
+`a_page_that_waited_is_made_with_the_files_of_the_new_try`,
+`a_page_that_decides_ends_at_its_end_while_its_compile_can_not_start`,
+`a_page_that_does_not_decide_gets_no_new_day_while_its_compile_can_not_start`,
+`an_error_that_a_page_has_not_said_stays_while_its_compile_can_not_start`,
+`an_answer_whose_compile_can_not_start_says_why_at_once`).
+
 **The yes and each request.** `mds` reads the stored yes before each request and again when the
 answer comes. To give a stored value to a page, it does not read the yes. A running program sees a
 changed yes at its next look, in about 2 seconds or less, and a page can show a stored value until

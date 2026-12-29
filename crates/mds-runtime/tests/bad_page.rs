@@ -107,25 +107,193 @@ fn a_stop_leaves_no_note_of_a_compile_that_runs() {
     assert_eq!(notes(&world), Vec::<PathBuf>::new());
 }
 
+/// A folder of notes that a test breaks and mends: a file takes its place, and the same
+/// folder comes back, as a full disk goes.
+struct NotesFolder(PathBuf);
+
+impl NotesFolder {
+    fn away(&self) -> PathBuf {
+        self.0.with_extension("away")
+    }
+
+    fn break_it(&self) {
+        fs::rename(&self.0, self.away()).unwrap();
+        fs::write(&self.0, "").unwrap();
+    }
+
+    fn mend(&self) {
+        fs::remove_file(&self.0).unwrap();
+        fs::rename(self.away(), &self.0).unwrap();
+    }
+}
+
+/// Start `pages`, and give the folder of their notes once they are made.
+fn start_with_notes(world: &World, site: &Site, pages: &[&str]) -> (Publisher, NotesFolder) {
+    let (publisher, holds) = start_held(site, pages, &pages[..1]);
+    let folder = NotesFolder(notes(world)[0].parent().unwrap().to_owned());
+    holds[0].open();
+    settle(&publisher);
+    (publisher, folder)
+}
+
+/// Write the template of `page`, and tell the publisher.
+fn change(site: &Site, publisher: &Publisher, page: &str, text: &str) {
+    site.template(page, text);
+    publisher.files_changed(vec![site.path(&format!("_templates/{page}.mds"))]);
+    settle(publisher);
+}
+
 #[test]
-fn a_compile_with_no_note_is_not_made() {
+fn a_page_whose_compile_can_not_start_keeps_its_text_and_is_made_later() {
     let world = World::new();
     let site = Site::new(&world, "docs");
     plain(&site, &["a"]);
-    let (publisher, holds) = start_held(&site, &["a"], &["a"]);
-    let folder = notes(&world)[0].parent().unwrap().to_owned();
-    holds[0].open();
-    settle(&publisher);
-    fs::remove_dir(&folder).unwrap();
-    fs::write(&folder, "").unwrap();
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    let first = site.writer.file("a").unwrap();
+    folder.break_it();
 
-    site.template("a", "another text\n");
-    publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    change(&site, &publisher, "a", "another text\n");
+
+    assert_eq!(site.writer.file("a").unwrap(), first);
+    let error = error_of(&publisher, "a");
+    assert!(
+        error.contains("the note of a compile can not be written; mds tries again"),
+        "{error}"
+    );
+    assert_eq!(site.checks.of("a"), 1, "no compile with no note");
+
+    folder.mend();
+    // With no change of a file, the page is made after the wait.
+    pass(&site, &publisher, 4);
+    assert_eq!(site.writer.file("a").unwrap(), first);
+    pass(&site, &publisher, 1);
+    site.writer.wait_for("a", "another text");
     settle(&publisher);
+    let snapshot = publisher.published().snapshot();
+    assert_eq!(snapshot.page("a").unwrap().error, None);
+}
+
+#[test]
+fn the_wait_for_a_compile_that_can_not_start_grows_to_five_minutes() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    plain(&site, &["a"]);
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    folder.break_it();
+    change(&site, &publisher, "a", "two\n");
+    // Each wait is two times the one before, at most 300 seconds.
+    for wait in [5, 10, 20, 40, 80, 160] {
+        pass(&site, &publisher, wait);
+    }
+    folder.mend();
+
+    pass(&site, &publisher, 299);
+    assert!(site.writer.file("a").unwrap().contains("text of a"));
+    pass(&site, &publisher, 1);
+    site.writer.wait_for("a", "two");
+    settle(&publisher);
+
+    // A compile that started ended the row of waits.
+    folder.break_it();
+    change(&site, &publisher, "a", "three\n");
+    folder.mend();
+    pass(&site, &publisher, 5);
+    site.writer.wait_for("a", "three");
+}
+
+#[test]
+fn a_change_of_a_file_tries_a_compile_that_could_not_start() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    plain(&site, &["a"]);
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    folder.break_it();
+    change(&site, &publisher, "a", "another text\n");
+    folder.mend();
+
+    // Not a file of the page: it can be one that the new template reads.
+    site.put("_templates/other.json", "{}");
+    publisher.files_changed(vec![site.path("_templates/other.json")]);
+    settle(&publisher);
+
+    site.writer.wait_for("a", "another text");
+}
+
+#[test]
+fn a_page_that_waited_is_made_with_the_files_of_the_new_try() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("a", LOCAL);
+    site.put("_templates/d.json", r#"{"n": "one"}"#);
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    folder.break_it();
+    change(&site, &publisher, "a", &format!("{LOCAL}again\n"));
+    // The publisher is not told of this change.
+    site.put("_templates/d.json", r#"{"n": "two"}"#);
+    folder.mend();
+
+    pass(&site, &publisher, 5);
+
+    let text = site.writer.wait_for("a", "again");
+    assert!(text.contains("two"), "{text}");
+}
+
+#[test]
+fn a_page_that_decides_ends_at_its_end_while_its_compile_can_not_start() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template(
+        "a",
+        "---\ndata: {d: ./d.json}\n---\n@if d.n:\n{{d.n}}\n@end\n",
+    );
+    site.put("_templates/d.json", r#"{"n": "one"}"#);
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    site.writer
+        .wait_for("a", "Valid until 2030-03-17T17:56:40Z");
+    folder.break_it();
+
+    pass(&site, &publisher, 8 * 60);
+    assert!(site.writer.file("a").unwrap().contains("one"));
+    pass(&site, &publisher, 2 * 60);
+
+    site.writer.wait_for("a", "local files: not read again");
+}
+
+#[test]
+fn a_page_that_does_not_decide_gets_no_new_day_while_its_compile_can_not_start() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    plain(&site, &["a"]);
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    let first = site.writer.wait_for("a", "Confirmed on 2030-03-17");
+    folder.break_it();
+    change(&site, &publisher, "a", "another text\n");
+
+    pass(&site, &publisher, 30 * 3600);
+    assert_eq!(site.writer.file("a").unwrap(), first);
+
+    folder.mend();
+    pass(&site, &publisher, 5 * 60);
+    let text = site.writer.wait_for("a", "another text");
+    assert!(text.contains("Confirmed on 2030-03-18"), "{text}");
+}
+
+#[test]
+fn an_error_that_a_page_has_not_said_stays_while_its_compile_can_not_start() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    plain(&site, &["a"]);
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    change(&site, &publisher, "a", "{{ no_such }}\n");
+    folder.break_it();
+    change(&site, &publisher, "a", "another text\n");
+
     pass(&site, &publisher, 1);
 
-    site.writer.wait_for("a", "mds::io");
-    assert_eq!(site.checks.of("a"), 1);
+    let text = site.writer.wait_for("a", "has an error");
+    assert!(!text.contains("mds::io"), "{text}");
+    let error = error_of(&publisher, "a");
+    assert!(error.contains("no_such"), "{error}");
 }
 
 #[test]
@@ -302,4 +470,38 @@ fn a_damaged_or_foreign_note_counts_as_none() {
     again.writer.wait_for("b", "text of b");
     again.writer.wait_for("c", "text of c");
     settle(&publisher);
+}
+
+#[test]
+fn an_older_compile_that_ends_later_does_not_end_the_wait_for_a_new_one() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    plain(&site, &["a"]);
+    let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
+    let held = site.checks.hold_after("a");
+    site.template("a", "two\n");
+    publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    held.entered();
+    folder.break_it();
+    site.template("a", "three\n");
+    publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    let end = Instant::now() + LIMIT;
+    let waits = |publisher: &Publisher| {
+        let snapshot = publisher.published().snapshot();
+        snapshot.page("a").is_some_and(|page| page.error.is_some())
+    };
+    while !waits(&publisher) {
+        assert!(
+            Instant::now() < end,
+            "the new compile did not fail to start"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    held.open();
+    settle(&publisher);
+    folder.mend();
+
+    pass(&site, &publisher, 5);
+
+    site.writer.wait_for("a", "three");
 }

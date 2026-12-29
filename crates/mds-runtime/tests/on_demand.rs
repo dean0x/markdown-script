@@ -1196,3 +1196,40 @@ fn a_stop_of_a_moved_folder_names_no_answer_on_demand() {
 
     assert_eq!(running.stop(), ["deploy"]);
 }
+
+#[test]
+fn an_answer_whose_compile_can_not_start_says_why_at_once() {
+    let live = folder_of(&[("deploy", FREE)]);
+    let held = live.checks.hold("deploy");
+    let running = live.start_with(still(&live));
+    held.entered();
+    // A file takes the place of the folder of the notes, as a full disk stops a note.
+    let notes = live
+        .world
+        .state_files()
+        .into_iter()
+        .find_map(|file| {
+            let folder = file.parent()?;
+            (folder.file_name() == Some("notes".as_ref())).then(|| folder.to_owned())
+        })
+        .unwrap();
+    held.open();
+    looked(&running);
+    let away = notes.with_extension("away");
+    fs::rename(&notes, &away).unwrap();
+    fs::write(&notes, "").unwrap();
+
+    let from = Instant::now();
+    let answer = ask(&live, "deploy", &[("who", "Ana")]);
+
+    // Far below the time that the first text of an answer is waited for.
+    assert!(from.elapsed() < Duration::from_secs(4), "{answer:?}");
+    assert!(answer.shown.is_none(), "{answer:?}");
+    let error = answer.error.unwrap();
+    assert!(
+        error.contains("the note of a compile can not be written; mds tries again"),
+        "{error}"
+    );
+    assert!(!error.contains("Ana"), "{error}");
+    running.stop();
+}

@@ -92,7 +92,8 @@ const CHECK_AGE: Duration = Duration::from_secs(10);
 const LOCAL_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const LOCAL_AGAIN: Duration = Duration::from_secs(8 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-/// The first try after a write that the writer refused, and the longest wait.
+/// The first try after a write that the writer refused, or after a compile that could not
+/// start, and the longest wait.
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The next try of a page that the writer takes later, if it says nothing.
@@ -312,6 +313,15 @@ struct Unsaid {
     error: String,
 }
 
+/// The compiles of a page that could not start, in a row. A compile that starts ends it.
+struct Unstarted {
+    /// The next try; `None` once a compile is queued.
+    at: Option<SystemTime>,
+    /// The wait before that try.
+    delay: Duration,
+    error: String,
+}
+
 struct Retry {
     at: SystemTime,
     /// The wait after the last failed write; zero when none failed.
@@ -339,6 +349,7 @@ struct Page {
     shown: Option<Shown>,
     error: Option<String>,
     unsaid: Option<Unsaid>,
+    unstarted: Option<Unstarted>,
     refused: Option<String>,
     retry: Option<Retry>,
     /// The file is to be written, also with the shown text.
@@ -386,6 +397,7 @@ impl Page {
             shown: None,
             error: None,
             unsaid: None,
+            unstarted: None,
             refused: None,
             retry: None,
             unwritten: false,
@@ -421,7 +433,12 @@ impl Page {
         PageView {
             name: name.to_owned(),
             shown: self.shown.clone(),
-            error: self.refused.clone().or_else(|| self.error.clone()),
+            // An error that the page had stays before the fault of a compile.
+            error: self
+                .refused
+                .clone()
+                .or_else(|| self.error.clone())
+                .or_else(|| Some(self.unstarted.as_ref()?.error.clone())),
         }
     }
 
@@ -747,9 +764,14 @@ impl Core {
                 continue;
             }
             // A page whose last compile was not good can see any change.
+            // Nor is a page whose compile could not start: the change can be in a file
+            // that only the new template reads.
             page.dirty |= match &page.basis {
                 Basis::Compiled(kept) => {
-                    page.drive.is_some() || page.unsaid.is_some() || kept.sees(changed)
+                    page.drive.is_some()
+                        || page.unsaid.is_some()
+                        || page.unstarted.is_some()
+                        || kept.sees(changed)
                 }
                 _ => true,
             };
@@ -827,8 +849,15 @@ impl Core {
             .collect();
         // A suspect is queued before the others, which then wait for it.
         due.sort_by_key(|(_, page)| !page.suspect);
+        // A page whose compile could not start is made with the files of this moment.
+        if due.iter().any(|(_, page)| page.unstarted.is_some()) {
+            self.files = self.files.forgotten();
+        }
         for (name, page) in due {
             page.dirty = false;
+            if let Some(unstarted) = &mut page.unstarted {
+                unstarted.at = None;
+            }
             let drive = Drive {
                 revision: self.revision,
                 files: self.files.clone(),
@@ -975,6 +1004,19 @@ impl Core {
         if mark != self.rights.mark || revision < page.landed {
             return;
         }
+        let current = page
+            .drive
+            .as_ref()
+            .is_some_and(|drive| drive.revision == revision);
+        if let Round::Unstarted(why) = &round {
+            // A newer compile of the page is on its way, and it says more.
+            if current {
+                self.not_started(name, revision, why);
+            }
+            return;
+        }
+        // A compile that started ends the row of those that could not.
+        page.unstarted = None;
         // A compile that panicked read no header.
         if !matches!(round, Round::Panicked) {
             page.has_ask = Some(header.has_ask);
@@ -982,10 +1024,6 @@ impl Core {
         if let Some(sends) = sends {
             page.sends = sends;
         }
-        let current = page
-            .drive
-            .as_ref()
-            .is_some_and(|drive| drive.revision == revision);
         let (state, error) = match round {
             Round::Missing(requests) => {
                 if let Some(drive) = page.drive.as_mut().filter(|_| current) {
@@ -1076,8 +1114,33 @@ impl Core {
                 State::Broken(Broken::panicked(now)),
                 "the program could not make this page: an internal error".to_owned(),
             ),
+            // Handled above: it says nothing of the page.
+            Round::Unstarted(_) => return,
         };
         self.land(name, revision, Basis::Fixed(state), Some(error));
+    }
+
+    /// No compile of the page could be made. The page keeps its text, its state and its
+    /// error, and is tried again after a wait.
+    fn not_started(&mut self, name: &str, revision: u64, why: &str) {
+        let now = self.now();
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        page.drive = None;
+        // No older compile that ends later is the newest result of the page.
+        page.landed = revision;
+        let last = page
+            .unstarted
+            .as_ref()
+            .map_or(Duration::ZERO, |row| row.delay);
+        let delay = next_wait(last);
+        page.unstarted = Some(Unstarted {
+            at: after(now, delay),
+            delay,
+            error: format!("{}; mds tries again", safe_inline(why)),
+        });
+        self.show(name);
     }
 
     /// Make an error of the template the newest result of the page. A good page keeps
@@ -1502,7 +1565,8 @@ impl Core {
             }
         };
         let state = keep_since(page.state.as_ref(), state);
-        let state = keep_day(page.shown.as_ref(), state, page.name_of(name), now);
+        let behind = page.unstarted.is_some();
+        let state = keep_day(page.shown.as_ref(), state, page.name_of(name), now, behind);
         page.state = Some(state);
         self.note_text(name, now);
         let next = self
@@ -1593,14 +1657,11 @@ impl Core {
                 }
                 Err(WriteRefused::Failed(why)) => {
                     page.later = false;
-                    let delay = page
-                        .retry
-                        .as_ref()
-                        .map(|retry| retry.delay)
-                        .filter(|delay| !delay.is_zero())
-                        .map_or(FIRST_RETRY, |delay| {
-                            delay.saturating_mul(2).min(LONGEST_RETRY)
-                        });
+                    let delay = next_wait(
+                        page.retry
+                            .as_ref()
+                            .map_or(Duration::ZERO, |retry| retry.delay),
+                    );
                     page.retry = now.checked_add(delay).map(|at| Retry { at, delay });
                     page.refused = Some(format!("the page was not written: {}", safe_inline(why)));
                 }
@@ -1669,15 +1730,32 @@ impl Core {
                 page.next.is_some_and(|at| at <= now)
                     || page.retry.as_ref().is_some_and(|retry| retry.at <= now)
                     || page.unsaid.as_ref().is_some_and(|unsaid| unsaid.at <= now)
+                    || page
+                        .unstarted
+                        .as_ref()
+                        .is_some_and(|row| row.at.is_some_and(|at| at <= now))
             })
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
             self.say_error(&name, now);
+            self.try_again(&name, now);
             self.read_again(&name, now);
             self.render(&name);
         }
         values.next
+    }
+
+    /// Queue the compile of a page that could not start one, when its wait is over.
+    fn try_again(&mut self, name: &str, now: SystemTime) {
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        if let Some(row) = &mut page.unstarted {
+            if row.at.take_if(|at| *at <= now).is_some() {
+                page.dirty = true;
+            }
+        }
     }
 
     /// Queue the compile of a page whose local files are read again by the clock.
@@ -1756,7 +1834,12 @@ impl Core {
         let pages = self.pages.values().flat_map(|page| {
             let retry = page.retry.as_ref().map(|retry| retry.at);
             let unsaid = page.unsaid.as_ref().map(|unsaid| unsaid.at);
-            page.next.into_iter().chain(retry).chain(unsaid)
+            let start = page.unstarted.as_ref().and_then(|row| row.at);
+            page.next
+                .into_iter()
+                .chain(retry)
+                .chain(unsaid)
+                .chain(start)
         });
         let by_wall = pages.chain(next_due).min().map_or(NAP, |at| {
             at.duration_since(now)
@@ -1997,9 +2080,33 @@ fn keep_since(before: Option<&State>, state: State) -> State {
     }
 }
 
-/// A page that only gets a new day gets it at its own moment of the first hour.
-fn keep_day(shown: Option<&Shown>, state: State, name: &str, now: SystemTime) -> State {
+/// A page that only gets a new day gets it at its own moment of the first hour. A page
+/// that is `behind`, as its compile could not start, gets none: its text can be older
+/// than its files.
+fn keep_day(
+    shown: Option<&Shown>,
+    mut state: State,
+    name: &str,
+    now: SystemTime,
+    behind: bool,
+) -> State {
     let Some(shown) = shown else { return state };
+    if behind {
+        if let (
+            State::Now {
+                good: Good::Confirmed(new),
+                ..
+            },
+            State::Now {
+                good: Good::Confirmed(old),
+                ..
+            },
+        ) = (&mut state, &shown.state)
+        {
+            new.day = new.day.min(old.day);
+        }
+        return state;
+    }
     let (
         State::Now {
             body,
@@ -2020,6 +2127,16 @@ fn keep_day(shown: Option<&Shown>, state: State, name: &str, now: SystemTime) ->
         return shown.state.clone();
     }
     state
+}
+
+/// The wait after one more failure in a row, for a write or for a compile that could not
+/// start; `last` is zero for the first one.
+fn next_wait(last: Duration) -> Duration {
+    if last.is_zero() {
+        FIRST_RETRY
+    } else {
+        last.saturating_mul(2).min(LONGEST_RETRY)
+    }
 }
 
 fn after(time: SystemTime, length: Duration) -> Option<SystemTime> {
