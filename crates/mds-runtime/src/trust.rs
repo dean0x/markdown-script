@@ -24,8 +24,9 @@ const YES_VERSION: u32 = 1;
 const MAX_YES_BYTES: u64 = 1024 * 1024;
 /// The most records of a yes, and of one change.
 const MAX_RECORDS: usize = 1024;
-/// The most origins of the list of one run.
-const MAX_RUN_ORIGINS: usize = 64;
+/// The most origins of a yes and of the list of one run: the most that one policy of the
+/// core holds. A yes with more would stop each page of the folder.
+const MAX_ORIGINS: usize = 64;
 
 /// The statement that a person at a terminal answered. The check of the terminal is the
 /// work of the caller.
@@ -174,11 +175,8 @@ impl Grant {
     ///
     /// [`TrustError::TooMany`].
     pub fn for_run(items: &[AllowItem], start: &[EntrySends]) -> Result<Self, TrustError> {
-        if items.len() > MAX_RUN_ORIGINS {
-            return Err(TrustError::TooMany {
-                limit: MAX_RUN_ORIGINS,
-                what: "origins",
-            });
+        if items.len() > MAX_ORIGINS {
+            return Err(too_many_origins());
         }
         let mut records: Vec<EntrySends> = Vec::new();
         for record in start {
@@ -289,6 +287,15 @@ pub fn give(
     if records.len() > MAX_RECORDS {
         return Err(too_many_records());
     }
+    let mut origins: Vec<&Origin> = Vec::new();
+    for record in &records {
+        if !origins.contains(&&record.origin) {
+            if origins.len() == MAX_ORIGINS {
+                return Err(too_many_origins());
+            }
+            origins.push(&record.origin);
+        }
+    }
     write_yes(folder, &records)
 }
 
@@ -306,6 +313,13 @@ fn too_many_records() -> TrustError {
     TrustError::TooMany {
         limit: MAX_RECORDS,
         what: "records",
+    }
+}
+
+fn too_many_origins() -> TrustError {
+    TrustError::TooMany {
+        limit: MAX_ORIGINS,
+        what: "origins",
     }
 }
 

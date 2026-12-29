@@ -294,7 +294,7 @@ fn no_yes_gives_a_policy_that_sends_nothing() {
     assert_eq!(server.count(), 1);
 }
 
-/// TP-30: after the yes, a template adds a local file to an allowed URL. The source gets
+/// After the yes, a template adds a local file to an allowed URL. The source gets
 /// no request and the page waits for a yes. Control: the allowed request arrives.
 #[test]
 fn a_file_value_added_after_the_yes_sends_nothing() {
@@ -316,7 +316,7 @@ fn a_file_value_added_after_the_yes_sends_nothing() {
     assert_eq!(server.count(), 2);
 }
 
-/// TP-97: a file value that reaches a URL through a second name, an import or a header
+/// A file value that reaches a URL through a second name, an import or a header
 /// sends nothing. Control: the allowed request arrives, and each way does after its yes.
 #[test]
 fn a_file_value_through_another_way_sends_nothing() {
@@ -352,7 +352,7 @@ fn a_file_value_through_another_way_sends_nothing() {
     }
 }
 
-/// TP-97: a redirect to an origin that the yes does not name stops before it is sent.
+/// A redirect to an origin that the yes does not name stops before it is sent.
 /// Control: the allowed request arrives, and with a record of the new origin both do.
 #[test]
 fn a_redirect_to_a_new_origin_sends_nothing_there() {
@@ -379,7 +379,7 @@ fn a_redirect_to_a_new_origin_sends_nothing_there() {
     assert_eq!(needs(check(&folder, &records)), records);
 }
 
-/// TP-31: a new folder at the same path does not get the old yes, also through a folder
+/// A new folder at the same path does not get the old yes, also through a folder
 /// that was opened before.
 #[test]
 #[cfg_attr(
@@ -409,7 +409,7 @@ fn a_new_folder_at_the_same_path_does_not_get_the_old_yes() {
     assert!(matches!(error, TrustError::Changed), "{error:?}");
 }
 
-/// TP-34: folder B names an address that folder A has answers of. B gets no value from
+/// Folder B names an address that folder A has answers of. B gets no value from
 /// them with no yes, and gets it after a yes.
 #[test]
 fn a_folder_gets_no_stored_value_without_its_own_yes() {
@@ -434,7 +434,7 @@ fn a_folder_gets_no_stored_value_without_its_own_yes() {
     assert!(matches!(value(&b), Ok(Driven::Done(_))));
 }
 
-/// TP-35: a folder inside, around or linked to a live folder is refused.
+/// A folder inside, around or linked to a live folder is refused.
 #[test]
 fn a_folder_that_meets_a_live_folder_is_refused() {
     let world = World::new();
@@ -472,7 +472,7 @@ fn asking(url: &str, rule: &str) -> [(&'static str, String); 3] {
     ))
 }
 
-/// TP-36: a free answer in a URL is refused with no yes and at 201 characters. With a
+/// A free answer in a URL is refused with no yes and at 201 characters. With a
 /// yes that names it, 200 characters pass.
 #[test]
 fn a_free_answer_needs_a_yes_and_at_most_200_characters() {
@@ -526,7 +526,7 @@ fn free_with_secret(result: Check) {
     assert_eq!(result, Check::Refused(expected));
 }
 
-/// TP-36: a free answer with a secret, in the same request or through another entry,
+/// A free answer with a secret, in the same request or through another entry,
 /// can not get a yes.
 #[test]
 fn a_free_answer_with_a_secret_gets_no_yes() {
@@ -813,29 +813,55 @@ fn the_policy_has_strict_origins_and_no_method_grant() {
     assert!(matches!(second(&from("a.example")), Ok(Driven::Missing(_))));
 }
 
-/// `count` records of as many origins.
+/// `count` records of at most 64 origins.
 fn many(count: usize) -> Vec<EntrySends> {
+    spread(count, 64)
+}
+
+/// `count` records of at most `origins` origins.
+fn spread(count: usize, origins: usize) -> Vec<EntrySends> {
     (0..count)
         .map(|number| {
-            let origin = origin(&format!("h{number}.example"));
+            let origin = origin(&format!("h{}.example", number % origins));
             EntrySends::new("main.mds", format!("e{number}"), origin, mds::Method::Get)
         })
         .collect()
 }
 
-/// A limit of the core is a typed error, and a yes holds at most 1,024 records.
+/// A yes holds at most the 64 origins that one policy can hold: one origin more is
+/// refused, and the yes of before still gives a policy.
 #[test]
-fn a_yes_over_a_limit_is_refused() {
+fn a_yes_with_too_many_origins_is_refused_and_the_folder_goes_on() {
     let world = World::new();
     let folder = world.folder("notes");
-    yes(&folder, &many(64));
+    let all = spread(65, 65);
+    yes(&folder, &all[..64]);
+    let person = PersonAtTerminal::stated_by_the_caller();
+    let error = give(&folder, person, &all[64..]).unwrap_err();
+    assert!(matches!(error, TrustError::TooMany { .. }), "{error:?}");
+    assert_eq!(check(&folder, &all[..64]), Check::Allowed);
     folder_policy(&Grant::stored(&folder), OWN).unwrap();
-    yes(&folder, &many(65));
+
+    // A file that another program wrote: the limit of the core is a typed error.
+    let file = subfolder(&world).join("yes.json");
+    let text = fs::read_to_string(&file).unwrap();
+    let start = text.find("\"records\":[").unwrap() + "\"records\":[".len();
+    let first = &text[start..start + text[start..].find('}').unwrap() + 1];
+    let more = first.replace("//h0.", "//h64.");
+    assert_ne!(first, more);
+    fs::write(&file, text.replacen(first, &format!("{first},{more}"), 1)).unwrap();
     let error = folder_policy(&Grant::stored(&folder), OWN).unwrap_err();
     assert!(
         matches!(error, PolicyRefused(mds::PolicyError::TooManyItems)),
         "{error:?}"
     );
+}
+
+/// A yes holds at most 1,024 records.
+#[test]
+fn a_yes_over_a_limit_is_refused() {
+    let world = World::new();
+    let folder = world.folder("notes");
     let person = PersonAtTerminal::stated_by_the_caller;
     let error = give(&folder, person(), &many(1025)).unwrap_err();
     assert!(matches!(error, TrustError::TooMany { .. }), "{error:?}");

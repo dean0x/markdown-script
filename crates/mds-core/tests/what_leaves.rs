@@ -299,7 +299,7 @@ fn closed(main: &str) -> NetworkPolicy {
 
 const APPROVED: &str = "---\ndata:\n  cfg: ./cfg.json\n  hidden: ./private.json\n  u:\n    url: https://a.example/{{cfg.id}}\n    headers:\n      authorization: {secret: KEY, prefix: ''}\n---\n{{u}}\n";
 
-/// TP-97 (core part): a template that adds a value, a secret, a method or an entry to
+/// A template that adds a value, a secret, a method or an entry to
 /// what the list permits sends nothing. Control: the listed template needs its request.
 #[test]
 fn a_request_outside_the_closed_list_is_refused_before_any_send() {
