@@ -408,6 +408,14 @@ enum Commands {
         /// The folder of the pages [default: .]
         folder: Option<PathBuf>,
     },
+    /// Show what a live folder does now
+    #[command(
+        after_help = "Examples:\n  mds status           Show each live folder that this computer knows\n  mds status ./notes   Show the pages of notes/"
+    )]
+    Status {
+        /// The folder of the pages [default: each folder that this computer knows]
+        folder: Option<PathBuf>,
+    },
     /// Print one live page, or say why it has no good text
     ///
     /// A program must keep the folder of the page: see `mds start`. The text goes to
@@ -911,6 +919,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Allow { folder, remove } => output::exit(live::run_allow(folder, remove, quiet)?),
         Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
+        Commands::Status { folder } => output::exit(live::run_status(folder)?),
         Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
     }
 }

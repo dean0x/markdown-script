@@ -1,10 +1,11 @@
-//! `mds start`, `mds allow`, `mds stop` and `mds read`: the commands of a live folder.
-//! `mds-runtime` keeps the pages; these ask a person, take the signals and say what
-//! happens.
+//! `mds start`, `mds allow`, `mds stop`, `mds read` and `mds status`: the commands of a
+//! live folder. `mds-runtime` keeps the pages; these ask a person, take the signals and
+//! say what happens.
 
 mod ask_person;
 mod example;
 mod read_page;
+mod status;
 mod window;
 
 use std::collections::BTreeSet;
@@ -24,6 +25,7 @@ use mds_runtime::trust::{self, Grant, PersonAtTerminal};
 
 use self::ask_person::{Answer, Question, Review};
 pub(crate) use self::read_page::run_read;
+pub(crate) use self::status::run_status;
 use crate::build::parse_allow_items;
 use crate::input::resolve_directory_argument;
 use crate::output::{catch_compile, catch_panic, ewriteln, safe_inline, safe_path};

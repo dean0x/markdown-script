@@ -997,6 +997,12 @@ const MESSAGE_FIELD: &str = "message";
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
+        "status.rs",
+        "safe_inline(error)",
+        1,
+        "A StateError names no path: its cause of the state folder is kept without one.",
+    ),
+    (
         "read_page.rs",
         "safe_inline(error)",
         2,
