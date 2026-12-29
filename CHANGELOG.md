@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Live pages: `mds start`, `mds allow`, `mds stop`, `mds status` and `mds read` keep the pages of a folder current and read them. A template reads a network address only after a yes of a person, and a change of the fixed text of a request needs a new yes. See [live pages](docs/cli-reference.md#live-pages).
+- `mds start <folder> --autostart` starts a live folder by itself after you restart the computer, when you sign in. `mds stop` turns it off, and `mds status` shows it. See [start by itself](docs/cli-reference.md#start-by-itself-after-a-restart).
 
 ### Changed
 

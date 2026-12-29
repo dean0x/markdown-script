@@ -95,7 +95,7 @@ mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safe
 mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (15 rules; --fix, --format json)
 mds init [FILENAME]             Create a starter MDS file
 mds cache clear [--cache-dir <DIR>]  Remove recognized response cache entries
-mds start [FOLDER] [--allow-net ORIGINS]  Keep the pages of a live folder current
+mds start [FOLDER] [--allow-net ORIGINS | --autostart]  Keep the pages of a live folder current
 mds allow [FOLDER] [--remove]   Say yes to the network addresses of a live folder
 mds stop [FOLDER]               Stop the program that keeps a live folder
 mds status [FOLDER]             Show what a live folder does
@@ -495,6 +495,7 @@ Keeps the pages of the folder current. The default folder is `.`.
 | Flag | Meaning |
 |------|---------|
 | `--allow-net <ORIGINS>` | Allow these addresses for this run only. Nothing is asked and nothing is stored. The form is that of `mds build --allow-net`. |
+| `--autostart` | Start the folder by itself after you restart the computer. See [below](#start-by-itself-after-a-restart). |
 | `-q`, `--quiet` | Hide the status lines. A page that is not good is still reported. |
 
 With no `--allow-net`, the command asks for each address that the stored yes does not cover.
@@ -508,6 +509,53 @@ mds start ./notes --allow-net endoflife.date
 Exit codes: `0` after a stop, or after a "no" to the example; `2` for a folder that another
 program keeps, a question with no terminal, or a fault; `101` after a panic. A second Ctrl-C
 ends the program at once with `1`, and pages can then lack the stop text.
+
+After its first pages, the command prints the command that turns on the start by itself. It does
+not print it with `--quiet` or `--allow-net`.
+
+#### Start by itself after a restart
+
+```bash
+mds start ./notes --autostart
+```
+
+The command asks for the same yes as `mds start`. Then your computer starts a program that keeps
+the folder, and the command ends. No window is necessary. The program starts when you sign in to
+the computer. Before that, it does not run. This is off for each folder until you turn it on.
+
+- The command waits at most 30 seconds for the first pages. Then it says which pages are live, or
+  why the folder does not start by itself.
+- One program keeps all these folders. It never asks and it never stores a yes. A new address or
+  a changed request waits for `mds allow`.
+- The program is a copy of `mds` in the state folder of `mds`. An update or a removal of `mds`
+  does not change it. After an update, run the command with `--autostart` again.
+- `mds stop` stops a folder and turns this off, also when no program runs. With the last folder,
+  it removes the entry and the copy.
+- `mds status` shows which folders start by themselves, and why the last start of one failed.
+- If a window keeps the folder, stop that window first. `--autostart` does not go with
+  `--allow-net`, which is for one run.
+
+`mds` adds one entry for your account and no other thing to the system:
+
+| System | Entry | If the program ends |
+|--------|-------|---------------------|
+| macOS | the agent `~/Library/LaunchAgents/dev.mdscript.autostart.plist` | The system starts it again after a short pause. |
+| Linux | the systemd user unit `mds-autostart` | The system starts it again after 5 seconds. |
+| Windows | the task `mds-autostart-<account name>` of the Task Scheduler | The system starts it again within about a minute. |
+
+The command registers nothing and says why in these cases:
+
+- Linux has no systemd user manager.
+- On macOS or Linux, another user or a group can write a folder above the copy.
+- `HOME` (on Windows `LOCALAPPDATA`) is not the folder of your account.
+- A path holds a character that the entry can not keep, for example `%` on Windows.
+- An entry with this name is there, and this state folder did not write it. It stays.
+
+These are not tested: a sign-out, a restart of a real computer, a folder in Documents on macOS,
+and a Windows account that is not an administrator.
+
+Exit codes with `--autostart`: `0` when the folder starts by itself, also when it did before; `2`
+when it does not.
 
 ### `mds allow [FOLDER]`
 
@@ -529,8 +577,9 @@ Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed
 
 ### `mds stop [FOLDER]`
 
-Asks the program that keeps the folder to stop, and waits until it did. `-q`, `--quiet` hides
-the status line.
+Asks the program that keeps the folder to stop, and waits until it did. It also turns off the
+[start by itself](#start-by-itself-after-a-restart) of the folder, also when no program runs or
+the folder is gone. `-q`, `--quiet` hides the status line.
 
 Exit codes: `0` when the program stopped, or no program keeps the folder; `2` when it did not
 stop in 30 seconds, is another version of `mds`, or for a fault.
@@ -539,7 +588,8 @@ stop in 30 seconds, is another version of `mds`, or for a fault.
 
 With a folder, shows the program that keeps it, each page with its state, what is not written,
 the edits that were kept, and the addresses of the stored yes. With no folder, shows one line for
-each live folder that this computer knows. It only reads. `--quiet` hides nothing of it.
+each live folder that this computer knows. In both forms, it says if a folder starts by itself,
+and why its last start failed. It only reads. `--quiet` hides nothing of it.
 
 Exit codes: `0` when the status was read, also if a page has an error or no program runs; `2`
 when it could not be read, for example when the program of the folder gives no answer.
