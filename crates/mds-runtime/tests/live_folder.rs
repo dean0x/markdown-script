@@ -2259,20 +2259,17 @@ fn after_a_move_of_the_folder_a_page_says_that_mds_has_no_record_of_it() {
     assert_eq!(live.read("a.md").unwrap(), kept, "the file stays");
 
     fs::remove_file(live.path("a.md")).unwrap();
-    until("a.md is not made again", || {
+    // The refusal goes a moment after the file is there.
+    until("a.md is not made again, or is still refused", || {
         // The next try of the page comes by the clock of the test.
         live.clock.pass(5);
         assert!(running.look_now(LIMIT));
         let made = live.read("a.md")?;
-        (made.contains("page a") && !made.contains("NOT LIVE")).then_some(())
+        let refused = running.status().refused.into_iter();
+        let left: Vec<String> = refused.map(|(page, _)| page).collect();
+        let new = made.contains("page a") && !made.contains("NOT LIVE");
+        (new && left == ["b", "c"]).then_some(())
     });
-    let left: Vec<String> = running
-        .status()
-        .refused
-        .into_iter()
-        .map(|one| one.0)
-        .collect();
-    assert_eq!(left, ["b", "c"]);
     assert_eq!(live.read("c.md").as_deref(), Some("my own notes\n"));
     running.stop();
 }
