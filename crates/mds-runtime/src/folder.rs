@@ -13,7 +13,7 @@
 //!
 //! `.ignore` names the pages and hides the templates, so that a search finds the first
 //! and not the second. It is ours only while its hash is in the state folder. `LIVE.md`
-//! is written one time.
+//! is written one time in a folder.
 //!
 //! No error and no `Debug` shows the text of a page or a value.
 
@@ -437,6 +437,8 @@ struct IgnoreRecord {
 #[serde(deny_unknown_fields)]
 struct LiveRecord {
     version: u32,
+    /// Of the folder that got the file: another folder at the same path has none.
+    identity: String,
 }
 
 fn ignore_hash(text: &[u8]) -> String {
@@ -509,10 +511,13 @@ fn remove_ignore(root: &Root, folder: &LiveFolder) {
     });
 }
 
-/// Write `LIVE.md`, if this program never did and no file has the name.
+/// Write `LIVE.md`, if this program never did in this folder and no file has the name.
 fn write_live_md(root: &Root, folder: &LiveFolder) -> Result<(), String> {
     let record = folder.state_file(LIVE_RECORD);
-    if read_private(&record, MAX_RECORD_BYTES).is_some() {
+    let done = read_private(&record, MAX_RECORD_BYTES)
+        .and_then(|bytes| serde_json::from_slice::<LiveRecord>(&bytes).ok())
+        .is_some_and(|done| done.version == RECORD_VERSION && done.identity == folder.identity());
+    if done {
         return Ok(());
     }
     let target = root.file(LIVE);
@@ -525,10 +530,11 @@ fn write_live_md(root: &Root, folder: &LiveFolder) -> Result<(), String> {
         Ok(Some(text)) if text == LIVE_TEXT.as_bytes() => {}
         _ => return Ok(()),
     }
-    let version = LiveRecord {
+    let done = LiveRecord {
         version: RECORD_VERSION,
+        identity: folder.identity().to_owned(),
     };
-    write_json(&record, &version, MAX_RECORD_BYTES).map_err(|_| failed())
+    write_json(&record, &done, MAX_RECORD_BYTES).map_err(|_| failed())
 }
 
 // ── The running folder ──────────────────────────────────────────────────────

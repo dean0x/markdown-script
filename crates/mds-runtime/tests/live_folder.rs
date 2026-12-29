@@ -1938,6 +1938,22 @@ fn live_md_is_written_one_time() {
 }
 
 #[test]
+fn a_folder_that_is_made_again_gets_its_live_md() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    live.start().stop();
+    assert!(live.exists("LIVE.md"));
+    let Folder { world, folder, .. } = live;
+    fs::remove_dir_all(folder.path()).unwrap();
+    drop(folder);
+
+    let live = Folder::at(world, "notes");
+    live.template("a", "one\n");
+    live.start().stop();
+    assert!(live.exists("LIVE.md"), "the new folder has no LIVE.md");
+}
+
+#[test]
 fn a_second_start_of_a_folder_is_refused_and_changes_nothing() {
     let live = Folder::new();
     live.template("a", "one\n");
