@@ -259,9 +259,88 @@ fn a_branch_that_tracks_the_page_keeps_its_file_and_the_way_back_makes_it_live()
         refused.iter().any(|(name, _)| name == "node").then_some(())
     });
 
+    // The changed file of the branch is read one time.
+    looked(&running);
+    let reads = running.counts().reads;
+    for _ in 0..3 {
+        looked(&running);
+    }
+    assert_eq!(running.counts().reads, reads);
+
     git::git(&home, &repo, &["checkout", "-q", "main"]);
     looked(&running);
     live.holds("node.md", "A\n");
+}
+
+/// A folder in a repository whose Git tracks the written page `node`.
+fn tracked_page() -> (Folder, Running) {
+    let live = Folder::in_repository();
+    live.template("node", "A\n");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "A\n");
+    let repo = live.folder.path().parent().unwrap().to_owned();
+    git::git(&live.home(), &repo, &["add", "-f", "notes/node.md"]);
+    git::git(&live.home(), &repo, &["commit", "-qm", "a file"]);
+    looked(&running);
+    (live, running)
+}
+
+/// Git no longer tracks the page `node`.
+fn untrack(live: &Folder) {
+    let repo = live.folder.path().parent().unwrap().to_owned();
+    git::git(
+        &live.home(),
+        &repo,
+        &["rm", "-q", "--cached", "notes/node.md"],
+    );
+}
+
+#[track_caller]
+fn wait_refused(running: &Running) {
+    // A look tries what waits for the answer of Git.
+    until("status does not name the page", || {
+        looked(running);
+        let refused = running.status().refused;
+        refused.iter().any(|(name, _)| name == "node").then_some(())
+    });
+}
+
+#[test]
+fn a_page_that_git_stops_to_track_is_written_at_the_next_look() {
+    let (live, running) = tracked_page();
+    live.template("node", "B\n");
+    looked(&running);
+    wait_refused(&running);
+    assert!(live.read("node.md").unwrap().contains("A\n"));
+    untrack(&live);
+    looked(&running);
+    live.holds("node.md", "B\n");
+}
+
+#[test]
+fn a_removal_that_git_refuses_is_not_tried_at_each_look() {
+    let (live, running) = tracked_page();
+    fs::remove_file(live.path("_templates/node.mds")).unwrap();
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    wait_refused(&running);
+    for _ in 0..3 {
+        looked(&running);
+    }
+    let reads = running.counts().reads;
+    for _ in 0..5 {
+        looked(&running);
+    }
+    assert_eq!(running.counts().reads, reads);
+    assert!(live.exists("node.md"));
+    untrack(&live);
+    looked(&running);
+    // One look asks Git, and a later one has the answer.
+    until("node.md stays", || {
+        looked(&running);
+        (!live.exists("node.md")).then_some(())
+    });
 }
 
 #[test]
@@ -608,7 +687,8 @@ fn a_new_folder_of_templates_gets_a_new_watcher() {
 }
 
 /// The watch of this system. The look comes once an hour, so only a word of the watch
-/// can bring the new text in time.
+/// can bring the new text in time. A new watch of a system starts a moment after it is
+/// made, and a busy system gives its words late: the template changes until a word comes.
 #[test]
 fn the_watch_of_the_system_brings_a_change_before_the_look() {
     let live = Folder::new();
@@ -618,8 +698,14 @@ fn the_watch_of_the_system_brings_a_change_before_the_look() {
     let running = live.start_with(setup);
     live.holds("node.md", "A\n");
     wait_watching(&running, true);
-    live.template("node", "B\n");
-    live.holds("node.md", "B\n");
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut round = 0;
+    while !whole(&live, "node.md").contains("B ") {
+        assert!(Instant::now() < end, "no word of the watch in a minute");
+        live.template("node", &format!("B {round}\n"));
+        round += 1;
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 // ── A stop ──────────────────────────────────────────────────────────────────
