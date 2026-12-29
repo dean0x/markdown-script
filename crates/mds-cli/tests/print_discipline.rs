@@ -686,6 +686,12 @@ const PATH_TEXT_METHODS: &[&str] = &["display", "to_string_lossy", "to_str"];
 /// the carve-outs, each saying why it shows or keeps a path some other way.
 const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
     (
+        "read.rs",
+        "page_name",
+        1,
+        "The parts of a path below a live folder are the name of its page; no message shows it.",
+    ),
+    (
         "repo.rs",
         "locate",
         1,
@@ -965,6 +971,12 @@ const MESSAGE_FIELD: &str = "message";
 /// [`messages_interpolate_an_error_only_as_its_cause`] fails on a count that differs, in
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
+    (
+        "publisher.rs",
+        "error.serialize().code",
+        1,
+        "The fixed code of an error of a template, with no text of the compile.",
+    ),
     (
         "publish.rs",
         "failed.why",

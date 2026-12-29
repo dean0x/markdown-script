@@ -147,12 +147,12 @@ impl fmt::Display for ValueError {
             Self::Fault { origin, fault } => {
                 write!(f, "no value from {}: {fault}", shown(origin))
             }
-            Self::AnswersWindow { free_in } => write!(
+            Self::AnswersWindow { free_in: left } => write!(
                 f,
                 "the answers on demand of this folder sent {MAX_DEMAND_SENDS} requests in {} \
                  minutes; the next one can go in {} s",
                 WINDOW.as_secs() / 60,
-                free_in.as_secs()
+                left.as_secs()
             ),
             Self::Stopped => f.write_str("the program stops"),
         }
