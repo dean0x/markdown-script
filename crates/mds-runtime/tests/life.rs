@@ -1439,3 +1439,171 @@ fn the_status_says_that_the_values_need_more_requests_than_the_limit() {
         assert_eq!(said, told, "{cache}: {faults:?}");
     }
 }
+
+// ── A change makes only the pages again that read the file ──────────────────
+
+/// Change the file `file` and look. Gives the pages that were compiled for it, sorted and
+/// each one time.
+#[track_caller]
+fn made_again_by(live: &Folder, running: &Running, file: &str, text: &str) -> Vec<String> {
+    looked(running);
+    let before = live.checks.began().len();
+    live.put(file, text);
+    looked(running);
+    let mut made = live.checks.began().split_off(before);
+    made.sort();
+    made.dedup();
+    made
+}
+
+/// Pages that wait for a yes are not made again by a file in `_templates` that none of
+/// them reads, such as the swap file of an editor.
+#[test]
+fn pages_that_wait_for_a_yes_are_not_made_again_by_a_file_that_none_reads() {
+    let server = Server::start();
+    let live = Folder::new();
+    let names: Vec<String> = (0..50).map(|number| format!("p{number:02}")).collect();
+    for name in &names {
+        live.template(name, &remote(&server));
+    }
+    let running = live.start_with(still(&live));
+    for name in &names {
+        live.holds(&format!("{name}.md"), "waits for a yes");
+    }
+    for text in ["one", "two"] {
+        let made = made_again_by(&live, &running, "_templates/.node.swp", text);
+        assert_eq!(made, Vec::<String>::new());
+    }
+}
+
+/// Words that a template imports from `../shared.mds`.
+const WORDS: &str = "@define word():\none\n@end\n\n@export word\n";
+const MORE_WORDS: &str = "@define word():\ntwo words\n@end\n\n@export word\n";
+const USES_WORDS: &str = "@import \"../shared.mds\"\n\n{{word()}}\n";
+
+/// In each state a page keeps what it read: a change of one of these files makes it again,
+/// and a change of another file does not.
+#[test]
+fn a_change_of_a_file_that_a_page_read_makes_it_again_in_each_state() {
+    let server = Server::scripted(|_| reply("500 Internal Server Error", &[], ""));
+    let live = Folder::new();
+    live.put("shared.mds", WORDS);
+    live.put("list.json", r#"{"services": ["billing"]}"#);
+    live.template("good", USES_WORDS);
+    live.template("broken", &format!("{USES_WORDS}{{{{nothing}}}}\n"));
+    let asks = format!("g: {{url: '{}'}}", server.url("/asks"));
+    live.template("waits", &format!("---\ndata:\n  {asks}\n---\n{USES_WORDS}"));
+    let fails = format!("g: {{url: '{}'}}", server.url("/fails"));
+    live.template(
+        "missing",
+        &format!("---\ndata:\n  {fails}\n---\n{USES_WORDS}"),
+    );
+    let posts = format!("g: {{url: '{}', method: POST}}", server.url("/posts"));
+    live.template(
+        "refused",
+        &format!("---\ndata:\n  {posts}\n---\n{USES_WORDS}"),
+    );
+    live.template(
+        "list",
+        "---\nask:\n  service: {from: c.services}\ndata:\n  c: ../list.json\n---\n\
+         # {{ask.service}}\n",
+    );
+    allow(&live, "missing");
+    let running = live.start_with(still(&live));
+    live.holds("good.md", "one");
+    live.holds("broken.md", "has an error");
+    live.holds("waits.md", "waits for a yes");
+    live.holds("missing.md", "No answer now");
+    live.holds("refused.md", "mds::live_refused");
+    live.holds("list.md", "service-billing.md");
+    live.holds("list/service-billing.md", "# billing");
+
+    let none = made_again_by(&live, &running, "_templates/notes.txt", "none reads this");
+    assert_eq!(none, Vec::<String>::new());
+    let words = made_again_by(&live, &running, "shared.mds", MORE_WORDS);
+    assert_eq!(words, ["broken", "good", "missing", "refused", "waits"]);
+    live.holds("good.md", "two words");
+    let list = made_again_by(&live, &running, "list.json", r#"{"services": ["search"]}"#);
+    assert_eq!(list[0], "list", "{list:?}");
+    assert!(list.iter().all(|name| name.starts_with("list")), "{list:?}");
+    live.holds("list.md", "service-search.md");
+}
+
+/// A page whose compile panicked counts with what it read, and always with its template,
+/// also when it read nothing.
+#[test]
+fn a_page_that_panicked_is_made_again_by_a_file_that_it_read() {
+    let live = Folder::new();
+    live.put("shared.mds", WORDS);
+    live.template("node", USES_WORDS);
+    live.checks.panic_after("node");
+    live.template("early", "A\n");
+    live.checks.panic_on("early");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "mds::internal");
+    live.holds("early.md", "mds::internal");
+    let none = made_again_by(&live, &running, "_templates/notes.txt", "none reads this");
+    assert_eq!(none, Vec::<String>::new());
+    let words = made_again_by(&live, &running, "shared.mds", MORE_WORDS);
+    assert_eq!(words, ["node"]);
+    let template = made_again_by(&live, &running, "_templates/early.mds", "B\n");
+    assert_eq!(template, ["early"]);
+}
+
+/// A file that a compile looked for and did not find counts as one that it read, also in a
+/// folder that is not there yet.
+#[test]
+fn a_missing_file_that_is_made_later_heals_the_page_also_in_a_new_folder() {
+    let live = Folder::new();
+    let imports = "@import \"../new/deep/late.mds\"\n\n{{word()}}\n";
+    live.template("imports", imports);
+    let reads = "---\ndata:\n  d: ../other/new.json\n---\nn {{d.n}}\n";
+    live.template("reads", reads);
+    let running = live.start_with(still(&live));
+    live.holds("imports.md", "has an error");
+    live.holds("reads.md", "has an error");
+    let made = made_again_by(&live, &running, "new/deep/late.mds", WORDS);
+    assert_eq!(made, ["imports"]);
+    live.holds("imports.md", "one");
+    let made = made_again_by(&live, &running, "other/new.json", r#"{"n": "late"}"#);
+    assert_eq!(made, ["reads"]);
+    live.holds("reads.md", "n late");
+}
+
+/// A listed folder counts too: a new file in it makes the page again.
+#[test]
+fn a_new_file_in_a_listed_folder_heals_a_page_with_an_error() {
+    let live = Folder::new();
+    fs::create_dir_all(live.path("rules")).unwrap();
+    let template = "---\ndata: {rules: {pages: ../rules}}\n---\n\
+                    @for key, value in first(rules):\nfound\n@end\n";
+    live.template("node", template);
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "has an error");
+    let made = made_again_by(&live, &running, "rules/r.md", "---\ntype: rule\n---\nr\n");
+    assert_eq!(made, ["node"]);
+    live.holds("node.md", "found");
+}
+
+/// A live page that a template can not use keeps counting: when its name is a file of a
+/// person later, the page that read it gets well.
+#[test]
+fn a_file_at_the_name_of_a_removed_live_page_heals_the_page_that_read_it() {
+    let live = Folder::new();
+    live.template("data", "made\n");
+    live.template("node", "@import \"../data.md\" as d\n\n{{d.body}}\n");
+    let running = live.start_with(still(&live));
+    live.holds("data.md", "made");
+    live.holds("node.md", "No answer now");
+    looked(&running);
+    fs::remove_file(live.path("_templates/data.mds")).unwrap();
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    live.gone("data.md");
+    looked(&running);
+    live.put("data.md", "---\ntype: note\n---\nmy own words\n");
+    looked(&running);
+    looked(&running);
+    live.holds("node.md", "my own words");
+}

@@ -4858,6 +4858,21 @@ in about 2 seconds or less
 `a_list_from_an_address_with_a_local_file_ends_ten_minutes_after_the_last_read`,
 `a_list_from_an_address_with_only_its_template_keeps_the_end_of_the_address`).
 
+**Which pages a change makes again.** A change of a file makes a page again when the last compile
+of the page read the file, or looked for it and did not find it, or listed its folder. The template
+of the page always counts. The same rule holds in each state of the page: good, with an error, with
+no value, with a list, refused or waiting for a yes. Thus a file in `_templates` that no page reads,
+such as a swap file of an editor, makes no compile
+(`pages_that_wait_for_a_yes_are_not_made_again_by_a_file_that_none_reads`,
+`a_change_of_a_file_that_a_page_read_makes_it_again_in_each_state`,
+`a_missing_file_that_is_made_later_heals_the_page_also_in_a_new_folder`,
+`a_new_file_in_a_listed_folder_heals_a_page_with_an_error`,
+`a_new_entry_of_a_listed_folder_that_a_host_tells_makes_the_page_again`,
+`a_page_that_panicked_is_made_again_by_a_file_that_it_read`,
+`a_file_at_the_name_of_a_removed_live_page_heals_the_page_that_read_it`). A compile that could not
+start read nothing, so each change tries it again. A page whose compile ended the program keeps its
+own rule.
+
 **Page texts.** A notice holds no text from a source. `<source>` names an entry and its origin, the
 local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
 

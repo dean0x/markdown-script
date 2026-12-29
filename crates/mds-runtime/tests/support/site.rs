@@ -251,6 +251,7 @@ struct Ran {
     /// The most that ran at one time with each compile that began.
     beside: Vec<usize>,
     panics: HashSet<String>,
+    panics_after: HashSet<String>,
     before: HashMap<String, Vec<Hold>>,
     after: HashMap<String, Vec<Hold>>,
 }
@@ -265,6 +266,15 @@ impl Checks {
     /// Each compile of `page` panics from now on.
     pub fn panic_on(&self, page: &str) {
         self.ran.lock().unwrap().panics.insert(page.to_owned());
+    }
+
+    /// Each compile of `page` reads, and then panics, from now on.
+    pub fn panic_after(&self, page: &str) {
+        self.ran
+            .lock()
+            .unwrap()
+            .panics_after
+            .insert(page.to_owned());
     }
 
     /// Hold the next compile of `page` before it reads.
@@ -323,7 +333,7 @@ fn next(holds: &mut HashMap<String, Vec<Hold>>, page: &str) -> Option<Hold> {
 
 impl Guard for Checks {
     fn run(&self, page: &str, compile: &mut dyn FnMut()) -> bool {
-        let (panics, before) = {
+        let (panics, late, before) = {
             let mut ran = self.ran.lock().unwrap();
             ran.began.push(page.to_owned());
             ran.running += 1;
@@ -331,7 +341,11 @@ impl Guard for Checks {
             let running = ran.running;
             ran.beside.push(running);
             self.changed.notify_all();
-            (ran.panics.contains(page), next(&mut ran.before, page))
+            (
+                ran.panics.contains(page),
+                ran.panics_after.contains(page),
+                next(&mut ran.before, page),
+            )
         };
         if let Some(before) = before {
             before.pass();
@@ -339,6 +353,7 @@ impl Guard for Checks {
         let panicked = catch_unwind(AssertUnwindSafe(|| {
             assert!(!panics, "the test panics here");
             compile();
+            assert!(!late, "the test panics here");
         }))
         .is_err();
         let after = next(&mut self.ran.lock().unwrap().after, page);

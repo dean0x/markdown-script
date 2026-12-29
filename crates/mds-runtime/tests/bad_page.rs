@@ -505,3 +505,30 @@ fn an_older_compile_that_ends_later_does_not_end_the_wait_for_a_new_one() {
 
     site.writer.wait_for("a", "three");
 }
+
+/// A host can tell only the new file of a listed folder: it counts, as the folder was
+/// listed. A file beside that folder does not.
+#[test]
+fn a_new_entry_of_a_listed_folder_that_a_host_tells_makes_the_page_again() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    fs::create_dir_all(site.path("rules")).unwrap();
+    site.template(
+        "a",
+        "---\ndata: {rules: {pages: ../rules}}\n---\n\
+         @for key, value in first(rules):\nfound\n@end\n",
+    );
+    let publisher = site.start(&["a"]);
+    site.writer.wait_for("a", "has an error");
+    settle(&publisher);
+    let compiles = site.checks.of("a");
+
+    site.put("beside.md", "not listed\n");
+    publisher.files_changed(vec![site.path("beside.md")]);
+    settle(&publisher);
+    assert_eq!(site.checks.of("a"), compiles);
+
+    site.put("rules/r.md", "---\ntype: rule\n---\nr\n");
+    publisher.files_changed(vec![site.path("rules/r.md")]);
+    site.writer.wait_for("a", "found");
+}

@@ -816,7 +816,12 @@ fn the_named_requests_do_not_grow_with_new_free_answers() {
 
 #[test]
 fn a_row_of_slow_answers_does_not_hold_a_file_page() {
-    let (live, running) = running(&[("deploy", Q), ("other", "one\n")]);
+    let words = |word: &str| format!("@define word():\n{word}\n@end\n\n@export word\n");
+    let imports = "@import \"../words.mds\"\n\nsaid {{ask.q}} {{word()}}\n";
+    let template = format!("---\nask:\n  q: text\n---\n{imports}");
+    let live = folder_of(&[("deploy", &template), ("other", "one\n")]);
+    live.put("words.mds", &words("early"));
+    let running = started(&live, still(&live));
     live.holds("other.md", "one");
     looked(&running);
     let held = live.checks.hold("deploy");
@@ -831,10 +836,12 @@ fn a_row_of_slow_answers_does_not_hold_a_file_page() {
         });
 
         live.template("other", "two\n");
+        live.put("words.mds", &words("late"));
         // A look alone: `settle` would wait for the held compile.
         assert!(running.look_now(LIMIT), "the look did not end");
         live.holds("other.md", "two");
-        // A file change makes the file page of `deploy` again, beside the held answer.
+        // A change of a file that `deploy` reads makes its file page again, beside the
+        // held answer.
         // The second answer, which was queued before both, waits for the first one.
         until("no compile of the file page", || {
             (live.checks.of("deploy") >= before + 2).then_some(())

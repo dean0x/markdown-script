@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
 
-use mds::{Date, DirEntry, FileSystem, MdsError, NativeFs};
+use mds::{CompileResult, Date, DirEntry, FileSystem, MdsError, NativeFs};
 
 use crate::page::State;
 use crate::publisher::Answered;
@@ -382,7 +382,48 @@ impl Files {
 
 /// The file system of one page: the rules of [`NativeFs`], the bytes of [`Files`].
 /// The keys of the files and folders that a compile read.
-pub(crate) type Noted = Arc<Mutex<BTreeSet<String>>>;
+/// What one compile read or looked for. A page keeps that of its last round: a change of
+/// one of these can give another result, and a change of no other path can.
+#[derive(Default)]
+pub(crate) struct Sights {
+    /// The keys of the files that it read and of the folders that it listed.
+    pub(crate) read: BTreeSet<String>,
+    /// The files and folders that it looked for and did not get.
+    missed: BTreeSet<PathBuf>,
+    /// The folders that it listed: a new entry of one counts too.
+    folders: BTreeSet<PathBuf>,
+}
+
+impl Sights {
+    /// Add the paths that the result of a complete compile names.
+    pub(crate) fn add_result(&mut self, result: &CompileResult) {
+        self.read.extend(result.dependencies.iter().cloned());
+        self.missed
+            .extend(result.watch_paths.iter().map(PathBuf::from));
+        let folders = result.dependency_dirs.iter();
+        self.folders
+            .extend(folders.map(|folder| PathBuf::from(folder.path())));
+    }
+
+    /// Whether a change of `path` counts: it is one of the files, or a folder above one,
+    /// or an entry of a listed folder.
+    pub(crate) fn sees(&self, path: &Path) -> bool {
+        self.read.iter().any(|key| Path::new(key).starts_with(path))
+            || self.missed.iter().any(|missed| missed.starts_with(path))
+            || self
+                .folders
+                .iter()
+                .any(|folder| path.parent() == Some(folder.as_path()) || folder.starts_with(path))
+    }
+
+    /// Each path, to read the files again.
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        let read = self.read.iter().map(PathBuf::from);
+        read.chain(self.folders.iter().cloned()).collect()
+    }
+}
+
+pub(crate) type Noted = Arc<Mutex<Sights>>;
 
 pub struct PageFiles {
     files: Files,
@@ -393,7 +434,17 @@ pub struct PageFiles {
 impl PageFiles {
     /// Refuse the file `path` of a live page: its text is made, and never a source.
     fn bar(&self, path: &Path) -> Result<(), MdsError> {
-        refused(self.files.live_page(path))
+        self.barred(path, self.files.live_page(path))
+    }
+
+    /// The error of a compile that would read the live page `live` at `path`. A change
+    /// there can end the error, so the path is watched and noted as one that is missing.
+    fn barred(&self, path: &Path, live: Option<String>) -> Result<(), MdsError> {
+        refused(live).inspect_err(|_| {
+            let path = lexical(path);
+            self.files.0.watched.note_now(&path);
+            self.miss(&path);
+        })
     }
 
     /// Run `find_key`, and note `path` when it fails: it can be there later.
@@ -404,12 +455,21 @@ impl PageFiles {
     ) -> Result<String, MdsError> {
         let path = lexical(path);
         let stamp = FileStamp::of(&path);
-        find_key().inspect_err(|_| self.files.0.watched.note(&path, stamp))
+        find_key().inspect_err(|_| {
+            self.files.0.watched.note(&path, stamp);
+            self.miss(&path);
+        })
     }
 
     fn note(&self, key: &str) {
         if let Some(noted) = &self.noted {
-            held(noted).insert(key.to_owned());
+            held(noted).read.insert(key.to_owned());
+        }
+    }
+
+    fn miss(&self, path: &Path) {
+        if let Some(noted) = &self.noted {
+            held(noted).missed.insert(path.to_owned());
         }
     }
 }
@@ -446,7 +506,8 @@ impl FileSystem for PageFiles {
 
     fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
         // A collection reads each page below its folder.
-        refused(self.files.live_page_below(&Path::new(dir).join(relative)))?;
+        let folder = Path::new(dir).join(relative);
+        self.barred(&folder, self.files.live_page_below(&folder))?;
         self.looked_for(&Path::new(dir).join(relative), || {
             self.realm.fs.normalize_list_dir(dir, relative)
         })
@@ -458,6 +519,9 @@ impl FileSystem for PageFiles {
 
     fn list_dir(&self, dir: &str, max_entries: usize) -> Result<Vec<DirEntry>, MdsError> {
         self.note(dir);
+        if let Some(noted) = &self.noted {
+            held(noted).folders.insert(PathBuf::from(dir));
+        }
         let listed_here = held(&self.realm.listed).contains(dir);
         let kept = held(&self.files.0.map).lists.get(dir).cloned();
         if let Some(list) = kept.filter(|list| listed_here && list.len() <= max_entries) {

@@ -20,7 +20,7 @@ use mds_fetch::{Driven, Driver};
 use crate::notes::Notes;
 use crate::page::Source;
 use crate::refresh::{Given, Mark};
-use crate::snapshot::{Files, Noted, PageFiles};
+use crate::snapshot::{Files, Noted, PageFiles, Sights};
 use crate::trust::{self, Check, Grant};
 
 /// The most compiles of the program at one time.
@@ -157,8 +157,8 @@ pub(crate) struct Finished {
     pub(crate) header: RuntimeHeader,
     /// The data entry that gives the list of the only question of the template.
     pub(crate) list_entry: Option<String>,
-    /// The files and folders that the round read.
-    pub(crate) read: Vec<String>,
+    /// The files and folders that the round read or looked for.
+    pub(crate) sights: Sights,
     pub(crate) sends: Option<Vec<EntrySends>>,
     pub(crate) round: Round,
 }
@@ -338,7 +338,7 @@ fn unfinished(work: &Work) -> Finished {
         template: String::new(),
         header: RuntimeHeader::default(),
         list_entry: None,
-        read: Vec::new(),
+        sights: Sights::default(),
         sends: None,
         round: Round::Panicked,
     }
@@ -359,12 +359,7 @@ fn run(work: Work, guard: &dyn Guard) -> Finished {
     let panicked = guard.run(work.name(), &mut || {
         round = Some(compile(&work, &mut finished, &noted).unwrap_or_else(Round::Failed));
     });
-    finished.read = noted
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .cloned()
-        .collect();
+    finished.sights = std::mem::take(&mut *noted.lock().unwrap_or_else(PoisonError::into_inner));
     if let Some(round) = round.filter(|_| !panicked) {
         finished.round = round;
     }

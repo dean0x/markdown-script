@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
@@ -59,7 +59,7 @@ use crate::policy::folder_policy;
 use crate::refresh::{
     same, Change, Clock, Form, Given, Mark, Outcome, StartError, ValueError, Values,
 };
-use crate::snapshot::{Files, PageView, Published, Shown, Snapshot, Watched};
+use crate::snapshot::{Files, PageView, Published, Shown, Sights, Snapshot, Watched};
 use crate::state::LiveFolder;
 use crate::store::is_demand;
 use crate::text::safe_inline;
@@ -237,24 +237,11 @@ struct Kept {
     day: Date,
     local_read: SystemTime,
     used: Vec<Used>,
-    /// The files that the compile read or looked for.
-    seen: Vec<PathBuf>,
-    /// The folders that it listed.
-    folders: Vec<PathBuf>,
     /// The local files are read again for a new compile.
     read_again: bool,
 }
 
 impl Kept {
-    fn sees(&self, changed: &[PathBuf]) -> bool {
-        changed.iter().any(|path| {
-            self.seen.iter().any(|seen| seen.starts_with(path))
-                || self.folders.iter().any(|folder| {
-                    path.parent() == Some(folder.as_path()) || folder.starts_with(path)
-                })
-        })
-    }
-
     /// The last read of the local files ends this page, so they are read again before.
     fn ends_with_its_files(&self) -> bool {
         self.result.decides
@@ -339,6 +326,8 @@ struct Page {
     suspect: bool,
     /// The files that the last good compile read.
     read: Vec<String>,
+    /// What the last round read or looked for, in each state of the page.
+    sights: Sights,
     /// The revision of the newest result.
     landed: u64,
     drive: Option<Drive>,
@@ -392,6 +381,7 @@ impl Page {
             blocked: None,
             suspect: false,
             read: Vec::new(),
+            sights: Sights::default(),
             landed: 0,
             drive: None,
             checks: HashSet::new(),
@@ -444,6 +434,14 @@ impl Page {
                 .or_else(|| self.error.clone())
                 .or_else(|| Some(self.unstarted.as_ref()?.error.clone())),
         }
+    }
+
+    /// Whether a change of `changed` can give the page of the template at `entry` another
+    /// result.
+    fn sees(&self, entry: &Path, changed: &[PathBuf]) -> bool {
+        changed
+            .iter()
+            .any(|path| entry.starts_with(path) || self.sights.sees(path))
     }
 
     /// The last result of the page is a page with no error.
@@ -767,18 +765,11 @@ impl Core {
                 }
                 continue;
             }
-            // A page whose last compile was not good can see any change.
-            // Nor is a page whose compile could not start: the change can be in a file
-            // that only the new template reads.
-            page.dirty |= match &page.basis {
-                Basis::Compiled(kept) => {
-                    page.drive.is_some()
-                        || page.unsaid.is_some()
-                        || page.unstarted.is_some()
-                        || kept.sees(changed)
-                }
-                _ => true,
-            };
+            // A compile that could not start read nothing: any change tries it again. A
+            // page that has had no round is due already.
+            let entry = entry_of(self.folder.path(), &page.template);
+            page.dirty |=
+                page.drive.is_some() || page.unstarted.is_some() || page.sees(&entry, changed);
         }
     }
 
@@ -991,7 +982,7 @@ impl Core {
             template,
             header,
             list_entry,
-            read,
+            mut sights,
             sends,
             round,
         } = finished;
@@ -1021,6 +1012,11 @@ impl Core {
         }
         // A compile that started ends the row of those that could not.
         page.unstarted = None;
+        let read: Vec<String> = sights.read.iter().cloned().collect();
+        if let Round::Done(result) = &round {
+            sights.add_result(result);
+        }
+        page.sights = sights;
         // A compile that panicked read no header.
         if !matches!(round, Round::Panicked) {
             page.has_ask = Some(header.has_ask);
@@ -1247,21 +1243,11 @@ impl Core {
             .filter_map(|key| done.files.read_at(key))
             .min()
             .unwrap_or(now);
-        let mut seen: Vec<PathBuf> = files.map(PathBuf::from).collect();
-        seen.extend(done.result.watch_paths.iter().map(PathBuf::from));
-        let folders = done
-            .result
-            .dependency_dirs
-            .iter()
-            .map(|folder| PathBuf::from(folder.path()))
-            .collect();
         let kept = Kept {
             header: done.header,
             day: done.day,
             local_read,
             used,
-            seen,
-            folders,
             read_again: false,
             result: done.result,
         };
@@ -1781,22 +1767,20 @@ impl Core {
             return;
         };
         let due = |local_read| after(local_read, LOCAL_AGAIN).is_some_and(|at| at <= now);
-        let read: Vec<PathBuf> = match &mut page.basis {
+        match &mut page.basis {
             Basis::Compiled(kept)
                 if kept.ends_with_its_files() && !kept.read_again && due(kept.local_read) =>
             {
                 kept.read_again = true;
-                kept.seen.iter().chain(&kept.folders).cloned().collect()
             }
             Basis::List(list)
                 if list.ends_with_its_files() && !list.read_again && due(list.local_read) =>
             {
                 list.read_again = true;
-                list.read.clone()
             }
             _ => return,
-        };
-        self.files = self.files.without(&read);
+        }
+        self.files = self.files.without(&page.sights.paths());
         page.dirty = true;
     }
 

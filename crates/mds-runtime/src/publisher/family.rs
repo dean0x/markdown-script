@@ -5,7 +5,6 @@
 //! are written first, then the list page, and one switch of the snapshot shows both.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use mds::{AskChoices, AskQuestion, CompiledOutput, Date, DeclaredCache, RequestId};
@@ -84,9 +83,7 @@ pub(super) struct Listing {
     pub(super) local_read: SystemTime,
     /// The compile read local data besides its template.
     read_local: bool,
-    /// The files and folders that the compile read.
-    pub(super) read: Vec<PathBuf>,
-    /// They are read again for a new list.
+    /// Its files are read again for a new list.
     pub(super) read_again: bool,
 }
 
@@ -481,7 +478,6 @@ impl Core {
             day,
             local_read,
             read_local,
-            read: read.iter().map(PathBuf::from).collect(),
             read_again: false,
         };
         self.new_list(name, question, choices, lifetime);
