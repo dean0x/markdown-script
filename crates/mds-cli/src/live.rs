@@ -430,10 +430,10 @@ fn free_names(live: &LiveFolder) {
     if !live.path().is_dir() {
         return;
     }
-    if let Err(why) = repo::free_names(&GitProgram::default(), live) {
+    if let Err(reason) = repo::free_names(&GitProgram::default(), live) {
         ewriteln!(
             "Git can still ignore a file that is not a live page: {}.",
-            safe_inline(why)
+            safe_inline(reason)
         );
     }
 }

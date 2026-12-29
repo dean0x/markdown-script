@@ -1030,6 +1030,12 @@ const MESSAGE_FIELD: &str = "message";
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
+        "live.rs",
+        "safe_inline(reason)",
+        1,
+        "The reason of the exclude file of Git: a fixed text, or an escaped cause with no path.",
+    ),
+    (
         "system.rs",
         "why",
         2,
