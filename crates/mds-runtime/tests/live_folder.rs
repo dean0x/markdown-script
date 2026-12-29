@@ -1833,6 +1833,21 @@ fn a_stop_names_each_page_that_got_no_stop_text() {
     assert!(running.told_a_page(), "a got its stop text");
 }
 
+#[test]
+fn a_drop_after_a_stop_writes_nothing_again() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    let running = live.start();
+    live.holds("a.md", "one");
+    running.stop();
+    let stopped = live.read("a.md").unwrap();
+    live.clock.pass(60);
+
+    drop(running);
+
+    assert_eq!(live.read("a.md").unwrap(), stopped);
+}
+
 // Windows does not move a folder that a program watches.
 #[cfg(unix)]
 #[test]

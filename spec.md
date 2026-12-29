@@ -4951,6 +4951,12 @@ forgets nothing. It tries again by itself
 (`a_yes_that_can_not_be_read_for_a_moment_stops_no_refresh`). Then `mds allow` stores nothing, so
 no record is lost (`a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read`).
 
+**A start that fails.** A start can fail after it made pages, when the system gives no thread for
+the address. It then leaves what a stop leaves: the pages get their stop texts, `.ignore` goes when
+it is ours, no thread of the folder runs on, and the folder is free for a new start at once
+(`a_start_that_fails_at_its_last_step_leaves_what_a_stop_leaves`). A stop and the end of the run
+do this work one time (`a_drop_after_a_stop_writes_nothing_again`).
+
 **Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
 stop texts. A kill, a crash or a loss of power writes none. A stop names each page that got no stop
 text and whose file a reader can still take as current: a page that it can not write, and a file

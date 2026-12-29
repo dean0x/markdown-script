@@ -735,6 +735,13 @@ impl Changes {
     }
 }
 
+/// The thread of the looks holds the publisher, so a run that is dropped must end it.
+impl Drop for Changes {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

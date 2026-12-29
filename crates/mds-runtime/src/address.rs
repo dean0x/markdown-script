@@ -115,7 +115,7 @@ impl Default for Limits {
 
 /// Why no address was opened.
 #[derive(Debug)]
-pub struct AddressError(String);
+pub struct AddressError(pub(crate) String);
 
 impl fmt::Display for AddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

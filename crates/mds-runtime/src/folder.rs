@@ -558,6 +558,8 @@ pub struct Setup {
     pub look_every: Duration,
     /// What makes the watchers; `None` switches the watch off.
     pub watchers: Option<Box<dyn Watchers>>,
+    /// The last step of a start. A test puts here a thread that does not start.
+    serve: fn(Address, Sources, Limits) -> Result<Server, AddressError>,
 }
 
 impl Setup {
@@ -579,6 +581,7 @@ impl Setup {
             writer: Options::default(),
             look_every: LOOK_EVERY,
             watchers: Some(Box::new(SystemWatchers)),
+            serve: Address::serve,
         }
     }
 }
@@ -746,6 +749,17 @@ impl fmt::Debug for Running {
     }
 }
 
+/// The folder of a start that wrote `.ignore` and can still fail; its drop removes ours.
+struct Unfinished(Option<(Root, Arc<LiveFolder>)>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some((root, folder)) = &self.0 {
+            remove_ignore(root, folder);
+        }
+    }
+}
+
 /// The pages of `pages` and of the records, by name.
 pub(crate) fn named_pages(pages: &[PageSpec], writer: &Writer) -> BTreeSet<String> {
     let listed = pages.iter().map(|page| page.name.clone());
@@ -777,7 +791,8 @@ impl Running {
     ///
     /// # Errors
     ///
-    /// [`FolderError`]; then no page was made.
+    /// [`FolderError`]; then no page was made, or each page that was made got its stop
+    /// text.
     pub fn start_folder(folder: Arc<LiveFolder>, setup: Setup) -> Result<Self, FolderError> {
         let lock = folder.claim(setup.starter)?;
         // Before the policy, which refuses the port of this program.
@@ -806,6 +821,11 @@ impl Running {
         let mut notes = Notes::default();
         let ignored = named_pages(&scan.pages, &writer);
         notes.ignore(write_ignore(&root, &folder, &ignored));
+        // A failure from here on leaves what a stop leaves. The locals drop in reverse
+        // order: the looks end first, as their drop waits for them, then the last `Arc`
+        // of the publisher writes the stop texts, then our `.ignore` goes, and the lock
+        // of the folder is free last.
+        let mut unfinished = Unfinished(Some((root.clone(), Arc::clone(&folder))));
         notes.guide_fault = write_live_md(&root, &folder).err();
         // A template that was deleted while nothing ran leaves a record.
         for page in left_over(&root.path, &scan.pages, scan.complete, &writer) {
@@ -860,9 +880,9 @@ impl Running {
             answers: Box::new(move |page, answers, until| asked.ask_answer(page, answers, until)),
             guard: setup.guard,
         };
-        let server = address
-            .serve(sources, setup.address)
-            .map_err(FolderError::Address)?;
+        let server =
+            (setup.serve)(address, sources, setup.address).map_err(FolderError::Address)?;
+        unfinished.0 = None;
         Ok(Self {
             folder,
             root,
@@ -955,5 +975,86 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::sync::Weak;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::snapshot::Waited;
+    use crate::state::StateFolder;
+
+    /// The longest wait of the test.
+    const LIMIT: Duration = Duration::from_secs(8);
+
+    thread_local! {
+        /// The pages of the start that failed, while something holds them.
+        static SHOWN: RefCell<Option<Weak<Published>>> = const { RefCell::new(None) };
+    }
+
+    struct Plain;
+
+    impl Guard for Plain {
+        fn run(&self, _: &str, compile: &mut dyn FnMut()) -> bool {
+            compile();
+            false
+        }
+    }
+
+    /// The thread of the address does not start, once the page is there.
+    fn no_thread(_: Address, sources: Sources, _: Limits) -> Result<Server, AddressError> {
+        let until = Instant::now() + LIMIT;
+        let first = sources.published.wait("a", None, until);
+        assert!(matches!(first, Waited::Changed(_)), "{first:?}");
+        SHOWN.with(|shown| *shown.borrow_mut() = Some(Arc::downgrade(&sources.published)));
+        Err(AddressError("a thread does not start".to_owned()))
+    }
+
+    fn setup(guard: Arc<dyn Guard>) -> Setup {
+        let fetcher: Fetchers = Box::new(|policy| Fetcher::new(policy, &[]));
+        let mut setup = Setup::new(Starter::Window, guard, Permits::new(), fetcher);
+        setup.watchers = None;
+        setup
+    }
+
+    #[test]
+    fn a_start_that_fails_at_its_last_step_leaves_what_a_stop_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes");
+        fs::create_dir_all(notes.join(TEMPLATES)).unwrap();
+        fs::write(notes.join(TEMPLATES).join("a.mds"), "page a\n").unwrap();
+        let base = temp.path().join("base");
+        fs::create_dir(&base).unwrap();
+        let state = StateFolder::open(|name| {
+            matches!(name, "HOME" | "XDG_STATE_HOME" | "LOCALAPPDATA").then(|| base.clone().into())
+        })
+        .unwrap();
+        let folder = Arc::new(state.live(&notes).unwrap());
+        let guard: Arc<dyn Guard> = Arc::new(Plain);
+        let mut failing = setup(Arc::clone(&guard));
+        failing.serve = no_thread;
+
+        let failed = Running::start_folder(Arc::clone(&folder), failing);
+
+        assert!(matches!(failed, Err(FolderError::Address(_))), "{failed:?}");
+        // The publisher and the looks are gone, and with them their threads.
+        let shown = SHOWN.with(|shown| shown.borrow_mut().take()).unwrap();
+        assert!(shown.upgrade().is_none(), "the publisher runs");
+        let page = fs::read_to_string(notes.join("a.md")).unwrap();
+        assert!(page.contains("NOT LIVE since"), "{page}");
+        assert!(!notes.join(IGNORE).exists(), "our `.ignore` stays");
+        // A compile thread ends on its own, and then holds the guard no more.
+        let until = Instant::now() + LIMIT;
+        while Arc::strong_count(&guard) > 1 {
+            assert!(Instant::now() < until, "a thread of the folder still runs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The folder is free at once.
+        Running::start_folder(folder, setup(guard)).unwrap().stop();
     }
 }
