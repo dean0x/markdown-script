@@ -593,6 +593,7 @@ describe('backend contract — method manifest', () => {
       'scanImportRecords',
       'preflightModule',
       'preflightData',
+      'preflightRuntimeOptions',
       'compileStep',
       'checkNetwork',
       'netLimits',
@@ -1395,4 +1396,117 @@ describe('backend contract — parity: native backend exposes BASE_METHODS + NOD
       'native backend must not have compileMessagesFile',
     );
   });
+});
+
+test('native and WASM share the runtime vectors and option errors', async (t) => {
+  const { readFileSync } = await import('node:fs');
+  const file = new URL('../../../crates/mds-core/tests/fixtures/safe-value-vectors.json', import.meta.url);
+  const rows = JSON.parse(readFileSync(file, 'utf8'));
+  assert.ok(rows.length >= 20);
+  const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
+  const wasm = await initWasmNode();
+  const net = { allow: ['api.example'], runKey: '0'.repeat(64) };
+  const native = createNativeBackend(napi);
+  const browser = createWasmBackend(wasm);
+  for (const { name, source, ask, today, modules, output, code, message, questions } of rows) {
+    const options = { ask, today };
+    if (modules !== undefined) {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'mds-vectors-'));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      for (const [file, content] of Object.entries(modules)) await writeFile(path.join(root, file), content);
+      const nativeOutput = native.compile(source, { ...options, basePath: root }).output;
+      assert.deepEqual([nativeOutput, wasm.compile(source, { ...options, modules }).output], [output, nativeOutput], name);
+    } else if (code === undefined) {
+      const nativeOutput = native.compile(source, options).output;
+      assert.deepEqual([nativeOutput, browser.compile(source, options).output], [output, nativeOutput], name);
+      if (ask !== undefined || today !== undefined) {
+        const stepped = [native, browser].map((backend) =>
+          backend.compileStep(source, { ...options, network: net }).result.output);
+        assert.deepEqual(stepped, [nativeOutput, nativeOutput], name);
+      }
+    } else {
+      const nativeMsg = assertError(native, source, options, code, name, questions);
+      assert.equal(assertError(browser, source, options, code, name), nativeMsg, name);
+      if (message !== undefined) assert.equal(nativeMsg, message, name);
+    }
+  }
+  for (const backend of [napi, wasm]) {
+    assert.equal(backend.compile('ok', { ask: null, today: undefined }).output, 'ok\n');
+    assert.equal(backend.compile('ok', { ask: {} }).output, 'ok\n');
+    for (const key of ['ask', 'today']) {
+      for (const method of ['check', 'lint']) {
+        assertError({ compile: backend[method] }, 'ok', { [key]: null }, 'mds::invalid_options', key);
+      }
+    }
+  }
+  const inherited = Object.create({ service: 'billing' });
+  const shapes = [[], 'billing', new Map([['service', 'billing']]), new (class Answers {})(), inherited];
+  const cases = [
+    [{ today: new Date(0) }, 'YYYY-MM-DD'],
+    ...[3, [], {}, null].map((service) => [{ ask: { service } }, 'service']),
+    ...shapes.map((ask) => [{ ask }, 'plain object']),
+  ];
+  for (const [opts, label] of cases) {
+    const nativeMsg = assertError(napi, 'ok', opts, 'mds::invalid_options', label);
+    assert.ok(nativeMsg.includes(label), nativeMsg);
+    assert.equal(assertError(wasm, 'ok', opts, 'mds::invalid_options', label), nativeMsg);
+  }
+  const source = '---\nask: {service: text}\n---\n{{ask.service}}';
+  const ask = Object.assign(Object.create(null), { service: 'billing' });
+  assert.deepEqual([napi, wasm].map((backend) => backend.compile(source, { ask }).output), ['billing\n', 'billing\n']);
+});
+
+test('native and WASM share the answer count limit', async () => {
+  const napi = createRequire(import.meta.url)('../../../crates/mds-napi/mds-napi.node');
+  const wasm = await initWasmNode();
+  // A wrong first value shows that the count check let the map reach value validation.
+  const ask = { service: 3 };
+  for (let i = 1; i < 1_000_000; i += 1) ask[`q${i}`] = 'ok';
+  for (const [label, detail] of [['at the limit', 'service'], ['one past', 'too many answers']]) {
+    const errors = [napi, wasm].map((backend) => assertError(backend, 'ok', { ask }, 'mds::invalid_options', label));
+    assert.equal(errors[0], errors[1], label);
+    assert.ok(errors[0].includes(detail), label);
+    ask.extra = 'ok';
+  }
+});
+
+function assertError(backend, source, options, code, name, questions) {
+  let message;
+  assert.throws(() => backend.compile(source, options), (error) => {
+    message = error.message;
+    if (questions !== undefined) {
+      const actual = error.questions.map(({ name, kind, choices }) => ({ name, kind, choices }));
+      assert.deepEqual(actual, questions, name);
+    }
+    return error.code === code;
+  }, name);
+  return message;
+}
+
+test('compileFile uses answers and the day before file access on both backends', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mdl-runtime-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = path.join(root, 'entry.mds');
+  const { spawnSync } = await import('node:child_process');
+  const script = `
+    import assert from 'node:assert/strict';
+    import { compileFile, getBackend, init } from ${JSON.stringify(new URL('../dist/node.js', import.meta.url).href)};
+    await init();
+    assert.equal(getBackend(), process.env.MDS_BACKEND);
+    const [entry] = process.argv.slice(1);
+    await assert.rejects(async () => compileFile(entry + '.missing', { ask: { service: null } }),
+      { code: 'mds::invalid_options', message: /service/ });
+    await assert.rejects(async () => compileFile(entry + '.missing', { today: new Date(0) }),
+      { code: 'mds::invalid_options', message: /YYYY-MM-DD/ });
+    const result = await compileFile(entry, { ask: { service: 'billing' }, today: '2026-12-28' });
+    assert.equal(result.output, 'billing 2026-12-28\\n');
+  `;
+  await writeFile(path.join(root, '.mdsroot'), '');
+  await writeFile(entry, '---\nask: {service: text}\n---\n{{ask.service}} {{today}}');
+  for (const backend of ['native', 'wasm']) {
+    const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script, entry], {
+      env: { ...process.env, MDS_BACKEND: backend }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(proc.status, 0, proc.stderr || String(proc.error));
+  }
 });

@@ -46,6 +46,7 @@ fn check<'a>(
         nodes,
         |name| frontmatter.contains(&name),
         |name| runtime.contains(&name),
+        None,
     )
 }
 
@@ -254,7 +255,8 @@ fn level_order_puts_each_entry_after_its_dependencies() {
     let order = |runtime: &[&str]| {
         check(&nodes, &[], runtime)
             .unwrap()
-            .in_level_order()
+            .in_bind_order(false)
+            .flatten()
             .map(|node| node.entry.name.as_str())
             .collect::<Vec<_>>()
     };

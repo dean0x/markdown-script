@@ -43,9 +43,11 @@ pub(super) fn evaluate_held(
     scope: &mut Scope,
     ctx: &mut EvalContext,
 ) -> Result<Slot, MdsError> {
+    let was_held = std::mem::replace(&mut ctx.print.held_value, true);
     let held = hold_map(ctx);
     let slot = evaluate_expr(expr, scope, ctx);
     release_map(ctx, held);
+    ctx.print.held_value = was_held;
     slot
 }
 
@@ -58,8 +60,10 @@ pub(super) fn call_held(
     ctx: &mut EvalContext,
     depth: usize,
 ) -> Result<Slot, MdsError> {
+    let was_held = std::mem::replace(&mut ctx.print.held_value, true);
     let held = hold_map(ctx);
     let slot = call_function(name, args, scope, ctx, depth);
     release_map(ctx, held);
+    ctx.print.held_value = was_held;
     slot
 }

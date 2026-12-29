@@ -199,6 +199,25 @@ jobs:
         # The workspace run includes cli_diff_rev and its partial clone test.
         run: cargo test --workspace --no-fail-fast
 
+  # ---------------------------------------------------------------------------
+  # Rust tests on macOS (arm64). `mds watch` gets its events from FSEvents there,
+  # and the CLI has code for macOS only (cache folder, atomic writes). The Linux
+  # and Windows jobs do not run that code. Format, rustdoc and the reserved
+  # frontmatter proof do not depend on the platform, so they stay in `rust`.
+  # ---------------------------------------------------------------------------
+  rust-macos:
+    name: Rust — test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Test the core and the CLI (includes doctests)
+        run: cargo test -p mds-core -p mds-cli --no-fail-fast
+
   msrv:
     name: MSRV (Rust 1.88)
     runs-on: ubuntu-latest
@@ -573,7 +592,8 @@ jobs:
         run: |
           MDS=./target/debug/mds
 
-          # Directories that compile cleanly without runtime variables.
+          # Directories that compile cleanly without runtime variables. prompt-library/
+          # has only partials, so a folder build of it exits 1; the others import it.
           for dir in \
             examples/ai-agent \
             examples/api-docs \
@@ -581,7 +601,6 @@ jobs:
             examples/formatting \
             examples/inheritance \
             examples/linting \
-            examples/prompt-library \
             examples/python \
             examples/source-maps \
             examples/watch \

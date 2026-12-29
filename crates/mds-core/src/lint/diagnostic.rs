@@ -887,14 +887,12 @@ impl LintResult {
     /// control characters in message/help are serialized safely.
     #[must_use]
     pub fn to_canonical_json(&self) -> serde_json::Value {
-        use std::collections::BTreeMap;
-
         // Group diagnostics by file, preserving insertion order within each group.
-        // BTreeMap gives deterministic (sorted) file ordering in the output.
+        // The groups stay sorted by file, so the output order is deterministic.
         // AD-202-1: order is established by LintResultBuilder::build (for engine
         // results) or preserved as caller-supplied (for LintResult::new callers).
         // sort_diagnostics is the single ordering choke point; no re-sort here.
-        let mut by_file: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        let mut by_file: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
 
         for diag in &self.diagnostics {
             let key = diag.file.clone().unwrap_or_else(|| "<unknown>".to_string());
@@ -944,7 +942,10 @@ impl LintResult {
                 "fix_edits": fix_edits_json,
             });
 
-            by_file.entry(key).or_default().push(d);
+            match by_file.binary_search_by(|(file, _)| file.cmp(&key)) {
+                Ok(at) => by_file[at].1.push(d),
+                Err(at) => by_file.insert(at, (key, vec![d])),
+            }
         }
 
         // Sanitize the file key at the serialization boundary (issue #176 / CWE-150),
@@ -1066,7 +1067,13 @@ fn sort_key(diag: &LintDiagnostic) -> (bool, &str, bool, usize) {
 /// Diagnostics without a span sort to the end of their file group; diagnostics
 /// without a file sort to the end of the overall list. See [`sort_key`].
 fn sort_diagnostics(diagnostics: &mut [LintDiagnostic]) {
-    diagnostics.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    // `MAX_DIAGNOSTICS` bounds the list. An insertion sort is stable, and it needs much
+    // less code than a copy of the standard stable sort.
+    for i in 1..diagnostics.len() {
+        let key = sort_key(&diagnostics[i]);
+        let at = diagnostics[..i].partition_point(|d| sort_key(d) <= key);
+        diagnostics[at..=i].rotate_right(1);
+    }
 }
 
 // ── sanitize_control_chars ────────────────────────────────────────────────────

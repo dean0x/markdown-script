@@ -58,6 +58,8 @@ pub(crate) const RESERVED_MERGE_KEYS: &[&str] = &[
     "extends",
     crate::lexer::INDENTED_DIRECTIVES,
     "data",
+    crate::ask::NAME,
+    crate::ask::FAULT,
 ];
 
 /// Deep-merge two YAML `Mapping`s with base-wins-if-absent / child-wins-if-present semantics.
@@ -204,9 +206,10 @@ pub(crate) fn parse_data_json_with(
     label: DataLabel<'_>,
 ) -> Result<(serde_yaml_ng::Value, usize), MdsError> {
     let max = MAX_DATA_FILE_BYTES as usize;
+    let source = label.json_source();
     if raw.len() > max {
         return Err(MdsError::resource_limit(format!(
-            "data file too large ({} bytes, max {max} bytes)",
+            "{source} too large ({} bytes, max {max} bytes)",
             raw.len()
         )));
     }
@@ -222,7 +225,7 @@ pub(crate) fn parse_data_json_with(
             MdsError::compile_memory_exceeded()
         } else {
             MdsError::resource_limit(format!(
-                "data file JSON expands beyond maximum of {MAX_OUTPUT_SIZE} bytes"
+                "{source} JSON expands beyond maximum of {MAX_OUTPUT_SIZE} bytes"
             ))
         }
     };
@@ -233,7 +236,7 @@ pub(crate) fn parse_data_json_with(
     let budget = NodeBudget::new(MAX_DATA_NODES_PER_FILE, available);
     let error = |budget: &NodeBudget, reason| match budget.trip.get() {
         Some(Trip::Nodes) => MdsError::resource_limit(format!(
-            "data file JSON node count exceeds maximum of {MAX_DATA_NODES_PER_FILE}"
+            "{source} JSON node count exceeds maximum of {MAX_DATA_NODES_PER_FILE}"
         )),
         Some(Trip::Bytes) => byte_error(),
         Some(Trip::Duplicate) => label.error(None, "duplicate JSON object key"),
@@ -795,6 +798,7 @@ fn parse_alias_entry(
              and contain only alphanumeric characters or '_'"
         )));
     }
+    crate::ask::check_binding(alias)?;
     Ok(FrontmatterImport::Alias {
         path,
         alias: alias.clone(),

@@ -124,6 +124,8 @@ fn names_must_be_non_reserved_identifiers() {
         "type",
         "extends",
         "data",
+        "ask",
+        "on_fault",
         "indented-directives",
         "9name",
         "two.parts",

@@ -689,6 +689,34 @@ fn watch_edit_entry_updates_output() {
 }
 
 #[test]
+fn watch_keeps_the_cli_answer_on_file_and_directory_rebuilds() {
+    for target in ["main.mds", "."] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("main.mds");
+        let output = dir.path().join("main.md");
+        let page = "---\nask: {n: ['5', '7']}\n---\n";
+        std::fs::write(&source, format!("{page}First: {{{{ask.n}}}}\n")).unwrap();
+        let (_child, tap) = spawn_ready(
+            mds_bin()
+                .current_dir(dir.path())
+                .args(["watch", target, "--debounce", "0", "--ask", "n=5"])
+                .stdout(Stdio::null()),
+        );
+        assert!(
+            wait_for_file_contains(&output, "First: 5", TICK_TIMEOUT),
+            "{target}: {}",
+            tap.text()
+        );
+        write_atomic(&source, format!("{page}Second: {{{{ask.n}}}}\n"));
+        assert!(
+            wait_for_file_contains(&output, "Second: 5", TICK_TIMEOUT),
+            "{target}: {}",
+            tap.text()
+        );
+    }
+}
+
+#[test]
 fn watch_recompiles_a_comment_only_edit_without_changing_output_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let entry = Path::new("src").join("page.mds");

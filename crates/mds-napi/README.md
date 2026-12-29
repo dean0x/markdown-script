@@ -44,6 +44,7 @@ Compile an MDS source string. Returns a discriminated-union result object:
 Options:
 - `basePath` (string) — base directory for `@import` resolution; defaults to cwd.
 - `vars` (object) — runtime variable overrides.
+- `ask` (string map), `askShared` (Boolean) and `today` (UTC day) — see [runtime inputs](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md#javascript-and-typescript).
 - `sourceMap` (boolean) — generate a Source Map v3 document; result gains `sourceMap`.
   For string-source compiles the source string is named `"input.mds"` — `sources[0]`,
   unless the string `@extends` a base: then the chain's root base comes first.
@@ -52,8 +53,8 @@ Options:
 
 ### `compileFile(path, opts?)`
 
-Same result shape as `compile`. Options: `vars`, `sourceMap`, `sourcesContent`.
-`basePath` is not accepted — the base directory is derived from the file path.
+Same result shape and options as `compile`, except that `basePath` is not accepted.
+The file path sets the base directory.
 
 ### `check(source, opts?)` / `checkFile(path, opts?)`
 

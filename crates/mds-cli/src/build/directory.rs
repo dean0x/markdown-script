@@ -137,6 +137,7 @@ pub(super) fn build_directory_mode(
             };
             run_build_directory(
                 DirectoryCompile {
+                    runtime: &vars.runtime,
                     dir: &input,
                     setup: &setup,
                     vars: vars.vars,
@@ -228,6 +229,7 @@ fn admit_directory_variants<'a, 'config>(
     let mut memo = readset::run_listing_memo();
     for &(name, variant) in selected {
         let pass = DirectoryCompile {
+            runtime: &vars.runtime,
             dir: input,
             setup,
             vars: vars.with_variant(&variant.vars)?.vars,
@@ -435,6 +437,7 @@ pub(super) enum WriteOutcome {
     BuiltWithStaleError,
     BudgetBreach(miette::Report),
     Failed,
+    RuntimeDrift,
     Stop(mds::MdsError),
 }
 

@@ -363,7 +363,7 @@ pub(crate) fn drive(
 /// Returns a [`Step`]. Each option error is raised before the compile starts; a bad
 /// network option or state is `mds::invalid_options`, and its message shows no value.
 #[pyfunction]
-#[pyo3(signature = (source, *, vars=None, base_path=None, network, state=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (source, *, vars=None, base_path=None, network, state=None, source_map=false, sources_content=false, ask=None, today=None, **kwargs))]
 #[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 pub(crate) fn compile_step(
     py: Python<'_>,
@@ -374,13 +374,21 @@ pub(crate) fn compile_step(
     state: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<Bound<'_, PyAny>>,
+    today: Option<Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Step> {
     reject_unknown_kwargs("compile_step", kwargs)?;
     check_source_size(py, &source)?;
     check_base_path(py, &base_path)?;
     let vars = extract_vars(py, vars.as_ref())?;
-    let compile_opts = extract_compile_options(py, source_map, sources_content)?;
+    let compile_opts = extract_compile_options(
+        py,
+        source_map,
+        sources_content,
+        ask.as_ref(),
+        today.as_ref(),
+    )?;
     let ctx = step_context(py, &network)?;
     let state = step_state(py, state.as_ref())?;
     run_catching(py, move || {

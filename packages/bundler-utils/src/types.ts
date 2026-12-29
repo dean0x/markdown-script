@@ -21,6 +21,9 @@ export interface MdsApi {
   compileFile(
     path: string,
     options?: {
+      ask?: Record<string, string> | null | undefined;
+      askShared?: boolean | undefined;
+      today?: string | null | undefined;
       vars?: Record<string, unknown> | undefined;
       network?: NetworkOptions | undefined;
       session?: unknown;
@@ -72,6 +75,7 @@ export interface MarkdownResult {
    * at the boundary before they reach {@link TransformResult.dependencies}.
    */
   dependencies: string[];
+  asked?: string[];
 }
 
 /** Compile result for a file that compiled to structured chat messages. */
@@ -88,6 +92,7 @@ export interface MessagesResult {
    * at the boundary before they reach {@link TransformResult.dependencies}.
    */
   dependencies: string[];
+  asked?: string[];
 }
 
 /** The JavaScript module code emitted by the transformer and associated metadata. */
@@ -105,10 +110,16 @@ export interface TransformResult {
   dependencies: string[];
   /** Non-fatal compiler warnings from this transform. */
   warnings: string[];
+  /** Entry question names. Absent when the compiler does not report them. */
+  asked?: string[];
 }
 
 /** Options accepted by bundler plugin factories (Vite, Rollup, Webpack, etc.). */
 export interface MdsPluginOptions {
+  /** Text answers to the questions in the entry. */
+  ask?: Record<string, string> | null | undefined;
+  /** UTC day as text in YYYY-MM-DD form. */
+  today?: string | null | undefined;
   /** Runtime variables made available for interpolation in .mds templates. */
   vars?: Record<string, unknown> | undefined;
   /**

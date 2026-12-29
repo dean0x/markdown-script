@@ -210,7 +210,11 @@ fn frontmatter_layer(
             continue;
         };
         // SYNC POINT: audit the output, merge and lint reserved keys.
-        if key_str == INDENTED_DIRECTIVES || (key_str == "type" && is_md) {
+        if matches!(
+            key_str.as_str(),
+            INDENTED_DIRECTIVES | crate::ask::NAME | crate::ask::FAULT
+        ) || (key_str == "type" && is_md)
+        {
             continue;
         }
         if key_str == "data" && is_mds {
@@ -234,6 +238,21 @@ fn frontmatter_layer(
     }
 
     Ok((frontmatter_vars, fm_imports))
+}
+
+#[derive(Default)]
+pub(super) struct DataBindings {
+    names: HashSet<String>,
+    pending: HashSet<String>,
+    collections: HashSet<String>,
+}
+
+impl DataBindings {
+    pub(super) fn apply(self, scope: &mut Scope) {
+        scope.set_data_names(self.names);
+        scope.set_pending_data(self.pending);
+        scope.set_collections(self.collections);
+    }
 }
 
 impl ModuleCache {
@@ -260,11 +279,19 @@ impl ModuleCache {
         } else {
             None
         };
-        let (names, pending) =
-            self.bind_data(&data, mapping, is_md, ctx.runtime_vars, &mut vars)?;
+        let questions = crate::ask::Questions::new(mapping, ctx.key);
+        let bindings = self.bind_data(
+            &data,
+            resolve::FrontmatterNames::Parsed {
+                mapping,
+                is_md,
+                questions,
+            },
+            ctx.runtime_vars,
+            &mut vars,
+        )?;
         let mut scope = Scope::with_layers(Arc::clone(ctx.runtime_vars), Arc::new(vars));
-        scope.set_data_names(names);
-        scope.set_pending_data(pending);
+        bindings.apply(&mut scope);
         Ok((scope, imports, data))
     }
 
@@ -303,13 +330,51 @@ impl ModuleCache {
     pub(super) fn bind_data(
         &mut self,
         chain: &resolve::Chain,
-        mapping: Option<&serde_yaml_ng::Mapping>,
-        is_md: bool,
+        frontmatter: resolve::FrontmatterNames<'_>,
         runtime: &VarLayer,
         vars: &mut VarLayer,
-    ) -> Result<(HashSet<String>, HashSet<String>), MdsError> {
+    ) -> Result<DataBindings, MdsError> {
+        let questions = frontmatter.questions();
+        let entry = self.resolving.len() == 1;
+        let shared = entry && self.data.shared_answers;
+        if entry {
+            self.data.asked = questions
+                .into_iter()
+                .flat_map(crate::ask::Questions::names)
+                .map(str::to_owned)
+                .collect();
+        }
+        let host = self.data.answers.clone();
+        let host = host.as_deref();
+        if questions.is_none()
+            && entry
+            && !shared
+            && self.data.compile
+            && host.is_some_and(|answers| !answers.is_empty())
+        {
+            return Err(crate::ask::answer_error(
+                "an answer names an unknown question",
+                "",
+                Vec::new(),
+            ));
+        }
+        let mut answers = questions
+            .filter(|_| self.data.compile)
+            .map(|questions| crate::ask::Resolution::new(questions, host, shared));
         if !resolve::Declarations::contains_data(chain) {
-            return Ok(Default::default());
+            let mut bindings = DataBindings::default();
+            if let Some(questions) = questions {
+                questions.check_sources(&|_| false)?;
+                finish_answers(
+                    answers,
+                    runtime,
+                    vars,
+                    &mut bindings,
+                    &mut self.data.pending,
+                    &mut self.budget.mem,
+                )?;
+            }
+            return Ok(bindings);
         }
         // No data is read unless the whole graph passed its check.
         if let Some(refusal) = &self.graph_refusal {
@@ -328,7 +393,7 @@ impl ModuleCache {
         let entry_key = self.resolving.first().map(String::as_str);
         let result = resolve::Declarations::with_graph(
             chain,
-            resolve::FrontmatterNames::Parsed { mapping, is_md },
+            frontmatter,
             runtime,
             &mut self.budget.mem,
             |count, graph, mem| {
@@ -337,7 +402,7 @@ impl ModuleCache {
                 // Replay does not lift the entry-module rules or the strict origin rule,
                 // so check every URL entry. Only a step compile has a policy; the lint
                 // rule `cross-origin-reference` covers the tooling roles.
-                let mut names = HashSet::new();
+                let mut bindings = DataBindings::default();
                 for node in graph.nodes() {
                     if let Source::Url(template) = &node.entry.source {
                         step::check_entry_module_rules(
@@ -358,38 +423,70 @@ impl ModuleCache {
                         }
                     }
                     let name = &node.entry.name;
+                    if data.compile {
+                        if let Some(value) = runtime.value(name) {
+                            value.validate_data_replay(DataLabel {
+                                module: node.module,
+                                entry: name,
+                                input: crate::data::DataInput::Declaration,
+                            })?;
+                        }
+                    }
                     mem.charge(
                         Part::Buffers,
                         name.len().checked_add(2 * size_of::<String>()),
                     )?;
-                    names.insert(name.clone());
+                    bindings.names.insert(name.clone());
                 }
-                let mut pending = HashSet::new();
                 if !data.compile {
                     for node in graph.unreplayed() {
                         if !analyze_data {
                             return Err(MdsError::undefined_var(&node.entry.name));
                         }
-                        if !data.pending {
+                        if !data.pending && questions.is_none() {
                             return Err(MdsError::internal());
                         }
                         if let Some(check) = check_pages {
                             (check.visit)(fs, &node, pages_registry, mem, &mut check.warnings)?;
                         }
                         let name = &node.entry.name;
-                        mem.charge(
-                            Part::Buffers,
-                            name.len().checked_add(2 * size_of::<String>()),
-                        )?;
-                        pending.insert(name.clone());
+                        mark_pending(&mut bindings.pending, name, mem)?;
                     }
-                    return Ok((names, pending));
+                    if questions.is_some() {
+                        finish_answers(None, runtime, vars, &mut bindings, &mut data.pending, mem)?;
+                    }
+                    return Ok(bindings);
                 }
                 // Only a step compile has a context for its URL entries.
                 if graph.frontier().next().is_some() && data.net.is_none() {
                     return Err(MdsError::internal());
                 }
-                for node in graph.in_level_order() {
+                let mut blocked = HashSet::new();
+                for node in graph.in_bind_order(answers.is_some()) {
+                    let Some(node) = node else {
+                        let resolution = answers.take().ok_or_else(MdsError::internal)?;
+                        let waiting = resolution.waits_for_choices(&bindings.pending);
+                        if waiting {
+                            // The remaining entries wait for the answers, not for their own requests.
+                            for name in &bindings.names {
+                                if !vars.contains_key(name) && !runtime.contains_key(name) {
+                                    mark_pending(&mut bindings.pending, name, mem)?;
+                                }
+                            }
+                        }
+                        finish_answers(
+                            (!waiting).then_some(resolution),
+                            runtime,
+                            vars,
+                            &mut bindings,
+                            &mut data.pending,
+                            mem,
+                        )?;
+                        if waiting {
+                            break;
+                        }
+                        continue;
+                    };
                     let written = match &node.entry.source {
                         Source::File(written) => written,
                         Source::Collection { pages, root } => {
@@ -415,15 +512,33 @@ impl ModuleCache {
                             );
                             mem.release_to(mark);
                             bind_entry(&node.entry.name, Arc::new(value), vars, mem)?;
+                            mem.charge(
+                                Part::Buffers,
+                                node.entry.name.len().checked_add(2 * size_of::<String>()),
+                            )?;
+                            bindings.collections.insert(node.entry.name.clone());
                             data.bound_external |= has_pages;
                             continue;
                         }
                         Source::Url(template) => {
+                            if let Some(answers) = &mut answers {
+                                answers.refresh(runtime, vars, mem)?;
+                                if template
+                                    .refs
+                                    .iter()
+                                    .any(|path| answers.blocks(path, &blocked))
+                                {
+                                    mem.charge(Part::Temp, Some(2 * size_of::<&str>()))?;
+                                    blocked.insert(node.entry.name.as_str());
+                                    continue;
+                                }
+                            }
                             let ctx = data.net.as_mut().ok_or_else(MdsError::internal)?;
                             let scope = step::EntryScope {
                                 runtime,
+                                answers: answers.as_ref(),
                                 vars,
-                                pending: &pending,
+                                pending: &bindings.pending,
                                 entry_module: Some(node.position.0) == entry_key,
                             };
                             let bound =
@@ -437,11 +552,7 @@ impl ModuleCache {
                                     data.bound_external = true;
                                 }
                                 step::Bound::Pending => {
-                                    mem.charge(
-                                        Part::Buffers,
-                                        name.len().checked_add(2 * size_of::<String>()),
-                                    )?;
-                                    pending.insert(name.clone());
+                                    mark_pending(&mut bindings.pending, name, mem)?;
                                     data.pending = true;
                                 }
                             }
@@ -470,7 +581,7 @@ impl ModuleCache {
                     bind_entry(&node.entry.name, value, vars, mem)?;
                     data.bound_external = true;
                 }
-                Ok((names, pending))
+                Ok(bindings)
             },
         );
         // The page registry owns its charge. Do not move it into the module cache.
@@ -480,6 +591,48 @@ impl ModuleCache {
         self.commit_retained(kept);
         result.map(Option::unwrap_or_default)
     }
+}
+
+fn finish_answers(
+    answers: Option<crate::ask::Resolution<'_>>,
+    runtime: &VarLayer,
+    vars: &mut VarLayer,
+    bindings: &mut DataBindings,
+    pending: &mut bool,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    let value = if let Some(mut answers) = answers {
+        answers.refresh(runtime, vars, mem)?;
+        answers.finish()?
+    } else {
+        None
+    };
+    let name = crate::ask::NAME;
+    mem.charge(Part::Buffers, Some(2 * (size_of::<String>() + name.len())))?;
+    bindings.names.insert(name.to_owned());
+    if let Some(value) = value {
+        mem.charge(Part::Buffers, value_bytes(&value))?;
+        bind_entry(name, Arc::new(value), vars, mem)?;
+    } else {
+        mark_pending(&mut bindings.pending, name, mem)?;
+        *pending = true;
+    }
+    Ok(())
+}
+
+fn mark_pending(
+    pending: &mut HashSet<String>,
+    name: &str,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if !pending.contains(name) {
+        mem.charge(
+            Part::Buffers,
+            name.len().checked_add(2 * size_of::<String>()),
+        )?;
+        pending.insert(name.to_owned());
+    }
+    Ok(())
 }
 
 /// Bind the value of the entry `name` into the module variables.
@@ -572,6 +725,8 @@ mod tests {
                 "imports" => ("\n  - path: ./other.mds\n    as: other", false),
                 // The entries bind later as data, not as one variable.
                 "data" => ("\n  item: ./item.json", false),
+                crate::ask::NAME => ("{note: text}", false),
+                crate::ask::FAULT => ("no_answer", false),
                 // A lexer setting, never a variable.
                 crate::lexer::INDENTED_DIRECTIVES => ("true", false),
                 name => panic!("decide if `{name}` is a scope variable in an .mds module"),

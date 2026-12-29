@@ -817,6 +817,29 @@ def test_ac42_compile_file_refuses_a_bad_network_option_before_it_reads_the_file
     assert err.message == "file not found: absent.mds"
 
 
+def test_network_driver_resolves_a_catalog_question_before_it_uses_the_answer() -> None:
+    server = Listener(answer('{"teams":["Red","Blue"]}'))
+    try:
+        source = (
+            "---\nask: {team: {from: catalog.teams}}\n"
+            f"data: {{catalog: {{url: '{server.origin}/catalog'}}}}\n---\n"
+            "{{ask.team}} {{today}}\n"
+        )
+        network = {"allow": [server.origin]}
+        day = "2024-02-29"
+        result = m.compile(source, network=network, ask={"team": "Blue"}, today=day)
+        assert result.output == "Blue 2024-02-29\n"
+        err = raised(lambda: m.compile(source, network=network, today=day))
+        assert err.code == "mds::ask"
+        assert err.questions is not None
+        assert [(q.name, q.kind, q.choices) for q in err.questions] == [
+            ("team", "list", ["Red", "Blue"])
+        ]
+    finally:
+        server.close()
+    assert server.paths() == ["/catalog", "/catalog"]
+
+
 def test_tp116_python_part_start_and_resume_give_equal_requests_and_the_driver_output() -> None:
     server = Listener(route({"/user": '{"id": "u1"}', "/users/u1/repos": '{"count": 3}'}))
     try:

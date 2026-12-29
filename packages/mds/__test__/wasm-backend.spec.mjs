@@ -484,6 +484,7 @@ describe('wasm backend — browser shape validation', () => {
       scanImportRecords: () => [],
       preflightModule: () => '',
       preflightData: () => '',
+      preflightRuntimeOptions: () => ({}),
       compileStep: () => {},
       checkNetwork: () => null,
       netLimits: () => ({}),

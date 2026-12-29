@@ -56,7 +56,7 @@ rate_limit:
   burst: 20
 ---
 
-@import "../prompt-library/formatting.mds" as fmt
+@import "../prompt-library/_formatting.mds" as fmt
 @import "./response-schemas.mds" as schemas
 
 # {{api_name}}

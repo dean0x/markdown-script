@@ -32,10 +32,27 @@ use crate::{
 };
 
 /// The option keys of `compileStep`: the `compile` keys, then `network`.
-const COMPILE_STEP_KEYS: [&str; 5] = ["basePath", "vars", "sourceMap", "sourcesContent", "network"];
+const COMPILE_STEP_KEYS: [&str; 8] = [
+    "basePath",
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+    "ask",
+    "askShared",
+    "today",
+    "network",
+];
 
 /// The option keys of `compileFileStep`: the `compileFile` keys, then `network`.
-const COMPILE_FILE_STEP_KEYS: [&str; 4] = ["vars", "sourceMap", "sourcesContent", "network"];
+const COMPILE_FILE_STEP_KEYS: [&str; 7] = [
+    "vars",
+    "sourceMap",
+    "sourcesContent",
+    "ask",
+    "askShared",
+    "today",
+    "network",
+];
 
 /// The result of a core call. The napi prelude names its own `Result`.
 type CoreResult<T> = std::result::Result<T, MdsError>;
@@ -495,7 +512,7 @@ fn settle(
         }
         Err(error) => {
             let serialized = error.serialize();
-            let raw = create_mds_error(env, &serialized);
+            let raw = create_mds_error(env, &error, &serialized);
             if raw.is_null() {
                 return Err(napi::Error::new(Status::GenericFailure, serialized.message));
             }
@@ -634,10 +651,16 @@ mod tests {
     /// The step key lists are the sync lists, in the same order, then `network`.
     #[test]
     fn the_step_key_lists_are_the_sync_lists_then_network() {
-        assert_eq!(COMPILE_STEP_KEYS[..4], COMPILE_KEYS);
-        assert_eq!(COMPILE_FILE_STEP_KEYS[..3], COMPILE_FILE_KEYS);
-        assert_eq!(COMPILE_STEP_KEYS[4], "network");
-        assert_eq!(COMPILE_FILE_STEP_KEYS[3], "network");
+        assert_eq!(COMPILE_STEP_KEYS[..COMPILE_KEYS.len()], COMPILE_KEYS);
+        assert_eq!(
+            COMPILE_FILE_STEP_KEYS[..COMPILE_FILE_KEYS.len()],
+            COMPILE_FILE_KEYS
+        );
+        assert_eq!(COMPILE_STEP_KEYS[COMPILE_KEYS.len()..], ["network"]);
+        assert_eq!(
+            COMPILE_FILE_STEP_KEYS[COMPILE_FILE_KEYS.len()..],
+            ["network"]
+        );
     }
 
     /// The core output that the napi step tests compare the addon with.

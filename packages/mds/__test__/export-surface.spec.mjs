@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 const SHARED_TYPES = [
+  'AskQuestion',
   'BackendType',
   'CheckOptions',
   'CheckResult',

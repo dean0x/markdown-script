@@ -12,17 +12,21 @@ use held::{call_held, evaluate_held};
 
 use crate::arity::check_arity;
 use crate::ast::{
-    render_signature, required_param_count, Arg, BlockNode, Condition, Expr, ForBlock, IfBlock,
-    IncludeDirective, MessageBlock, Node,
+    render_signature, required_param_count, Arg, BlockNode, CalcOp, Condition, Expr, ForBlock,
+    IfBlock, IncludeDirective, MessageBlock, Node, OrderOp,
 };
-use crate::builtins::{Bound, BuiltinMeta};
+use crate::builtins::{get_builtin, Bound, BuiltinMeta, Handler, Output, QuoteTail};
+use crate::code_site::CodeSite;
 use crate::error::MdsError;
 use crate::limits::{
     MAX_ARRAY_ELEMENTS, MAX_DOT_SEGMENTS, MAX_ELSEIF_BRANCHES, MAX_MESSAGES_TOTAL_SIZE,
     MAX_MESSAGE_COUNT, MAX_OUTPUT_SIZE, MAX_TOTAL_FUNCTION_CALLS,
 };
-use crate::scope::{FunctionDef, PathStep, PromptText, Scope, Slot};
-use crate::value::Value;
+use crate::safe_text::{heading_before, HeadingTail};
+use crate::scope::{BindingOrigin, FunctionDef, PathStep, PromptBinding, Scope, Slot};
+use crate::value::{check_number, Value, MAX_EXACT_INTEGER};
+
+const MAX_CALCULATION_INTEGER: u64 = MAX_EXACT_INTEGER - 1;
 
 /// Maximum call depth to prevent stack overflow from deeply nested calls.
 const MAX_CALL_DEPTH: usize = 128;
@@ -64,12 +68,17 @@ pub(crate) struct EvalBudget {
     message_bytes: usize,
     function_calls: usize,
     pub(crate) mem: MemBudget,
+    pub(crate) today: Option<crate::Date>,
+    pub(crate) emitted_code: bool,
+    code_site: CodeSite,
 }
 
 impl EvalBudget {
     pub(crate) fn start_module(&mut self) -> &mut Self {
         self.iterations = 0;
         self.message_bytes = 0;
+        self.emitted_code = false;
+        self.code_site = CodeSite::default();
         self
     }
 
@@ -115,6 +124,7 @@ pub(crate) struct EvalContext<'a> {
     ///
     /// Irrelevant (always `false`) when `map` is `None` — zero-cost path.
     fn_body_owned: bool,
+    print: PrintState,
     /// Display path of the current module, used for `type_mismatch_at` spans.
     ///
     /// Matches the `file_str` field in `ModuleCtx` (`resolver/context.rs`).  Set to `""`
@@ -142,6 +152,75 @@ pub(crate) struct EvalContext<'a> {
     body_origin: Option<crate::sourcemap::Origin>,
 }
 
+#[derive(Clone, Copy)]
+struct PrintState {
+    // Inside an expression whose output belongs to another operation.
+    held_value: bool,
+    // The current expression read data or produced a block through another operation.
+    data_value: bool,
+    // The current printed fragment contains a code block.
+    emitted_code: bool,
+    // The caller cannot join its text to a code span at this buffer's edges.
+    span_edges: bool,
+    // A define starts on a heading line in its caller.
+    heading_first: bool,
+    // Possible heading syntax at the end of a fragment.
+    heading_after: HeadingTail,
+    // Context for the last line of a directly printed quote.
+    quote_tail: QuoteTail,
+}
+
+impl PrintState {
+    fn new() -> Self {
+        Self {
+            held_value: false,
+            data_value: false,
+            emitted_code: false,
+            span_edges: true,
+            heading_first: false,
+            heading_after: HeadingTail::SameLine,
+            quote_tail: QuoteTail::default(),
+        }
+    }
+
+    fn begin_expression(&mut self) -> Self {
+        let outer = *self;
+        self.data_value = false;
+        self.emitted_code = false;
+        outer
+    }
+
+    fn end_expression(&mut self, outer: Self, output: Output) -> (bool, bool) {
+        let data = self.data_value;
+        let code = !self.held_value && (output == Output::Code || self.emitted_code);
+        *self = outer;
+        self.data_value |= data;
+        self.emitted_code |= code;
+        (data, code)
+    }
+}
+
+impl<'a> EvalContext<'a> {
+    fn new(
+        file: &'a str,
+        source: &'a str,
+        warnings: &'a mut Vec<String>,
+        budget: EvalBudget,
+    ) -> Self {
+        Self {
+            call_stack: Vec::new(),
+            budget,
+            warnings,
+            map: None,
+            fn_body_owned: false,
+            print: PrintState::new(),
+            file,
+            source,
+            body_origin: None,
+        }
+    }
+}
+
 /// Evaluate a module body into a final rendered string.
 ///
 /// Warnings (e.g. empty `@include`) are appended to `warnings`.
@@ -166,8 +245,17 @@ pub fn evaluate(
         source,
         &mut EvalBudget::default(),
         &mut out,
+        EvalEnd::Entry,
     )?;
     Ok(out)
+}
+
+/// A prompt is cached before its caller is known. A spliced region is not.
+#[derive(Clone, Copy)]
+pub(crate) enum EvalEnd {
+    Entry,
+    Prompt,
+    Region(HeadingTail),
 }
 
 /// Evaluate a module body with the caller's cumulative budget.
@@ -175,6 +263,7 @@ pub fn evaluate(
 /// Used to evaluate several node slices that make up ONE module (the spliced regions
 /// of an `@extends` chain) under one set of caps. `budget` holds the running totals
 /// when this returns, on success and on error alike. Append to the caller's `out`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_seeded(
     nodes: &[Node],
     scope: &mut Scope,
@@ -183,18 +272,14 @@ pub(crate) fn evaluate_seeded(
     source: &str,
     budget: &mut EvalBudget,
     out: &mut String,
+    end: EvalEnd,
 ) -> Result<(), MdsError> {
-    let mut ctx = EvalContext {
-        call_stack: Vec::new(),
-        budget: *budget,
-        warnings,
-        map: None,
-        fn_body_owned: false,
-        file,
-        source,
-        body_origin: None,
-    };
-    let result = evaluate_nodes(nodes, scope, &mut ctx, out);
+    let mut ctx = EvalContext::new(file, source, warnings, *budget);
+    if let EvalEnd::Region(after) = end {
+        ctx.print.heading_after = after;
+    }
+    let result = evaluate_region(nodes, scope, &mut ctx, out, matches!(end, EvalEnd::Entry));
+    ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result
 }
@@ -228,6 +313,7 @@ fn evaluate_with_map(
         builder,
         &mut EvalBudget::default(),
         &mut out,
+        EvalEnd::Entry,
     )?;
     Ok((out, map))
 }
@@ -255,6 +341,7 @@ pub(crate) fn evaluate_with_map_seeded(
     builder: crate::sourcemap::MapBuilder,
     budget: &mut EvalBudget,
     out: &mut String,
+    end: EvalEnd,
 ) -> Result<crate::sourcemap::MapBuilder, MdsError> {
     // Take the current source's Origin before moving builder into EvalContext.map.
     // This is the single source of truth for diagnostic span attribution —
@@ -270,17 +357,13 @@ pub(crate) fn evaluate_with_map_seeded(
             "internal: MapBuilder current_src names no registered source — compiler bug",
         )
     })?;
-    let mut ctx = EvalContext {
-        call_stack: Vec::new(),
-        budget: *budget,
-        warnings,
-        map: Some(builder),
-        fn_body_owned: false,
-        file: &origin.display,
-        source: &origin.source,
-        body_origin: None,
-    };
-    let result = evaluate_nodes(nodes, scope, &mut ctx, out);
+    let mut ctx = EvalContext::new(&origin.display, &origin.source, warnings, *budget);
+    ctx.map = Some(builder);
+    if let EvalEnd::Region(after) = end {
+        ctx.print.heading_after = after;
+    }
+    let result = evaluate_region(nodes, scope, &mut ctx, out, matches!(end, EvalEnd::Entry));
+    ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result?;
     ctx.map.take().ok_or_else(|| {
@@ -294,155 +377,733 @@ fn evaluate_nodes(
     ctx: &mut EvalContext,
     out: &mut String,
 ) -> Result<(), MdsError> {
+    evaluate_region(nodes, scope, ctx, out, false)
+}
+
+fn evaluate_region(
+    nodes: &[Node],
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+    out: &mut String,
+    known_end: bool,
+) -> Result<(), MdsError> {
     let start_len = out.len();
     // The cursor is absolute even when a function body uses a separate buffer.
     let saved_cursor = ctx.map.as_ref().map_or(0, |map| map.cursor);
 
-    for node in nodes {
+    for (index, node) in nodes.iter().enumerate() {
         let mark = ctx.budget.mem.mark();
-        let result = (|| -> Result<(), MdsError> {
-            let abs_out = saved_cursor + (out.len() - start_len) as u32;
-            let slot;
-            let rendered;
-            let included;
-            // Child bodies append to `out` directly. Leaf text uses one capped append.
-            let piece = match node {
-                Node::Text(t) => {
-                    if let Some(ref mut map) = ctx.map {
-                        if map.suppress == 0 {
-                            // Enforced in release builds too (#220): `cursor` is the absolute
-                            // output position every following segment is computed from, so a
-                            // desynchronised cursor mis-attributes the whole rest of the map
-                            // in silence — a source map that points at the wrong bytes is
-                            // worse than no source map. Only a defect in the arms that
-                            // re-anchor the cursor can trip it; no template input can.
-                            // Cost: one u32 compare per node, only while a source map is
-                            // being recorded.
-                            assert_eq!(
-                                map.cursor, abs_out,
-                                "source-map cursor desynchronised from the output length at \
-                             a Text node: every following segment would map to the wrong \
-                             output offset"
-                            );
-                            // A marked opener maps its kept prefix plus one byte.
-                            // The added LF maps to the first source byte after that prefix.
-                            map.push_segment(abs_out, t.offset as u32, t.text.len() as u32);
-                        }
-                    }
-                    Some(t.text.as_str())
+        let abs_out = saved_cursor + (out.len() - start_len) as u32;
+        let result = match node {
+            Node::Interpolation(interp) => evaluate_interpolation(
+                interp,
+                PrintPlace {
+                    nodes,
+                    index,
+                    known_end,
+                    abs_out,
+                },
+                scope,
+                ctx,
+                out,
+            ),
+            _ => {
+                let previous = ctx.print.heading_after;
+                if matches!(node, Node::If(_) | Node::For(_) | Node::Block(_)) {
+                    ctx.print.heading_after =
+                        heading_after_block(&nodes[index + 1..], known_end, previous, scope);
                 }
-                Node::EscapedBrace { offset } => {
-                    if let Some(ref mut map) = ctx.map {
-                        if map.suppress == 0 {
-                            // Enforced in release too (#220); see the Text arm above.
-                            assert_eq!(
-                                map.cursor, abs_out,
-                                "source-map cursor desynchronised from the output length at \
-                             an EscapedBrace node: every following segment would map to \
-                             the wrong output offset"
-                            );
-                            // Source span: `\{{` is 3 source bytes (backslash + two braces).
-                            map.push_segment(abs_out, *offset as u32, 3);
-                        }
-                    }
-                    Some("{{")
-                }
-                Node::Interpolation(interp) => {
-                    // S8: reset ownership flag before each call so arg-evaluation
-                    // side-effects from nested S8 calls don't corrupt the outer arm.
-                    ctx.fn_body_owned = false;
-                    if let Some(ref mut map) = ctx.map {
-                        if map.suppress == 0 {
-                            // Assert cursor invariant before anchoring.  On the S8 path,
-                            // invoke_function will read this anchor as the body's base
-                            // output position.
-                            // Enforced in release too (#220); see the Text arm above.
-                            assert_eq!(
-                                map.cursor, abs_out,
-                                "source-map cursor desynchronised from the output length at \
-                             an Interpolation node: every following segment would map to \
-                             the wrong output offset"
-                            );
-                        }
-                        // Always anchor cursor so inner evaluate_nodes invocations
-                        // (invoke_function / S8 body descent) start from the correct
-                        // absolute position.
-                        map.cursor = abs_out;
-                    }
-                    slot = evaluate_expr(&interp.expr, scope, ctx)?;
-                    rendered = render_expr(&interp.expr, &slot, &mut ctx.budget.mem)?;
-                    if let Some(ref mut map) = ctx.map {
-                        if map.suppress == 0 && !ctx.fn_body_owned {
-                            // S3 path: body was suppressed; record the call-site span.
-                            // On the S8 path, invoke_function already pushed fine-grained
-                            // body segments attributed to the definition file — skip here.
-                            map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
-                        }
-                    }
-                    Some(rendered.as_ref())
-                }
-                Node::If(block) => {
-                    if let Some(ref mut map) = ctx.map {
-                        map.cursor = abs_out;
-                    }
-                    evaluate_if(block, scope, ctx, out)?;
-                    None
-                }
-                Node::For(block) => {
-                    if let Some(ref mut map) = ctx.map {
-                        map.cursor = abs_out;
-                    }
-                    evaluate_for(block, scope, ctx, out)?;
-                    None
-                }
-                Node::Define(_) | Node::Import(_) | Node::Export(_) => {
-                    // The resolver handles these directives.
-                    return Ok(());
-                }
-                Node::Include(inc) => {
-                    if let Some(ref mut map) = ctx.map {
-                        map.cursor = abs_out;
-                    }
-                    included = evaluate_include(inc, scope, ctx)?;
-                    included.as_deref()
-                }
-                Node::Message(block) => {
-                    // Text mode: render the body inline, ignoring the role marker.
-                    // This maintains full backward compatibility — @message blocks are
-                    // transparent when compiling to plain text.
-                    if let Some(ref mut map) = ctx.map {
-                        map.cursor = abs_out;
-                    }
-                    evaluate_nodes(&block.body, scope, ctx, out)?;
-                    None
-                }
-                Node::Block(block) => {
-                    // Standalone mode: render the block's default body inline.
-                    // The block markers are invisible in text output — @block is a
-                    // transparent wrapper in non-extending files. An `@extends` chain
-                    // never reaches this arm: the resolver evaluates each block's
-                    // effective body (base default or child override) as its own region.
-                    if let Some(ref mut map) = ctx.map {
-                        map.cursor = abs_out;
-                    }
-                    evaluate_block(block, scope, ctx, out)?;
-                    None
-                }
-            };
-            if let Some(piece) = piece {
-                push_capped(out, piece, &mut ctx.budget.mem)?;
+                let result = evaluate_other_node(
+                    node,
+                    abs_out,
+                    &nodes[index + 1..],
+                    known_end,
+                    scope,
+                    ctx,
+                    out,
+                );
+                ctx.print.heading_after = previous;
+                result
             }
-            // Re-anchor after the node, including after an empty child body.
-            if let Some(ref mut map) = ctx.map {
-                map.cursor = saved_cursor + (out.len() - start_len) as u32;
-            }
-            Ok(())
-        })();
+        };
         ctx.budget.mem.release_to(mark);
         result?;
+        // Re-anchor after the node, including after an empty child body.
+        if let Some(ref mut map) = ctx.map {
+            map.cursor = saved_cursor + (out.len() - start_len) as u32;
+        }
     }
 
     Ok(())
+}
+
+#[inline(never)]
+fn evaluate_other_node(
+    node: &Node,
+    abs_out: u32,
+    after: &[Node],
+    known_end: bool,
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+    out: &mut String,
+) -> Result<(), MdsError> {
+    let piece = match node {
+        Node::Text(t) => {
+            if let Some(ref mut map) = ctx.map {
+                if map.suppress == 0 {
+                    // Enforced in release builds too (#220): `cursor` is the absolute
+                    // output position every following segment is computed from, so a
+                    // desynchronised cursor mis-attributes the whole rest of the map
+                    // in silence — a source map that points at the wrong bytes is
+                    // worse than no source map. Only a defect in the arms that
+                    // re-anchor the cursor can trip it; no template input can.
+                    // Cost: one u32 compare per node, only while a source map is
+                    // being recorded.
+                    assert_eq!(
+                        map.cursor, abs_out,
+                        "source-map cursor desynchronised from the output length at \
+                     a Text node: every following segment would map to the wrong \
+                     output offset"
+                    );
+                    // A marked opener maps its kept prefix plus one byte.
+                    // The added LF maps to the first source byte after that prefix.
+                    map.push_segment(abs_out, t.offset as u32, t.text.len() as u32);
+                }
+            }
+            Some(t.text.as_str())
+        }
+        Node::EscapedBrace { offset } => {
+            if let Some(ref mut map) = ctx.map {
+                if map.suppress == 0 {
+                    // Enforced in release too (#220); see the Text arm above.
+                    assert_eq!(
+                        map.cursor, abs_out,
+                        "source-map cursor desynchronised from the output length at \
+                     an EscapedBrace node: every following segment would map to \
+                     the wrong output offset"
+                    );
+                    // Source span: `\{{` is 3 source bytes (backslash + two braces).
+                    map.push_segment(abs_out, *offset as u32, 3);
+                }
+            }
+            Some("{{")
+        }
+        Node::Interpolation(_) => return Err(MdsError::internal()),
+        Node::If(block) => {
+            if let Some(ref mut map) = ctx.map {
+                map.cursor = abs_out;
+            }
+            evaluate_if(block, scope, ctx, out)?;
+            None
+        }
+        Node::For(block) => {
+            if let Some(ref mut map) = ctx.map {
+                map.cursor = abs_out;
+            }
+            evaluate_for(block, scope, ctx, out)?;
+            None
+        }
+        Node::Define(_) | Node::Import(_) | Node::Export(_) => {
+            // The resolver handles these directives.
+            return Ok(());
+        }
+        Node::Include(inc) => {
+            if let Some(ref mut map) = ctx.map {
+                map.cursor = abs_out;
+            }
+            evaluate_include(inc, after, known_end, scope, ctx, out)?;
+            None
+        }
+        Node::Message(block) => {
+            // Text mode: render the body inline, ignoring the role marker.
+            // This maintains full backward compatibility — @message blocks are
+            // transparent when compiling to plain text.
+            if let Some(ref mut map) = ctx.map {
+                map.cursor = abs_out;
+            }
+            evaluate_nodes(&block.body, scope, ctx, out)?;
+            None
+        }
+        Node::Block(block) => {
+            // Standalone mode: render the block's default body inline.
+            // The block markers are invisible in text output — @block is a
+            // transparent wrapper in non-extending files. An `@extends` chain
+            // never reaches this arm: the resolver evaluates each block's
+            // effective body (base default or child override) as its own region.
+            if let Some(ref mut map) = ctx.map {
+                map.cursor = abs_out;
+            }
+            evaluate_block(block, scope, ctx, out)?;
+            None
+        }
+    };
+    if let Some(piece) = piece {
+        push_capped(out, piece, &mut ctx.budget.mem)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn prepare_interpolation(
+    abs_out: u32,
+    expr: &Expr,
+    scope: &Scope,
+    ctx: &mut EvalContext,
+    out: &str,
+    after: &[Node],
+    known_end: bool,
+) -> (bool, bool, Output) {
+    // S8: reset ownership flag before each call so arg-evaluation
+    // side-effects from nested S8 calls don't corrupt the outer arm.
+    ctx.fn_body_owned = false;
+    if let Some(ref mut map) = ctx.map {
+        if map.suppress == 0 {
+            // Assert cursor invariant before anchoring.  On the S8 path,
+            // invoke_function will read this anchor as the body's base
+            // output position.
+            // Enforced in release too (#220); see the Text arm above.
+            assert_eq!(
+                map.cursor, abs_out,
+                "source-map cursor desynchronised from the output length at \
+             an Interpolation node: every following segment would map to \
+             the wrong output offset"
+            );
+        }
+        // Always anchor cursor so inner evaluate_nodes invocations
+        // (invoke_function / S8 body descent) start from the correct
+        // absolute position.
+        map.cursor = abs_out;
+    }
+    let edges = ctx.print.span_edges;
+    let reaches_data = !ctx.print.held_value && scope.reaches_data();
+    let define = reaches_data && is_define_call(expr, scope);
+    if define {
+        ctx.print.heading_after =
+            heading_tail(after, known_end, ctx.print.heading_after, false, scope);
+        ctx.print.heading_first = ctx.print.heading_after != HeadingTail::NotTrailing
+            && heading_before(out, ctx.print.heading_first, HeadingTail::SameLine, edges);
+        // A function body has its own buffer. Its edges qualify
+        // only when the caller cannot merge either tick run.
+        ctx.print.span_edges = edges && (out.is_empty() || out.ends_with("\n\n"))
+            && after.first().is_none_or(|node| {
+                matches!(node, Node::Text(t) if !t.text.is_empty() && !t.text.starts_with('`'))
+            });
+    }
+    let output = match expr {
+        Expr::Call { name, .. } if !define => get_builtin(name)
+            .map(|meta| meta.handler.output())
+            .filter(|&output| output == Output::Plain || scope.get_function(name).is_none())
+            .unwrap_or(Output::Plain),
+        _ => Output::Plain,
+    };
+    (reaches_data, define, output)
+}
+
+fn evaluate_interpolation(
+    interp: &crate::ast::Interpolation,
+    place: PrintPlace<'_>,
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+    out: &mut String,
+) -> Result<(), MdsError> {
+    let PrintPlace {
+        nodes,
+        index,
+        known_end,
+        abs_out,
+    } = place;
+    let outer = ctx.print.begin_expression();
+    let (reaches_data, define, output) = prepare_interpolation(
+        abs_out,
+        &interp.expr,
+        scope,
+        ctx,
+        out,
+        &nodes[index + 1..],
+        known_end,
+    );
+    if output == Output::Quote {
+        ctx.print.quote_tail = quote_tail(out, &nodes[index + 1..], known_end, scope, ctx);
+    }
+    let evaluated = evaluate_expr(&interp.expr, scope, ctx);
+    ctx.print.emitted_code |= matches!(&interp.expr, Expr::Var(name)
+        if scope.imported_prompt(name) == Some(PromptBinding::Code));
+    let (data_value, code) = ctx.print.end_expression(outer, output);
+    let slot = evaluated.map_err(|error| {
+        if matches!(interp.expr, Expr::Calc(..)) {
+            locate_expression_error(error, ctx, interp.offset, Some(interp.len))
+        } else {
+            error
+        }
+    })?;
+    let mode = print_mode(
+        &interp.expr,
+        &slot,
+        scope,
+        PrintEffects {
+            held: ctx.print.held_value,
+            code,
+            output,
+            define: define || data_value && is_define_call(&interp.expr, scope),
+            data_value,
+            reaches_data,
+        },
+    );
+    print_interpolation(interp, &slot, place, mode, scope, ctx, out)
+}
+
+struct PrintPlace<'a> {
+    nodes: &'a [Node],
+    index: usize,
+    known_end: bool,
+    abs_out: u32,
+}
+
+struct PrintEffects {
+    held: bool,
+    code: bool,
+    output: Output,
+    define: bool,
+    data_value: bool,
+    reaches_data: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RawReason {
+    HeldExpression,
+    AuthorValue,
+    Scalar,
+    LocalPageBody,
+    ImportedPrompt { data: bool },
+    DirectQuote,
+    RenderedDefine { guard_escape: bool },
+    CodeBlock { imported_prompt: bool },
+}
+
+#[derive(Clone, Copy)]
+enum PrintMode {
+    Safe,
+    Raw(RawReason),
+}
+
+fn print_mode(expr: &Expr, slot: &Slot, scope: &Scope, effects: PrintEffects) -> PrintMode {
+    use RawReason::*;
+    let imported_prompt =
+        || matches!(expr, Expr::Var(name) if scope.imported_prompt(name).is_some());
+    let reason = if effects.code {
+        CodeBlock {
+            imported_prompt: imported_prompt(),
+        }
+    } else if effects.held {
+        HeldExpression
+    } else if effects.define {
+        RenderedDefine {
+            guard_escape: effects.reaches_data,
+        }
+    } else if effects.output == Output::Quote {
+        DirectQuote
+    } else if !matches!(
+        slot.get(),
+        Some(Value::String(_) | Value::Array(_) | Value::Number(_))
+    ) {
+        Scalar
+    } else if imported_prompt() {
+        ImportedPrompt {
+            data: effects.data_value,
+        }
+    } else if is_local_page_body(expr, scope) {
+        LocalPageBody
+    } else if !effects.data_value {
+        AuthorValue
+    } else {
+        return PrintMode::Safe;
+    };
+    PrintMode::Raw(reason)
+}
+
+// Keep render-only work off the stack while the evaluator descends into a define.
+#[inline(never)]
+fn print_interpolation(
+    interp: &crate::ast::Interpolation,
+    slot: &Slot,
+    place: PrintPlace<'_>,
+    mode: PrintMode,
+    scope: &Scope,
+    ctx: &mut EvalContext,
+    out: &mut String,
+) -> Result<(), MdsError> {
+    let PrintPlace {
+        nodes,
+        index,
+        known_end,
+        abs_out,
+    } = place;
+    let edges = ctx.print.span_edges;
+    let rendered = render_expr(&interp.expr, slot, &mut ctx.budget.mem)?;
+    // A define has its own buffer. Protect escapes at its start.
+    let prefix = match mode {
+        PrintMode::Raw(RawReason::CodeBlock { .. }) => code_prefix(
+            out,
+            &nodes[index + 1..],
+            &rendered,
+            &mut ctx.budget.code_site,
+        )
+        .map_err(|error| locate_expression_error(error, ctx, interp.offset, Some(interp.len)))?,
+        PrintMode::Raw(RawReason::RenderedDefine { guard_escape: true })
+            if crate::safe_text::guard_rendered_escape(out, &rendered) =>
+        {
+            "\\"
+        }
+        _ => "",
+    };
+    if !prefix.is_empty() {
+        push_capped(out, prefix, &mut ctx.budget.mem)?;
+        if let Some(map) = ctx
+            .map
+            .as_mut()
+            .filter(|m| m.suppress == 0 && ctx.fn_body_owned)
+        {
+            map.shift_segments(abs_out, prefix.len() as u32);
+        }
+    }
+    if let Some(ref mut map) = ctx.map {
+        if map.suppress == 0 && !ctx.fn_body_owned {
+            // S3 path: body was suppressed; record the call-site span.
+            // On the S8 path, invoke_function already pushed fine-grained
+            // body segments attributed to the definition file — skip here.
+            map.push_segment(abs_out, interp.offset as u32, interp.len as u32);
+        }
+    }
+    if matches!(mode, PrintMode::Safe) {
+        let code = edges
+            && index
+                .checked_sub(1)
+                .and_then(|i| nodes.get(i))
+                .is_some_and(|node| matches!(node, Node::Text(t) if t.text.ends_with('`')))
+            && nodes.get(index + 1).is_some_and(|node| {
+                matches!(node, Node::Text(t) if (t.text.len() > 1 || index + 2 == nodes.len())
+                    && crate::safe_text::code_span(out, &t.text))
+            });
+        let place = safe_text_place(
+            out,
+            &nodes[index + 1..],
+            rendered.as_ref(),
+            edges,
+            known_end,
+            scope,
+            ctx,
+        );
+        let text = crate::safe_text::SafeText::new(rendered.as_ref(), code, place);
+        let prefix = text.prefix_slash(out);
+        let len = text.render(prefix, MAX_OUTPUT_SIZE - out.len(), None)?;
+        reserve_capped(out, len, &mut ctx.budget.mem)?;
+        text.render(prefix, len, Some(out))?;
+    } else if matches!(
+        mode,
+        PrintMode::Raw(
+            RawReason::ImportedPrompt { data: true }
+                | RawReason::CodeBlock {
+                    imported_prompt: true
+                }
+        )
+    ) {
+        push_prompt(out, &rendered, &nodes[index + 1..], known_end, scope, ctx)?;
+    } else {
+        push_capped(out, rendered.as_ref(), &mut ctx.budget.mem)?;
+    }
+    Ok(())
+}
+
+fn code_prefix(
+    before: &str,
+    after: &[Node],
+    rendered: &str,
+    site: &mut CodeSite,
+) -> Result<&'static str, MdsError> {
+    let at_start = before.is_empty() || before.ends_with(['\n', '\r']);
+    let after_break = match after.first() {
+        None => true,
+        Some(Node::Text(text)) => text.text.trim_start_matches('\r').starts_with('\n'),
+        _ => false,
+    };
+    if !at_start || !after_break {
+        return Err(MdsError::builtin_error("code() must be alone on its line."));
+    }
+    if site.is_blocked(before) {
+        return Err(MdsError::builtin_error(
+            "Print code() outside of raw HTML or an open fence.",
+        ));
+    }
+    let before = before.trim_end_matches('\r');
+    let prefix = if before.is_empty() {
+        ""
+    } else if let Some(previous) = before.strip_suffix('\n') {
+        if previous.trim_end_matches('\r').ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        }
+    } else {
+        "\n\n"
+    };
+    Ok(
+        if !prefix.is_empty() && rendered.trim_start_matches('\r').starts_with('\n') {
+            &prefix[1..]
+        } else {
+            prefix
+        },
+    )
+}
+
+#[inline(never)]
+fn quote_tail(
+    before: &str,
+    after: &[Node],
+    known_end: bool,
+    scope: &Scope,
+    ctx: &EvalContext,
+) -> QuoteTail {
+    let place = safe_text_place(before, after, "|", true, known_end, scope, ctx);
+    let tail = heading_tail(after, known_end, ctx.print.heading_after, false, scope);
+    QuoteTail {
+        next: place.next,
+        protect_pipe: place.protect_pipe,
+        heading: tail.can_underline()
+            || heading_before(before, ctx.print.heading_first, tail, true),
+    }
+}
+
+fn safe_text_place<'a>(
+    before: &'a str,
+    nodes: &[Node],
+    value: &str,
+    start_known: bool,
+    end_known: bool,
+    scope: &Scope,
+    ctx: &EvalContext,
+) -> crate::safe_text::Place<'a> {
+    use crate::safe_text::{bounded_prefix, table_delimiter, Place, PLACE_BYTES};
+
+    let stable_text = |text: &str| {
+        ctx.call_stack.is_empty() || !bounded_prefix(text, PLACE_BYTES).trim().is_empty()
+    };
+    let next = match nodes {
+        [Node::Text(text), ..] if stable_text(&text.text) => text.text.chars().next().map(Some),
+        [] if end_known => Some(None),
+        _ => None,
+    };
+    let protect_pipe = value.contains('|') && {
+        let mut left = PLACE_BYTES;
+        let mut protect = !end_known || nodes.len() > 32;
+        for (index, node) in nodes.iter().take(32).enumerate() {
+            match node {
+                Node::Interpolation(_) => (),
+                Node::Text(text) => {
+                    let sample = bounded_prefix(&text.text, left);
+                    let len = sample.len();
+                    let (line, rest) = sample
+                        .split_once('\n')
+                        .map_or((sample, None), |(line, rest)| (line, Some(rest)));
+                    if line.contains('|') {
+                        protect = true;
+                        break;
+                    }
+                    if let Some(rest) = rest {
+                        let next_line = rest.split('\n').next().unwrap_or_default();
+                        protect = !stable_text(rest)
+                            || table_delimiter(next_line)
+                            || (!rest.contains('\n')
+                                && (len < text.text.len()
+                                    || (rest.is_empty()
+                                        && (!end_known || index + 1 != nodes.len()))));
+                        break;
+                    }
+                    if len < text.text.len() {
+                        protect = true;
+                        break;
+                    }
+                    left -= len;
+                }
+                _ => {
+                    protect = true;
+                    break;
+                }
+            }
+        }
+        protect
+    };
+    let heading = value.contains(['{', '}'])
+        && heading_before(
+            before,
+            ctx.print.heading_first,
+            heading_tail(nodes, end_known, ctx.print.heading_after, false, scope),
+            start_known,
+        );
+    Place {
+        before,
+        start_known,
+        next,
+        protect_pipe,
+        heading,
+        list_suffix: matches!(nodes.first(), Some(Node::Text(t)) if t.text
+            .strip_prefix(['.', ')']).is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n']))),
+    }
+}
+
+/// Check the rest of a heading line and the line that could underline it.
+#[inline(never)]
+fn heading_tail(
+    nodes: &[Node],
+    end_known: bool,
+    inherited: HeadingTail,
+    mut line_start: bool,
+    scope: &Scope,
+) -> HeadingTail {
+    use crate::safe_text::{bounded_prefix, PLACE_BYTES};
+    use HeadingTail::*;
+
+    let end = if end_known { SameLine } else { inherited };
+    let mut left = PLACE_BYTES;
+    let mut unindented = true;
+    let mut skipped_inline = false;
+    for (index, node) in nodes.iter().take(32).enumerate() {
+        let Node::Text(text) = node else {
+            // A direct data read can be empty, but cannot add a line or underline.
+            if let Node::Interpolation(interp) = node {
+                let data = match &interp.expr {
+                    Expr::Var(name) => {
+                        scope.is_data_binding(name) && scope.imported_prompt(name).is_none()
+                    }
+                    Expr::MemberAccess { object, .. } => {
+                        scope.is_data_binding(object) && !is_local_page_body(&interp.expr, scope)
+                    }
+                    _ => false,
+                };
+                if data {
+                    skipped_inline |= !line_start;
+                    continue;
+                }
+            }
+            return Underline;
+        };
+        let sample = bounded_prefix(&text.text, left);
+        let cut = sample.len() != text.text.len();
+        left -= sample.len();
+        let next = if line_start {
+            sample
+        } else {
+            let (suffix, next) = sample
+                .split_once('\n')
+                .map_or((sample, None), |(a, b)| (a, Some(b)));
+            if next.is_none() && cut {
+                return Underline;
+            }
+            let suffix = suffix.trim();
+            if !suffix.contains('}') && !suffix.bytes().all(|b| b == b'#') {
+                // A later node can still close an attribute on this line.
+                if next.is_none() && index + 1 < nodes.len() {
+                    continue;
+                }
+                if skipped_inline
+                    && !end_known
+                    && index + 1 == nodes.len()
+                    && next.is_none_or(|rest| rest.trim().is_empty())
+                {
+                    return inherited;
+                }
+                return NotTrailing;
+            }
+            let Some(next) = next else { continue };
+            line_start = true;
+            next
+        };
+        let (line, newline) = next
+            .split_once('\n')
+            .map_or((next, false), |(s, _)| (s, true));
+        let marks = line.trim_matches([' ', '\t', '\r', '>']);
+        if let Some(&mark) = marks.as_bytes().first() {
+            if !matches!(mark, b'-' | b'=') || !marks.bytes().all(|b| b == mark) {
+                return SameLine;
+            }
+            return if unindented && line.as_bytes().first() == Some(&mark) {
+                UnindentedUnderline
+            } else {
+                Underline
+            };
+        }
+        if newline {
+            return SameLine;
+        }
+        if cut {
+            return Underline;
+        }
+        unindented &= line.is_empty();
+    }
+    if nodes.len() > 32 || !unindented && end == UnindentedUnderline {
+        Underline
+    } else {
+        end
+    }
+}
+
+pub(crate) fn heading_after_block(
+    nodes: &[Node],
+    end_known: bool,
+    inherited: HeadingTail,
+    scope: &Scope,
+) -> HeadingTail {
+    let at_start = heading_tail(nodes, end_known, inherited, true, scope);
+    if at_start.can_underline() {
+        at_start
+    } else {
+        match heading_tail(nodes, end_known, inherited, false, scope) {
+            HeadingTail::NotTrailing => HeadingTail::SameLine,
+            tail => tail,
+        }
+    }
+}
+
+/// Cached Markdown does not see its caller's underline or heading line.
+#[inline(never)]
+fn push_prompt(
+    out: &mut String,
+    text: &str,
+    after: &[Node],
+    known_end: bool,
+    scope: &Scope,
+    ctx: &mut EvalContext,
+) -> Result<(), MdsError> {
+    let tail = text.trim_end();
+    let lines = text[tail.len()..]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .take(2)
+        .count();
+    if tail.ends_with('}') && lines < 2 {
+        let heading = heading_tail(after, known_end, ctx.print.heading_after, lines == 1, scope);
+        if !heading.can_underline()
+            && (tail.contains('\n') || !heading_before(out, ctx.print.heading_first, heading, true))
+        {
+            return push_capped(out, text, &mut ctx.budget.mem);
+        }
+        let at = tail.len() - 1;
+        let entity = "&#125;";
+        reserve_capped(
+            out,
+            text.len()
+                .checked_add(entity.len() - 1)
+                .ok_or_else(MdsError::output_size_exceeded)?,
+            &mut ctx.budget.mem,
+        )?;
+        if let Some(map) = ctx.map.as_mut().filter(|map| map.suppress == 0) {
+            map.shift_segments(map.cursor + at as u32 + 1, entity.len() as u32 - 1);
+        }
+        out.push_str(&text[..at]);
+        out.push_str(entity);
+        out.push_str(&text[at + 1..]);
+        return Ok(());
+    }
+    push_capped(out, text, &mut ctx.budget.mem)
 }
 
 /// Append `add` to `out` after the size and memory checks pass.
@@ -455,9 +1116,15 @@ fn evaluate_nodes(
 ///
 /// The memory budget also counts the capacity of each live output buffer.
 fn push_capped(out: &mut String, add: &str, mem: &mut MemBudget) -> Result<(), MdsError> {
+    reserve_capped(out, add.len(), mem)?;
+    out.push_str(add);
+    Ok(())
+}
+
+fn reserve_capped(out: &mut String, len: usize, mem: &mut MemBudget) -> Result<(), MdsError> {
     let needed = out
         .len()
-        .checked_add(add.len())
+        .checked_add(len)
         .filter(|&needed| needed <= MAX_OUTPUT_SIZE)
         .ok_or_else(MdsError::output_size_exceeded)?;
     if needed > out.capacity() {
@@ -473,7 +1140,6 @@ fn push_capped(out: &mut String, add: &str, mem: &mut MemBudget) -> Result<(), M
             mem.charge(Part::Buffers, Some(out.capacity() - target))?;
         }
     }
-    out.push_str(add);
     Ok(())
 }
 
@@ -490,19 +1156,25 @@ fn evaluate_block(
     evaluate_nodes(&block.body, scope, ctx, out)
 }
 
-/// Return the bound slot only if its projection still refers to a value.
-fn resolve_var(name: &str, scope: &Scope) -> Result<Slot, MdsError> {
-    scope
-        .get_slot(name)
-        .filter(|slot| slot.get().is_some())
-        .cloned()
-        .ok_or_else(|| {
-            if scope.is_pending_data(name) {
-                MdsError::internal()
-            } else {
-                MdsError::undefined_var(name)
-            }
-        })
+/// Resolve an author binding before the host day.
+fn resolve_var(name: &str, scope: &Scope, ctx: &mut EvalContext) -> Result<Slot, MdsError> {
+    if let Some(slot) = scope.get_slot(name).filter(|slot| slot.get().is_some()) {
+        ctx.print.data_value |= scope.reaches_data() && scope.is_data_binding(name);
+        return Ok(slot.clone());
+    }
+    if scope.is_pending_data(name) {
+        return Err(MdsError::internal());
+    }
+    if !scope.can_use_today(name) {
+        return Err(MdsError::undefined_var(name));
+    }
+    let day = ctx.budget.today.ok_or_else(|| {
+        MdsError::invalid_options(
+            "Set the today option to a UTC date. For mds build, use --today YYYY-MM-DD.",
+        )
+    })?;
+    charge_literal(&mut ctx.budget.mem, 0)?;
+    Ok(Slot::from(Value::Date(day)))
 }
 
 fn invalid_projection() -> MdsError {
@@ -514,14 +1186,14 @@ fn resolve_dot_path(
     root: &str,
     fields: &[String],
     scope: &Scope,
-    mem: &mut MemBudget,
+    ctx: &mut EvalContext,
 ) -> Result<Slot, MdsError> {
     if fields.len() > MAX_DOT_SEGMENTS {
         return Err(MdsError::syntax(format!(
             "dot path exceeds maximum segment count of {MAX_DOT_SEGMENTS}"
         )));
     }
-    let mut current = resolve_var(root, scope)?;
+    let mut current = resolve_var(root, scope, ctx)?;
     for (i, field) in fields.iter().enumerate() {
         // Build the traversed path for error messages (e.g. "a.b" when failing at "c").
         let traversed_path = || {
@@ -532,7 +1204,9 @@ fn resolve_dot_path(
         };
         match current.get().ok_or_else(invalid_projection)? {
             Value::Object(map) if map.contains_key(field) => {
-                mem.charge(Part::Temp, Slot::PROJECTION_BYTES.checked_add(field.len()))?;
+                ctx.budget
+                    .mem
+                    .charge(Part::Temp, Slot::PROJECTION_BYTES.checked_add(field.len()))?;
                 current = current.project(PathStep::Key(field.clone()));
             }
             Value::Object(_) => {
@@ -558,28 +1232,97 @@ fn resolve_dot_path(
 /// This is the core expression evaluator used by interpolation and directive expressions.
 fn evaluate_expr(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Result<Slot, MdsError> {
     match expr {
-        Expr::Var(name) => resolve_var(name, scope),
+        Expr::Var(name) => resolve_var(name, scope, ctx),
         Expr::Call { name, args } => call_function(name, args, scope, ctx, 0),
         Expr::QualifiedCall {
             namespace,
             name,
             args,
         } => call_qualified_function(namespace, name, args, scope, ctx),
+        Expr::Calc(first, rest) => evaluate_calculation(first, rest, scope, ctx),
+        value => evaluate_leaf_expr(value, scope, ctx),
+    }
+}
+
+#[inline(never)]
+fn evaluate_leaf_expr(expr: &Expr, scope: &Scope, ctx: &mut EvalContext) -> Result<Slot, MdsError> {
+    match expr {
         Expr::MemberAccess { object, fields } => {
-            // Give a targeted error when the name refers to an imported namespace rather
-            // than a variable — before delegating to resolve_dot_path which only looks up vars.
+            // Report a namespace used as a variable before the ordinary lookup.
             if scope.get_slot(object).is_none() && scope.get_namespace(object).is_some() {
                 return Err(MdsError::syntax(format!(
                     "'{object}' is an imported module, not a variable — to call a function use {{{object}.func()}}"
                 )));
             }
-            resolve_dot_path(object, fields, scope, &mut ctx.budget.mem)
+            resolve_dot_path(object, fields, scope, ctx)
         }
         literal => {
             charge_literal(&mut ctx.budget.mem, literal_text_len(literal))?;
             literal_expr_to_value(literal).map(Slot::from)
         }
     }
+}
+
+/// Reduce each product or quotient before the pending sum or difference.
+fn evaluate_calculation(
+    first: &Expr,
+    rest: &[(CalcOp, Expr)],
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+) -> Result<Slot, MdsError> {
+    let mut term = numeric_operand(first, scope, ctx)?;
+    let mut pending = None;
+    for (op, operand) in rest {
+        match op {
+            CalcOp::Add | CalcOp::Subtract => {
+                if let Some((left, previous)) = pending {
+                    term = calculate(previous, left, term)?;
+                }
+                pending = Some((term, *op));
+                term = numeric_operand(operand, scope, ctx)?;
+            }
+            _ => term = calculate(*op, term, numeric_operand(operand, scope, ctx)?)?,
+        }
+    }
+    if let Some((left, op)) = pending {
+        term = calculate(op, left, term)?;
+    }
+    charge_literal(&mut ctx.budget.mem, 0)?;
+    Ok(Slot::from(Value::Number(term)))
+}
+
+fn numeric_operand(expr: &Expr, scope: &mut Scope, ctx: &mut EvalContext) -> Result<f64, MdsError> {
+    let mark = ctx.budget.mem.mark();
+    let result = evaluate_held(expr, scope, ctx).and_then(|slot| {
+        match slot.get().ok_or_else(invalid_projection)? {
+            Value::Number(number) => check_operand(*number),
+            value => Err(MdsError::numeric_type_mismatch(
+                "A calculation",
+                "numbers",
+                value.type_name(),
+                None,
+            )),
+        }
+    });
+    ctx.budget.mem.release_to(mark);
+    result
+}
+
+fn check_operand(number: f64) -> Result<f64, MdsError> {
+    check_number(number, MAX_CALCULATION_INTEGER)
+        .map_err(|fault| fault.calculation("A numeric operand must be finite."))
+}
+
+fn calculate(op: CalcOp, lhs: f64, rhs: f64) -> Result<f64, MdsError> {
+    let result = match op {
+        CalcOp::Add => lhs + rhs,
+        CalcOp::Subtract => lhs - rhs,
+        CalcOp::Multiply => lhs * rhs,
+        CalcOp::Divide if rhs == 0.0 => return Err(MdsError::calculation("Division by zero.")),
+        CalcOp::Divide => lhs / rhs,
+    };
+    check_number(result, MAX_CALCULATION_INTEGER)
+        .map_err(|fault| fault.calculation("The calculation result is not finite."))
 }
 
 /// Render an evaluated expression. Borrow strings and reject direct object interpolation.
@@ -592,18 +1335,13 @@ fn render_expr<'a>(
     match value {
         Value::String(text) => Ok(Cow::Borrowed(text)),
         Value::Object(_) => {
-            // Build a descriptive error depending on the expression type
-            let hint = match expr {
-                Expr::Var(name) => format!(
-                    "cannot interpolate object '{name}' directly, access a specific field with dot notation (e.g. {{{{{name}.field}}}})"
-                ),
-                Expr::MemberAccess { object, fields } => format!(
-                    "cannot interpolate object directly, access a specific field with dot notation (e.g. {{{{{object}.{field}}}}})",
-                    field = fields.last().map_or("field", |f| f.as_str())
-                ),
-                _ => "cannot interpolate an object value directly".to_string(),
+            let name = match expr {
+                Expr::Var(name) => name.as_str(),
+                _ => "value",
             };
-            Err(MdsError::syntax(hint))
+            Err(MdsError::syntax(format!(
+                "cannot interpolate object directly. Read a field or use code({name}, \"json\")."
+            )))
         }
         _ => {
             let len = mem.charge(Part::Temp, display_len(value))?;
@@ -617,41 +1355,78 @@ fn resolve_args(
     scope: &mut Scope,
     ctx: &mut EvalContext,
     depth: usize,
+    mut data_args: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Slot>, MdsError> {
+    check_arg_depth(depth, args.len(), &mut ctx.budget.mem)?;
+    let mut slots = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let previous = std::mem::take(&mut ctx.print.data_value);
+        let slot = resolve_arg(arg, scope, ctx, depth);
+        let data_value = ctx.print.data_value;
+        ctx.print.data_value |= previous;
+        if let (true, Some(indices)) = (data_value, &mut data_args) {
+            note_data_arg(indices, i, args.len(), &mut ctx.budget.mem)?;
+        }
+        slots.push(slot?);
+    }
+    Ok(slots)
+}
+
+#[inline(never)]
+fn check_arg_depth(depth: usize, count: usize, mem: &mut MemBudget) -> Result<(), MdsError> {
     if depth > MAX_CALL_DEPTH {
         return Err(MdsError::recursion(format!(
             "argument expression depth exceeds {MAX_CALL_DEPTH}"
         )));
     }
-    ctx.budget
-        .mem
-        .charge(Part::Temp, bytes(args.len(), size_of::<Slot>()))?;
-    args.iter()
-        .map(|arg| {
-            let literal_len = match arg {
-                Arg::StringLiteral(s) => s.len(),
-                Arg::NumberLiteral(_) | Arg::BooleanLiteral(_) | Arg::NullLiteral => 0,
-                Arg::Var(name) => return resolve_var(name, scope),
-                Arg::Call {
-                    name,
-                    args: inner_args,
-                } => return call_held(name, inner_args, scope, ctx, depth + 1),
-                Arg::MemberAccess { object, fields } => {
-                    return resolve_dot_path(object, fields, scope, &mut ctx.budget.mem)
-                }
-            };
-            // One charge for every literal, before its value is built.
-            charge_literal(&mut ctx.budget.mem, literal_len)?;
-            Ok(match arg {
-                Arg::StringLiteral(s) => Value::String(s.clone()),
-                Arg::NumberLiteral(n) => Value::Number(*n),
-                Arg::BooleanLiteral(b) => Value::Boolean(*b),
-                // Only literals reach this match; the other arms returned above.
-                _ => Value::Null,
-            }
-            .into())
-        })
-        .collect()
+    mem.charge(Part::Temp, bytes(count, size_of::<Slot>()))
+        .map(|_| ())
+}
+
+#[inline(never)]
+fn note_data_arg(
+    indices: &mut Vec<usize>,
+    index: usize,
+    arg_count: usize,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if indices.is_empty() {
+        mem.charge(Part::Temp, bytes(arg_count, size_of::<usize>()))?;
+        indices.reserve_exact(arg_count);
+    }
+    indices.push(index);
+    Ok(())
+}
+
+fn resolve_arg(
+    arg: &Arg,
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+    depth: usize,
+) -> Result<Slot, MdsError> {
+    match arg {
+        Arg::Var(name) => resolve_var(name, scope, ctx),
+        Arg::Call { name, args } => call_held(name, args, scope, ctx, depth + 1),
+        Arg::MemberAccess { object, fields } => resolve_dot_path(object, fields, scope, ctx),
+        literal => resolve_arg_literal(literal, &mut ctx.budget.mem),
+    }
+}
+
+#[inline(never)]
+fn resolve_arg_literal(literal: &Arg, mem: &mut MemBudget) -> Result<Slot, MdsError> {
+    let len = match literal {
+        Arg::StringLiteral(s) => s.len(),
+        _ => 0,
+    };
+    charge_literal(mem, len)?;
+    Ok(match literal {
+        Arg::StringLiteral(s) => Value::String(s.clone()),
+        Arg::NumberLiteral(n) => Value::Number(*n),
+        Arg::BooleanLiteral(b) => Value::Boolean(*b),
+        Arg::NullLiteral => Value::Null,
+        _ => return Err(MdsError::internal()),
+    }
+    .into())
 }
 
 /// On double-fault, prefer the first error over the second.
@@ -691,7 +1466,8 @@ pub(crate) fn literal_expr_to_value(expr: &Expr) -> Result<Value, MdsError> {
         Expr::Var(_)
         | Expr::Call { .. }
         | Expr::QualifiedCall { .. }
-        | Expr::MemberAccess { .. } => Err(MdsError::syntax(
+        | Expr::MemberAccess { .. }
+        | Expr::Calc(..) => Err(MdsError::syntax(
             "internal error: non-literal expression in parameter default position",
         )),
     }
@@ -727,13 +1503,29 @@ fn invoke_function(
     func: &Arc<FunctionDef>,
     call_key: &str,
     args: &[Slot],
+    data_params: Option<std::collections::HashSet<String>>,
     scope: &mut Scope,
     ctx: &mut EvalContext,
 ) -> Result<String, MdsError> {
-    // Reset fn_body_owned so arg-evaluation side-effects (from inner S8 calls
-    // in resolve_args) don't corrupt the outer Interpolation arm's decision.
-    ctx.fn_body_owned = false;
+    let mark = prepare_function_call(func, call_key, args.len(), ctx)?;
+    let mut body = String::new();
+    scope.push_call(func);
+    scope.set_param_data(data_params);
+    let site = std::mem::take(&mut ctx.budget.code_site);
+    let result = evaluate_function_body(func, call_key, args, scope, ctx, &mut body);
+    ctx.budget.code_site = site;
+    finish_function_call(result, body, mark, scope, ctx)
+}
 
+#[inline(never)]
+fn prepare_function_call(
+    func: &FunctionDef,
+    call_key: &str,
+    arg_count: usize,
+    ctx: &mut EvalContext,
+) -> Result<usize, MdsError> {
+    // Argument evaluation can set this flag for a different call.
+    ctx.fn_body_owned = false;
     if ctx.call_stack.iter().any(|s| s == call_key) {
         return Err(MdsError::recursion(call_key));
     }
@@ -742,13 +1534,21 @@ fn invoke_function(
             "{call_key} (call depth exceeds {MAX_CALL_DEPTH})"
         )));
     }
-    check_function_arity(func, call_key, args.len())?;
+    check_function_arity(func, call_key, arg_count)?;
     ctx.budget.charge_function_call()?;
     let mark = ctx.budget.mem.mark();
     ctx.budget.mem.charge(Part::Temp, Some(call_key.len()))?;
-    let mut body = String::new();
-    scope.push_call(func);
-    let result = evaluate_function_body(func, call_key, args, scope, ctx, &mut body);
+    Ok(mark)
+}
+
+#[inline(never)]
+fn finish_function_call(
+    result: Result<(), MdsError>,
+    body: String,
+    mark: usize,
+    scope: &mut Scope,
+    ctx: &mut EvalContext,
+) -> Result<String, MdsError> {
     let result = prefer_first_error(result, scope.pop());
     ctx.budget.mem.release_to(mark);
     if result.is_ok() {
@@ -791,11 +1591,12 @@ fn bind_call_params(
             )?;
             literal_expr_to_value(default)?.into()
         };
-        scope.set_slot(&param.name, slot);
+        scope.set_slot(&param.name, slot, BindingOrigin::Parameter);
     }
     Ok(())
 }
 
+// Keep source map and error construction work separate from the recursive descent.
 fn evaluate_function_body(
     func: &FunctionDef,
     call_key: &str,
@@ -805,139 +1606,87 @@ fn evaluate_function_body(
     raw_body: &mut String,
 ) -> Result<(), MdsError> {
     bind_call_params(&func.params, args, scope, &mut ctx.budget.mem)?;
+    let state = enter_function_body(func, call_key, ctx);
+    let result = evaluate_nodes(&func.body, scope, ctx, raw_body);
+    leave_function_body(state, result, call_key, ctx, raw_body)
+}
 
-    // B1 (applies PF-012): swap body_origin to the function's defining file so
-    // build_type_mismatch inside the body attributes spans to the correct source.
-    // Restore on ALL exit paths via explicit restore in both S8 and S3 arms
-    // (LIFO-correct for nested cross-file define chains: A calls B calls C →
-    // C's origin is innermost, A's is restored when C's call returns, etc.).
-    let prev_body_origin = std::mem::replace(&mut ctx.body_origin, func.origin.clone());
+struct BodyState {
+    origin: Option<crate::sourcemap::Origin>,
+    map: Option<BodyMap>,
+}
 
-    // S8 path: fine-grained function body source attribution.
-    //
-    // Conditions for S8 (all must hold):
-    //  1. A map is present (source-map mode active, AC-PERF-01).
-    //  2. suppress == 0 — we are not inside a suppressed body or a held region
-    //     (the `held` module: a condition, an iterable or a call argument).
-    //  3. func.origin is Some — the function has provenance metadata (populated
-    //     unconditionally since B1 dropped the source_map_mode gate, S7).
-    //
-    // On this path, instead of suppressing the body, we:
-    //  - Switch the MapBuilder's current source to the definition file.
-    //  - Evaluate the body without suppression so each leaf node pushes its own
-    //    segment attributed to the definition file.
-    //  - Run rebase_trim to drop segments in the trimmed-away leading/trailing
-    //    whitespace regions and shift surviving out-values by `lead`.
-    //  - Advance cursor to reflect the trimmed output length.
-    //  - Set fn_body_owned=true so the calling Interpolation arm skips its
-    //    call-site segment.
-    let use_s8 = ctx
-        .map
-        .as_ref()
-        .is_some_and(|m| m.suppress == 0 && func.origin.is_some());
+struct BodyMap {
+    start_cursor: u32,
+    segment_start: usize,
+    saved_source: crate::sourcemap::SourceIndex,
+}
 
-    if use_s8 {
-        // use_s8 := ctx.map.is_some() && func.origin.is_some() — bind both once so the
-        // body avoids six scattered .expect()/.unwrap() re-derivations (RUST-1 / PF-005).
-        // The else branch is unreachable by invariant but returns a structured error
-        // rather than panicking, aligning with PF-005.
-        let (start_cursor, seg_start, saved_src) =
-            if let (Some(map), Some(origin)) = (ctx.map.as_mut(), func.origin.as_ref()) {
-                // Snapshot pre-body state and register the definition file in one binding.
-                let sc = map.cursor;
-                let ss = map.segments.len();
-                let sr = map.switch_to(origin);
-                (sc, ss, sr)
-                // map and origin borrows released here; ctx is usable below.
-            } else {
-                // Unreachable: use_s8 verified both are Some above.
-                // Restore body_origin before early return to maintain LIFO invariant.
-                ctx.body_origin = prev_body_origin;
-                return Err(MdsError::syntax(
-                    "internal: S8 invariant violated — map or origin unexpectedly None",
-                ));
-            };
-
-        ctx.call_stack.push(call_key.to_string());
-        let body_result = evaluate_nodes(&func.body, scope, ctx, raw_body);
-        let popped = ctx.call_stack.pop();
-
-        // Restore source attribution for the outer scope.
-        if let Some(ref mut map) = ctx.map {
-            map.switch_to_index(saved_src);
+#[inline(never)]
+fn enter_function_body(func: &FunctionDef, call_key: &str, ctx: &mut EvalContext) -> BodyState {
+    let origin = std::mem::replace(&mut ctx.body_origin, func.origin.clone());
+    let mut body_map = None;
+    if let Some(map) = ctx.map.as_mut() {
+        match func.origin.as_ref() {
+            Some(origin) if map.suppress == 0 => {
+                body_map = Some(BodyMap {
+                    start_cursor: map.cursor,
+                    segment_start: map.segments.len(),
+                    saved_source: map.switch_to(origin),
+                });
+            }
+            _ => map.suppress += 1,
         }
-        // B1: restore body_origin before `?` so LIFO is correct even on error paths.
-        ctx.body_origin = prev_body_origin;
+    }
+    ctx.call_stack.push(call_key.to_string());
+    BodyState {
+        origin,
+        map: body_map,
+    }
+}
 
-        let lifo_result = if popped.as_deref() == Some(call_key) {
-            Ok(())
+#[inline(never)]
+fn leave_function_body(
+    state: BodyState,
+    result: Result<(), MdsError>,
+    call_key: &str,
+    ctx: &mut EvalContext,
+    raw_body: &mut String,
+) -> Result<(), MdsError> {
+    let popped = ctx.call_stack.pop();
+    ctx.body_origin = state.origin;
+    if let Some(map) = ctx.map.as_mut() {
+        if let Some(body) = &state.map {
+            map.switch_to_index(body.saved_source);
         } else {
-            Err(MdsError::syntax(format!(
-                "internal error: call_stack LIFO violated: \
-                 expected '{call_key}', got {popped:?}"
-            )))
-        };
-        prefer_first_error(body_result, lifo_result)?;
-
-        // Compute lead/trail byte counts for rebase_trim.
-        // Use try_from + unwrap_or(u32::MAX) for safety: body is bounded by
-        // MAX_OUTPUT_SIZE (50 MB) so try_from always succeeds in practice;
-        // u32::MAX fallback causes rebase_trim to drop all segments (safe degradation).
-        let untrimmed_len = u32::try_from(raw_body.len()).unwrap_or(u32::MAX);
-        let (lead, trail) = trim_body(raw_body, &mut ctx.budget.mem);
-        let lead = u32::try_from(lead).unwrap_or(u32::MAX);
-        let trail = u32::try_from(trail).unwrap_or(u32::MAX);
-        let trimmed_len = u32::try_from(raw_body.len()).unwrap_or(u32::MAX);
-
-        // Drop segments in trimmed-away regions; shift surviving out-values by -lead.
-        if let Some(ref mut map) = ctx.map {
-            crate::sourcemap::rebase_trim(
-                &mut map.segments,
-                seg_start,
-                start_cursor,
-                lead,
-                untrimmed_len,
-                trail,
-            );
-            // Advance to the trimmed body end, where the enclosing node also sets
-            // the cursor after the append.
-            map.cursor = start_cursor.saturating_add(trimmed_len);
-        }
-
-        // Signal to the Interpolation arm: body owns the segments.
-        ctx.fn_body_owned = true;
-
-        Ok(())
-    } else {
-        // S3 path: suppress source-map recording inside function bodies.
-        // The call site (the Interpolation node) is recorded as a single point
-        // by the Interpolation arm when fn_body_owned stays false.
-        if let Some(ref mut map) = ctx.map {
-            map.suppress += 1;
-        }
-        ctx.call_stack.push(call_key.to_string());
-        let result = evaluate_nodes(&func.body, scope, ctx, raw_body).map(|()| {
-            trim_body(raw_body, &mut ctx.budget.mem);
-        });
-        // Safety-critical LIFO invariant: call_stack tracks recursion detection.
-        // A mismatched pop would silently corrupt recursion state and allow
-        // stack overflows. Return a structured error rather than panicking so
-        // callers get a proper diagnostic instead of an opaque abort.
-        let popped = ctx.call_stack.pop();
-        if let Some(ref mut map) = ctx.map {
             map.suppress = map.suppress.saturating_sub(1);
         }
-        let lifo_result = if popped.as_deref() == Some(call_key) {
-            Ok(())
-        } else {
-            Err(MdsError::syntax(format!(
-                "internal error: call_stack LIFO violated: \
-                 expected '{call_key}', got {popped:?}"
-            )))
-        };
-        ctx.body_origin = prev_body_origin;
-        prefer_first_error(result, lifo_result)
     }
+    let lifo_result = if popped.as_deref() == Some(call_key) {
+        Ok(())
+    } else {
+        Err(MdsError::syntax(format!(
+            "internal error: call_stack LIFO violated: expected '{call_key}', got {popped:?}"
+        )))
+    };
+    prefer_first_error(result, lifo_result)?;
+
+    // All lengths fit u32 because the accumulator enforces MAX_OUTPUT_SIZE.
+    let untrimmed_len = raw_body.len() as u32;
+    let (lead, trail) = trim_body(raw_body, &mut ctx.budget.mem);
+    if let (Some(map), Some(body)) = (ctx.map.as_mut(), state.map) {
+        crate::sourcemap::rebase_trim(
+            &mut map.segments,
+            body.segment_start,
+            body.start_cursor,
+            lead as u32,
+            untrimmed_len,
+            trail as u32,
+        );
+        map.cursor = body.start_cursor.saturating_add(raw_body.len() as u32);
+        ctx.fn_body_owned = true;
+    }
+    Ok(())
 }
 
 /// Trim the buffer and return the original leading and trailing byte counts.
@@ -967,8 +1716,9 @@ fn call_function(
     // User-defined functions take priority (shadowing built-ins).
     if let Some(func) = scope.get_function(name).cloned() {
         check_function_arity(&func, name, args.len())?;
-        let args = resolve_args(args, scope, ctx, depth)?;
-        return invoke_with_args(&func, name, &args, scope, ctx);
+        let mut data_args = Vec::new();
+        let slots = resolve_args(args, scope, ctx, depth, Some(&mut data_args))?;
+        return invoke_with_args(&func, name, &slots, &data_args, scope, ctx);
     }
     // Fall back to built-ins.
     if let Some(meta) = crate::builtins::get_builtin(name) {
@@ -987,19 +1737,38 @@ fn call_function(
         return invoke_builtin(meta, args, scope, ctx, depth);
     }
     // An argument error still takes priority when the callee does not exist.
-    resolve_args(args, scope, ctx, depth)?;
+    resolve_args(args, scope, ctx, depth, None)?;
     Err(MdsError::undefined_fn(name))
 }
 
 fn invoke_with_args(
     func: &Arc<FunctionDef>,
     call_key: &str,
-    args: &[Slot],
+    slots: &[Slot],
+    data_args: &[usize],
     scope: &mut Scope,
     ctx: &mut EvalContext,
 ) -> Result<Slot, MdsError> {
-    ctx.budget.mem.charge(Part::Temp, Some(VALUE_ROOT))?;
-    invoke_function(func, call_key, args, scope, ctx).map(|s| Value::String(s).into())
+    let data_params = collect_data_params(func, data_args, &mut ctx.budget.mem)?;
+    invoke_function(func, call_key, slots, data_params, scope, ctx).map(|s| Value::String(s).into())
+}
+
+#[inline(never)]
+fn collect_data_params(
+    func: &FunctionDef,
+    data_args: &[usize],
+    mem: &mut MemBudget,
+) -> Result<Option<std::collections::HashSet<String>>, MdsError> {
+    mem.charge(Part::Temp, Some(VALUE_ROOT))?;
+    let mut data_params = None::<std::collections::HashSet<String>>;
+    for &index in data_args {
+        let param = func.params.get(index).ok_or_else(MdsError::internal)?;
+        mem.charge(Part::Temp, entry_bytes(&param.name, Some(0)))?;
+        data_params
+            .get_or_insert_with(Default::default)
+            .insert(param.name.clone());
+    }
+    Ok(data_params)
 }
 
 fn invoke_builtin(
@@ -1010,43 +1779,78 @@ fn invoke_builtin(
     depth: usize,
 ) -> Result<Slot, MdsError> {
     let mark = ctx.budget.mem.mark();
-    let result = (|| {
-        let slots = resolve_args(args, scope, ctx, depth)?;
-        ctx.budget
-            .mem
-            .charge(Part::Temp, bytes(slots.len(), NODE))?;
-        let mut values = Vec::with_capacity(slots.len());
-        let mut input_bytes = 0;
-        for slot in slots {
-            let copies = slot.copies_on_take();
-            if copies || (values.is_empty() && matches!(meta.bound, Bound::Input)) {
-                let value = slot.get().ok_or_else(invalid_projection)?;
-                let size = value_bytes(value).ok_or_else(MdsError::compile_memory_exceeded)?;
-                if values.is_empty() {
-                    input_bytes = size;
-                }
-                if copies {
-                    ctx.budget.mem.charge(Part::Temp, Some(size))?;
-                }
-            }
-            values.push(slot.into_value().ok_or_else(invalid_projection)?);
-        }
-        ctx.budget.charge_function_call()?;
-        let bound = builtin_bound(meta, &values, input_bytes);
-        if let Some(n) = bound {
-            ctx.budget.mem.charge(Part::Temp, n)?;
-        }
-        (meta.handler)(&values).map(|value| (value, bound.flatten()))
-    })();
+    let previous = std::mem::take(&mut ctx.print.data_value);
+    let slots = resolve_args(args, scope, ctx, depth, None);
+    let data_arg = ctx.print.data_value;
+    ctx.print.data_value |= previous;
+    finish_builtin_call(meta, slots, data_arg, ctx, mark)
+}
+
+#[inline(never)]
+fn finish_builtin_call(
+    meta: &BuiltinMeta,
+    slots: Result<Vec<Slot>, MdsError>,
+    data_arg: bool,
+    ctx: &mut EvalContext,
+    mark: usize,
+) -> Result<Slot, MdsError> {
+    let result = slots.and_then(|slots| run_builtin(meta, slots, data_arg, ctx));
     ctx.budget.mem.release_to(mark);
     let (value, bound) = result?;
-    let size = if matches!(meta.bound, Bound::Input) {
+    let size = if matches!(meta.bound, Bound::Input | Bound::Managed) {
         value_bytes(&value)
     } else {
         bound
     };
     ctx.budget.mem.charge(Part::Temp, size)?;
     Ok(value.into())
+}
+
+fn run_builtin(
+    meta: &BuiltinMeta,
+    slots: Vec<Slot>,
+    data_arg: bool,
+    ctx: &mut EvalContext,
+) -> Result<(Value, Option<usize>), MdsError> {
+    ctx.budget
+        .mem
+        .charge(Part::Temp, bytes(slots.len(), NODE))?;
+    let mut values = Vec::with_capacity(slots.len());
+    let mut input_bytes = 0;
+    for slot in slots {
+        let copies = slot.copies_on_take();
+        if copies || (values.is_empty() && matches!(meta.bound, Bound::Input)) {
+            let value = slot.get().ok_or_else(invalid_projection)?;
+            let size = value_bytes(value).ok_or_else(MdsError::compile_memory_exceeded)?;
+            if values.is_empty() {
+                input_bytes = size;
+            }
+            if copies {
+                ctx.budget.mem.charge(Part::Temp, Some(size))?;
+            }
+        }
+        values.push(slot.into_value().ok_or_else(invalid_projection)?);
+    }
+    ctx.budget.charge_function_call()?;
+    match meta.handler {
+        Handler::Plain(handler) => {
+            let bound = builtin_bound(meta, &values, input_bytes);
+            if let Some(n) = bound {
+                ctx.budget.mem.charge(Part::Temp, n)?;
+            }
+            handler(&values).map(|value| (value, bound.flatten()))
+        }
+        Handler::Managed(output, handler) => {
+            let data = output == Output::Quote && !ctx.print.held_value && data_arg;
+            let value = handler(
+                &values,
+                data.then_some(ctx.print.quote_tail),
+                &mut ctx.budget.mem,
+            )?;
+            ctx.print.data_value |= output != Output::Plain;
+            Ok((value, None))
+        }
+    }
 }
 
 /// The charge before one built-in call. `None` charges nothing. `Some(None)`
@@ -1063,6 +1867,7 @@ fn builtin_bound(
         Bound::Exact(count) => count(values)?.checked_add(VALUE_ROOT),
         Bound::Input => input_builtin_bound(meta.name, values.first(), input_bytes),
         Bound::Split => split_bound(values),
+        Bound::Managed => return None,
     })
 }
 
@@ -1135,8 +1940,9 @@ fn call_qualified_function(
         check_function_arity(func, &qualified_name, args.len())?;
     }
     // Defer a lookup error until after the arguments have been evaluated.
-    let args = resolve_args(args, scope, ctx, 0)?;
-    invoke_with_args(&callee?, &qualified_name, &args, scope, ctx)
+    let mut data_args = Vec::new();
+    let slots = resolve_args(args, scope, ctx, 0, Some(&mut data_args))?;
+    invoke_with_args(&callee?, &qualified_name, &slots, &data_args, scope, ctx)
 }
 
 /// Compare two runtime `Value` instances for strict same-type equality.
@@ -1154,6 +1960,69 @@ fn call_qualified_function(
 fn values_equal_same_type(lhs: &Value, rhs: &Value) -> Option<bool> {
     // Cross-type: `None` signals TypeMismatch to the caller.
     (std::mem::discriminant(lhs) == std::mem::discriminant(rhs)).then(|| lhs == rhs)
+}
+
+fn expression_source<'a>(ctx: &'a EvalContext<'_>) -> (&'a str, &'a str) {
+    if let Some(origin) = &ctx.body_origin {
+        (origin.display.as_ref(), origin.source.as_ref())
+    } else {
+        (ctx.file, ctx.source)
+    }
+}
+
+fn locate_expression_error(
+    mut error: MdsError,
+    ctx: &EvalContext<'_>,
+    anchor: usize,
+    interpolation_len: Option<usize>,
+) -> MdsError {
+    let (file, source) = expression_source(ctx);
+    let location = if let Some(len) = interpolation_len {
+        crate::error::interpolation_span(source, anchor, len)
+    } else {
+        source
+            .get(anchor..)
+            .map(|line| (anchor, line.find('\n').unwrap_or(line.len())))
+    };
+    if let Some((offset, len)) = location {
+        error.at_expression(file, source, offset, len);
+    }
+    error
+}
+
+fn compare_ordered(op: OrderOp, lhs: &Value, rhs: &Value) -> Result<bool, MdsError> {
+    let ordering = match (lhs, rhs) {
+        (Value::Number(left), Value::Number(right)) => {
+            let left = check_operand(*left)?;
+            let right = check_operand(*right)?;
+            left.partial_cmp(&right)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }
+        (Value::Date(left), Value::Date(right)) => left.cmp(right),
+
+        (Value::String(_), Value::String(_)) => {
+            return Err(MdsError::numeric_type_mismatch(
+                "An order comparison",
+                "two numbers or two dates",
+                "two strings",
+                Some("Version texts such as \"1.10\" and \"1.9\" do not compare as numbers. MDS has no version comparison function."),
+            ));
+        }
+        (Value::Number(_) | Value::Date(_), other) | (other, _) => {
+            return Err(MdsError::numeric_type_mismatch(
+                "An order comparison",
+                "two numbers or two dates",
+                other.type_name(),
+                None,
+            ));
+        }
+    };
+    Ok(match op {
+        OrderOp::Less => ordering.is_lt(),
+        OrderOp::LessEqual => ordering.is_le(),
+        OrderOp::Greater => ordering.is_gt(),
+        OrderOp::GreaterEqual => ordering.is_ge(),
+    })
 }
 
 /// Build a `TypeMismatch` error, with or without a source span.
@@ -1186,11 +2055,7 @@ fn build_type_mismatch(
     // else fall back to the top-level module context (applies PF-012 / R3).
     // Use origin.display (root-relative) rather than origin.file (canonical key) so
     // type-mismatch spans in @define bodies show safe display paths (CWE-209).
-    let (file, source) = if let Some(ref origin) = ctx.body_origin {
-        (origin.display.as_ref(), origin.source.as_ref())
-    } else {
-        (ctx.file, ctx.source)
-    };
+    let (file, source) = expression_source(ctx);
 
     if !source.is_empty() && off <= source.len() && source.is_char_boundary(off) {
         // Span covers the full directive line (from `off` to just before `\n`).
@@ -1238,6 +2103,15 @@ fn evaluate_condition(
             })?;
             Ok(eq != matches!(condition, Condition::NotEq(..)))
         }
+        Condition::Order(op, lhs, rhs) => {
+            let lhs = evaluate_held(lhs, scope, ctx)?;
+            let rhs = evaluate_held(rhs, scope, ctx)?;
+            compare_ordered(
+                *op,
+                lhs.get().ok_or_else(invalid_projection)?,
+                rhs.get().ok_or_else(invalid_projection)?,
+            )
+        }
         // Short-circuit And: return false on first false operand.
         // Parser invariant: And operands are always leaf conditions (parse_and_level calls
         // parse_simple_condition for each part). The total operand count is bounded at
@@ -1276,7 +2150,17 @@ fn evaluate_condition(
         }
     })();
     ctx.budget.mem.release_to(mark);
-    result
+    let has_numeric_operand = match condition {
+        Condition::Order(..) => true,
+        Condition::Eq(lhs, rhs) | Condition::NotEq(lhs, rhs) => {
+            matches!(lhs, Expr::Calc(..)) || matches!(rhs, Expr::Calc(..))
+        }
+        _ => false,
+    };
+    result.map_err(|error| match anchor {
+        Some(offset) if has_numeric_operand => locate_expression_error(error, ctx, offset, None),
+        _ => error,
+    })
 }
 
 fn evaluate_if(
@@ -1323,7 +2207,7 @@ fn evaluate_if(
 /// scope already bound; the closure accumulates results into whatever output
 /// type each mode needs.
 ///
-/// The closure signature is `FnMut(&mut Scope, &mut EvalContext) ->
+/// The closure signature is `FnMut(&mut Scope, &mut EvalContext, bool) ->
 /// Result<(), MdsError>`. Using `impl FnMut` (not `Box<dyn FnMut>`) keeps
 /// both call sites monomorphized so there is no heap allocation or virtual
 /// dispatch on the hot loop-body path.
@@ -1334,14 +2218,17 @@ fn drive_for<F>(
     mut body: F,
 ) -> Result<(), MdsError>
 where
-    F: FnMut(&mut Scope, &mut EvalContext) -> Result<(), MdsError>,
+    F: FnMut(&mut Scope, &mut EvalContext, bool) -> Result<(), MdsError>,
 {
     let mark = ctx.budget.mem.mark();
     let result = (|| {
         // The loop variables of an iterable from data hold data too.
-        let data = scope.reaches_data() && expr_reads_data(&block.iterable, scope)?;
         // The iterable gives the items; the text of a call in it is not output.
-        let slot = evaluate_held(&block.iterable, scope, ctx)?;
+        let previous = std::mem::take(&mut ctx.print.data_value);
+        let slot = evaluate_held(&block.iterable, scope, ctx);
+        let data = ctx.print.data_value;
+        ctx.print.data_value |= previous;
+        let slot = slot?;
         let iterable = slot.get().ok_or_else(invalid_projection)?;
 
         if let Some(ref key_var) = block.key_var {
@@ -1373,7 +2260,8 @@ where
             let mut keys: Vec<_> = map.keys().collect();
             keys.sort_unstable();
 
-            for key in keys {
+            let count = keys.len();
+            for (i, key) in keys.into_iter().enumerate() {
                 ctx.budget.iterations += 1;
                 if ctx.budget.iterations > MAX_TOTAL_ITERATIONS {
                     return Err(MdsError::resource_limit(format!(
@@ -1391,12 +2279,18 @@ where
                     .and_then(|(key_entry, value_entry)| key_entry.checked_add(value_entry));
                 ctx.budget.mem.charge(Part::Temp, entries)?;
                 scope.push();
-                if data {
-                    scope.mark_frame_data();
-                }
-                scope.set_var(key_var, Value::String(key.clone()));
-                scope.set_slot(&block.var, slot.project(PathStep::Key(key.clone())));
-                let result = body(scope, ctx);
+                let origin = if data {
+                    BindingOrigin::Data
+                } else {
+                    BindingOrigin::Author
+                };
+                scope.set_var_shared(
+                    key_var,
+                    std::sync::Arc::new(Value::String(key.clone())),
+                    origin,
+                );
+                scope.set_slot(&block.var, slot.project(PathStep::Key(key.clone())), origin);
+                let result = body(scope, ctx, i + 1 < count);
                 let result = prefer_first_error(result, scope.pop());
                 ctx.budget.mem.release_to(pass);
                 result?;
@@ -1425,6 +2319,8 @@ where
             )));
         }
 
+        let local_pages =
+            matches!(&block.iterable, Expr::Var(name) if scope.is_local_collection(name));
         for i in 0..array.len() {
             ctx.budget.iterations += 1;
             if ctx.budget.iterations > MAX_TOTAL_ITERATIONS {
@@ -1439,11 +2335,15 @@ where
                 entry_bytes(&block.var, Some(Slot::PROJECTION_BYTES)),
             )?;
             scope.push();
-            if data {
-                scope.mark_frame_data();
-            }
-            scope.set_slot(&block.var, slot.project(PathStep::Index(i)));
-            let result = body(scope, ctx);
+            let origin = if local_pages {
+                BindingOrigin::LocalPageItem
+            } else if data {
+                BindingOrigin::Data
+            } else {
+                BindingOrigin::Author
+            };
+            scope.set_slot(&block.var, slot.project(PathStep::Index(i)), origin);
+            let result = body(scope, ctx, i + 1 < array.len());
             let result = prefer_first_error(result, scope.pop());
             ctx.budget.mem.release_to(pass);
             result?;
@@ -1460,7 +2360,14 @@ fn evaluate_for(
     ctx: &mut EvalContext,
     out: &mut String,
 ) -> Result<(), MdsError> {
-    drive_for(block, scope, ctx, |scope, ctx| {
+    let after = ctx.print.heading_after;
+    drive_for(block, scope, ctx, |scope, ctx, more| {
+        let next = if more {
+            heading_tail(&block.body, true, after, true, scope)
+        } else {
+            HeadingTail::SameLine
+        };
+        ctx.print.heading_after = if next.can_underline() { next } else { after };
         evaluate_nodes(&block.body, scope, ctx, out)
     })
 }
@@ -1478,9 +2385,12 @@ fn push_warning(ctx: &mut EvalContext, args: fmt::Arguments<'_>) -> Result<(), M
 
 fn evaluate_include(
     inc: &IncludeDirective,
+    after: &[Node],
+    known_end: bool,
     scope: &Scope,
     ctx: &mut EvalContext,
-) -> Result<Option<PromptText>, MdsError> {
+    out: &mut String,
+) -> Result<(), MdsError> {
     let ns = scope
         .get_namespace(&inc.alias)
         .ok_or_else(|| MdsError::undefined_var(&inc.alias))?;
@@ -1514,9 +2424,20 @@ fn evaluate_include(
                     )?;
                 }
             }
-            return Ok(None);
+            return Ok(());
         }
     };
+
+    ctx.print.data_value |= ns.prompt_uses_data || prompt_body.has_code;
+    let has_code = prompt_body.has_code && !ctx.print.held_value;
+    if has_code {
+        let prefix = code_prefix(out, &[], prompt_body, &mut ctx.budget.code_site)?;
+        push_capped(out, prefix, &mut ctx.budget.mem)?;
+        if let Some(map) = ctx.map.as_mut() {
+            map.cursor = map.cursor.saturating_add(prefix.len() as u32);
+        }
+        ctx.print.emitted_code = true;
+    }
 
     // S6: splice the included module's source-map fragment when a builder is active.
     // `map.cursor` is the absolute byte offset where this include's body starts in
@@ -1532,7 +2453,15 @@ fn evaluate_include(
         }
     }
 
-    Ok(Some(prompt_body.clone()))
+    if ns.prompt_uses_data && !ctx.print.held_value {
+        push_prompt(out, prompt_body, after, known_end, scope, ctx)?;
+    } else {
+        push_capped(out, prompt_body, &mut ctx.budget.mem)?;
+    }
+    if has_code && !prompt_body.ends_with(['\n', '\r']) {
+        push_capped(out, "\n", &mut ctx.budget.mem)?;
+    }
+    Ok(())
 }
 
 /// A single structured message produced by `evaluate_messages_intrinsic`.
@@ -1573,17 +2502,9 @@ pub(crate) fn evaluate_messages_seeded(
     budget: &mut EvalBudget,
     out: &mut Vec<EvalMessage>,
 ) -> Result<(), MdsError> {
-    let mut ctx = EvalContext {
-        call_stack: Vec::new(),
-        budget: *budget,
-        warnings,
-        map: None,
-        fn_body_owned: false,
-        file,
-        source,
-        body_origin: None,
-    };
+    let mut ctx = EvalContext::new(file, source, warnings, *budget);
     let result = collect_messages_strict(nodes, scope, &mut ctx, out, file, source);
+    ctx.budget.emitted_code |= ctx.print.emitted_code;
     *budget = ctx.budget;
     result
 }
@@ -1675,13 +2596,22 @@ fn collect_single_message(
     out: &mut Vec<EvalMessage>,
 ) -> Result<(), MdsError> {
     // A data source must not choose the role. A scope that reaches no data skips the check.
+    let locate_role_error = |error, ctx| {
+        if matches!(block.role, Expr::Calc(..)) {
+            return locate_expression_error(error, ctx, block.offset, None);
+        }
+        error
+    };
     if scope.reaches_data() && expr_reads_data(&block.role, scope)? {
-        return Err(MdsError::data(
-            ctx.file,
-            None,
-            None,
-            "@message role must not depend on a data entry",
-            Some("write a literal role, or select a literal role with @if".into()),
+        return Err(locate_role_error(
+            MdsError::data(
+                ctx.file,
+                None,
+                None,
+                "@message role must not depend on a data entry",
+                Some("write a literal role, or select a literal role with @if".into()),
+            ),
+            ctx,
         ));
     }
     let mark = ctx.budget.mem.mark();
@@ -1712,7 +2642,8 @@ fn collect_single_message(
         // output. Adding a `clean_output` call here would break the formatter's
         // safety model without any corresponding formatter change.
         let mut content = String::new();
-        if let Err(error) = evaluate_nodes(&block.body, scope, ctx, &mut content) {
+        ctx.budget.code_site = CodeSite::default();
+        if let Err(error) = evaluate_region(&block.body, scope, ctx, &mut content, true) {
             ctx.budget.mem.release_buffers(content.capacity());
             return Err(error);
         }
@@ -1759,7 +2690,7 @@ fn collect_single_message(
         Ok(())
     })();
     ctx.budget.mem.release_to(mark);
-    result
+    result.map_err(|error| locate_role_error(error, ctx))
 }
 
 /// Return `true` when the value of `expr` can come from data. Call this only
@@ -1775,6 +2706,17 @@ fn expr_reads_data(expr: &Expr, scope: &Scope) -> Result<bool, MdsError> {
         }
         Expr::Call { name, args } => call_reads_data(name, args, scope, 0),
         Expr::QualifiedCall { .. } => Ok(true),
+        Expr::Calc(first, rest) => {
+            if expr_reads_data(first, scope)? {
+                return Ok(true);
+            }
+            for (_, operand) in rest {
+                if expr_reads_data(operand, scope)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         Expr::StringLiteral(_)
         | Expr::NumberLiteral(_)
         | Expr::BooleanLiteral(_)
@@ -1794,11 +2736,13 @@ fn call_reads_data(
             "argument expression depth exceeds {MAX_CALL_DEPTH}"
         )));
     }
-    if scope.get_function(name).is_some() {
+    if scope.get_function(name).is_some()
+        || get_builtin(name).is_some_and(|meta| meta.handler.output() != Output::Plain)
+    {
         return Ok(true);
     }
     for arg in args {
-        let data = match arg {
+        let reads = match arg {
             Arg::Var(name) | Arg::MemberAccess { object: name, .. } => scope.is_data_binding(name),
             Arg::Call { name, args } => call_reads_data(name, args, scope, depth + 1)?,
             Arg::StringLiteral(_)
@@ -1806,11 +2750,28 @@ fn call_reads_data(
             | Arg::BooleanLiteral(_)
             | Arg::NullLiteral => false,
         };
-        if data {
+        if reads {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn is_define_call(expr: &Expr, scope: &Scope) -> bool {
+    matches!(expr, Expr::QualifiedCall { .. })
+        || matches!(expr, Expr::Call { name, .. } if scope.get_function(name).is_some())
+}
+
+fn is_local_page_body(expr: &Expr, scope: &Scope) -> bool {
+    let local_body =
+        |object: &str, fields: &[String]| fields == ["body"] && scope.is_local_page_body(object);
+    match expr {
+        Expr::Call { name, args } if name == "trim" => {
+            matches!(args.as_slice(), [Arg::MemberAccess { object, fields }] if local_body(object, fields))
+        }
+        Expr::MemberAccess { object, fields } => local_body(object, fields),
+        _ => false,
+    }
 }
 
 fn collect_messages_from_if(
@@ -1852,7 +2813,7 @@ fn collect_messages_from_for(
     file: &str,
     source: &str,
 ) -> Result<(), MdsError> {
-    drive_for(block, scope, ctx, |scope, ctx| {
+    drive_for(block, scope, ctx, |scope, ctx, _| {
         collect_messages_strict(&block.body, scope, ctx, out, file, source)
     })
 }
@@ -1871,16 +2832,7 @@ mod tests {
     }
 
     fn test_context(warnings: &mut Vec<String>) -> EvalContext<'_> {
-        EvalContext {
-            call_stack: Vec::new(),
-            budget: EvalBudget::default(),
-            warnings,
-            map: None,
-            fn_body_owned: false,
-            file: "",
-            source: "",
-            body_origin: None,
-        }
+        EvalContext::new("", "", warnings, EvalBudget::default())
     }
 
     fn seed_headroom(ctx: &mut EvalContext<'_>, available: usize) {
@@ -1945,7 +2897,7 @@ mod tests {
         seed_headroom(&mut ctx, MAX_LOOP_ITERATIONS * size_of::<&String>() + 512);
         let before = ctx.budget.mem;
         let mut passes = 0;
-        drive_for(&block, &mut scope, &mut ctx, |_, _| {
+        drive_for(&block, &mut scope, &mut ctx, |_, _, _| {
             passes += 1;
             Ok(())
         })
@@ -2030,7 +2982,14 @@ mod tests {
         // The call key, then the entry: its name and the slot pair.
         let need = "f".len() + name.len() + FRAME_ENTRY;
         let (result, held) = charge_boundary(need, |ctx| {
-            invoke_function(&func, "f", &[Value::Null.into()], &mut Scope::new(), ctx)
+            invoke_function(
+                &func,
+                "f",
+                &[Value::Null.into()],
+                None,
+                &mut Scope::new(),
+                ctx,
+            )
         });
         assert_eq!(result.unwrap(), "");
         assert_eq!(held, [0, 0]);
@@ -2047,7 +3006,7 @@ mod tests {
         // The call key, then the entry: its name, the slot pair and the default value.
         let need = "f".len() + "p".len() + FRAME_ENTRY + VALUE_ROOT + default.len();
         let (result, held) = charge_boundary(need, |ctx| {
-            invoke_function(&func, "f", &[], &mut Scope::new(), ctx)
+            invoke_function(&func, "f", &[], None, &mut Scope::new(), ctx)
         });
         assert_eq!(result.unwrap(), "");
         assert_eq!(held, [0, 0]);
@@ -2063,7 +3022,7 @@ mod tests {
         let (result, held) = charge_boundary(need, |ctx| {
             let mut scope = Scope::new();
             scope.set_var("items", Value::Array(vec![Value::Null; 2]));
-            drive_for(&block, &mut scope, ctx, |_, _| {
+            drive_for(&block, &mut scope, ctx, |_, _, _| {
                 passes += 1;
                 Ok(())
             })
@@ -2088,7 +3047,7 @@ mod tests {
             let mut scope = Scope::new();
             let entries = std::collections::HashMap::from([(key.clone(), Value::Null)]);
             scope.set_var("entries", Value::Object(entries));
-            drive_for(&block, &mut scope, ctx, |_, _| Ok(()))
+            drive_for(&block, &mut scope, ctx, |_, _, _| Ok(()))
         });
         result.unwrap();
         assert_eq!(held, [0, 0]);
@@ -2269,7 +3228,7 @@ mod tests {
             let mut scope = Scope::new();
             let entries = (0..KEYS).map(|i| (format!("{i:04}"), Value::Null));
             scope.set_var("entries", Value::Object(entries.collect()));
-            drive_for(&block, &mut scope, ctx, |_, _| {
+            drive_for(&block, &mut scope, ctx, |_, _, _| {
                 passes += 1;
                 Ok(())
             })
@@ -2310,6 +3269,7 @@ mod tests {
                 functions: std::collections::HashMap::new(),
                 prompt_body: None,
                 prompt_map: None,
+                prompt_uses_data: false,
                 prompt_suppressed_by_exports: false,
             },
         );
@@ -2396,14 +3356,14 @@ mod tests {
         let mut warnings = Vec::new();
         let mut ctx = test_context(&mut warnings);
         let mut shared = Vec::new();
-        drive_for(&outer, &mut scope, &mut ctx, |scope, ctx| {
+        drive_for(&outer, &mut scope, &mut ctx, |scope, ctx, _| {
             let item = &scope.get_var("items").unwrap().as_array().unwrap()[0];
             let leaf = std::ptr::from_ref(&item.as_array().unwrap()[0]);
             let root = scope.get_slot("items").unwrap().root();
             let outer_slot = scope.get_slot("item").unwrap();
             assert!(Arc::ptr_eq(root, outer_slot.root()));
             shared.push(std::ptr::eq(outer_slot.get().unwrap(), item));
-            drive_for(&inner, scope, ctx, |scope, _| {
+            drive_for(&inner, scope, ctx, |scope, _, _| {
                 let root = scope.get_slot("items").unwrap().root();
                 let leaf_slot = scope.get_slot("leaf").unwrap();
                 assert!(Arc::ptr_eq(root, leaf_slot.root()));
@@ -2435,7 +3395,7 @@ mod tests {
         let iterable = evaluate_expr(&block.iterable, &mut scope, &mut ctx).unwrap();
         assert!(Arc::ptr_eq(iterable.root(), &config));
         let mut shared = vec![std::ptr::eq(iterable.get().unwrap(), items)];
-        drive_for(&block, &mut scope, &mut ctx, |scope, _| {
+        drive_for(&block, &mut scope, &mut ctx, |scope, _, _| {
             let slot = scope.get_slot("item").unwrap();
             assert!(Arc::ptr_eq(slot.root(), &config));
             shared.push(std::ptr::eq(
@@ -2465,8 +3425,14 @@ mod tests {
                 fields: vec!["item".into()],
             },
         ];
-        let resolved =
-            resolve_args(&args, &mut scope, &mut test_context(&mut Vec::new()), 0).unwrap();
+        let resolved = resolve_args(
+            &args,
+            &mut scope,
+            &mut test_context(&mut Vec::new()),
+            0,
+            None,
+        )
+        .unwrap();
         scope.push();
         bind_call_params(
             &[Param::required("whole"), Param::required("part")],
@@ -2501,7 +3467,7 @@ mod tests {
             &block,
             &mut scope,
             &mut test_context(&mut Vec::new()),
-            |scope, _| {
+            |scope, _, _| {
                 let key = scope.get_var("key").unwrap().to_string();
                 let Value::Object(entries) = scope.get_var("entries").unwrap() else {
                     panic!("expected object");
@@ -2519,8 +3485,16 @@ mod tests {
     fn shared_reads_broken_projection_is_undefined_not_null() {
         let root = Slot::from(Value::Array(vec![Value::Null]));
         let mut scope = Scope::new();
-        scope.set_slot("broken", root.project(PathStep::Index(1)));
-        scope.set_slot("valid", root.project(PathStep::Index(0)));
+        scope.set_slot(
+            "broken",
+            root.project(PathStep::Index(1)),
+            BindingOrigin::Author,
+        );
+        scope.set_slot(
+            "valid",
+            root.project(PathStep::Index(0)),
+            BindingOrigin::Author,
+        );
         let mut warnings = Vec::new();
         let mut ctx = test_context(&mut warnings);
         assert_eq!(scope.get_var("broken"), None);
@@ -2535,7 +3509,7 @@ mod tests {
             );
         }
         assert_eq!(
-            resolve_args(&[Arg::Var("broken".into())], &mut scope, &mut ctx, 0)
+            resolve_args(&[Arg::Var("broken".into())], &mut scope, &mut ctx, 0, None)
                 .unwrap_err()
                 .to_string(),
             expected
@@ -2556,7 +3530,7 @@ mod tests {
             &block,
             &mut scope,
             &mut test_context(&mut Vec::new()),
-            |_, _| {
+            |_, _, _| {
                 passes += 1;
                 Ok(())
             },
@@ -2604,11 +3578,13 @@ mod tests {
     fn evaluator_refuses_pending_variable_reads() {
         let mut scope = Scope::new();
         scope.set_pending_data(["item".to_owned()].into_iter().collect());
-        let err = resolve_var("item", &scope).unwrap_err();
+        let err = resolve_var("item", &scope, &mut test_context(&mut Vec::new())).unwrap_err();
         assert_eq!(err.serialize().code, "mds::internal");
         scope.set_var("item", Value::from("known"));
         assert_eq!(
-            resolve_var("item", &scope).unwrap().get(),
+            resolve_var("item", &scope, &mut test_context(&mut Vec::new()))
+                .unwrap()
+                .get(),
             Some(&Value::from("known"))
         );
     }
@@ -2855,6 +3831,23 @@ mod tests {
             err.contains("call depth"),
             "error should mention call depth (got: {err})"
         );
+    }
+
+    #[test]
+    fn call_depth_limit_rejects_deep_argument_stack() {
+        let mut arg = Arg::StringLiteral("text".into());
+        for _ in 0..=MAX_CALL_DEPTH {
+            arg = Arg::Call {
+                name: "trim".into(),
+                args: vec![arg],
+            };
+        }
+        let nodes = [interpolation(Expr::Call {
+            name: "trim".into(),
+            args: vec![arg],
+        })];
+        let error = evaluate(&nodes, &mut Scope::new(), &mut vec![], "", "").unwrap_err();
+        assert!(error.to_string().contains("argument expression depth"));
     }
 
     // ── values_equal_same_type: NaN semantics ───────────────────────────────
@@ -3126,6 +4119,7 @@ mod tests {
             "",
             &mut budget,
             &mut out,
+            EvalEnd::Entry,
         );
         (result.map(|()| out), budget)
     }
@@ -3549,6 +4543,7 @@ mod tests {
                 functions: [("f".into(), function)].into_iter().collect(),
                 prompt_body: None,
                 prompt_map: None,
+                prompt_uses_data: false,
                 prompt_suppressed_by_exports: false,
             }),
         );
@@ -4175,6 +5170,7 @@ mod tests {
             "",
             &mut budget,
             &mut out,
+            EvalEnd::Entry,
         )
         .expect("a fresh budget must admit one iteration");
         assert_eq!(out, ".\n");
@@ -4193,6 +5189,7 @@ mod tests {
             "",
             &mut budget,
             &mut String::new(),
+            EvalEnd::Entry,
         )
         .expect("the last iteration under the cap must run");
         assert_eq!(budget.iterations, MAX_TOTAL_ITERATIONS);
@@ -4207,6 +5204,7 @@ mod tests {
                 "",
                 &mut budget,
                 &mut String::new(),
+                EvalEnd::Entry,
             ),
             ITERATION_LIMIT_MSG,
         );
@@ -4235,6 +5233,7 @@ mod tests {
             builder(),
             &mut budget,
             &mut out,
+            EvalEnd::Entry,
         )
         .expect("a fresh budget must admit one iteration");
         assert_eq!(out, ".\n");
@@ -4252,6 +5251,7 @@ mod tests {
             builder(),
             &mut budget,
             &mut String::new(),
+            EvalEnd::Entry,
         )
         .expect("the last iteration under the cap must run");
         assert_eq!(budget.iterations, MAX_TOTAL_ITERATIONS);
@@ -4264,6 +5264,7 @@ mod tests {
                 builder(),
                 &mut budget,
                 &mut String::new(),
+                EvalEnd::Entry,
             ),
             ITERATION_LIMIT_MSG,
         );
@@ -4294,6 +5295,7 @@ mod tests {
             functions: std::collections::HashMap::new(),
             prompt_body: Some("mmmm hhhh\n".to_owned().into()),
             prompt_map: Some(Arc::new(b.into_fragment())),
+            prompt_uses_data: false,
             prompt_suppressed_by_exports: false,
         }
     }

@@ -71,6 +71,28 @@ def test_c3_span_typed() -> None:
     assert sp2.line is None and sp2.column is None
 
 
+def test_ask_question_is_a_frozen_value() -> None:
+    assert "AskQuestion" in m.__all__
+    choices = ["blue"]
+    question = m.AskQuestion(name="team", kind="list", choices=choices)
+    assert (question.name, question.kind, question.choices) == ("team", "list", ["blue"])
+    assert question == m.AskQuestion("team", "list", ["blue"])
+    assert question != m.AskQuestion("team", "list", ["red"])
+    assert repr(question) == 'AskQuestion(name="team", kind="list", choices=["blue"])'
+    choices.clear()
+    question.choices.clear()
+    assert question.choices == ["blue"]
+    with pytest.raises(AttributeError):
+        question.choices = []  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("kind,choices", [("other", []), ("text", ["blue"]), ("pending", ["blue"])])
+def test_ask_question_rejects_invalid_kind_or_choices(kind: str, choices: list[str]) -> None:
+    assert "AskQuestion" in m.__all__
+    with pytest.raises(ValueError):
+        m.AskQuestion("team", kind, choices)  # type: ignore[arg-type]
+
+
 # ── C4: to_dict()/to_json() byte-identical to canonical; inactive key absent ─────
 
 
@@ -234,9 +256,11 @@ def test_tp122_the_compile_functions_take_network_after_the_input_options() -> N
         "network",
         "source_map",
         "sources_content",
+        "ask",
+        "today",
     ]
-    assert keyword_names(m.compile_file) == ["vars", "network", "source_map", "sources_content"]
-    assert keyword_names(m.compile_virtual) == ["vars", "network", "source_map", "sources_content"]
+    assert keyword_names(m.compile_file) == ["vars", "network", "source_map", "sources_content", "ask", "today"]
+    assert keyword_names(m.compile_virtual) == ["vars", "network", "source_map", "sources_content", "ask", "today"]
     # compile_step takes the keywords of compile and the state after network.
     assert keyword_names(m.compile_step) == [
         "vars",
@@ -245,6 +269,8 @@ def test_tp122_the_compile_functions_take_network_after_the_input_options() -> N
         "state",
         "source_map",
         "sources_content",
+        "ask",
+        "today",
     ]
 
 

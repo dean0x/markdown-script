@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import pickle
 
 import pytest
@@ -81,6 +82,19 @@ def test_pk2_mdserror_round_trip_without_span() -> None:
         assert back.code == "mds::resource_limit"
         assert back.span is None
         assert back.help is None
+
+
+def test_ask_error_keeps_questions_through_pickle_and_copy() -> None:
+    with pytest.raises(m.MdsError) as ei:
+        m.compile("---\nask: {service: [billing, search], note: text}\n---\nBody\n")
+    err = ei.value
+    assert err.code == "mds::ask"
+    assert err.questions is not None
+    for back in (pickle.loads(pickle.dumps(err)), copy.copy(err), copy.deepcopy(err)):
+        assert type(back) is m.MdsError
+        assert back.code == err.code
+        assert back.message == err.message
+        assert back.questions == err.questions
 
 
 # ── PK3: multiprocessing round-trip smoke ───────────────────────────────────────

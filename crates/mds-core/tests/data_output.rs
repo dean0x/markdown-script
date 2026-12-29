@@ -22,6 +22,22 @@ fn compile(entry: &str, source: String) -> Result<String, MdsError> {
 }
 
 #[test]
+fn code_fences_survive_carriage_return_removal_after_a_replacement() {
+    let source = "---\ndata: {x: ./item.json}\n---\n{{code(replace(x, sep, \"\"))}}";
+    let vars = [
+        ("x".into(), Value::from("``\r\n+`\nBody\r\n+")),
+        ("sep".into(), Value::from("\n+")),
+    ];
+    let result = compile_virtual(
+        [("main.mds".into(), source.into())].into(),
+        "main.mds",
+        Some(vars.into()),
+    )
+    .unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "````\n```\nBody\n````\n");
+}
+
+#[test]
 fn plain_data_headers_do_not_reach_output() {
     for (header, kept) in [
         (format!("data:\n  local: {MARKER}"), ""),
@@ -177,12 +193,9 @@ fn file_data_cannot_make_the_final_markdown_a_module() {
     .unwrap()
     .into_markdown()
     .unwrap();
-    assert_eq!(output, MODULE_OUTPUT);
-    let err = compile_virtual(files(), "main.mds", None)
-        .unwrap_err()
-        .serialize();
-    assert_eq!(err.code, "mds::data");
-    assert!(err.span.is_none());
+    assert_eq!(output, "--- type: mds --- Text.\n");
+    let result = compile_virtual(files(), "main.mds", None).unwrap();
+    assert_eq!(result.into_markdown().unwrap(), "--- type: mds --- Text.\n");
 }
 
 #[test]
@@ -214,6 +227,7 @@ fn a_data_file_binding_refuses_a_literal_module_header() {
 #[test]
 fn a_resumed_url_value_cannot_make_the_final_markdown_a_module() {
     let main = "---\ndata: {remote: 'https://fixture.example/value'}\n---\n{{remote}}";
+    let typed = "---\ntype: mds\ndata: {remote: 'https://fixture.example/value'}\n---\n---\ntype: {{remote}}\n---\nText.\n";
     let policy = NetworkPolicy::new(vec![AllowItem::parse("fixture.example").unwrap()]).unwrap();
     let ctx = FetchContext::new(policy, RunKey::from_bytes([7; 32]));
     let run =
@@ -233,8 +247,38 @@ fn a_resumed_url_value_cannot_make_the_final_markdown_a_module() {
         panic!("expected a finished compile");
     };
     assert_eq!(result.into_markdown().unwrap(), "Plain text.\n");
-    let err = run(&answer(MODULE_OUTPUT)).unwrap_err().serialize();
-    assert_eq!(err.code, "mds::data");
+    let Step::Done(result) = run(&answer(MODULE_OUTPUT)).unwrap() else {
+        panic!("expected a finished compile");
+    };
+    assert_eq!(result.into_markdown().unwrap(), "--- type: mds --- Text.\n");
+
+    let run_typed =
+        |state: &FetchState| compile_step_str(typed, None, None, Default::default(), &ctx, state);
+    let Step::Need(requests) = run_typed(&FetchState::new()).unwrap() else {
+        panic!("expected the URL request");
+    };
+    let resume = |value| {
+        let state = FetchState::new()
+            .with_response(
+                requests[0].id(),
+                Response::http(200, Vec::new(), serde_json::to_vec(value).unwrap()),
+            )
+            .unwrap();
+        run_typed(&state)
+    };
+    let Step::Done(result) = resume("Rule").unwrap() else {
+        panic!("expected a finished compile");
+    };
+    assert_eq!(
+        result.into_markdown().unwrap(),
+        "---\ntype: Rule\n---\nText.\n"
+    );
+    let Err(error) = resume("mds") else {
+        panic!("expected a module output refusal");
+    };
+    let error = error.serialize();
+    assert_eq!(error.code, "mds::data");
+    assert!(error.message.contains("cannot produce an MDS module"));
 }
 
 #[test]

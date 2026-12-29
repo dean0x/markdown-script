@@ -2323,23 +2323,27 @@ fn deep_merge_yaml_reserves_every_reserved_output_key() {
 
 #[test]
 fn deep_merge_yaml_reserved_keys_excluded() {
-    // imports, type, extends must be excluded from the merged output.
+    // Reserved keys do not reach the merged output.
     let base = mapping(&[
         ("imports", seq_val(&[])),
         ("type", str_val("mds")),
         ("extends", str_val("./parent.mds")),
+        ("ask", str_val("unused")),
         ("real_key", str_val("keep")),
     ]);
     let child = mapping(&[
         ("imports", seq_val(&[])),
         ("type", str_val("mds")),
         ("extends", str_val("./other.mds")),
+        ("on_fault", str_val("no_answer")),
         ("child_key", str_val("added")),
     ]);
     let result = deep_merge_yaml(&base, &child, 0).expect("merge ok");
     assert!(result.get("imports").is_none(), "imports must be excluded");
     assert!(result.get("type").is_none(), "type must be excluded");
     assert!(result.get("extends").is_none(), "extends must be excluded");
+    assert!(result.get("ask").is_none());
+    assert!(result.get("on_fault").is_none());
     assert_eq!(result.get("real_key"), Some(&str_val("keep")));
     assert_eq!(result.get("child_key"), Some(&str_val("added")));
 }
@@ -4671,11 +4675,7 @@ fn spliced_regions_pairs_every_skeleton_block_with_its_effective_entry() {
     );
 
     let regions = spliced_regions(&skeleton, &effective, &skeleton_origin);
-    assert_eq!(
-        regions.len(),
-        2,
-        "one region per skeleton node (text + block placeholder)"
-    );
+    assert_eq!(regions.len(), 2, "one skeleton run and one effective block");
     assert_eq!(
         regions[1].0.len(),
         1,
@@ -4927,6 +4927,7 @@ fn stripped_fence_opener_maps_its_prefix_and_one_source_byte() {
         &mut vec![],
         Some(crate::sourcemap::MapBuilder::new(origin.clone())),
         &mut EvalBudget::default(),
+        true,
     )
     .unwrap();
 
@@ -4970,6 +4971,7 @@ fn map_builder_shares_origin_arc_across_regions() {
         &mut vec![],
         Some(crate::sourcemap::MapBuilder::new(base.clone())),
         &mut EvalBudget::default(),
+        true,
     )
     .expect("regions must evaluate");
     let map = map.expect("the builder must be handed back");
@@ -5135,6 +5137,7 @@ fn region_first_registered_by_a_splice_names_its_display_path() {
             &mut vec![],
             map,
             &mut EvalBudget::default(),
+            true,
         ) {
             Ok(_) => panic!("a cross-type comparison must fail"),
             Err(err) => err,

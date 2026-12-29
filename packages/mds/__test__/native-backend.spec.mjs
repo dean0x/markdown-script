@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createNativeBackend } from '../dist/backend/native.js';
+import { compile, getBackend, init } from '../dist/node.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -24,6 +25,15 @@ const napiAddon = require(path.join(__dirname, '../../..', 'crates/mds-napi/inde
 const nativeBackend = createNativeBackend(napiAddon);
 
 describe('native backend', () => {
+  test('the public compile API preserves questions on native ask errors', async () => {
+    await init();
+    assert.equal(getBackend(), 'native');
+    assert.throws(() => compile('---\nask: {note: text}\n---\nBody\n'), {
+      code: 'mds::ask',
+      questions: [{ name: 'note', kind: 'text', choices: [] }],
+    });
+  });
+
   test('U-N1: compile plain text returns kind:markdown with expected output', () => {
     const result = nativeBackend.compile('Hello World!\n');
     assert.equal(result.kind, 'markdown', `expected kind "markdown", got: ${result.kind}`);

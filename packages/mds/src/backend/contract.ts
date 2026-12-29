@@ -65,6 +65,7 @@ export const WASM_EXPORTS = [
   'scanImportRecords',
   'preflightModule',
   'preflightData',
+  'preflightRuntimeOptions',
   ...WASM_NET_EXPORTS,
 ] as const;
 

@@ -62,9 +62,9 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 
-use mds::{json_type_name, parse_json_vars, Value, VarsError};
+use mds::{json_type_name, parse_json_vars, AskChoices, Value, VarsError};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyTypeError};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyType};
 use pythonize::{depythonize, pythonize};
@@ -88,7 +88,9 @@ create_exception!(
     PyException,
     "Raised for every MDS compilation failure.\n\n\
      Carries structured attributes: `code` (str), `message` (str), `help` (str | None),\n\
-     `file` (str | None), and `span` (Span | None). `str(err) == err.message`."
+     `file` (str | None), `span` (Span | None), and `questions` (list[AskQuestion] | None).\n\
+     Only `mds::ask` errors have questions. The list follows source order.\n\
+     `str(err) == err.message`."
 );
 
 // ── Result / value classes ─────────────────────────────────────────────────────
@@ -167,6 +169,77 @@ impl Span {
             "line": self.line,
             "column": self.column,
         })
+    }
+}
+
+/// One question attached to an `mds::ask` error.
+///
+/// `name` is the key in the answer map. `kind` is `text`, `list`, or `pending`.
+/// `pending` means the data entry needs another answer first. Only `list` has
+/// choices. The strings in `choices` are the exact values to use as answers.
+#[pyclass(frozen, eq, skip_from_py_object, module = "markdown_script")]
+#[derive(PartialEq, Eq)]
+pub struct AskQuestion(mds::AskQuestion);
+
+type AskQuestionArgs<'a> = (&'a str, &'static str, &'a [String]);
+
+impl AskQuestion {
+    fn choice_parts(&self) -> PyResult<(&'static str, &[String])> {
+        match &self.0.choices {
+            AskChoices::FreeText => Ok(("text", &[])),
+            AskChoices::List(choices) => Ok(("list", choices)),
+            AskChoices::Pending => Ok(("pending", &[])),
+            _ => Err(PyRuntimeError::new_err("Unsupported question kind.")),
+        }
+    }
+}
+
+#[pymethods]
+impl AskQuestion {
+    #[new]
+    fn new(name: String, kind: &str, choices: Vec<String>) -> PyResult<Self> {
+        let choices = match kind {
+            "list" => AskChoices::List(choices),
+            "text" if choices.is_empty() => AskChoices::FreeText,
+            "pending" if choices.is_empty() => AskChoices::Pending,
+            "text" | "pending" => {
+                return Err(PyValueError::new_err("only list questions have choices"))
+            }
+            _ => return Err(PyValueError::new_err("kind must be text, list, or pending")),
+        };
+        Ok(Self(mds::AskQuestion::new(name, choices)))
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    #[getter]
+    fn kind(&self) -> PyResult<&'static str> {
+        self.choice_parts().map(|(kind, _)| kind)
+    }
+
+    #[getter]
+    fn choices(&self) -> PyResult<&[String]> {
+        self.choice_parts().map(|(_, choices)| choices)
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        let (kind, choices) = self.choice_parts()?;
+        Ok(format!(
+            "AskQuestion(name={:?}, kind={kind:?}, choices={choices:?})",
+            self.name(),
+        ))
+    }
+
+    /// Reconstruct on unpickle via `AskQuestion(name, kind, choices)`.
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyType>, AskQuestionArgs<'_>)> {
+        let (kind, choices) = self.choice_parts()?;
+        Ok((py.get_type::<AskQuestion>(), (self.name(), kind, choices)))
     }
 }
 
@@ -999,8 +1072,8 @@ fn sanitize_lint_value(value: &mut serde_json::Value) {
 
 /// Convert an [`mds::MdsError`] into a raised [`MdsError`] with typed attributes.
 ///
-/// Reads `serialize()` once and attaches `code`/`message`/`help`/`file`/`span`. `help`,
-/// `file` and `span` are always set (to `None` when absent) so the attributes always exist.
+/// Reads the diagnostic fields from `serialize()` and the full question list
+/// from the typed error. Optional attributes are `None` when absent.
 /// The raised exception's message equals `serialized.message`, so `str(e) == e.message`.
 fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
     let s = err.serialize();
@@ -1025,7 +1098,20 @@ fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
         .ok()
     });
     let _ = inst.setattr("span", span);
-    pyerr
+    let questions = match err {
+        mds::MdsError::Ask { questions, .. } => Some(
+            questions
+                .iter()
+                .cloned()
+                .map(AskQuestion)
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    match inst.setattr("questions", questions) {
+        Ok(()) => pyerr,
+        Err(error) => error,
+    }
 }
 
 /// Build an [`MdsError`] carrying a synthesised (binding-only) `code`.
@@ -1037,7 +1123,10 @@ fn coded_error(py: Python<'_>, code: &str, message: &str) -> PyErr {
     let _ = inst.setattr("help", py.None());
     let _ = inst.setattr("file", py.None());
     let _ = inst.setattr("span", py.None());
-    pyerr
+    match inst.setattr("questions", py.None()) {
+        Ok(()) => pyerr,
+        Err(error) => error,
+    }
 }
 
 /// `mds::invalid_options` — malformed / type-incorrect options.
@@ -1326,8 +1415,29 @@ fn extract_rules(
     Ok((lint_config, lint_warnings))
 }
 
-/// Build a [`mds::CompileOptions`] from the `source_map` and `sources_content`
-/// keyword arguments, enforcing the cross-field invariant via
+fn extract_answers(py: Python<'_>, ask: &Bound<'_, PyAny>) -> PyResult<HashMap<String, String>> {
+    let map = ask
+        .cast::<PyDict>()
+        .map_err(|_| options_error(py, "ask must be a dict of question names and text answers"))?;
+    let mut answers = HashMap::new();
+    for (key, value) in map.iter().take(1_000_001) {
+        if answers.len() == 1_000_000 {
+            return Err(options_error(py, "ask has too many answers"));
+        }
+        let key = key
+            .extract::<String>()
+            .map_err(|_| options_error(py, "ask question names must be text"))?;
+        let value = value.extract::<String>().map_err(|_| {
+            let key = mds::sanitize_control_chars_wire(&key);
+            options_error(py, &format!("ask[{key:?}] must be text"))
+        })?;
+        answers.insert(key, value);
+    }
+    Ok(answers)
+}
+
+/// Build a [`mds::CompileOptions`] from the keyword arguments.
+/// Enforce the cross-field invariant via
 /// [`mds::CompileOptions::validate`] — the single enforcement point
 /// (avoids PF-004/PF-005).
 ///
@@ -1336,8 +1446,10 @@ fn extract_compile_options(
     py: Python<'_>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<&Bound<'_, PyAny>>,
+    today: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<mds::CompileOptions> {
-    let opts = mds::CompileOptions::default()
+    let mut opts = mds::CompileOptions::default()
         .with_source_map(source_map)
         .with_include_sources_content(sources_content);
     opts.validate().map_err(|_| {
@@ -1346,6 +1458,15 @@ fn extract_compile_options(
             "option \"sources_content\" requires \"source_map\" to be True",
         )
     })?;
+    if let Some(ask) = ask {
+        opts = opts.with_answers(extract_answers(py, ask)?);
+    }
+    if let Some(today) = today {
+        let day = today
+            .extract::<String>()
+            .map_err(|_| options_error(py, "Give the today option as text in YYYY-MM-DD form."))?;
+        opts = opts.with_today(&day).map_err(|e| mds_err_to_py(py, &e))?;
+    }
     Ok(opts)
 }
 
@@ -1385,7 +1506,7 @@ fn reject_unknown_kwargs(fn_name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> P
 /// loop. Without it (`None` or absent), nothing is sent, and an entry that needs a request
 /// fails with `mds::network_denied`. A bad option is raised before the compile starts.
 #[pyfunction]
-#[pyo3(signature = (source, *, vars=None, base_path=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (source, *, vars=None, base_path=None, network=None, source_map=false, sources_content=false, ask=None, today=None, **kwargs))]
 #[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile(
     py: Python<'_>,
@@ -1395,13 +1516,21 @@ fn compile(
     network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<Bound<'_, PyAny>>,
+    today: Option<Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<CompileResult> {
     reject_unknown_kwargs("compile", kwargs)?;
     check_source_size(py, &source)?;
     check_base_path(py, &base_path)?;
     let vars = extract_vars(py, vars.as_ref())?;
-    let compile_opts = extract_compile_options(py, source_map, sources_content)?;
+    let compile_opts = extract_compile_options(
+        py,
+        source_map,
+        sources_content,
+        ask.as_ref(),
+        today.as_ref(),
+    )?;
     let policy = net::driver_policy(py, network.as_ref())?;
     let result = run_catching(py, move || match policy {
         None => mds::compile_str_with_deps_opts(&source, base_path.as_deref(), vars, compile_opts),
@@ -1428,7 +1557,8 @@ fn compile(
 /// keyword-only; `network` is as for [`compile`], and a bad option is raised before the
 /// file is read. Dependencies are absolute paths.
 #[pyfunction]
-#[pyo3(signature = (path, *, vars=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (path, *, vars=None, network=None, source_map=false, sources_content=false, ask=None, today=None, **kwargs))]
+#[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile_file(
     py: Python<'_>,
     path: PathBuf,
@@ -1436,11 +1566,19 @@ fn compile_file(
     network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<Bound<'_, PyAny>>,
+    today: Option<Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<CompileResult> {
     reject_unknown_kwargs("compile_file", kwargs)?;
     let vars = extract_vars(py, vars.as_ref())?;
-    let compile_opts = extract_compile_options(py, source_map, sources_content)?;
+    let compile_opts = extract_compile_options(
+        py,
+        source_map,
+        sources_content,
+        ask.as_ref(),
+        today.as_ref(),
+    )?;
     let policy = net::driver_policy(py, network.as_ref())?;
     let result = run_catching(py, move || match policy {
         None => mds::compile_with_deps_opts(&path, vars, compile_opts),
@@ -1470,7 +1608,7 @@ fn compile_file(
 /// module text, and apart from them 256 data files (keys ending in `.json`, `.yaml` or
 /// `.yml`) and 32 MiB of data text; past a bound is `mds::resource_limit`.
 #[pyfunction]
-#[pyo3(signature = (modules, entry, *, vars=None, network=None, source_map=false, sources_content=false, **kwargs))]
+#[pyo3(signature = (modules, entry, *, vars=None, network=None, source_map=false, sources_content=false, ask=None, today=None, **kwargs))]
 #[allow(clippy::too_many_arguments)] // one parameter for each keyword argument
 fn compile_virtual(
     py: Python<'_>,
@@ -1480,12 +1618,20 @@ fn compile_virtual(
     network: Option<Bound<'_, PyAny>>,
     source_map: bool,
     sources_content: bool,
+    ask: Option<Bound<'_, PyAny>>,
+    today: Option<Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<CompileResult> {
     reject_unknown_kwargs("compile_virtual", kwargs)?;
     let modules = parse_modules(py, &modules)?;
     let vars = extract_vars(py, vars.as_ref())?;
-    let compile_opts = extract_compile_options(py, source_map, sources_content)?;
+    let compile_opts = extract_compile_options(
+        py,
+        source_map,
+        sources_content,
+        ask.as_ref(),
+        today.as_ref(),
+    )?;
     let policy = net::driver_policy(py, network.as_ref())?;
     let result = run_catching(py, move || match policy {
         None => mds::compile_virtual_with_deps_opts(modules, &entry, vars, compile_opts),
@@ -1694,6 +1840,7 @@ fn lint_virtual(
 #[pymodule(gil_used = false)]
 fn _markdown_script(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MdsError", m.py().get_type::<MdsError>())?;
+    m.add_class::<AskQuestion>()?;
     m.add_class::<Span>()?;
     m.add_class::<Message>()?;
     m.add_class::<CheckResult>()?;

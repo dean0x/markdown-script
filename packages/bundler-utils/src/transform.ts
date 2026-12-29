@@ -54,21 +54,40 @@ export function safeJsonForJs(value: unknown): string {
 
 type CompileFileOptions = NonNullable<Parameters<MdsApi['compileFile']>[1]>;
 
+const warnedInWatch = new Set<string>();
+const QUESTION_CONTROLS = /[\x00-\x1f\x7f-\x9f\u{061c}\u{200e}\u{200f}\u{2028}-\u{202e}\u{2066}-\u{2069}\u{feff}]/gu;
+
+/** The part of a module graph that carries MDS question data through the cache. */
+export interface QuestionGraph {
+  getModuleIds(): Iterable<string>;
+  getModuleInfo(id: string): { meta: { mdsQuestions?: { asked: TransformResult['asked'] } } } | null;
+}
+
+export function* graphQuestions(graph: QuestionGraph): Iterable<TransformResult['asked']> {
+  for (const id of graph.getModuleIds()) {
+    const questions = graph.getModuleInfo(id)?.meta.mdsQuestions;
+    if (questions !== undefined) yield questions.asked;
+  }
+}
+
 /**
- * The options of each {@link MdsApi.compileFile} call: `vars` and `network`, each only
+ * The options of each {@link MdsApi.compileFile} call, each only
  * when the plugin options set it, and `session` when the transformer has one. A `network`
  * value other than `undefined` goes to `compileFile` as given, because `compileFile`
- * checks it. With neither key, the call gets no options.
+ * checks it. With no options, the call gets no options.
  */
 function compileFileOptions(
   options: MdsPluginOptions | undefined,
   session: unknown,
 ): CompileFileOptions | undefined {
   if (options == null) return undefined;
-  const { vars, network } = options;
-  if (vars === undefined && network === undefined) return undefined;
+  const { vars, ask, today, network } = options;
+  if (vars === undefined && ask === undefined && today === undefined && network === undefined) return undefined;
   return {
     ...(vars !== undefined ? { vars } : {}),
+    ...(ask !== undefined ? { ask } : {}),
+    ...(ask != null ? { askShared: true } : {}),
+    ...(today !== undefined ? { today } : {}),
     ...(network !== undefined ? { network } : {}),
     ...(session !== undefined ? { session } : {}),
   };
@@ -97,7 +116,7 @@ function newSession(mds: MdsApi): unknown {
  * @param mds - The MDS compiler API (satisfies {@link MdsApi}).  Pass the result
  *   of `import('@mdscript/mds')` or a compatible test double.
  * @param options - The plugin options, or `undefined`.  `options.vars` (the runtime
- *   template variables) and `options.network` (the network grant) go to every
+ *   template variables), answers, the day and the network grant go to every
  *   {@link MdsApi.compileFile} call.
  * @param mode - The {@link BuildMode} of the bundler build, `'repeated'` when absent.
  *   Only `'once'` is a one-time build: each other value counts as `'repeated'`. In a
@@ -118,6 +137,7 @@ export function createMdsTransformer(
 ): {
   shouldTransform(id: string): boolean | Promise<boolean>;
   transform(id: string): Promise<TransformResult>;
+  unusedAnswerWarning(pages: Iterable<TransformResult['asked']>): string | undefined;
 } {
   const initLazy = new LazyInit<void>(async () => { await mds.init(); });
   // Fail closed: only a proven one-time build has no session.
@@ -126,9 +146,30 @@ export function createMdsTransformer(
   // network option, and given to each compile after it. A `null` network option is no
   // network option: `compileFile` refuses a session with it.
   let session: unknown;
+  const names = Object.keys(options?.ask ?? {}).sort();
 
   return {
     shouldTransform: checkTransform,
+
+    unusedAnswerWarning(pages) {
+      if (names.length === 0) return undefined;
+      const unused = new Set(names);
+      let sawPage = false;
+      for (const asked of pages) {
+        if (!Array.isArray(asked)) return undefined;
+        sawPage = true;
+        for (const name of asked) unused.delete(name);
+      }
+      if (!sawPage) return undefined;
+      const labels: string[] = [];
+      for (const name of unused) {
+        if (repeated && warnedInWatch.has(name)) continue;
+        if (repeated) warnedInWatch.add(name);
+        labels.push(JSON.stringify(name.replace(QUESTION_CONTROLS, '?')));
+      }
+      if (labels.length === 0) return undefined;
+      return `No MDS page asks for these answers: ${labels.join(', ')}.`;
+    },
 
     async transform(id: string): Promise<TransformResult> {
       await initLazy.get();
@@ -185,6 +226,7 @@ export function createMdsTransformer(
         code,
         dependencies: absoluteDeps,
         warnings: result.warnings,
+        ...(result.asked !== undefined ? { asked: result.asked } : {}),
       };
     },
   };

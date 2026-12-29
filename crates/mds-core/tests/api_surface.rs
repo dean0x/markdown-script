@@ -1340,6 +1340,68 @@ fn scan_import_records_list_local_data_files_as_a_separate_kind() {
 }
 
 #[test]
+fn ask_question_named_constructor_preserves_fields() {
+    let question = mds::AskQuestion::new("team".into(), mds::AskChoices::FreeText);
+    let mds::AskQuestion { name, choices, .. } = question;
+    assert_eq!(
+        (name.as_str(), choices),
+        ("team", mds::AskChoices::FreeText)
+    );
+}
+
+#[test]
+#[deny(unreachable_patterns)]
+fn ask_choices_allow_future_kinds() {
+    fn kind(choices: mds::AskChoices) -> &'static str {
+        match choices {
+            mds::AskChoices::FreeText => "text",
+            mds::AskChoices::List(_) => "list",
+            mds::AskChoices::Pending => "pending",
+            _ => "other",
+        }
+    }
+    assert_eq!(kind(mds::AskChoices::FreeText), "text");
+    assert_eq!(kind(mds::AskChoices::List(vec!["Support".into()])), "list");
+    assert_eq!(kind(mds::AskChoices::Pending), "pending");
+}
+
+#[test]
+#[deny(unreachable_patterns)]
+fn runtime_header_exposes_policy_and_allows_future_policies() {
+    let mds::RuntimeHeader {
+        has_ask, on_fault, ..
+    } = mds::inspect_runtime_header("---\nask: {team: text}\non_fault: no_answer\n---\n").unwrap();
+    assert!(has_ask);
+    let kind = match on_fault.unwrap() {
+        mds::OnFault::NoAnswer => "no answer",
+        mds::OnFault::Old => "old",
+        _ => "other",
+    };
+    assert_eq!(kind, "no answer");
+}
+
+#[test]
+fn compile_options_expose_date_and_shared_answers() {
+    let date = mds::Date::parse("2026-04-30").unwrap();
+    let options = mds::CompileOptions::default()
+        .with_today("2026-04-30")
+        .unwrap();
+    assert_eq!(options.today, Some(date));
+    assert!(!options.shared_answers);
+    let options = options.with_shared_answers(HashMap::from([("team".into(), "Support".into())]));
+    assert!(options.shared_answers);
+    let result = mds::compile_str_with_deps_opts(
+        "---\nask: {team: text}\n---\n{{ ask.team }}\n",
+        None,
+        None,
+        options,
+    )
+    .unwrap();
+    assert_eq!(result.asked, ["team"]);
+    assert_eq!(result.into_markdown().unwrap().trim(), "Support");
+}
+
+#[test]
 fn compile_result_type_importable() {
     // CompileResult is produced by the compile API (it is #[non_exhaustive] — not externally
     // constructible). Its public fields are readable and it implements Debug + Clone + PartialEq.
@@ -3417,6 +3479,7 @@ fn native_page_read_set_api_exists() {
         mds::PageReadSet::merge_capped;
     let _: fn(mds::NativeFs, std::sync::Arc<mds::PageReadSet>) -> mds::NativeFs =
         mds::NativeFs::with_read_admission;
+    let _: fn(&mds::PageReadSet) -> &[String] = mds::PageReadSet::asked;
 
     let set = mds::PageReadSet::new();
     for keys in [

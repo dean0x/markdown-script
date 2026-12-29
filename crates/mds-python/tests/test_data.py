@@ -393,12 +393,13 @@ def test_virtual_map_bounds_page_text_in_utf8_bytes(fn: object) -> None:
     assert_refused(fn, {**modules, "p0.md": text + "x"}, PAGE_BYTES)
 
 
-def test_file_data_cannot_make_a_module_but_override_can() -> None:
+def test_file_data_and_its_override_print_on_one_line() -> None:
     source = "---\ndata: {local: ./value.json}\n---\n{{local}}"
     module_text = "---\ntype: mds\n---\nBody\n"
     files = {"main.mds": source, "value.json": json.dumps(module_text)}
-    err = raises(m.compile_virtual, files, "main.mds")
-    assert err.code == "mds::data"
+    result = m.compile_virtual(files, "main.mds")
+    assert result.output == "--- type: mds --- Body\n"
+    assert result.dependencies == ["value.json"]
     control = m.compile_virtual(files, "main.mds", vars={"local": module_text})
-    assert control.output == module_text
+    assert control.output == result.output
     assert control.dependencies == []

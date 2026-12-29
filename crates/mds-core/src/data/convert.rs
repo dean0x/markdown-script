@@ -30,9 +30,19 @@ pub(crate) enum DataInput<'a> {
     Page,
     /// The response of a network request. A message names the entry, never the URL.
     Response,
+    /// Text passed to parse_json().
+    Expression,
 }
 
 impl<'a> DataLabel<'a> {
+    pub(crate) fn json_source(self) -> &'static str {
+        if matches!(self.input, DataInput::Expression) {
+            "parse_json() input"
+        } else {
+            "data file"
+        }
+    }
+
     pub(crate) fn page(path: &'a str) -> Self {
         Self {
             module: path,
@@ -63,20 +73,33 @@ impl<'a> DataLabel<'a> {
                 format!("data file \"{module}\", entry \"{entry}\": invalid {format} data")
             }
             DataInput::Page => return MdsError::page_yaml(self.module, "invalid YAML frontmatter"),
+            DataInput::Expression => return self.error(None, "invalid JSON data"),
         })
     }
 
     /// A data error of this input. For a file or a declaration, `field` is the key path
-    /// of the value. A key path of a response is body text, so a response error names
-    /// the entry only.
+    /// of the value. A response or expression error omits keys from the input.
     pub(crate) fn error(self, field: Option<&str>, reason: &str) -> MdsError {
         let field = match self.input {
             DataInput::Response => None,
             DataInput::Declaration | DataInput::File(_) | DataInput::Page => field,
+            DataInput::Expression => Some("$"),
         };
-        let entry = (!matches!(self.input, DataInput::Page)).then_some(self.entry);
+        let entry =
+            (!matches!(self.input, DataInput::Page | DataInput::Expression)).then_some(self.entry);
         MdsError::data(self.module, entry, field, reason, None)
     }
+}
+
+pub(crate) fn parse_json_expression(raw: &str, mem: &mut MemBudget) -> Result<Value, MdsError> {
+    let label = DataLabel {
+        module: "parse_json()",
+        entry: "",
+        input: DataInput::Expression,
+    };
+    let (tree, spent) = parse_data_json_with(raw, Allowance::in_compile(mem), label)?;
+    mem.charge(Part::Temp, spent.checked_mul(2))?;
+    Value::from_data_yaml(&tree, label)
 }
 
 /// Decode external data and retain its value charge only on success.

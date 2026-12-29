@@ -66,6 +66,8 @@ Add the module declaration to your `tsconfig.json` so TypeScript recognises
 
 ```ts
 interface MdsPluginOptions {
+  ask?: Record<string, string> | null;
+  today?: string | null;
   /** Variables available for interpolation in .mds templates. */
   vars?: Record<string, unknown>;
   /**
@@ -75,6 +77,12 @@ interface MdsPluginOptions {
   network?: NetworkOptions;
 }
 ```
+
+Each page gets only the `ask` answers to questions it declares. A successful build with an MDS page gives one notice with the unused question names.
+In watch mode, each name appears at most once. The loader gives no such notice if the host does not supply a compiler.
+The loader marks each MDS module as not cacheable when `ask` or `today` is set.
+
+`today` is a fixed UTC day. If a dev server or watch process runs past midnight UTC, restart it with the new day.
 
 **Effect methods and the build mode.** The loader reads `watchMode` of its compiler and of the
 root compiler. Only a build where both are `false` is a one-time build. A watch, a dev server,

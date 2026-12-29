@@ -19,7 +19,7 @@ import type {
   StepResult,
 } from '../types.js';
 import { assertResultShape, readWasmNetLimits, validateBackendMethods, WASM_EXPORTS } from './contract.js';
-import { forwardOpts } from '../util/options.js';
+import { forwardOpts, snapshotAnswers } from '../util/options.js';
 import { drive, groupRound, recordRound, START_STATE, stepResult } from '../net/driver.js';
 import { wasmRequest } from '../net/request.js';
 import { networkRun, sessionOf } from '../net/session.js';
@@ -48,10 +48,9 @@ export interface ImportRecord {
 }
 
 /**
- * Shape of the WASM module exports (built with wasm-pack) that @mdscript/mds calls:
- * compile, check, lint, lintVirtual, and scanImportRecords, preflightModule and
- * preflightData, the three the Node file pre-scanner calls. options shapes mirror the
- * Rust wasm-bindgen signatures.
+ * Shape of the WASM exports that @mdscript/mds calls. The Node.js file wrapper uses
+ * `preflightRuntimeOptions` before the scan. The scanner uses `scanImportRecords`,
+ * `preflightModule`, and `preflightData`. Option types mirror the Rust exports.
  *
  * Exported so callers can type-annotate pre-loaded modules passed to
  * createWasmBackend().
@@ -63,6 +62,9 @@ export interface WasmModule {
     /** Other keys an import may reach a module by: the key it resolves to → the module's key. */
     moduleAliases?: Record<string, string>;
     vars?: Record<string, unknown>;
+    ask?: Record<string, string> | null;
+    askShared?: boolean;
+    today?: string | null;
     sourceMap?: boolean;
     sourcesContent?: boolean;
   }): unknown;
@@ -113,6 +115,8 @@ export interface WasmModule {
    * bytes, as for `preflightModule`.
    */
   preflightData(bytes: Uint8Array, display: string): string;
+  /** Read and copy runtime options before the host reads files. */
+  preflightRuntimeOptions(options: object): Pick<CompileOptions, 'ask' | 'askShared' | 'today'>;
   /**
    * One step compile: the `compile` options and `network` (with its run key), and the
    * fetch state. Returns the step form: `{ kind: 'need', requests, bodyBytesLeft }` or
@@ -440,6 +444,9 @@ function compileOpts(
   filename: string;
   modules: Record<string, string>;
   vars?: Record<string, unknown>;
+  ask?: Record<string, string> | null;
+  askShared?: boolean;
+  today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
 } {
@@ -487,11 +494,13 @@ export function fileOpts(
   modules: Record<string, string>;
   moduleAliases?: Record<string, string>;
   vars?: Record<string, unknown>;
+  ask?: Record<string, string> | null;
+  askShared?: boolean;
+  today?: string | null;
   sourceMap?: boolean;
   sourcesContent?: boolean;
 } {
-  // Use forwardOpts for the user-visible keys (vars, sourceMap, sourcesContent)
-  // so METHOD_KEYS.compileFile is the single authoritative source for what is forwarded.
+  // `forwardOpts` uses `METHOD_KEYS.compileFile` for the public options.
   // Spread first, so a key added to METHOD_KEYS.compileFile can never clobber the
   // WASM-internal ones (avoids PF-004).
   const extra = forwardOpts(options, 'compileFile');
@@ -626,16 +635,19 @@ export function createWasmBackend(
     compile,
 
     compileAsync(source: string, options?: CompileAsyncOptions): Promise<CompileResult> {
-      // Each option error throws here, before the Promise exists.
+      // Base path, session, and network errors throw before the Promise exists.
       if (options?.basePath != null) throwWasmBasePathError();
       const session = sessionOf(options?.session, options?.network);
       const network = options?.network;
       if (network == null) return (async () => compile(source, options))();
       wasmModule.checkNetwork(network);
       const forwarded = forwardOpts(options, 'compileAsync');
-      return driveWasm(wasmModule, transport, network, session, (stepNetwork, state) =>
-        wasmStep(wasmModule, source, stepOpts({ ...forwarded, network: stepNetwork }), state),
-      );
+      return (async () => {
+        const opts = snapshotAnswers(forwarded ?? {});
+        return driveWasm(wasmModule, transport, network, session, (stepNetwork, state) =>
+          wasmStep(wasmModule, source, stepOpts({ ...opts, network: stepNetwork }), state),
+        );
+      })();
     },
 
     compileStep(source: string, options: CompileStepOptions, state?: FetchStateJson): StepResult {

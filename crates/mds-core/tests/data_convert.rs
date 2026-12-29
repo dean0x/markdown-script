@@ -44,7 +44,7 @@ fn decoded_keys_and_values_refuse_disallowed_characters() {
         let source = SOURCE.replace("{{settings}}", "<{{settings.ok}}>");
         assert!(compile(&source, ext, r#"{"ok":"a\tb\nc","key\t\n":0}"#)
             .unwrap()
-            .ends_with("<a\tb\nc>\n"));
+            .ends_with("<a\tb c>\n"));
     }
     let message = data_error("yaml", &format!("key: \"{}\"", char::from(27)));
     assert!(message.contains("invalid YAML data"), "{message}");
@@ -54,7 +54,7 @@ fn decoded_keys_and_values_refuse_disallowed_characters() {
 fn converts_crlf_only_in_string_values() {
     for ext in ["json", "yml"] {
         for raw in [r#""a\r\nb""#, r#""a\nb""#] {
-            assert!(compile(SOURCE, ext, raw).unwrap().ends_with("a\nb\n"));
+            assert!(compile(SOURCE, ext, raw).unwrap().ends_with("a b\n"));
         }
         let message = data_error(ext, r#"{"outer":"a\rb"}"#);
         assert!(message.contains("outer"), "{message}");

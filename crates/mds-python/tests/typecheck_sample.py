@@ -8,10 +8,11 @@ review #171: lint / lint_file / lint_virtual and LintResult attributes).
 from __future__ import annotations
 
 import pathlib
-from typing import Any
+from typing import Any, Literal, assert_type
 
 import markdown_script
 from markdown_script import (
+    AskQuestion,
     CheckResult,
     CompileResult,
     LintDiagnostic,
@@ -44,12 +45,12 @@ def collect_roles() -> list[str]:
 
 
 def compile_from_file(path: pathlib.Path) -> CompileResult:
-    return markdown_script.compile_file(path, vars={"count": 3})
+    return markdown_script.compile_file(path, vars={"count": 3}, ask={"service": "billing"}, today="2026-12-28")
 
 
 def compile_virtual_graph() -> CompileResult:
     modules: dict[str, str] = {"main.mds": "hi\n"}
-    return markdown_script.compile_virtual(modules, "main.mds")
+    return markdown_script.compile_virtual(modules, "main.mds", ask=None, today=None)
 
 
 def validate(source: str) -> list[str]:
@@ -73,6 +74,20 @@ def describe_error() -> str:
             _ = (line, column)
         return code
     return "ok"
+
+
+def read_questions(source: str) -> list[AskQuestion]:
+    try:
+        markdown_script.compile(source)
+    except MdsError as err:
+        questions = assert_type(err.questions, list[AskQuestion] | None)
+        if questions is not None:
+            for question in questions:
+                assert_type(question.name, str)
+                assert_type(question.kind, Literal["text", "list", "pending"])
+                assert_type(question.choices, list[str])
+            return questions
+    return []
 
 
 def package_version() -> str:

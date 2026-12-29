@@ -376,6 +376,10 @@ impl<'a> DirectoryRecord<'a> {
         })
     }
 
+    pub(super) fn variant(&self) -> &Variant {
+        &self.variant
+    }
+
     pub(super) fn finish_compile(
         &self,
         capture: CompileCapture,
@@ -496,6 +500,19 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant,
         };
         variant.variables.insert(name.clone(), record);
     }
+    for (name, value) in vars
+        .runtime
+        .answers
+        .iter()
+        .flat_map(|answers| answers.iter())
+    {
+        let name = format!("ask.{name}");
+        let value = allow.contains(name.as_str()).then(|| value.clone());
+        record_runtime_input(&mut variant, name, value)?;
+    }
+    if let Some(day) = vars.runtime.today {
+        record_runtime_input(&mut variant, "--today".into(), Some(day.to_string()))?;
+    }
     variant.vars_file = provenance.file.as_ref().map(|file| {
         if file.keys.iter().all(|key| allow.contains(key.as_str())) {
             DigestRecord::Digest(Sha256(file.digest))
@@ -504,6 +521,27 @@ pub(super) fn variables(vars: &RuntimeVars, allow: &[String]) -> Result<Variant,
         }
     });
     Ok(variant)
+}
+
+fn record_runtime_input(
+    variant: &mut Variant,
+    name: String,
+    text: Option<String>,
+) -> Result<(), MdsError> {
+    check_key_bytes(&name)?;
+    if variant.variables.contains_key(&name) {
+        return Err(MdsError::invalid_options(
+            "A variable override has the same name as a runtime input.",
+        ));
+    }
+    let record = match text {
+        Some(value) => VariableRecord::Recorded {
+            value: mds::Value::String(value),
+        },
+        None => VariableRecord::Hidden(Unrecorded::Unrecorded),
+    };
+    variant.variables.insert(name, record);
+    Ok(())
 }
 
 #[cfg(test)]

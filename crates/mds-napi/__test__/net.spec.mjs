@@ -146,6 +146,22 @@ function project(files) {
 // compileStep, compileFileStep and NetRequest
 // ---------------------------------------------------------------------------
 
+test('step compile errors give pending lists as questions', () => {
+  const source = `---
+ask: {service: text, team: {from: catalog.teams}}
+data:
+  catalog: 'https://a.example/catalog/{{ask.service}}'
+---
+Body
+`;
+  const err = thrown(() => compileStep(source, { network: stepNetwork(['a.example']) }, START));
+  assert.equal(err.code, 'mds::ask');
+  assert.deepEqual(err.questions, [
+    { name: 'service', kind: 'text', choices: [] },
+    { name: 'team', kind: 'pending', choices: [] },
+  ]);
+});
+
 test('TP-114: the request getters give the need form of the core, and the request shows its template form only', () => {
   const { source, allow } = CORE.inputs.need;
   const network = {
@@ -353,11 +369,11 @@ test('TP-122 (napi part): the known-key lists hold network and its keys in one o
   const granted = { network: stepNetwork(['a.example']) };
   assertOptionsError(
     () => compileStep(source, { ...granted, extra: 1 }, START),
-    'unknown option key "extra"; recognised keys are: basePath, vars, sourceMap, sourcesContent, network',
+    'unknown option key "extra"; recognised keys are: basePath, vars, sourceMap, sourcesContent, ask, askShared, today, network',
   );
   assertOptionsError(
     () => compileFileStep('main.mds', { ...granted, basePath: '.' }, START),
-    'unknown option key "basePath"; recognised keys are: vars, sourceMap, sourcesContent, network',
+    'unknown option key "basePath"; recognised keys are: vars, sourceMap, sourcesContent, ask, askShared, today, network',
   );
   assertOptionsError(
     () => compileStep(source, { network: { ...granted.network, extra: 1 } }, START),
@@ -366,11 +382,11 @@ test('TP-122 (napi part): the known-key lists hold network and its keys in one o
   // `compile` and the other sync exports refuse the network key (their lists do not change).
   assertOptionsError(
     () => compile(source, granted),
-    'unknown option key "network"; recognised keys are: basePath, vars, sourceMap, sourcesContent',
+    'unknown option key "network"; recognised keys are: basePath, vars, sourceMap, sourcesContent, ask, askShared, today',
   );
   assertOptionsError(
     () => compileFile('main.mds', granted),
-    'unknown option key "network"; recognised keys are: vars, sourceMap, sourcesContent',
+    'unknown option key "network"; recognised keys are: vars, sourceMap, sourcesContent, ask, askShared, today',
   );
   for (const call of [
     () => check(source, granted),

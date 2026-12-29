@@ -580,6 +580,9 @@ describe('options-validation', () => {
     const KEY_VALUES = {
       basePath: '/some/base/path',
       vars: { k: 1 },
+      ask: { service: 'billing' },
+      askShared: true,
+      today: '2026-12-28',
       sourceMap: true,
       sourcesContent: true,
       rules: { 'unused-variable': 'warn' },
@@ -624,6 +627,9 @@ describe('options-validation', () => {
       'lint independent oracle mismatch — update this literal if METHOD_KEYS.lint or KEY_VALUES changes',
     );
 
+    // With `network`, the backend copies the answers before the first round. The copy has no prototype.
+    const askCopy = Object.assign(Object.create(null), KEY_VALUES.ask);
+
     const cases = [
       {
         name: 'compile',
@@ -640,13 +646,13 @@ describe('options-validation', () => {
         call: () => be.compileFile('/any.mds', fullOpts('compileFile')),
         // With `network`, compileFile runs the round driver: the step call gets the
         // forwarded keys and the network option with the run key of the driver.
-        expected: fullOpts('compileFile'),
+        expected: { ...fullOpts('compileFile'), ask: askCopy },
         runKey: true,
       },
       {
         name: 'compileAsync',
         call: () => be.compileAsync('', fullOpts('compileAsync')),
-        expected: fullOpts('compileAsync'),
+        expected: { ...fullOpts('compileAsync'), ask: askCopy },
         runKey: true,
       },
       {

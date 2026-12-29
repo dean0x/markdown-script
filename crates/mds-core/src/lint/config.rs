@@ -47,13 +47,14 @@ pub struct UnknownRuleNames {
 }
 
 impl UnknownRuleNames {
-    fn new(mut names: Vec<String>) -> Self {
+    fn new(mut names: Vec<&String>) -> Self {
         // `sort_unstable` rather than `sort`: the names come from `HashMap` keys and are
-        // therefore distinct, so stability is unobservable — and the stable merge sort
-        // monomorphised for `String` is measurably larger in the WASM binary, which runs
-        // against a hard size guard (AC-224-18).
+        // therefore distinct, so stability is unobservable. The sort of `&String` is the
+        // copy that the crate has already; a second copy makes the WASM binary larger.
         names.sort_unstable();
-        UnknownRuleNames { names }
+        UnknownRuleNames {
+            names: names.into_iter().cloned().collect(),
+        }
     }
 
     /// The unknown rule names, sorted lexicographically.
@@ -90,10 +91,9 @@ impl UnknownRuleNames {
 /// assert!(!KNOWN_LINT_RULES.is_empty());
 /// ```
 pub fn find_unknown_rule_names(rules: &HashMap<String, Severity>) -> Option<UnknownRuleNames> {
-    let unknowns: Vec<String> = rules
+    let unknowns: Vec<&String> = rules
         .keys()
         .filter(|k| !KNOWN_LINT_RULES.contains(&k.as_str()))
-        .cloned()
         .collect();
     if unknowns.is_empty() {
         None

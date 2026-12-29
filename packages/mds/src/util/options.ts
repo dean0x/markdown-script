@@ -127,11 +127,11 @@ type OptionsFor = {
  *   key of these two methods is the napi message with `, session` at the end.
  */
 export const METHOD_KEYS: Readonly<Record<MethodName, readonly string[]>> = {
-  compile:      keysOf<CompileOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true }),
-  compileAsync: keysOf<CompileAsyncOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true, session: true }),
-  compileStep:  keysOf<CompileStepOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, network: true }),
+  compile:      keysOf<CompileOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, ask: true, askShared: true, today: true }),
+  compileAsync: keysOf<CompileAsyncOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, ask: true, askShared: true, today: true, network: true, session: true }),
+  compileStep:  keysOf<CompileStepOptions>({ basePath: true, vars: true, sourceMap: true, sourcesContent: true, ask: true, askShared: true, today: true, network: true }),
   check:        keysOf<CheckOptions>({ basePath: true, vars: true }),
-  compileFile:  keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true, network: true, session: true }),
+  compileFile:  keysOf<CompileFileOptions>({ vars: true, sourceMap: true, sourcesContent: true, ask: true, askShared: true, today: true, network: true, session: true }),
   checkFile:    keysOf<CheckFileOptions>({ vars: true }),
   lint:         keysOf<LintOptions>({ basePath: true, vars: true, rules: true }),
   lintFile:     keysOf<LintFileOptions>({ vars: true, rules: true }),
@@ -395,10 +395,32 @@ export function forwardOpts<M extends MethodName>(
   for (const k of keys) {
     if (HOST_KEYS.has(k)) continue;
     const v = src[k];
-    if (v != null) {
+    if (v != null || (k === 'askShared' && v === null)) {
       out[k] = v;
       any = true;
     }
   }
   return any ? (out as DefinedOptional<Omit<OptionsFor[M], HostKey>>) : undefined;
+}
+
+/** Copy the caller's answer map before a network round can yield to the caller. */
+export function snapshotAnswers<T extends Pick<CompileOptions, 'ask'>>(options: T): T {
+  const ask = options.ask;
+  if (ask == null || typeof ask !== 'object' || Array.isArray(ask)) return options;
+  try {
+    // Leave invalid input to the binding. Do not turn it into a plain map.
+    const proto: object | null = Object.getPrototypeOf(ask);
+    if (proto !== null && Object.getPrototypeOf(proto) !== null) return options;
+    const keys = Object.keys(ask);
+    if (keys.length > 1_000_000) return options;
+    const copy: Record<string, string> = Object.create(null);
+    for (const key of keys) {
+      const value = ask[key];
+      if (value === undefined) return options;
+      copy[key] = value;
+    }
+    return { ...options, ask: copy };
+  } catch {
+    throw invalidOptions('cannot read options.ask');
+  }
 }

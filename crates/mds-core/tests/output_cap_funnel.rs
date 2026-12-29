@@ -94,10 +94,14 @@ const HELPER_DEF: &str = "fn push_capped(";
 const HELPER_CALL: &str = "push_capped(";
 
 /// Every output accumulator: its file under `src/`, the anchor that opens it, and how
-/// many capped appends it makes. Leaf text reaches the one append in
-/// `evaluate_nodes`. Loops and regions pass their buffer to `evaluate_nodes`.
+/// many capped appends it makes. Leaf text reaches the append in
+/// `evaluate_other_node`. Loops and regions share their output buffer.
 const ACCUMULATORS: &[(&str, &str, usize)] = &[
-    ("evaluator.rs", "fn evaluate_nodes(", 1),
+    ("evaluator.rs", "fn evaluate_region(", 0),
+    ("evaluator.rs", "fn evaluate_other_node(", 1),
+    ("evaluator.rs", "fn evaluate_interpolation(", 0),
+    ("evaluator.rs", "fn print_interpolation(", 2),
+    ("evaluator.rs", "fn evaluate_include(", 3),
     ("evaluator.rs", "fn evaluate_for(", 0),
     ("resolver.rs", "fn evaluate_regions_with_map(", 0),
 ];
@@ -287,6 +291,7 @@ fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
                 ],
                 ("resolver/process.rs", NATIVE) => &[
                     "listing_memo: Option<&'a mut super::PageWalkMemo>,",
+                    "if let Some(set) = self",
                     "let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);",
                     "lend(&mut self.read_set).map(|set| super::walk::ListingPreflight {",
                     "mut listing: Option<super::walk::ListingPreflight<'_>>,",

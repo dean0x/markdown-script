@@ -2,6 +2,7 @@
 // Consumers can import this value from `@mdscript/mds` in either environment.
 export { isMdsError, LINT_RULE_NAMES } from './types.js';
 export type {
+  AskQuestion,
   BackendType,
   CheckOptions,
   CheckResult,

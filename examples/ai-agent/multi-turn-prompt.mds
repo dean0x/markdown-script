@@ -25,9 +25,9 @@ review_checklist:
 max_context_lines: 500
 ---
 
-@import "../prompt-library/guardrails.mds" as guard
-@import "../prompt-library/personas.mds" as persona
-@import "../prompt-library/formatting.mds" as fmt
+@import "../prompt-library/_guardrails.mds" as guard
+@import "../prompt-library/_personas.mds" as persona
+@import "../prompt-library/_formatting.mds" as fmt
 
 # {{assistant_name}} — Code Review Assistant
 

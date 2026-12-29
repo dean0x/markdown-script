@@ -22,6 +22,7 @@ pub(super) struct DirReadHistory(BTreeMap<PathBuf, SourceReads>);
 struct SourceReads {
     paths: Arc<PageReadSet>,
     complete: bool,
+    asked: Option<Vec<String>>,
 }
 
 impl DirReadHistory {
@@ -30,6 +31,27 @@ impl DirReadHistory {
             .get(source)
             .map(|record| &record.paths)
             .ok_or_else(|| miette::Report::new(MdsError::Internal).into())
+    }
+
+    pub(super) fn record_asked(&mut self, source: &Path, asked: Option<Vec<String>>) {
+        if let Some(record) = self.0.get_mut(source) {
+            record.asked = asked;
+        }
+    }
+
+    pub(super) fn check_answers(
+        &self,
+        ctx: &BatchCtx<'_>,
+        gone: &BTreeSet<PathBuf>,
+    ) -> miette::Result<()> {
+        ctx.vars
+            .questions
+            .check_after(self.0.iter().filter_map(|(source, reads)| {
+                (super::names_a_source(&ctx.watch_root.canonical, source)
+                    && !gone.contains(source)
+                    && !is_partial(source))
+                .then_some(reads.asked.as_deref())
+            }))
     }
 
     // A proved module can add edges for a consumer outside this batch. Keep
@@ -128,6 +150,7 @@ pub(super) fn collect_dir_reads(
                     SourceReads {
                         paths: Arc::new(PageReadSet::new()),
                         complete: false,
+                        asked: None,
                     },
                 );
             }
@@ -150,6 +173,7 @@ pub(super) fn collect_dir_reads(
         pending.insert(
             source.clone(),
             SourceReads {
+                asked: complete.then(|| paths.asked().to_vec()),
                 paths: Arc::new(paths),
                 complete,
             },
@@ -192,6 +216,7 @@ pub(super) fn collect_dir_reads(
 /// A successful admission owns the retirement guard and every held generator compile.
 pub(super) struct DirAdmission {
     pub(super) boundary: ProtectedPaths,
+    pub(super) publish: bool,
     reads: HashMap<PathBuf, Arc<PageReadSet>>,
     text: HeldModules,
     generators: BTreeMap<PathBuf, HeldCompile>,
@@ -220,9 +245,9 @@ fn hold_unchanged_output(
     };
     let start = Instant::now();
     let log = Arc::new(ReadLog::new());
-    let Ok(compiled) =
-        ctx.watch_root
-            .compile_source(source, ctx.vars.map.clone(), ctx.quiet, &log, reads)
+    let Ok(compiled) = ctx
+        .watch_root
+        .compile_source(source, &ctx.vars, ctx.quiet, &log, reads)
     else {
         return false;
     };
@@ -259,6 +284,7 @@ impl DirAdmission {
         ctx: &BatchCtx<'_>,
         state: &mut DirWatchState,
     ) -> Result<Self, CompileFailure> {
+        let publish = state.admission_reads.check_answers(ctx, gone).is_ok();
         let boundary = ProtectedPaths::from_run_reads(&reads, ctx.watch_root.root_paths())
             .map_err(miette::Report::new)?;
         let modules = readset::module_keys(&reads);
@@ -268,7 +294,10 @@ impl DirAdmission {
         let mut unproved_modules = readset::UnprovedModuleTargets::default();
         let mut unchanged = BTreeMap::new();
         let mut read_targets = Vec::new();
-        for source in sources.iter().filter(|source| !is_partial(source)) {
+        for source in sources
+            .iter()
+            .filter(|source| publish && !is_partial(source))
+        {
             for kind in [OutputKind::Markdown, OutputKind::Messages] {
                 let target = output_path_for(
                     source,
@@ -332,7 +361,7 @@ impl DirAdmission {
                 let log = Arc::new(ReadLog::new());
                 let mut compiled = ctx.watch_root.compile_source(
                     source,
-                    ctx.vars.map.clone(),
+                    &ctx.vars,
                     ctx.quiet,
                     &log,
                     state.admission_reads.dir_source_reads(source)?,
@@ -396,6 +425,7 @@ impl DirAdmission {
         }
         Ok(Self {
             boundary,
+            publish,
             reads: state
                 .admission_reads
                 .0
@@ -441,7 +471,7 @@ impl DirAdmission {
         let start = Instant::now();
         let compiled = ctx.watch_root.compile_source(
             source,
-            ctx.vars.map.clone(),
+            &ctx.vars,
             ctx.quiet,
             log,
             self.admitted_dir_source(source)?,

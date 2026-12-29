@@ -640,6 +640,78 @@ fn variable_drift_names_the_variable_without_either_value() {
 }
 
 #[test]
+fn unrecorded_answer_and_variable_changes_do_not_differ_without_output_drift() {
+    let dir = project(&[("main.mds", "---\nask: {note: [one, two]}\n---\nBody\n")]);
+    let path = dir.path();
+    build(
+        path,
+        "main.mds",
+        &["--ask", "note=one", "--set", "choice=old"],
+    );
+    for (answer, value) in [("note=one", "choice=new"), ("note=two", "choice=old")] {
+        let out = run(
+            path,
+            "main.mds",
+            &["--locked", "--ask", answer, "--set", value],
+        );
+        assert_code(&out, 0);
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn an_unrecorded_answer_change_reports_only_its_output_drift() {
+    let dir = project(&[(
+        "main.mds",
+        "---\nask: {note: [one, two]}\n---\n{{ ask.note }}\n",
+    )]);
+    let path = dir.path();
+    build(path, "main.mds", &["--ask", "note=one"]);
+    let out = run(path, "main.mds", &["--locked", "--ask", "note=two"]);
+    assert_code(&out, 4);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.starts_with("output main.md:"), "{text}");
+    assert!(!text.contains("ask.note"), "{text}");
+}
+
+#[test]
+fn an_invalid_unrecorded_answer_reports_a_compile_error_not_lock_drift() {
+    let dir = project(&[("main.mds", "---\nask: {note: [one, two]}\n---\nBody\n")]);
+    let path = dir.path();
+    for input in ["main.mds", "."] {
+        build(path, input, &["--ask", "note=one"]);
+        let before = fs::read(path.join(REPORT)).unwrap();
+        let out = run(path, input, &["--locked", "--ask", "note=unlisted"]);
+        assert_code(&out, 1);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            text.contains("mds::ask") && !text.contains("variable"),
+            "{text}"
+        );
+        assert_not_echoed(&out, "unlisted");
+        assert!(before == fs::read(path.join(REPORT)).unwrap());
+    }
+}
+
+#[test]
+fn a_manifest_hides_unlisted_answers_and_records_the_day() {
+    let dir = project(&[("main.mds", "---\nask: {note: [one, two]}\n---\nBody\n")]);
+    build(
+        dir.path(),
+        "main.mds",
+        &["--ask", "note=one", "--today", "2024-02-29"],
+    );
+    let manifest = read_manifest(dir.path());
+    assert_eq!(
+        manifest["variants"]["default"]["variables"],
+        json!({
+            "ask.note": "unrecorded",
+            "--today": { "value": "2024-02-29" },
+        })
+    );
+}
+
+#[test]
 fn recorded_decimal_values_round_trip_without_drift() {
     let dir = project(&[
         ("main.mds", "Hello\n"),
@@ -1014,5 +1086,118 @@ fn live_remote_drift_is_reported_even_when_rendered_text_does_not_change() {
             ),
         );
         assert_eq!(server.stop().connections, 2);
+    }
+}
+
+#[test]
+fn lock_checks_recorded_answer_and_day_without_output_drift() {
+    let dir = project(&[
+        ("main.mds", "---\nask: {note: text}\n---\nBody\n"),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"lock.json","record_values":["ask.note"]}}}"#,
+        ),
+    ]);
+    let original = ["--ask", "note=one", "--today", "2024-02-29"];
+    build(dir.path(), "main.mds", &original);
+    let manifest = read_manifest(dir.path());
+    assert_eq!(
+        manifest["variants"]["default"]["variables"]["--today"],
+        json!({"value": "2024-02-29"})
+    );
+    let before = fs::read(dir.path().join(REPORT)).unwrap();
+    assert_code(
+        &run(
+            dir.path(),
+            "main.mds",
+            &[&["--locked"], &original[..]].concat(),
+        ),
+        0,
+    );
+    for (answer, day, name) in [
+        ("note=two", "2024-02-29", "ask.note"),
+        ("note=one", "2024-03-01", "--today"),
+    ] {
+        let out = run(
+            dir.path(),
+            "main.mds",
+            &["--locked", "--ask", answer, "--today", day],
+        );
+        assert_one_difference(
+            &out,
+            &format!("variable {name}: recorded and current differ"),
+        );
+        assert_not_echoed(&out, day);
+    }
+    let out = run(dir.path(), "main.mds", &["--locked"]);
+    assert_code(&out, 4);
+    let text = String::from_utf8_lossy(&out.stderr);
+    for name in ["ask.note", "--today"] {
+        assert!(
+            text.contains(&format!("variable removed {name}:")),
+            "{text}"
+        );
+    }
+    assert_eq!(before, fs::read(dir.path().join(REPORT)).unwrap());
+}
+
+#[test]
+fn lock_reports_added_runtime_inputs() {
+    let dir = project(&[("main.mds", "Body\n")]);
+    build(dir.path(), "main.mds", &[]);
+    fs::write(
+        dir.path().join("main.mds"),
+        "---\nask: {new: text}\n---\nBody\n",
+    )
+    .unwrap();
+    let out = run(
+        dir.path(),
+        "main.mds",
+        &["--locked", "--ask", "new=one", "--today", "2024-02-29"],
+    );
+    assert_code(&out, 4);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("variable added ask.new:"), "{text}");
+    assert!(text.contains("variable added --today:"), "{text}");
+}
+
+#[test]
+fn records_runtime_inputs_with_the_existing_value_shape_and_opt_in() {
+    let answer = "manifest-text-choice";
+    let dir = project(&[
+        ("main.mds", "---\nask: {note: text}\n---\nBody\n"),
+        (
+            "mds.json",
+            r#"{"build":{"manifest":{"path":"lock.json","record_values":["ask.note","--today"]}}}"#,
+        ),
+    ]);
+    build(
+        dir.path(),
+        ".",
+        &["--ask", &format!("note={answer}"), "--today", "2024-02-29"],
+    );
+    let manifest = read_manifest(dir.path());
+    let values = &manifest["variants"]["default"]["variables"];
+    assert_eq!(values["ask.note"], json!({ "value": answer }));
+    assert_eq!(values["--today"], json!({ "value": "2024-02-29" }));
+    let invalid = format!("note=long{}{}", char::from(0x1b), "value".repeat(1024));
+    let out = run(dir.path(), ".", &["--locked", "--ask", &invalid]);
+    assert_code(&out, 4);
+    assert_not_echoed(&out, answer);
+    assert_not_echoed(&out, &invalid);
+    assert!(!out.stderr.contains(&0x1b));
+    assert_eq!(manifest, read_manifest(dir.path()));
+}
+
+#[test]
+fn removing_the_day_reports_drift_when_the_template_needs_it() {
+    let dir = project(&[("main.mds", "{{ today }}\n")]);
+    for input in ["main.mds", "."] {
+        build(dir.path(), input, &["--today", "2024-02-29"]);
+        let out = run(dir.path(), input, &["--locked"]);
+        assert_one_difference(
+            &out,
+            "variable removed --today: recorded present, current absent",
+        );
     }
 }

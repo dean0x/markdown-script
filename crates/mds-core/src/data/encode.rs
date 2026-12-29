@@ -17,11 +17,7 @@ use super::refs::{pieces, Piece};
 use crate::error::{data_location, MdsError};
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::limits::{MAX_HEADER_VALUE_BYTES, MAX_REQUEST_BODY_BYTES, MAX_URL_BYTES};
-use crate::value::Value;
-
-/// The largest integer up to which an `f64` holds every integer exactly: 2^53.
-pub(crate) const MAX_EXACT_INTEGER_U64: u64 = 1 << 53;
-pub(crate) const MAX_EXACT_INTEGER: f64 = MAX_EXACT_INTEGER_U64 as f64;
+use crate::value::{check_number, Value, MAX_EXACT_INTEGER};
 
 /// Where a reference value goes in a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +103,11 @@ pub(crate) fn scalar_text<'v>(
             return Ok(Cow::Owned((*number as i64).to_string()));
         }
         Value::Number(_) => "a number that is not such an integer",
+        Value::Date(day) if placement == Placement::BodyText => {
+            return Ok(Cow::Owned(day.to_string()));
+        }
+        Value::Date(_) => "a date",
+
         Value::Null => "null",
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
@@ -123,7 +124,7 @@ pub(crate) fn scalar_text<'v>(
 }
 
 fn is_exact_integer(number: f64) -> bool {
-    number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_EXACT_INTEGER
+    check_number(number, MAX_EXACT_INTEGER).is_ok() && number.fract() == 0.0
 }
 
 /// Encode a value for one URL path segment. Every byte outside the RFC 3986 unreserved
@@ -505,6 +506,11 @@ impl<'a> Leaves<'_, 'a, '_> {
                 return Ok(Json::Text(Cow::Borrowed(text.as_str())));
             }
             Value::Number(number) if number.is_finite() => return Ok(Json::number(*number)),
+            Value::Date(day) => {
+                self.take(crate::Date::TEXT_LEN)?;
+                return Ok(Json::Text(Cow::Owned(day.to_string())));
+            }
+
             Value::Boolean(flag) => return Ok(Json::Bool(*flag)),
             Value::Null => return Ok(Json::Null),
             Value::Number(_) => "a number that is not finite",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 from collections.abc import Callable
@@ -33,8 +34,58 @@ def test_e2_structured_fields_and_str_equals_message() -> None:
         assert str(e) == e.message
         assert isinstance(e.help, str) and e.help  # undefined_var carries help
         assert e.span is not None
+        assert e.questions is None
     else:
         pytest.fail("expected MdsError")
+
+
+def test_ask_questions_include_all_choices_in_source_order() -> None:
+    choices = [f"choice{i}" for i in range(25)]
+    source = f"---\nask: {{service: [{', '.join(choices)}], note: text}}\n---\nBody\n"
+    with pytest.raises(m.MdsError) as ei:
+        m.compile(source)
+    err = ei.value
+    assert err.code == "mds::ask"
+    assert choices[0] in err.message and choices[-1] not in err.message
+    assert isinstance(err.questions, list)
+    assert [(q.name, q.kind, q.choices) for q in err.questions] == [
+        ("service", "list", choices),
+        ("note", "text", []),
+    ]
+
+
+def test_ask_question_is_pending_when_data_needs_an_answer() -> None:
+    source = (
+        "---\nask: {service: text, team: {from: catalog.teams}}\n"
+        "data: {catalog: 'https://api.example/catalog/{{ask.service}}'}\n---\nBody\n"
+    )
+    with pytest.raises(m.MdsError) as ei:
+        m.compile_step(source, network={"allow": ["api.example"], "run_key": "ab" * 32})
+    err = ei.value
+    assert err.code == "mds::ask"
+    assert err.questions is not None
+    assert [(q.name, q.kind, q.choices) for q in err.questions] == [
+        ("service", "text", []),
+        ("team", "pending", []),
+    ]
+
+
+def test_ask_choices_from_a_data_file_keep_their_exact_values(tmp_path: pathlib.Path) -> None:
+    choices = ['**Café** "blue"; x: y', "__proto__"]
+    path = tmp_path / "main.mds"
+    path.write_text(
+        "---\nask: {team: {from: catalog.teams}}\n"
+        "data: {catalog: ./catalog.json}\n---\nBody\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "catalog.json").write_text(json.dumps({"teams": choices}), encoding="utf-8")
+    with pytest.raises(m.MdsError) as ei:
+        m.compile_file(path)
+    err = ei.value
+    assert err.code == "mds::ask"
+    assert err.questions is not None
+    assert [(q.name, q.kind, q.choices) for q in err.questions] == [("team", "list", choices)]
+    assert m.compile_file(path, ask={"team": err.questions[0].choices[0]}).output == "Body\n"
 
 
 def test_e2_help_is_none_when_absent() -> None:
@@ -161,6 +212,7 @@ def test_e4_invalid_options_code() -> None:
         m.compile("Hi\n", vars="not-a-mapping")  # type: ignore[arg-type]
     assert ei.value.code == "mds::invalid_options"
     assert ei.value.span is None
+    assert ei.value.questions is None
 
 
 def test_e4_resource_limit_code() -> None:

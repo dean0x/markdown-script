@@ -329,7 +329,7 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("source_map.rs", 6),
     ("stdio.rs", 1),
     ("tokens.rs", 1),
-    ("vars.rs", 4),
+    ("vars.rs", 5),
     ("diff.rs", 2),
     ("fmt.rs", 11),
     // The Git reader returns errors to the caller. It does not print.

@@ -27,8 +27,8 @@ constraints:
 @# This note stays in the template, not in the compiled prompt.
 
 @import "./tool-instructions.mds" as tools
-@import "../prompt-library/guardrails.mds" as guard
-@import "../prompt-library/formatting.mds" as fmt
+@import "../prompt-library/_guardrails.mds" as guard
+@import "../prompt-library/_formatting.mds" as fmt
 
 # {{agent_name}} v{{version}}
 

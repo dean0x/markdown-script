@@ -15,6 +15,7 @@
  * Both configs set `noEmit: true`. The main build excludes `__test__`.
  */
 import type {
+  AskQuestion,
   CheckFileOptions,
   CheckOptions,
   CompileOptions,
@@ -27,6 +28,7 @@ import type {
   LintRuleName,
   LintSpan,
   MarkdownResult,
+  MdsError,
   PageRecord,
   RuleSeverity,
   SourceMapV3,
@@ -37,6 +39,14 @@ import type { FileOptions } from '../../dist/node.js';
 
 declare const resultWithOptionalPages: CompileResult;
 const _pages: PageRecord[] | undefined = resultWithOptionalPages.pages;
+
+const _errorWithoutQuestions: MdsError = Object.assign(new Error(), { code: 'mds::undefined_var' });
+declare const askError: MdsError;
+const _questions: AskQuestion[] | undefined = askError.questions;
+const _choice: AskQuestion = { name: 'service', kind: 'list', choices: ['billing'] };
+// @ts-expect-error — only text, list and pending are question kinds.
+const _badQuestion: AskQuestion = { name: 'service', kind: 'other', choices: [] };
+void _errorWithoutQuestions; void _questions; void _choice; void _badQuestion;
 
 // ── Positive cases: basePath accepted on string-surface types ─────────────────
 

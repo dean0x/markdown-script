@@ -6,6 +6,7 @@ Everything is re-exported from the native ``._markdown_script`` extension; see
 
 from __future__ import annotations
 
+from ._markdown_script import AskQuestion as AskQuestion
 from ._markdown_script import CheckResult as CheckResult
 from ._markdown_script import CompileResult as CompileResult
 from ._markdown_script import LintDiagnostic as LintDiagnostic
@@ -31,6 +32,7 @@ from ._markdown_script import scan_imports as scan_imports
 
 __version__: str
 __all__ = [
+    "AskQuestion",
     "CheckResult",
     "CompileResult",
     "LintDiagnostic",

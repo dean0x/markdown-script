@@ -2,7 +2,7 @@
 type: mds
 ---
 
-@export bold from "../prompt-library/formatting.mds"
-@export italic from "../prompt-library/formatting.mds"
-@export teacher from "../prompt-library/personas.mds"
-@export safety_rules from "../prompt-library/guardrails.mds"
+@export bold from "../prompt-library/_formatting.mds"
+@export italic from "../prompt-library/_formatting.mds"
+@export teacher from "../prompt-library/_personas.mds"
+@export safety_rules from "../prompt-library/_guardrails.mds"

@@ -543,22 +543,27 @@ fn final_markdown_checks_the_result_after_stripping_the_template_marker() {
 #[test]
 fn final_markdown_checks_a_rendered_header_after_the_import_line() {
     let main = format!("{ALIAS}---\ntype: Rule\ntitle: {{{{note.meta.title}}}}\n---\n");
-    for (title, is_module) in [("x", false), (r"x\ntype: mds", true)] {
-        let page = format!("---\ntype: Rule\ntitle: \"{title}\"\n---\n");
-        let result = compile_virtual(
-            files([("main.mds", &main), ("note.md", &page)]),
+    let compile = |main: &str, page: &str| {
+        compile_virtual(
+            files([("main.mds", main), ("note.md", page)]),
             "main.mds",
             None,
+        )?
+        .into_markdown()
+    };
+    for (title, expected) in [("x", "x"), (r"x\ntype: mds", "x type: mds")] {
+        let page = format!("---\ntype: Rule\ntitle: \"{title}\"\n---\n");
+        assert_eq!(
+            compile(&main, &page).unwrap(),
+            format!("---\ntype: Rule\ntitle: {expected}\n---\n")
         );
-        if is_module {
-            assert_eq!(result.unwrap_err().serialize().code, "mds::data");
-        } else {
-            assert_eq!(
-                result.unwrap().into_markdown().unwrap(),
-                "---\ntype: Rule\ntitle: x\n---\n"
-            );
-        }
     }
+    let main = format!("{ALIAS}---\ntype: {{{{note.meta.title}}}}\n---\n");
+    let page = "---\ntype: Rule\ntitle: mds\n---\n";
+    assert_eq!(
+        compile(&main, page).unwrap_err().serialize().code,
+        "mds::data"
+    );
 }
 
 #[test]

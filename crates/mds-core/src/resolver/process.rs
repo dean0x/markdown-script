@@ -6,9 +6,9 @@ use super::read_set::{lend, PageReadSet, ReadClass, SetRef};
 use super::{
     bytes, evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, fragment_map_from,
     has_message_block, is_visible_export, parse_frontmatter_mapping, seed_effective_blocks,
-    spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions,
-    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Names,
-    Node, Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
+    spliced_regions, validate_exports, validator, Arc, CollectedDefs, CompileOptions, EvalEnd,
+    ExtendsComponents, MapBuilder, MdsError, MemBudget, Module, ModuleCache, ModuleCtx, Node,
+    Origin, Part, PromptText, ResolvedModule, Scope, MAX_SOURCES_CONTENT_BYTES,
 };
 use super::{check_module_type, parse_frontmatter_imports_from_yaml, validate_import_path};
 use crate::ast::{ExportDirective, ImportDirective, IncludeDirective};
@@ -168,7 +168,10 @@ impl DataGraphWalk<'_> {
                 let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);
                 *labels = Some(Self::check_scope(
                     chain,
-                    *merged,
+                    FrontmatterNames::Preflight {
+                        merged: *merged,
+                        questions: None,
+                    },
                     self.runtime,
                     &mut self.entries,
                     &mut self.kept,
@@ -236,49 +239,43 @@ impl DataGraphWalk<'_> {
     /// Check one full scope and return its unreplayed winners in declaration order.
     fn check_scope(
         chain: &Chain,
-        merged: bool,
+        frontmatter: FrontmatterNames<'_>,
         runtime: &super::VarLayer,
         entries: &mut usize,
         kept: &mut usize,
         #[cfg(not(target_arch = "wasm32"))] mut listing: Option<super::walk::ListingPreflight<'_>>,
         mem: &mut MemBudget,
     ) -> Result<Vec<Unreplayed>, MdsError> {
-        Declarations::with_graph(
-            chain,
-            FrontmatterNames::Preflight { merged },
-            runtime,
-            mem,
-            |count, graph, mem| {
-                count_data_entries(entries, count)?;
-                let mut labels = Vec::new();
-                for node in graph.unreplayed() {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =
-                        (&mut listing, &node.entry.source)
-                    {
-                        let mark = mem.mark();
-                        let result = listing.collect(node.dir, pages, root.as_deref(), mem);
-                        mem.release_to(mark);
-                        result?;
-                    }
-                    let bytes = node
-                        .module
-                        .len()
-                        .checked_add(node.entry.name.len())
-                        .and_then(|n| n.checked_add(node.position.0.len()))
-                        .and_then(|n| n.checked_add(2 * size_of::<Unreplayed>()));
-                    *kept += mem.charge(Part::Buffers, bytes)?;
-                    labels.push(Unreplayed {
-                        module: node.module.to_owned(),
-                        entry: node.entry.name.clone(),
-                        url: matches!(node.entry.source, crate::data::decl::Source::Url(_)),
-                        key: node.position.0.to_owned(),
-                        ordinal: node.position.1,
-                    });
+        Declarations::with_graph(chain, frontmatter, runtime, mem, |count, graph, mem| {
+            count_data_entries(entries, count)?;
+            let mut labels = Vec::new();
+            for node in graph.unreplayed() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(listing), crate::data::decl::Source::Collection { pages, root }) =
+                    (&mut listing, &node.entry.source)
+                {
+                    let mark = mem.mark();
+                    let result = listing.collect(node.dir, pages, root.as_deref(), mem);
+                    mem.release_to(mark);
+                    result?;
                 }
-                Ok(labels)
-            },
-        )
+                let bytes = node
+                    .module
+                    .len()
+                    .checked_add(node.entry.name.len())
+                    .and_then(|n| n.checked_add(node.position.0.len()))
+                    .and_then(|n| n.checked_add(2 * size_of::<Unreplayed>()));
+                *kept += mem.charge(Part::Buffers, bytes)?;
+                labels.push(Unreplayed {
+                    module: node.module.to_owned(),
+                    entry: node.entry.name.clone(),
+                    url: matches!(node.entry.source, crate::data::decl::Source::Url(_)),
+                    key: node.position.0.to_owned(),
+                    ordinal: node.position.1,
+                });
+            }
+            Ok(labels)
+        })
         .map(Option::unwrap_or_default)
     }
 
@@ -375,6 +372,19 @@ impl DataGraphWalk<'_> {
         let module = super::parse_with_ctx(&tokens, &display, source)?;
         drop(tokens);
         let (mapping, _) = parse_frontmatter_mapping(module.frontmatter.as_ref(), mem)?;
+        crate::ask::check_entry(mapping.as_ref(), supplied_dir.is_some())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(set) = self
+            .read_set
+            .as_deref_mut()
+            .filter(|_| supplied_dir.is_some())
+        {
+            set.asked = crate::ask::Questions::new(mapping.as_ref(), key)
+                .into_iter()
+                .flat_map(crate::ask::Questions::names)
+                .map(str::to_owned)
+                .collect();
+        }
         let imports = mapping
             .as_ref()
             .and_then(|m| m.get("imports"))
@@ -498,7 +508,10 @@ impl DataGraphWalk<'_> {
             let read_text = |key: &str| read_walk_text(self.fs, self.overlay, key);
             Some(Self::check_scope(
                 &chain,
-                merged,
+                FrontmatterNames::Preflight {
+                    merged,
+                    questions: crate::ask::Questions::new(mapping.as_ref(), key),
+                },
                 self.runtime,
                 &mut self.entries,
                 &mut self.kept,
@@ -630,7 +643,7 @@ impl ModuleCache {
             base_dir: &self.fs.parent_dir(&key),
             runtime_vars: &runtime,
             origin: std::cell::OnceCell::new(),
-            names: Names::new(&source).into(),
+            names: super::Names::new(&source).into(),
         };
         self.collect_data_preflight(&root, Some(set), overlay, listing_memo)
             .map(drop)
@@ -796,6 +809,9 @@ impl ModuleCache {
         // Zero-cost path: when opts.source_map=false this remains false and no
         // MapBuilder is allocated for sub-modules (AC-PERF-01).
         self.source_map_mode = opts.source_map;
+        self.budget.today = opts.today;
+        self.data.answers = opts.answers.clone();
+        self.data.shared_answers = opts.shared_answers;
 
         // The entry holds its tree charge as a temporary until the module closes.
         let module = self.parse_charged(ctx, false)?;
@@ -830,9 +846,11 @@ impl ModuleCache {
         )?;
 
         let mut scope = components.scope.clone();
-        Self::validate_extends_components(&components, &mut scope)?;
+        Self::validate_extends_components(&components, &mut scope, ctx.key)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
-        self.keep_lint_page_aliases(&mut scope);
+        self.keep_lint_page_aliases(&scope);
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
         }
@@ -881,6 +899,7 @@ impl ModuleCache {
             &mut scope,
             warnings,
             self.budget.start_module(),
+            true,
         )?;
         self.finalize_markdown(
             body_raw,
@@ -894,10 +913,21 @@ impl ModuleCache {
         )
     }
 
-    // Move the alias names after validation. Evaluation uses their bound values.
-    fn keep_lint_page_aliases(&mut self, scope: &mut Scope) {
+    // Tooling still validates the full scope. Skip output if the host day is unknown.
+    pub(super) fn mark_today_pending(&mut self, scope: &Scope) {
+        if self.analyze_data
+            && !self.data.compile
+            && self.budget.today.is_none()
+            && scope.today_read.get()
+        {
+            self.data.pending = true;
+        }
+    }
+
+    // Keep the alias names for lint without removing data provenance.
+    fn keep_lint_page_aliases(&mut self, scope: &Scope) {
         if let Some(aliases) = &mut self.lint_page_aliases {
-            *aliases = scope.take_page_aliases();
+            *aliases = scope.shared_page_aliases();
         }
     }
 
@@ -929,8 +959,10 @@ impl ModuleCache {
         validate_exports(&explicit_exports, &functions, &module.body, ctx)?;
 
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, Some(&mut self.lint_conflicts));
-        self.keep_lint_page_aliases(&mut scope);
+        self.keep_lint_page_aliases(&scope);
 
         if self.data.pending {
             return Ok((crate::CompiledOutput::Markdown(String::new()), None));
@@ -995,6 +1027,7 @@ impl ModuleCache {
                 builder,
                 self.budget.start_module(),
                 &mut body_raw,
+                EvalEnd::Entry,
             )?;
             Some((returned, map_origin_bytes))
         } else {
@@ -1006,6 +1039,7 @@ impl ModuleCache {
                 ctx.source,
                 self.budget.start_module(),
                 &mut body_raw,
+                EvalEnd::Entry,
             )?;
             None
         };
@@ -1153,6 +1187,8 @@ impl ModuleCache {
         let (frontmatter_values, frontmatter_bytes) =
             parse_frontmatter_mapping(module.frontmatter.as_ref(), &mut self.budget.mem)?;
 
+        crate::ask::check_entry(frontmatter_values.as_ref(), self.resolving.len() == 1)?;
+
         // Branch: child template (@extends) vs. standalone module.
         if let Some(ext) = module.extends.clone() {
             return self.process_module_extends(
@@ -1198,6 +1234,7 @@ impl ModuleCache {
             &defs.explicit_exports,
             prompt_body.as_ref(),
             prompt_map.as_ref(),
+            scope.reaches_data() && (self.data.pending || prompt_body.is_some()),
         );
         Ok(ResolvedModule {
             functions: defs.functions,
@@ -1253,6 +1290,8 @@ impl ModuleCache {
 
         // Validate semantic correctness before evaluation
         validator::validate(&module.body, &mut scope, ctx.file_str, ctx.source)?;
+        self.mark_today_pending(&scope);
+
         ctx.report_names(&scope, warnings, None);
         Ok((scope, defs, data_chain))
     }
@@ -1288,6 +1327,7 @@ impl ModuleCache {
                 builder,
                 self.budget.start_module(),
                 &mut body_raw,
+                EvalEnd::Prompt,
             )?)
         } else {
             evaluate_seeded(
@@ -1298,6 +1338,7 @@ impl ModuleCache {
                 ctx.source,
                 self.budget.start_module(),
                 &mut body_raw,
+                EvalEnd::Prompt,
             )?;
             None
         };
@@ -1327,7 +1368,9 @@ impl ModuleCache {
         } else {
             // Evaluation charged this capacity before its allocation.
             self.kept += capacity;
-            Some(PromptText::from(body_raw))
+            let mut prompt = PromptText::from(body_raw);
+            prompt.has_code = self.budget.emitted_code;
+            Some(prompt)
         };
         let prompt_map = builder.and_then(|mut builder| {
             if prompt_body.is_some()

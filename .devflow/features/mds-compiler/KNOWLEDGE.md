@@ -428,6 +428,15 @@ The compile memory budget also counts data: `read_file` reserves one `MAX_DATA_F
 - A bad data file is `mds::yaml`, `data file "<root-relative>", entry "<name>": invalid <format> data`. JSON and YAML data parse through `parse_data_json_with` and `parse_data_yaml_with` in `resolver/frontmatter.rs`; `yaml_parse_sites_are_funnelled` and `json_parse_sites_are_funnelled` (`tests/yaml_funnel.rs`) refuse a parse entry point in another file (`vars_json.rs` is the one other JSON owner).
 - Lint (`lint/facts.rs`): each entry is a `FmVarKind::DataEntry` fact that `unused-variable` reports with "data entry" text; each URL reference root counts as a use; `shadow-variable` reports a `@for` variable or `@define` parameter over an entry (`ShadowKind::DataEntry`).
 
+## Runtime expressions, inputs, and data output
+
+- `parser_helpers.rs` parses comparisons and flat arithmetic. The evaluator checks operand types. `date.rs` keeps UTC days distinct from text.
+- `ask.rs` validates the entry header and binds checked answers as data. `CompileOptions` supplies the answers and day. Neither comes from the compiler.
+- Track data by scope and expression, not by adding a flag to `Value`. A `vars` override of a declared data entry retains that entry's data status.
+- Keep data structure until output. `safe_text.rs` writes the [safe line](../../../spec.md#the-safe-line). Direct local page bodies can keep Markdown.
+- Direct `quote()` and `code()` calls print blocks. Composed results count as data. `parse_json()` uses the data JSON parser and its limits.
+- Tests: `compare.rs`, `dates.rs`, `ask.rs`, and `safe_values.rs` under `crates/mds-core/tests/`. Keep the shared vectors in sync across bindings.
+
 ## OKF pages as prompt input (`@import "<page.md>" as <name>`, #567)
 
 An OKF page is a `.md` file with a YAML header and a Markdown body. A template imports it as a value, and the text enters the output as data. Code: `resolver/page.rs` (`check_marker_agreement`, the fence split, `read_page`, `PageContent`, `PageRegistry`), `resolver/read_set.rs` (`PageReadSet`), `resolver/virtual_modules.rs` (binding limits), and `resolver/imports.rs` (alias binding). Tests: `tests/pages.rs`, `resolver/page_tests.rs`.

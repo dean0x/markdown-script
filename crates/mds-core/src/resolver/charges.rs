@@ -45,7 +45,7 @@ impl ModuleCache {
     /// opts variants reach the resolver as an in-memory `&str` that never passes those
     /// guards (PF-004). The message shape mirrors `fs.rs` so callers matching on
     /// "too large" behave identically across paths.
-    pub(super) fn check_source_size(source: &str) -> Result<(), MdsError> {
+    pub(crate) fn check_source_size(source: &str) -> Result<(), MdsError> {
         if source.len() as u64 > MAX_FILE_SIZE {
             return Err(MdsError::resource_limit(format!(
                 "file too large ({} bytes, max {} bytes): {SOURCE_LABEL}",
@@ -64,6 +64,7 @@ impl ModuleCache {
         if self.resolving.is_empty() {
             self.budget = EvalBudget::default();
             self.data.entries = 0;
+            self.data.answers = None;
             self.data.pending = false;
             self.data.bound_external = false;
             self.kept = 0;
@@ -80,7 +81,8 @@ impl ModuleCache {
             let bytes = runtime
                 .bytes()
                 .and_then(|n| n.checked_add(self.pages.retained_bytes()));
-            layer = self.budget.mem.charge(Part::Buffers, bytes);
+            layer = crate::ask::check_runtime(runtime)
+                .and_then(|()| self.budget.mem.charge(Part::Buffers, bytes));
         }
         self.resolving.insert(key.to_string());
         layer

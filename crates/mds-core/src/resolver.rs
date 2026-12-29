@@ -47,7 +47,7 @@ use page::{is_page_target, ImportForm};
 /// What the check gate finds about the names of the entry, for the lint rules.
 #[derive(Default)]
 pub(crate) struct LintNames {
-    pub(crate) page_aliases: Option<HashSet<String>>,
+    pub(crate) page_aliases: Option<Arc<HashSet<String>>>,
     pub(crate) conflicts: Vec<crate::lint::LintDiagnostic>,
 }
 
@@ -77,7 +77,8 @@ use crate::ast::{BlockNode, DefineBlock, ExportDirective, ImportDirective, Modul
 use crate::error::MdsError;
 use crate::evaluator::budget::{bytes, MemBudget, Part};
 use crate::evaluator::{
-    evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, EvalBudget,
+    evaluate_messages_seeded, evaluate_seeded, evaluate_with_map_seeded, heading_after_block,
+    EvalBudget, EvalEnd,
 };
 use crate::fs::{FileSystem, NativeFs, VirtualFs};
 use crate::lexer::{
@@ -90,6 +91,7 @@ use crate::limits::{
 };
 use crate::names::{Kind as NameKind, Names, Origin as NameOrigin};
 use crate::parser::parse_with_ctx;
+use crate::safe_text::HeadingTail;
 use crate::scope::{FunctionDef, NamespaceScope, PromptText, Scope, VarLayer};
 // The defining module supplies its canonical key, display path, and source text for source maps (S7/S8).
 // Keep Origin in sourcemap.rs so scope does not depend on the resolver.
@@ -109,13 +111,12 @@ pub(crate) use frontmatter::{
     parse_frontmatter_imports_from_yaml, parse_frontmatter_yaml, parse_frontmatter_yaml_with,
     Allowance, FrontmatterImport,
 };
-pub(crate) use import_paths::import_entry_spans;
 #[cfg(test)]
 use import_paths::ImportPathViolation;
 use import_paths::{
-    attach_frontmatter_import, build_cycle_string, import_path_violation,
-    parse_frontmatter_mapping, validate_import_path,
+    attach_frontmatter_import, build_cycle_string, import_path_violation, validate_import_path,
 };
+pub(crate) use import_paths::{import_entry_spans, parse_frontmatter_mapping};
 use inheritance::{
     apply_block_overrides, check_child_only_blocks, seed_effective_blocks, spliced_regions,
 };
@@ -219,7 +220,7 @@ pub struct ModuleCache {
     walked_directories: crate::directory_observations::WalkedDirectories,
     check_pages: Option<walk::PageCheck>,
     /// Resolved aliases of the lint entry. `None` means no lint consumer.
-    lint_page_aliases: Option<HashSet<String>>,
+    lint_page_aliases: Option<Arc<HashSet<String>>>,
     /// The names of the entry that a later import or definition replaces.
     lint_conflicts: Vec<crate::lint::LintDiagnostic>,
     /// The refusal of the whole-graph check, kept until the root closes. The compile
@@ -358,7 +359,7 @@ impl ModuleCache {
 
     pub(crate) fn linting(fs: Box<dyn FileSystem>) -> Self {
         let mut cache = Self::tooling(fs);
-        cache.lint_page_aliases = Some(HashSet::new());
+        cache.lint_page_aliases = Some(Arc::default());
         cache
     }
 
@@ -811,6 +812,10 @@ impl ModuleCache {
             .map(|(result, _)| result)
     }
 
+    pub(crate) fn take_asked(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.data.asked)
+    }
+
     fn resolve_intrinsic_by_key_opts_source(
         &mut self,
         entry: ModuleRef<'_>,
@@ -952,6 +957,7 @@ impl ModuleCache {
         warnings: &mut Vec<String>,
         map: Option<crate::sourcemap::MapBuilder>,
         budget: &mut EvalBudget,
+        entry: bool,
     ) -> Result<(String, Option<crate::sourcemap::MapBuilder>), MdsError> {
         let mut output = String::new();
         let mut current_map = map;
@@ -959,7 +965,24 @@ impl ModuleCache {
         // file (every between-block skeleton node) reuse the index without a lookup.
         let mut previous: Option<(&Origin, SourceIndex)> = None;
 
-        for (nodes, origin) in regions {
+        let last = regions.iter().rposition(|(nodes, _)| !nodes.is_empty());
+        for (i, (nodes, origin)) in regions.iter().enumerate() {
+            let end = if Some(i) == last {
+                if entry {
+                    EvalEnd::Entry
+                } else {
+                    EvalEnd::Prompt
+                }
+            } else {
+                let heading = regions[i + 1..]
+                    .iter()
+                    .take(32)
+                    .find(|(next, _)| !next.is_empty())
+                    .map_or(HeadingTail::Underline, |(next, _)| {
+                        heading_after_block(next, false, HeadingTail::Underline, scope)
+                    });
+                EvalEnd::Region(heading)
+            };
             // Switch the builder's current source to the one that owns this region —
             // switched for every region, a reused index included, so no region relies
             // on the one before it having restored it.
@@ -980,6 +1003,7 @@ impl ModuleCache {
                     builder,
                     budget,
                     &mut output,
+                    end,
                 )?);
             } else {
                 evaluate_seeded(
@@ -990,6 +1014,7 @@ impl ModuleCache {
                     &origin.source,
                     budget,
                     &mut output,
+                    end,
                 )?;
             }
         }

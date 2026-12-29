@@ -388,6 +388,46 @@ fn directory_config_records_a_named_variable_in_clear() {
 }
 
 #[test]
+fn manifest_refuses_variable_names_that_match_supplied_runtime_inputs() {
+    for (key, option, value) in [
+        ("ask.n", "--ask", "n=5"),
+        ("--today", "--today", "2024-02-29"),
+    ] {
+        let source = if option == "--ask" {
+            "---\nask: {n: text}\n---\n{{ask.n}}"
+        } else {
+            "{{today}}"
+        };
+        let dir = project(&[("main.mds", source), ("vars.json", r#"{"other":"value"}"#)]);
+        let args = [
+            "main.mds",
+            "-o",
+            "-",
+            "--manifest",
+            REPORT,
+            "--vars",
+            "vars.json",
+            option,
+            value,
+        ];
+        let control = build(dir.path(), &args);
+        success(&control);
+        let report = fs::read(dir.path().join(REPORT)).unwrap();
+        fs::write(
+            dir.path().join("vars.json"),
+            format!(r#"{{"{key}":"value"}}"#),
+        )
+        .unwrap();
+        let refused_build = build(dir.path(), &args);
+        refused(
+            &refused_build,
+            "A variable override has the same name as a runtime input.",
+        );
+        assert_eq!(fs::read(dir.path().join(REPORT)).unwrap(), report);
+    }
+}
+
+#[test]
 fn single_recorded_value_depth_limit_preserves_artifacts() {
     assert_recorded_value_depth_limit("main.mds", false);
 }
