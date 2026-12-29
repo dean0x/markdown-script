@@ -1838,6 +1838,13 @@ header of its own. All other rules of a send apply. A `304` to that header is "n
 gives the `cache-control` values and the new `etag`, and no response for a step compile. Tests:
 `crates/mds-fetch/tests/conditional.rs`.
 
+**Request window.** A Rust host that runs for a long time can give its driver a window in place of
+the run cap (`Driver::with_window` of `mds-fetch`), for example 600 requests in 10 minutes. The
+driver then counts the requests of the last period. A round over the limit sends nothing and leaves
+the count as it was. The refusal gives the time to wait (`Driver::try_reserve`). The default stays
+512 requests for one run. Tests: `the_window_refuses_one_over_the_limit_and_leaves_the_count` and
+`old_requests_leave_the_window_and_a_refusal_names_the_wait` in `crates/mds-fetch/tests/drive.rs`.
+
 ##### Response cache
 
 **Scope.** The disk cache is off by default. Only native `mds build --cache` uses it to

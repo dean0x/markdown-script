@@ -3,7 +3,8 @@
 //! [`Fetcher`] sends each [`mds::Request`] of a step compile and gives the
 //! [`mds::Response`] that the host adds to the [`mds::FetchState`] of the next step.
 //! [`Driver`] runs the step compiles of one run to the end over the sender, under the run
-//! cap, one deadline per compile and the body share of each send; in a repeated build it
+//! cap (or a window, [`Driver::with_window`]), one deadline per compile and the body share
+//! of each send; in a repeated build it
 //! keeps the session record of the effect requests that may have reached the server.
 //! [`send_round`] sends
 //! one round for a host that runs its own loop. This crate holds the HTTP, TLS and root
@@ -54,6 +55,7 @@ mod resolve;
 mod send;
 mod store;
 mod tls;
+mod window;
 
 pub use drive::{add_group, body_share, send_round, send_round_tracked, Driver};
 pub use resolve::{Lookup, SystemLookup};
@@ -61,6 +63,7 @@ pub use rustls::pki_types::CertificateDer;
 pub use send::{Conditional, Delivery, Fetcher, NotModified};
 pub use store::ResponseStore;
 pub use tls::parse_pem_roots;
+pub use window::ReserveRefused;
 
 /// Why the sender can not start. The message is fixed text and holds no input.
 ///

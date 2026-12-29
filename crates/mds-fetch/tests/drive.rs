@@ -6,7 +6,7 @@ mod common;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Barrier};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -904,4 +904,127 @@ fn a_mixed_round_of_a_repeated_build_sends_nothing() {
         assert!(matches!(result, Err(MdsError::Internal)), "{repeated}");
         assert_eq!(server.stop().connections, connections, "{repeated}");
     }
+}
+
+/// The period of the window tests. No test waits for it: the test moves the clock.
+const PERIOD: Duration = Duration::from_secs(600);
+
+/// A driver with a window of `limit` requests in [`PERIOD`], and the time of its clock.
+fn windowed(limit: usize) -> (Driver, Arc<Mutex<Instant>>) {
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let clock = Arc::clone(&now);
+    let run = driver(&["api.example"])
+        .with_window(limit, PERIOD)
+        .with_clock(move || *clock.lock().unwrap());
+    (run, now)
+}
+
+fn advance(now: &Mutex<Instant>, seconds: u64) {
+    *now.lock().unwrap() += Duration::from_secs(seconds);
+}
+
+/// The wait that the refusal of `count` requests names.
+fn wait_for(run: &Driver, count: usize) -> Option<Duration> {
+    run.try_reserve(count)
+        .expect_err("the window must refuse")
+        .free_in()
+}
+
+fn seconds(seconds: u64) -> Option<Duration> {
+    Some(Duration::from_secs(seconds))
+}
+
+#[test]
+fn the_window_refuses_one_over_the_limit_and_leaves_the_count() {
+    let (run, _) = windowed(600);
+    assert!(run.reserve(599).is_ok());
+    assert!(run.reserve(2).is_err());
+    assert!(run.reserve(1).is_ok(), "the last place must remain free");
+    let error = run.reserve(1).unwrap_err();
+    assert_eq!(code(&error), "mds::resource_limit");
+    assert_eq!(
+        error.to_string(),
+        "resource limit exceeded: at most 600 requests can start in 600s"
+    );
+    assert!(run.try_reserve(usize::MAX).is_err());
+    assert!(run.reserve(0).is_ok());
+}
+
+/// Old requests leave the window, and a refusal says when its count has room again.
+#[test]
+fn old_requests_leave_the_window_and_a_refusal_names_the_wait() {
+    let (run, now) = windowed(600);
+    assert!(run.reserve(400).is_ok());
+    advance(&now, 100);
+    assert!(run.reserve(200).is_ok());
+    assert_eq!(wait_for(&run, 1), seconds(500));
+    assert_eq!(wait_for(&run, 400), seconds(500));
+    // More than the first group frees: the second group must leave too.
+    assert_eq!(wait_for(&run, 401), seconds(600));
+    assert_eq!(wait_for(&run, 601), None, "no wait frees this many places");
+
+    advance(&now, 499);
+    assert_eq!(wait_for(&run, 1), seconds(1));
+    advance(&now, 1);
+    assert!(run.reserve(400).is_ok(), "the first group left the window");
+    assert_eq!(wait_for(&run, 1), seconds(100));
+}
+
+/// The window takes the place of the run cap: a long run sends more than 512 requests.
+/// Control: with no window, request 513 is refused and no wait helps.
+#[test]
+fn a_window_takes_the_place_of_the_run_cap() {
+    let (run, now) = windowed(MAX_REQUESTS_PER_RUN + 88);
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN + 88).is_ok());
+    advance(&now, PERIOD.as_secs());
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN + 88).is_ok());
+
+    let run = driver(&["api.example"]);
+    assert!(run.try_reserve(MAX_REQUESTS_PER_RUN).is_ok());
+    assert_eq!(wait_for(&run, 1), None);
+}
+
+/// The window keeps one record for each group that it counts, and none for a group of
+/// no requests or for a refusal. So the limit bounds its memory.
+#[test]
+fn the_window_keeps_no_record_of_an_empty_or_refused_group() {
+    let (run, _) = windowed(2);
+    for _ in 0..3 {
+        assert!(run.reserve(0).is_ok());
+        assert!(run.reserve(3).is_err());
+    }
+    let shown = format!("{run:?}");
+    assert!(shown.contains("groups: 0"), "{shown}");
+    assert!(run.reserve(2).is_ok());
+    let shown = format!("{run:?}");
+    assert!(shown.contains("groups: 1"), "{shown}");
+}
+
+/// A period of zero would count no request. The window then permits none.
+#[test]
+fn a_window_with_no_period_permits_no_request() {
+    let run = driver(&["api.example"]).with_window(10, Duration::ZERO);
+    assert!(run.reserve(1).is_err());
+    assert_eq!(wait_for(&run, 1), None);
+}
+
+/// A round over the window sends nothing. Control: with room, the round goes out.
+#[test]
+fn a_round_over_the_window_sends_nothing() {
+    let round = |limit: usize| {
+        let server = ok_server();
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let run = driver(&[&item]).with_window(limit, PERIOD);
+        let source = format!(
+            "---\ndata:\n  a: {{url: '{item}/a'}}\n  b: {{url: '{item}/b'}}\n---\n{{{{a.n}}}} {{{{b.n}}}}\n"
+        );
+        let result = compile(&run, &source);
+        (result, server.stop().connections)
+    };
+    let (result, connections) = round(1);
+    assert_eq!(code(&result.unwrap_err()), "mds::resource_limit");
+    assert_eq!(connections, 0);
+    let (result, connections) = round(2);
+    assert!(result.is_ok(), "control: two places");
+    assert_eq!(connections, 2);
 }

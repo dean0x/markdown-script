@@ -21,12 +21,23 @@ use mds::{
 };
 
 use crate::store::{answer_holds_secret, cacheable, store_answer};
+use crate::window::{ReserveRefused, Window};
 use crate::{run_key, Delivery, Fetcher, ResponseStore, SetupError};
 
 type AnswerObserver<'a> = dyn FnMut(&Request, &Response, bool) + 'a;
 
+/// What [`Driver::reserve`] counts against.
+#[derive(Debug)]
+enum Budget {
+    /// The requests of the run, at most [`MAX_REQUESTS_PER_RUN`].
+    Run(AtomicUsize),
+    /// The requests of the last period of the window.
+    Window(Window),
+}
+
 /// The driver of the step compiles of one run: the network grant of the run (the policy
-/// and the per-run key), the sender, the count of the requests that the run sent, the
+/// and the per-run key), the sender, the count of the requests that the run sent (or a
+/// window of them, see [`Driver::with_window`]), the
 /// time that the network work of one compile can take, and the session record.
 ///
 /// Give the sender the same policy as the context, or a narrower one: the sender refuses
@@ -49,7 +60,9 @@ type AnswerObserver<'a> = dyn FnMut(&Request, &Response, bool) + 'a;
 pub struct Driver {
     ctx: FetchContext,
     fetcher: Fetcher,
-    sent: AtomicUsize,
+    budget: Budget,
+    /// The time source of the window.
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
     /// The time of the network work of one compile, from its first send.
     deadline: Duration,
     /// The effect requests that the session sent in a repeated build.
@@ -63,7 +76,7 @@ impl fmt::Debug for Driver {
         f.debug_struct("Driver")
             .field("ctx", &self.ctx)
             .field("fetcher", &self.fetcher)
-            .field("sent", &self.sent)
+            .field("budget", &self.budget)
             .field("deadline", &self.deadline)
             .field("record", &self.record)
             .finish_non_exhaustive()
@@ -125,7 +138,8 @@ impl Driver {
         Self {
             ctx,
             fetcher,
-            sent: AtomicUsize::new(0),
+            budget: Budget::Run(AtomicUsize::new(0)),
+            clock: Box::new(Instant::now),
             deadline: COMPILE_DEADLINE,
             record: Mutex::new(Record::default()),
             store: None,
@@ -159,6 +173,32 @@ impl Driver {
     pub fn with_offline(self, refusal: MdsError) -> Self {
         Self {
             offline: Some(refusal),
+            ..self
+        }
+    }
+
+    /// The driver with a window in place of the run cap: at most `limit` requests in each
+    /// `period`, for example 600 in 10 minutes. Use it for a driver that runs for a long
+    /// time, and set it before the driver sends: it starts empty. Its memory is bounded
+    /// by `limit`. A window with a zero `period` permits no request.
+    ///
+    /// The window reads the monotonic clock ([`Instant`]). On Linux and macOS that clock
+    /// stands still while the computer sleeps. A request then leaves the window later by
+    /// the time of the sleep, so a sleep never gives a place back early.
+    #[must_use]
+    pub fn with_window(self, limit: usize, period: Duration) -> Self {
+        Self {
+            budget: Budget::Window(Window::new(limit, period)),
+            ..self
+        }
+    }
+
+    /// The driver with `clock` for the times of its window, for example a clock that a
+    /// test moves. The compile deadline does not use it.
+    #[must_use]
+    pub fn with_clock(self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self {
+            clock: Box::new(clock),
             ..self
         }
     }
@@ -406,36 +446,64 @@ impl Driver {
         Ok(state)
     }
 
-    /// Count `count` more requests of the run before they are sent. Past the run cap of
-    /// [`MAX_REQUESTS_PER_RUN`], the round sends nothing and the count stays the same.
-    /// A host that sends a round itself with [`send_round`] counts the round here first.
+    /// Count `count` more requests before they are sent. With no window, past the run cap
+    /// of [`MAX_REQUESTS_PER_RUN`] the round sends nothing and the count stays the same.
+    /// A driver with a window ([`Self::with_window`]) counts the requests of the last
+    /// period against the limit of the window in the same way. A host that sends a round
+    /// itself with [`send_round`], or one request with [`Fetcher::send_conditional`],
+    /// counts it here first.
     ///
     /// # Errors
     ///
     /// `mds::resource_limit` when the run would send more than [`MAX_REQUESTS_PER_RUN`]
-    /// requests.
+    /// requests, or more than the window permits. [`Self::try_reserve`] gives the time to
+    /// wait.
     pub fn reserve(&self, count: usize) -> Result<(), MdsError> {
-        let mut before = self.sent.load(Ordering::SeqCst);
-        // A failed compare_exchange means the count rose. The run cap bounds those rises.
-        for _ in 0..=MAX_REQUESTS_PER_RUN {
-            let Some(total) = before
-                .checked_add(count)
-                .filter(|&total| total <= MAX_REQUESTS_PER_RUN)
-            else {
-                break;
-            };
-            match self
-                .sent
-                .compare_exchange(before, total, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return Ok(()),
-                Err(current) => before = current,
-            }
-        }
-        Err(MdsError::ResourceLimit {
-            message: format!("one run sends at most {MAX_REQUESTS_PER_RUN} requests"),
-        })
+        self.try_reserve(count)
+            .map_err(|_| MdsError::ResourceLimit {
+                message: match &self.budget {
+                    Budget::Run(_) => {
+                        format!("one run sends at most {MAX_REQUESTS_PER_RUN} requests")
+                    }
+                    Budget::Window(window) => format!(
+                        "at most {} requests can start in {:?}",
+                        window.limit(),
+                        window.period()
+                    ),
+                },
+            })
     }
+
+    /// Like [`Self::reserve`], with the time until there is room as data.
+    ///
+    /// # Errors
+    ///
+    /// [`ReserveRefused`] when the count does not fit. Nothing is counted then.
+    pub fn try_reserve(&self, count: usize) -> Result<(), ReserveRefused> {
+        match &self.budget {
+            Budget::Run(sent) => count_in_run(sent, count),
+            Budget::Window(window) => window.take(count, self.clock.as_ref()),
+        }
+    }
+}
+
+/// Count `count` requests of one run in `sent`, or nothing.
+fn count_in_run(sent: &AtomicUsize, count: usize) -> Result<(), ReserveRefused> {
+    let mut before = sent.load(Ordering::SeqCst);
+    // A failed compare_exchange means the count rose. The run cap bounds those rises.
+    for _ in 0..=MAX_REQUESTS_PER_RUN {
+        let Some(total) = before
+            .checked_add(count)
+            .filter(|&total| total <= MAX_REQUESTS_PER_RUN)
+        else {
+            break;
+        };
+        match sent.compare_exchange(before, total, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Ok(()),
+            Err(current) => before = current,
+        }
+    }
+    Err(ReserveRefused { free_in: None })
 }
 
 /// Send the requests of one round, at most [`MAX_PARALLEL_SENDS`] at a time, and add
