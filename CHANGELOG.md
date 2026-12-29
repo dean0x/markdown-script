@@ -10,6 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Live pages: `mds start ./notes` keeps the pages of a folder current. You write templates in `_templates/`, and each reader reads the pages as ordinary Markdown files. Each page says until when it is good, or on which day it was confirmed, and a stop writes on it that it is not kept current. A template reads a network address only after a yes of a person, and a change of the fixed text of a request needs a new yes. `mds read` prints one page or answers its question, `mds status` shows a folder, `mds allow` gives or takes away the yes, and `mds stop` stops it. With `--autostart`, a folder starts by itself after you restart the computer, when you sign in. See [live pages](docs/runtime.md) and the [CLI reference](docs/cli-reference.md#live-pages).
+- For Rust hosts: `list_sends_native_fs` and `list_sends_virtual_fs` name what each URL entry sends,
+  and `NetworkPolicy::with_closed_list` refuses each other request. See [the closed list](spec.md#network-access).
+- For Rust hosts: a request gives its declared `cache` rule (`Request::declared_cache`). A compile
+  result says if the page decides on data (`decides`) and which requests it used (`used_requests`).
+  A condition or a `@for` list that reads data decides.
+- For Rust hosts: `NativeFs::with_default_root` sets the root of a folder that has no `.git` or `.mdsroot`.
+- For Rust hosts: `mds-fetch` can send a kept `etag` (`Fetcher::send_conditional`), count requests in a time window (`Driver::with_window`) and compile from given answers with no send (`Driver::drive_from`).
+- For Rust hosts that keep answers: `FetchContext::check_answer` says if a compile can read an answer,
+  and `FetchContext::with_policy` keeps the run key under another policy.
+- For Rust hosts that write a page: a compile says that it read `today` (`CompileResult::read_today`).
+  `safe_line` gives the safe one-line form of a value, `header_end` gives the length of the header of a
+  compiled page, and `Date::of_time` and `Date::start` go from a moment to its UTC day and back.
 
 ### Changed
 
@@ -34,18 +46,6 @@ A template is a Markdown file with places for values; MDS fills them in and writ
 
 ### Added
 
-- For Rust hosts: `list_sends_native_fs` and `list_sends_virtual_fs` name what each URL entry sends,
-  and `NetworkPolicy::with_closed_list` refuses each other request. See [the closed list](spec.md#network-access).
-- For Rust hosts: a request gives its declared `cache` rule (`Request::declared_cache`). A compile
-  result says if the page decides on data (`decides`) and which requests it used (`used_requests`).
-  A condition or a `@for` list that reads data decides.
-- For Rust hosts: `NativeFs::with_default_root` sets the root of a folder that has no `.git` or `.mdsroot`.
-- For Rust hosts: `mds-fetch` can send a kept `etag` (`Fetcher::send_conditional`), count requests in a time window (`Driver::with_window`) and compile from given answers with no send (`Driver::drive_from`).
-- For Rust hosts that keep answers: `FetchContext::check_answer` says if a compile can read an answer,
-  and `FetchContext::with_policy` keeps the run key under another policy.
-- For Rust hosts that write a page: a compile says that it read `today` (`CompileResult::read_today`).
-  `safe_line` gives the safe one-line form of a value, `header_end` gives the length of the header of a
-  compiled page, and `Date::of_time` and `Date::start` go from a moment to its UTC day and back.
 - Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
   These operators reject non-finite numbers and numbers with an absolute value greater than 2^53 - 1.
 - Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.
