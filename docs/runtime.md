@@ -297,6 +297,22 @@ During sleep, the pages do not change. When the computer wakes, `mds` checks eac
 
 When you start the command again, a page keeps its old line until `mds` can use or check its values again.
 
+### After you move or copy a live folder
+
+The records of the pages are in the state folder, not in the live folder. They belong to the path of the folder.
+After a move or a copy, and with a new state folder, `mds` has no record of the pages.
+`mds` then keeps each page file as it is, and writes none of them.
+`mds status ./notes` gives this reason for each one: `the file looks like a live page, but mds has no record of it. Delete the file, and mds makes it again`.
+
+Delete the page files. `mds` then makes each one again.
+The program that runs makes each page at its next try, at most 5 minutes later. You do not restart it.
+
+```console
+$ rm ./notes/oncall.md
+```
+
+Before you delete a file, keep a copy of each text in it that you changed yourself.
+
 ## Stop
 
 Press Ctrl-C in the window, or run this command in another window:

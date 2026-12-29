@@ -2163,3 +2163,61 @@ fn a_template_that_goes_with_no_other_change_takes_its_page() {
     );
     running.stop();
 }
+
+// ── A folder that lost its records ──────────────────────────────────────────
+
+#[test]
+fn after_a_move_of_the_folder_a_page_says_that_mds_has_no_record_of_it() {
+    let live = Folder::new();
+    for name in ["a", "b", "c"] {
+        live.template(name, &format!("page {name}\n"));
+    }
+    let running = live.start();
+    for name in ["a", "b", "c"] {
+        live.holds(&format!("{name}.md"), &format!("page {name}"));
+    }
+    running.stop();
+    drop(running);
+    let Folder { world, folder, .. } = live;
+    let old = folder.path().to_owned();
+    drop(folder);
+    fs::rename(&old, old.with_file_name("moved")).unwrap();
+    let live = Folder::at(world, "moved");
+    let kept = live.read("a.md").unwrap();
+    fs::remove_file(live.path("c.md")).unwrap();
+    live.put("c.md", "my own notes\n");
+
+    let running = live.start();
+    let refused = until("not each page is refused", || {
+        let refused = running.status().refused;
+        (refused.len() == 3).then_some(refused)
+    });
+    let why = |page: &str| {
+        let found = refused.iter().find(|(name, _)| name == page);
+        found.map(|(_, why)| why.clone()).unwrap()
+    };
+    let no_record = "the file looks like a live page, but mds has no record of it. \
+                     Delete the file, and mds makes it again";
+    assert_eq!(why("a"), no_record);
+    assert_eq!(why("b"), no_record);
+    assert!(why("c").contains("did not write"), "{}", why("c"));
+    assert_eq!(live.read("a.md").unwrap(), kept, "the file stays");
+
+    fs::remove_file(live.path("a.md")).unwrap();
+    until("a.md is not made again", || {
+        // The next try of the page comes by the clock of the test.
+        live.clock.pass(5);
+        assert!(running.look_now(LIMIT));
+        let made = live.read("a.md")?;
+        (made.contains("page a") && !made.contains("NOT LIVE")).then_some(())
+    });
+    let left: Vec<String> = running
+        .status()
+        .refused
+        .into_iter()
+        .map(|one| one.0)
+        .collect();
+    assert_eq!(left, ["b", "c"]);
+    assert_eq!(live.read("c.md").as_deref(), Some("my own notes\n"));
+    running.stop();
+}

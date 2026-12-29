@@ -64,6 +64,8 @@ const TEXT_DOMAIN: &[u8] = b"mds-live-text-1\0";
 const PAGE_DOMAIN: &[u8] = b"mds-live-page-1\0";
 
 const NOT_OURS: &str = "a file that mds did not write is at the name of the page; it stays";
+const NO_RECORD: &str = "the file looks like a live page, but mds has no record of it. \
+                         Delete the file, and mds makes it again";
 const BUSY: &str = "the page is written or removed now";
 const TOO_LARGE: &str = "the file of the page is too large to look at";
 const A_LINK: &str = "a link is at the name of the page, or on the way to it";
@@ -116,6 +118,16 @@ pub fn ownership(present: &[u8], record: Option<&Hashes>, wrote: bool) -> Owners
         Ownership::Edit
     } else {
         Ownership::Person
+    }
+}
+
+/// Why a file of a person keeps the page from its name. A file with our last line and no
+/// record is what a moved folder or a new state folder leaves.
+fn not_ours(present: &[u8]) -> &'static str {
+    if last_line_template(present).is_some() {
+        NO_RECORD
+    } else {
+        NOT_OURS
     }
 }
 
@@ -629,9 +641,9 @@ impl Writer {
             .as_deref()
             .map(|bytes| ownership(bytes, hashes.as_ref(), wrote));
         // A file of a person gets no intent: an intent would make a record for it.
-        if owner == Some(Ownership::Person) {
+        if let (Some(bytes), Some(Ownership::Person)) = (&present, owner) {
             self.gate.leave(page);
-            return Err(NOT_OURS.into());
+            return Err(not_ours(bytes).into());
         }
         self.admitted(page)?;
         let new = text_hash(text.as_bytes());
@@ -949,7 +961,7 @@ impl LiveSteps for Steps<'_> {
                 self.say(kept).is_ok()
             }
             Ownership::Person => {
-                self.failed = Some(NOT_OURS.into());
+                self.failed = Some(not_ours(present).into());
                 false
             }
         }
