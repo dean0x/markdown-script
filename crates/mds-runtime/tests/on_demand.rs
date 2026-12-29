@@ -1012,6 +1012,55 @@ fn a_request_that_an_older_compile_forgot_is_named_again() {
     assert_eq!(snapshot.page("a").unwrap().error, None);
 }
 
+/// The same when the newer compile is the first one of a page with a list.
+#[test]
+fn a_request_of_a_new_list_that_an_older_compile_forgot_is_named_again() {
+    let server = Server::scripted(|_| {
+        let json = [("content-type", "application/json")];
+        reply("200 OK", &json, r#"{"names":["x"]}"#)
+    });
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    let data = |path: &str| format!("data:\n  v: {{url: '{}/{path}'}}\n", server.url(""));
+    let plain = |word: &str| {
+        let data = data("one");
+        format!("---\n{data}---\n{word} {{{{v.names}}}}\n")
+    };
+    let list = format!(
+        "---\nask:\n  s: {{from: v.names}}\n{}---\nfor {{{{ask.s}}}}\n",
+        data("two")
+    );
+    // The yes is for both addresses.
+    site.template("a", &list);
+    site.allow(&["a"]);
+    site.template("a", &plain("first"));
+    let publisher = site.start(&["a"]);
+    site.writer.wait_for("a", "first");
+    settle(&publisher);
+
+    let change = || publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    let (asks, older) = (site.checks.hold_after("a"), site.checks.hold_after("a"));
+    site.template("a", &plain("second"));
+    change();
+    asks.entered();
+    asks.open();
+    older.entered();
+    let (asks, newer) = (site.checks.hold_after("a"), site.checks.hold_after("a"));
+    site.template("a", &list);
+    change();
+    asks.entered();
+    asks.open();
+    newer.entered();
+    older.open();
+    site.writer.wait_for("a", "second");
+    newer.open();
+
+    site.writer.wait_for("a", "for x");
+    settle(&publisher);
+    let snapshot = publisher.published().snapshot();
+    assert_eq!(snapshot.page("a").unwrap().error, None);
+}
+
 /// While the first text is not there, a reader waits for it, also with a version that it
 /// saw and with no `wait`. Then it gets the page with no text.
 #[test]

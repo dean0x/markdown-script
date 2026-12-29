@@ -419,6 +419,13 @@ impl Core {
                 self.stale = true;
                 return;
             }
+            // Its request was forgotten: a new compile names it again.
+            Err(ValueError::NotNamed) => {
+                if let Some(page) = self.pages.get_mut(name) {
+                    (page.drive, page.dirty) = (None, true);
+                }
+                return;
+            }
             Err(error) => {
                 let broken = Basis::Fixed(fixed("mds::resource_limit", self.now()));
                 return self.land(name, revision, broken, Some(safe_inline(&error)));
