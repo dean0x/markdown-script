@@ -6,14 +6,14 @@ use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mds_runtime::publisher::{PageWriter as _, Permits};
-use mds_runtime::refresh::Values;
+use mds_runtime::publisher::{PageWriter as _, Permits, Publisher};
+use mds_runtime::refresh::{Clock as _, Values};
 use mds_runtime::snapshot::Waited;
 use mds_runtime::trust::{self, Grant};
 
 mod support;
 use support::live::{page, Hands, Live};
-use support::site::{pass, settle, Site, LIMIT};
+use support::site::{pass, run_until, settle, Site, LIMIT};
 use support::{reply, Gate, Server, World};
 
 fn answer(id: &str) -> String {
@@ -551,12 +551,117 @@ fn a_page_that_an_answer_broke_comes_back_with_the_next_answer() {
     site.writer.wait_for("p", "Confirmed on");
     settle(&publisher);
     pass(&site, &publisher, 50);
-    site.writer
-        .wait_for("p", "The template of this page has an error");
+    run_until(&site, &publisher, "p", ERROR);
     settle(&publisher);
 
     pass(&site, &publisher, 50);
 
     let text = site.writer.wait_for("p", "Confirmed on");
     assert!(text.contains("\n1\n"), "{text}");
+}
+
+const ERROR: &str = "The template of this page has an error";
+
+/// Write the template of `p` and tell the publisher.
+fn save(site: &Site, publisher: &Publisher, text: &str) {
+    site.template("p", text);
+    publisher.files_changed(vec![site.path("_templates/p.mds")]);
+    settle(publisher);
+}
+
+/// Turn the wall clock by less than a second.
+fn pass_part(site: &Site, publisher: &Publisher, millis: u64) {
+    site.clock
+        .set_wall(site.clock.wall() + Duration::from_millis(millis));
+    publisher.wake();
+    settle(publisher);
+}
+
+fn error_of(publisher: &Publisher, page: &str) -> Option<String> {
+    let snapshot = publisher.published().snapshot();
+    snapshot.page(page).unwrap().error.clone()
+}
+
+#[test]
+fn a_template_with_an_error_keeps_the_last_good_page_for_one_second() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("p", "good\n");
+    let publisher = site.start(&["p"]);
+    let good = site.writer.wait_for("p", "good");
+    settle(&publisher);
+
+    save(&site, &publisher, "{{ nothing }}\n");
+    pass_part(&site, &publisher, 900);
+
+    assert_eq!(site.writer.file("p").unwrap(), good);
+    assert_eq!(error_of(&publisher, "p"), None);
+
+    pass_part(&site, &publisher, 100);
+
+    site.writer.wait_for("p", ERROR);
+    settle(&publisher);
+    assert!(error_of(&publisher, "p").unwrap().contains("nothing"));
+    // The page says the error already, so the next good text comes at once.
+    save(&site, &publisher, "good again\n");
+    site.writer.wait_for("p", "good again");
+}
+
+#[test]
+fn an_error_that_is_repaired_in_one_second_is_never_on_the_page() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("p", "good\n");
+    // The repair is in a file that the last good page did not read.
+    site.put("_templates/part.mds", "{{ nothing }}\n");
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "good");
+    settle(&publisher);
+
+    save(
+        &site,
+        &publisher,
+        "@import \"./part.mds\" as part\n\n@include part\n",
+    );
+    pass_part(&site, &publisher, 500);
+    site.put("_templates/part.mds", "repaired\n");
+    publisher.files_changed(vec![site.path("_templates/part.mds")]);
+    settle(&publisher);
+
+    site.writer.wait_for("p", "repaired");
+    pass(&site, &publisher, 2);
+    let calls = site.writer.calls("p");
+    assert!(!calls.iter().any(|text| text.contains(ERROR)), "{calls:?}");
+    assert_eq!(error_of(&publisher, "p"), None);
+}
+
+#[test]
+fn a_second_save_with_an_error_does_not_start_the_second_again() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("p", "good\n");
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "good");
+    settle(&publisher);
+
+    save(&site, &publisher, "{{ first }}\n");
+    pass_part(&site, &publisher, 600);
+    save(&site, &publisher, "{{ second }}\n");
+    pass_part(&site, &publisher, 400);
+
+    site.writer.wait_for("p", ERROR);
+    settle(&publisher);
+    assert!(error_of(&publisher, "p").unwrap().contains("second"));
+}
+
+#[test]
+fn a_page_with_no_good_text_says_its_error_at_once() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("p", "{{ nothing }}\n");
+
+    let publisher = site.start(&["p"]);
+
+    site.writer.wait_for("p", ERROR);
+    settle(&publisher);
 }

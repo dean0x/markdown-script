@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mds_runtime::publisher::{PageSpec, Permits, Publisher};
-use support::site::{settle, Held, Site};
+use support::site::{pass, settle, Held, Site};
 use support::World;
 
 /// A page whose text is the value of `d.json`.
@@ -110,6 +110,8 @@ fn a_compile_with_no_note_is_not_made() {
 
     site.template("a", "another text\n");
     publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    settle(&publisher);
+    pass(&site, &publisher, 1);
 
     site.writer.wait_for("a", "mds::io");
     assert_eq!(site.checks.of("a"), 1);

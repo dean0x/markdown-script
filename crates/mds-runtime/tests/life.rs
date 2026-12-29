@@ -136,7 +136,11 @@ fn a_template_that_stays_empty_is_used_after_one_second() {
 #[test]
 fn a_template_with_an_error_gives_a_page_that_says_so() {
     let (live, running) = one_page();
+    let before = whole(&live, "node.md");
     live.template("node", "@if nothing:\nB\n");
+    looked(&running);
+    assert_eq!(whole(&live, "node.md"), before);
+    live.clock.pass(1);
     looked(&running);
     live.holds("node.md", "has an error");
     live.template("node", "C\n");

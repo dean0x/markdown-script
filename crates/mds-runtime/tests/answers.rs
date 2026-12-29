@@ -17,7 +17,7 @@ use mds_runtime::snapshot::Shown;
 use mds_runtime::trust::{self, Grant};
 
 mod support;
-use support::site::{pass, settle, Site, LIMIT};
+use support::site::{pass, run_until, settle, Site, LIMIT};
 use support::{reply, Gate, Server, World};
 
 // ── Names ───────────────────────────────────────────────────────────────────
@@ -483,7 +483,7 @@ fn a_double_in_the_list_is_an_error_and_no_page_goes() {
 
     let error = "The template of this page has an error";
     for page in ["deploy".to_owned(), answer_name("a"), answer_name("b")] {
-        site.writer.wait_for(&page, error);
+        run_until(&site, &publisher, &page, error);
     }
     pass(&site, &publisher, 120);
     assert_eq!(site.writer.removed(), Vec::<String>::new());
@@ -1240,4 +1240,27 @@ fn a_service_that_never_answered_comes_back_by_the_clock() {
     site.writer.wait_for("deploy", &present("search", 1));
     site.writer
         .wait_for(&answer_name("search"), "open search 1 for search.");
+}
+
+#[test]
+fn a_template_with_an_error_keeps_its_list_and_answer_pages_for_one_second() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    let template = |text: &str| format!("---\nask:\n  service: [a]\n---\n{text}\n");
+    site.template("deploy", &template("An answer."));
+    let publisher = site.start(&["deploy"]);
+    site.writer.wait_for("deploy", "An answer.");
+    settle(&publisher);
+    let pages = ["deploy".to_owned(), answer_name("a")];
+    let good = pages.clone().map(|page| site.writer.file(&page));
+
+    site.template("deploy", &template("{{ nothing }}"));
+    publisher.files_changed(vec![site.path("_templates/deploy.mds")]);
+    settle(&publisher);
+    assert_eq!(pages.clone().map(|page| site.writer.file(&page)), good);
+
+    pass(&site, &publisher, 1);
+    for page in &pages {
+        site.writer.wait_for(page, "an error");
+    }
 }

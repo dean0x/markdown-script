@@ -290,6 +290,7 @@ impl Core {
         page.checks.clear();
         page.missing.clear();
         page.failed_with.clear();
+        page.unsaid = None;
         if page.blocked.take().is_some() {
             self.notes.release(name);
         }

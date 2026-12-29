@@ -13,7 +13,7 @@ use mds_fetch::Fetcher;
 use mds_runtime::publisher::{
     Guard, Host, PageSpec, PageWriter, Permits, Publisher, Ready, WriteRefused,
 };
-use mds_runtime::refresh::Values;
+use mds_runtime::refresh::{Clock as _, Values};
 use mds_runtime::snapshot::{Files, Shown, Waited};
 use mds_runtime::state::LiveFolder;
 use mds_runtime::trust::{give, Grant, PersonAtTerminal};
@@ -481,6 +481,24 @@ pub fn pass(site: &Site, publisher: &Publisher, seconds: u64) {
     site.clock.pass(seconds);
     publisher.wake();
     assert!(publisher.settle(LIMIT), "the publisher does not settle");
+}
+
+/// Let the clock run as the real time does until the file of `page` holds `part`: for a
+/// change by an answer, whose moment a test does not see.
+#[track_caller]
+pub fn run_until(site: &Site, publisher: &Publisher, page: &str, part: &str) {
+    const STEP: Duration = Duration::from_millis(10);
+    let end = Instant::now() + LIMIT;
+    while !site
+        .writer
+        .file(page)
+        .is_some_and(|text| text.contains(part))
+    {
+        assert!(Instant::now() < end, "page {page} never held {part:?}");
+        std::thread::sleep(STEP);
+        site.clock.set_wall(site.clock.wall() + STEP);
+        publisher.wake();
+    }
 }
 
 /// Wait until the shown text of `page` holds `part`, and give what is shown.

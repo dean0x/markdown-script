@@ -16,6 +16,9 @@
 //! A page with one question has a page for each answer and a list page (`family`):
 //! those are shown together at the end of a round.
 //!
+//! A template with an error keeps its last good page for one second: a person or an
+//! agent often saves a file in two steps.
+//!
 //! A bad page harms no other one. A panic, caught by the [`Guard`] of the host, breaks
 //! that page only. A compile that ends the whole program leaves a note on disk, so the
 //! next start does not make the same compile again.
@@ -85,6 +88,8 @@ const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
 const LATER_AGAIN: Duration = Duration::from_secs(30);
 /// The longest wait of a stop for the pages that the writer takes later.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a good page stays when its template gets an error.
+const ERROR_HOLD: Duration = Duration::from_secs(1);
 
 /// Why the writer did not take a page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,6 +255,13 @@ struct Drive {
     waiting: HashSet<RequestId>,
 }
 
+/// An error that the page does not say yet: its last good text stays until `at`.
+struct Unsaid {
+    at: SystemTime,
+    state: State,
+    error: String,
+}
+
 struct Retry {
     at: SystemTime,
     /// The wait after the last failed write; zero when none failed.
@@ -276,6 +288,7 @@ struct Page {
     state: Option<State>,
     shown: Option<Shown>,
     error: Option<String>,
+    unsaid: Option<Unsaid>,
     refused: Option<String>,
     retry: Option<Retry>,
     /// The file is to be written, also with the shown text.
@@ -313,6 +326,7 @@ impl Page {
             state: None,
             shown: None,
             error: None,
+            unsaid: None,
             refused: None,
             retry: None,
             unwritten: false,
@@ -333,6 +347,20 @@ impl Page {
             shown: self.shown.clone(),
             error: self.refused.clone().or_else(|| self.error.clone()),
         }
+    }
+
+    /// The last result of the page is a page with no error.
+    fn is_good(&self) -> bool {
+        matches!(self.basis, Basis::Compiled(_) | Basis::List(_))
+    }
+
+    /// Take the result of `revision` as the newest one.
+    fn take_result(&mut self, revision: u64) {
+        self.drive.take_if(|drive| drive.revision == revision);
+        self.checked.clear();
+        self.failed_with.clear();
+        self.unsaid = None;
+        self.landed = revision;
     }
 
     /// An answer page and a list page stop as each page that decides.
@@ -507,6 +535,7 @@ impl Core {
         self.files = self.files.forgotten();
         for page in self.pages.values_mut() {
             page.drive = None;
+            page.unsaid = None;
             page.checks.clear();
             page.checked.clear();
             page.dirty = true;
@@ -543,6 +572,7 @@ impl Core {
                 page.template.clone_from(&spec.template);
                 // No result of the old template comes back.
                 (page.drive, page.dirty, page.landed) = (None, true, self.revision);
+                page.unsaid = None;
                 self.retemplate(&spec.name, &spec.template);
             }
             if self.adopt_note(&spec.name) {
@@ -618,9 +648,11 @@ impl Core {
                 }
                 continue;
             }
-            // A page with no good compile can see any change.
+            // A page whose last compile was not good can see any change.
             page.dirty |= match &page.basis {
-                Basis::Compiled(kept) => page.drive.is_some() || kept.sees(changed),
+                Basis::Compiled(kept) => {
+                    page.drive.is_some() || page.unsaid.is_some() || kept.sees(changed)
+                }
                 _ => true,
             };
         }
@@ -651,6 +683,7 @@ impl Core {
                 continue;
             }
             page.drive = None;
+            page.unsaid = None;
             page.checks.clear();
             page.checked.clear();
             page.dirty = true;
@@ -837,7 +870,6 @@ impl Core {
             .drive
             .as_ref()
             .is_some_and(|drive| drive.revision == revision);
-        let mut failed_with = HashSet::new();
         let (state, error) = match round {
             Round::Missing(requests) => {
                 if let Some(drive) = page.drive.as_mut().filter(|_| current) {
@@ -897,11 +929,9 @@ impl Core {
                 page.dirty |= values.iter().any(|(&id, (_, given))| {
                     has_changed(&self.values, self.rights.mark, id, given)
                 });
-                failed_with = values.into_keys().collect();
-                (
-                    State::Broken(Broken::error(&error, &template, now)),
-                    safe_inline(&error),
-                )
+                let state = State::Broken(Broken::error(&error, &template, now));
+                let failed_with = values.into_keys().collect();
+                return self.failed(name, revision, state, safe_inline(&error), failed_with);
             }
             Round::Panicked => (
                 State::Broken(Broken::panicked(now)),
@@ -909,8 +939,45 @@ impl Core {
             ),
         };
         self.land(name, revision, Basis::Fixed(state), Some(error));
+    }
+
+    /// Make an error of the template the newest result of the page. A good page keeps
+    /// its text for [`ERROR_HOLD`] after the first error.
+    fn failed(
+        &mut self,
+        name: &str,
+        revision: u64,
+        state: State,
+        error: String,
+        failed_with: HashSet<RequestId>,
+    ) {
+        let now = self.now();
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        let at = match &page.unsaid {
+            Some(unsaid) => Some(unsaid.at),
+            None if page.is_good() => after(now, ERROR_HOLD),
+            None => None,
+        };
+        if let Some(at) = at.filter(|at| *at > now) {
+            page.take_result(revision);
+            page.unsaid = Some(Unsaid { at, state, error });
+        } else {
+            self.land(name, revision, Basis::Fixed(state), Some(error));
+        }
         if let Some(page) = self.pages.get_mut(name) {
             page.failed_with = failed_with;
+        }
+    }
+
+    /// The page says its error now, if that is due.
+    fn say_error(&mut self, name: &str, now: SystemTime) {
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        if let Some(unsaid) = page.unsaid.take_if(|unsaid| unsaid.at <= now) {
+            (page.basis, page.error) = (Basis::Fixed(unsaid.state), Some(unsaid.error));
         }
     }
 
@@ -949,6 +1016,8 @@ impl Core {
             })
             .collect();
         page.read = done.result.dependencies.clone();
+        // The template is good again, also if its text waits for a check.
+        page.unsaid = None;
         // A compile that read a value it did not get is made again.
         let Some(used) = used else {
             page.dirty = true;
@@ -1012,16 +1081,7 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
-        if page
-            .drive
-            .as_ref()
-            .is_some_and(|drive| drive.revision == revision)
-        {
-            page.drive = None;
-        }
-        page.checked.clear();
-        page.failed_with.clear();
-        page.landed = revision;
+        page.take_result(revision);
         page.basis = basis;
         page.error = error;
         self.render(name);
@@ -1048,6 +1108,7 @@ impl Core {
                 continue;
             };
             page.checks.remove(&id);
+            page.dirty |= new && page.failed_with.contains(&id);
             if let Some(answer) = &mut page.answer {
                 answer.asked_again = false;
             }
@@ -1083,10 +1144,6 @@ impl Core {
                     }
                     None => false,
                 },
-                Basis::Fixed(_) => {
-                    page.dirty |= new && page.failed_with.contains(&id);
-                    false
-                }
                 Basis::List(listing) => match listing.used.iter().find(|used| used.id == id) {
                     Some(used) => {
                         if new && has_changed(&self.values, self.rights.mark, id, &used.given) {
@@ -1096,7 +1153,7 @@ impl Core {
                     }
                     None => false,
                 },
-                Basis::Nothing => false,
+                Basis::Nothing | Basis::Fixed(_) => false,
             };
             if waited {
                 self.ask(&name);
@@ -1371,10 +1428,12 @@ impl Core {
             .filter(|(_, page)| {
                 page.next.is_some_and(|at| at <= now)
                     || page.retry.as_ref().is_some_and(|retry| retry.at <= now)
+                    || page.unsaid.as_ref().is_some_and(|unsaid| unsaid.at <= now)
             })
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
+            self.say_error(&name, now);
             self.read_again(&name, now);
             self.render(&name);
         }
@@ -1456,7 +1515,8 @@ impl Core {
         let now = self.now();
         let pages = self.pages.values().flat_map(|page| {
             let retry = page.retry.as_ref().map(|retry| retry.at);
-            page.next.into_iter().chain(retry)
+            let unsaid = page.unsaid.as_ref().map(|unsaid| unsaid.at);
+            page.next.into_iter().chain(retry).chain(unsaid)
         });
         pages.chain(self.values.due().next).min().map_or(NAP, |at| {
             at.duration_since(now)
@@ -1834,7 +1894,8 @@ impl Publisher {
     }
 
     /// Wait until no compile is queued or runs, and all changes before this call are
-    /// taken. A page can still wait for a value. `false`: not within `limit`.
+    /// taken. A page can still wait for a value, or for the moment when it says its
+    /// error. `false`: not within `limit`.
     #[must_use]
     pub fn settle(&self, limit: Duration) -> bool {
         let (reply, settled) = channel();
