@@ -156,6 +156,8 @@ fn kind(state: &State) -> &'static str {
         State::NeedsYes => "needs yes",
         State::Broken(_) => "broken",
         State::Stopped { .. } => "stopped",
+        State::NeedsAnswers { .. } => "needs answers",
+        State::Left(_) => "left",
     }
 }
 

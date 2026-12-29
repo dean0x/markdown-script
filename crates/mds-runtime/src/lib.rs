@@ -7,6 +7,8 @@
 //! stream.
 
 #[doc(hidden)]
+pub mod answers;
+#[doc(hidden)]
 pub mod base;
 mod jobs;
 mod notes;

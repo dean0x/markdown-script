@@ -8,6 +8,7 @@
 //!
 //! When a page is not sure, it takes the side that a reader can not act on by mistake.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -126,7 +127,7 @@ impl std::error::Error for Refused {}
 
 /// The text of a compiled page. Its `Debug` shows no text.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Body(String);
+pub struct Body(pub(crate) String);
 
 impl Body {
     #[must_use]
@@ -249,6 +250,24 @@ pub struct Kept {
     pub old: Option<(Cause, SystemTime)>,
 }
 
+/// An answer page whose name is not in its list now. Its `Debug` shows no name: the
+/// name is a value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Left {
+    pub question: String,
+    pub choice: String,
+    pub since: SystemTime,
+}
+
+impl fmt::Debug for Left {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Left")
+            .field("question", &self.question)
+            .field("since", &self.since)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a live page says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -273,6 +292,15 @@ pub enum State {
         since: SystemTime,
         kept: Option<Kept>,
     },
+    /// A page with two questions or more, or with a free answer: its file holds no
+    /// answer.
+    NeedsAnswers {
+        page: String,
+        questions: Vec<String>,
+        /// The lines of the answer pages that the page had before.
+        more: Body,
+    },
+    Left(Left),
 }
 
 impl State {
@@ -280,16 +308,32 @@ impl State {
     /// notice keeps it.
     #[must_use]
     pub fn version(&self) -> String {
-        let (kind, body) = match self {
-            Self::Now { body, .. } => (1, Some(body)),
-            Self::Old { body, .. } => (2, Some(body)),
-            Self::NoAnswer { .. } => (3, None),
-            Self::NeedsYes => (4, None),
-            Self::Broken(_) => (5, None),
-            Self::Stopped { kept, .. } => (6, kept.as_ref().map(|kept| &kept.body)),
+        fn text(body: &Body) -> Cow<'_, [u8]> {
+            Cow::Borrowed(body.text().as_bytes())
+        }
+        let (kind, content) = match self {
+            Self::Now { body, .. } => (1, text(body)),
+            Self::Old { body, .. } => (2, text(body)),
+            Self::NoAnswer { .. } => (3, Cow::default()),
+            Self::NeedsYes => (4, Cow::default()),
+            Self::Broken(_) => (5, Cow::default()),
+            Self::Stopped { kept, .. } => (
+                6,
+                kept.as_ref()
+                    .map_or_else(Cow::default, |kept| text(&kept.body)),
+            ),
+            Self::NeedsAnswers {
+                questions, more, ..
+            } => (
+                7,
+                Cow::Owned(format!("{}\0{}", questions.join(","), more.text()).into_bytes()),
+            ),
+            Self::Left(left) => (
+                8,
+                Cow::Owned(format!("{}\0{}", left.question, left.choice).into_bytes()),
+            ),
         };
-        let text = body.map_or("", Body::text);
-        mds::sha256_hex(&[b"mds page 1\0", &[kind], text.as_bytes()])
+        mds::sha256_hex(&[b"mds page 1\0", &[kind], &content])
     }
 
     /// The page after the engine stopped at `since`. A page that decides keeps no text.

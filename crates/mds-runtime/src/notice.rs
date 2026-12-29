@@ -8,7 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mds::Date;
 
-use crate::page::{safe_label, Broken, Cause, Confirmed, Good, Kept, Reason, State, CRASH_CODE};
+use crate::answers::command;
+use crate::page::{
+    safe_label, Body, Broken, Cause, Confirmed, Good, Kept, Left, Reason, State, CRASH_CODE,
+};
 use crate::refresh::{Fault, ValueError};
 use crate::store::{CacheRefused, Full};
 use crate::text::safe_inline;
@@ -20,7 +23,13 @@ const START: &str = "LIVE.md says how a person starts it.";
 /// The text of the file of a page in `state`, made from the template `template`.
 #[must_use]
 pub fn page_text(state: &State, template: &str) -> String {
-    let (notice, body) = match state {
+    let (notice, body) = notice(state);
+    assemble(&notice, body.map_or("", |body| body.text()), template)
+}
+
+/// The notice of a page in `state`, and the text that goes with it.
+pub(crate) fn notice(state: &State) -> (String, Option<&Body>) {
+    match state {
         State::Now { body, good } => (current(good), Some(body)),
         State::Old {
             body, cause, from, ..
@@ -48,8 +57,52 @@ pub fn page_text(state: &State, template: &str) -> String {
                 None,
             ),
         },
+        State::NeedsAnswers {
+            page,
+            questions,
+            more,
+        } => (
+            needs_answers(page, questions),
+            Some(more).filter(|more| !more.text().is_empty()),
+        ),
+        State::Left(left) => (no_longer_listed(left), None),
+    }
+}
+
+fn needs_answers(page: &str, questions: &[String]) -> String {
+    let names: Vec<String> = questions
+        .iter()
+        .map(|question| format!("`{}`", safe_inline(question)))
+        .collect();
+    let names = match names.split_last() {
+        Some((last, before)) if !before.is_empty() => {
+            format!("the questions {} and {last}", before.join(", "))
+        }
+        _ => format!("the question {}", names.concat()),
     };
-    assemble(&notice, body.map_or("", |body| body.text()), template)
+    format!(
+        "This page has {names}. This file holds no answer. Run this command to read one \
+         answer: `{}`",
+        command(page, questions)
+    )
+}
+
+fn no_longer_listed(left: &Left) -> String {
+    format!(
+        "No answer now. `{}` is no longer in the list of `{}`, since {}. Do not use an \
+         earlier copy.",
+        safe_label(&left.choice),
+        safe_inline(&left.question),
+        utc(left.since)
+    )
+}
+
+/// The line of an answer whose end is past and whose page does not say so yet.
+pub(crate) fn ended(end: SystemTime) -> String {
+    format!(
+        "No answer now. The answer ended at {}. Do not use an earlier copy.",
+        utc(end)
+    )
 }
 
 fn current(good: &Good) -> String {
