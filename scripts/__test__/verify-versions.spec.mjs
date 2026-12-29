@@ -269,7 +269,7 @@ import * as manifest from './scripts/release-manifest.mjs';
 const { LOCK_MEMBERS, PKG_DIRS, PKG_PATHS, CRATE_CARGO_PATHS, FETCH_DEP_PATHS, RUNTIME_DEP_PATHS } = manifest;
 assert.equal(PKG_PATHS.length, 8);
 assert.equal(CRATE_CARGO_PATHS.length, 6);
-assert.deepEqual(FETCH_DEP_PATHS, ['crates/mds-cli/Cargo.toml', 'crates/mds-napi/Cargo.toml', 'crates/mds-python/Cargo.toml']);
+assert.deepEqual(FETCH_DEP_PATHS, ['crates/mds-cli/Cargo.toml', 'crates/mds-napi/Cargo.toml', 'crates/mds-python/Cargo.toml', 'crates/mds-runtime/Cargo.toml']);
 assert.deepEqual(RUNTIME_DEP_PATHS, ['crates/mds-cli/Cargo.toml']);
 assert.equal(PKG_DIRS.length, 8);
 const cargo = readFileSync('Cargo.lock', 'utf8');

@@ -16,9 +16,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read as _;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mds::{CacheRule, DeclaredCache, RequestId, Response, MAX_RESPONSE_BYTES};
+use mds::{BadAnswer, CacheRule, DeclaredCache, RequestId, Response, MAX_RESPONSE_BYTES};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{read_private, Dir, LiveFolder, StateError};
@@ -121,7 +121,9 @@ pub enum Keep {
     Memory,
 }
 
-/// One good answer and its times, by the clock of the computer: a sleep counts.
+/// One good answer and its times, by the clock of the computer: a sleep counts. The order
+/// numbers count the checks of the folder: they keep the order of the checks also when the
+/// clock goes back.
 #[derive(Clone)]
 pub struct Answer {
     pub response: Response,
@@ -129,8 +131,11 @@ pub struct Answer {
     pub fetched: SystemTime,
     /// The moment before the last send that found the answer good.
     pub checked: SystemTime,
-    /// For a redirect: since when it names the address that it names now.
-    pub turned: SystemTime,
+    /// When the last check was, among the checks of the folder.
+    pub order: u64,
+    /// For a redirect: the order number since which it names the address that it names
+    /// now.
+    pub turned: u64,
     pub etag: Option<Vec<u8>>,
 }
 
@@ -143,6 +148,26 @@ impl fmt::Debug for Answer {
             .field("etag", &self.etag.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// Why the last try to make a value fresh gave no new answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The answer can not be read, or there is none.
+    Answer(BadAnswer),
+    /// The new answer does not fit the folder.
+    Full(Full),
+    /// The send stopped with a fault of this program.
+    Panic,
+}
+
+/// The fault of a value and when a send of it may go again.
+#[derive(Clone, Copy)]
+pub(crate) struct Trouble {
+    pub(crate) fault: Fault,
+    /// Faults in a row.
+    pub(crate) count: u32,
+    pub(crate) retry_at: Instant,
 }
 
 /// An answer in the store.
@@ -159,6 +184,9 @@ struct Entry {
     uses: HashMap<String, Option<Duration>>,
     /// The shortest one of the users; with no user, the last one.
     lifetime: Option<Duration>,
+    /// Sends that wait for this value.
+    pins: usize,
+    trouble: Option<Trouble>,
 }
 
 impl Entry {
@@ -178,7 +206,7 @@ impl Entry {
     }
 
     fn unused(&self) -> bool {
-        self.uses.is_empty()
+        self.uses.is_empty() && self.pins == 0
     }
 }
 
@@ -188,6 +216,8 @@ pub struct Store {
     values: HashMap<RequestId, Entry>,
     /// The values that each user uses.
     users: HashMap<String, Vec<RequestId>>,
+    /// The last order number that was given.
+    order: u64,
     bytes: u64,
 }
 
@@ -212,6 +242,7 @@ impl Store {
         let mut store = Self {
             values: HashMap::new(),
             users: HashMap::new(),
+            order: 0,
             bytes: 0,
             folder,
         };
@@ -240,6 +271,7 @@ impl Store {
             return;
         }
         self.bytes += bytes;
+        self.order = self.order.max(answer.order).max(answer.turned);
         let held = Held {
             answer,
             bytes,
@@ -318,6 +350,40 @@ impl Store {
                 entry.uses.remove(user);
                 entry.set_lifetime();
             }
+        }
+    }
+
+    /// Keep the value `id` while a send waits for it, with room for it checked before.
+    ///
+    /// # Errors
+    ///
+    /// [`Full`].
+    pub(crate) fn pin(&mut self, id: RequestId) -> Result<(), Full> {
+        self.make_room(id)?;
+        self.values.entry(id).or_default().pins += 1;
+        Ok(())
+    }
+
+    pub(crate) fn unpin(&mut self, id: RequestId) {
+        if let Some(entry) = self.values.get_mut(&id) {
+            entry.pins = entry.pins.saturating_sub(1);
+        }
+    }
+
+    /// The number for the next check of an answer, larger than each one before.
+    pub(crate) fn next_order(&mut self) -> u64 {
+        self.order = self.order.saturating_add(1);
+        self.order
+    }
+
+    pub(crate) fn trouble(&self, id: RequestId) -> Option<Trouble> {
+        self.values.get(&id)?.trouble
+    }
+
+    /// Record the fault of the value `id`, or that it has none.
+    pub(crate) fn set_trouble(&mut self, id: RequestId, trouble: Option<Trouble>) {
+        if let Some(entry) = self.values.get_mut(&id) {
+            entry.trouble = trouble;
         }
     }
 
@@ -438,6 +504,11 @@ impl Store {
         })
     }
 
+    /// The lifetime of the value `id`; `None` for no end.
+    pub(crate) fn lifetime_of(&self, id: RequestId) -> Option<Duration> {
+        self.values.get(&id)?.lifetime
+    }
+
     /// Whether a user uses the value `id`.
     #[must_use]
     pub fn used(&self, id: RequestId) -> bool {
@@ -487,6 +558,7 @@ struct Line {
     fetched: u64,
     checked: u64,
     end: Option<u64>,
+    order: u64,
     turned: u64,
     etag: Option<Vec<u8>>,
     status: u16,
@@ -527,7 +599,8 @@ fn write(folder: &Dir, id: RequestId, answer: &Answer, end: Option<SystemTime>) 
         fetched: millis(answer.fetched),
         checked: millis(answer.checked),
         end: end.map(millis),
-        turned: millis(answer.turned),
+        order: answer.order,
+        turned: answer.turned,
         etag: answer.etag.clone(),
         status: *status,
         headers: headers.clone(),
@@ -567,7 +640,8 @@ fn decode(name: &str, bytes: &[u8]) -> Option<(Answer, Option<Duration>)> {
         response: Response::http(line.status, line.headers, body.to_vec()),
         fetched: time(line.fetched)?,
         checked,
-        turned: time(line.turned)?,
+        order: line.order,
+        turned: line.turned,
         etag: line.etag,
     };
     Some((answer, lifetime))

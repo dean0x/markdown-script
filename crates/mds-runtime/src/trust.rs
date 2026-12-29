@@ -238,6 +238,21 @@ impl Grant {
             .collect()
     }
 
+    /// Whether the yes of `folder` still is the one of this grant. The yes of one run
+    /// does not change.
+    pub(crate) fn is_current(&self, folder: &LiveFolder) -> bool {
+        self.run.is_some() || read_yes(folder).unwrap_or_default() == self.records
+    }
+
+    /// Whether a request of entries with the records `sends` carries a secret of the
+    /// host, itself or in a value of another entry. With no record it counts as one.
+    pub(crate) fn carries_secret(&self, sends: &[EntrySends]) -> bool {
+        sends.is_empty()
+            || sends
+                .iter()
+                .any(|record| carries_secret(record, &self.records))
+    }
+
     /// The origin list of a run.
     pub(crate) fn listed(&self) -> Option<&[AllowItem]> {
         self.run.as_deref()

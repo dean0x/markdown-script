@@ -14,6 +14,8 @@ categories = ["filesystem", "template-engine"]
 # `crates/mds-core/tests/supply_chain.rs` fails if they do.
 [dependencies]
 mds = { package = "mds-core", path = "../mds-core", version = "0.13.1" }
+# The one sender: a live folder asks it for a new value.
+mds-fetch = { path = "../mds-fetch", version = "0.13.1" }
 # The records of the state folder.
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,8 +29,9 @@ rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-# The tests of the yes send through the driver. A path alone: publish drops it.
-mds-fetch = { path = "../mds-fetch" }
+# The test server of a request with a secret speaks TLS, with its own certificate.
+rcgen = { workspace = true }
+rustls = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

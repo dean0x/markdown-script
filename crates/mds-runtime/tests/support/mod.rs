@@ -2,9 +2,11 @@
 //! folders in a temporary folder with a given base. Each test file uses a part of it.
 #![allow(dead_code)]
 
+pub mod live;
+
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +14,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mds_fetch::CertificateDer;
 use mds_runtime::state::{LiveFolder, StateFolder};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 // ── A server that counts ────────────────────────────────────────────────────
 
@@ -59,24 +65,61 @@ impl Server {
     /// Answers each request with what `script` gives for its head, in lower case. The
     /// server takes one connection at a time, so a script that waits holds each later one.
     pub fn scripted(script: impl Fn(&str) -> String + Send + 'static) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::clone(&seen);
+        Self::serving(heads, move |stream| answer(stream, &script, &seen))
+    }
+
+    /// [`Server::scripted`] with TLS, and the root of its certificate, for a request
+    /// with a secret.
+    pub fn secure(
+        script: impl Fn(&str) -> String + Send + 'static,
+    ) -> (Self, CertificateDer<'static>) {
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .signed_by(&key, &root)
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let config = Arc::new(config);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::clone(&seen);
+        let server = Self::serving(heads, move |stream| {
+            if let Ok(connection) = ServerConnection::new(Arc::clone(&config)) {
+                answer(StreamOwned::new(connection, stream), &script, &seen);
+            }
+        });
+        (server, root.der().clone())
+    }
+
+    /// Give each connection to `serve`, one at a time.
+    fn serving(heads: Arc<Mutex<Vec<String>>>, serve: impl Fn(TcpStream) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(AtomicUsize::new(0));
-        let heads = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (count, seen, flag) = (
-            Arc::clone(&connections),
-            Arc::clone(&heads),
-            Arc::clone(&stop),
-        );
+        let (count, flag) = (Arc::clone(&connections), Arc::clone(&stop));
         let thread = thread::spawn(move || {
             let end = Instant::now() + Duration::from_secs(120);
             while Instant::now() < end && !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         count.fetch_add(1, Ordering::SeqCst);
-                        answer(stream, &script, &seen);
+                        prepare(&stream);
+                        serve(stream);
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
@@ -126,11 +169,18 @@ impl Drop for Server {
     }
 }
 
-fn answer(mut stream: TcpStream, script: &dyn Fn(&str) -> String, seen: &Mutex<Vec<String>>) {
+fn prepare(stream: &TcpStream) {
     stream.set_nonblocking(false).unwrap();
     let limit = Duration::from_secs(5);
     stream.set_read_timeout(Some(limit)).unwrap();
     stream.set_write_timeout(Some(limit)).unwrap();
+}
+
+fn answer(
+    mut stream: impl Read + Write,
+    script: &dyn Fn(&str) -> String,
+    seen: &Mutex<Vec<String>>,
+) {
     let mut head = Vec::new();
     let mut chunk = [0; 4096];
     while head.len() < 64 * 1024 && !head.windows(4).any(|end| end == b"\r\n\r\n") {
@@ -142,6 +192,7 @@ fn answer(mut stream: TcpStream, script: &dyn Fn(&str) -> String, seen: &Mutex<V
     let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
     seen.lock().unwrap().push(head.clone());
     let _ = stream.write_all(script(&head).as_bytes());
+    let _ = stream.flush();
 }
 
 /// A door that a script waits at, and a test opens. It opens by itself after 8 seconds.

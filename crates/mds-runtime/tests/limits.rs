@@ -3,15 +3,19 @@
 
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use mds::{AllowItem, Origin, RequestId, Response};
+use std::sync::{Arc, Mutex};
+
+use mds::{AllowItem, BadAnswer, Origin, RequestId, Response};
 use mds_runtime::origin_queue::{
     retry_after, Health, OriginQueue, Taken, FIRST_WAIT, LONGEST_RETRY_AFTER, LONGEST_WAIT,
     ORIGINS_AT_ONCE,
 };
+use mds_runtime::refresh::{Change, Clock as _, Fault, ValueError, MAX_REQUESTS, WINDOW};
 use mds_runtime::store::{Answer, Full, Keep, Store, MAX_VALUES, MAX_VALUE_BYTES};
 
 mod support;
-use support::World;
+use support::live::{page, Hands, Live};
+use support::{reply, Server, World};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -24,7 +28,8 @@ fn answer_of(length: usize) -> Answer {
         response: Response::http(200, Vec::new(), vec![0; length]),
         fetched: UNIX_EPOCH,
         checked: UNIX_EPOCH,
-        turned: UNIX_EPOCH,
+        order: 1,
+        turned: 0,
         etag: None,
     }
 }
@@ -332,4 +337,135 @@ fn retry_after_counts_at_most_24_hours() {
     assert_eq!(waits(queue.take(start + LONGEST_RETRY_AFTER - tick)), tick);
     queue.push(a.clone(), 2);
     sent(queue.take(start + LONGEST_RETRY_AFTER));
+}
+
+/// A page that shows the `id` of the value of `url`.
+fn one(url: &str) -> String {
+    page(&[format!("u: {{url: '{url}', cache: 1m}}")], "{{u.id}}")
+}
+
+/// [`one`] with another name of its entry, so one yes can hold both pages.
+fn two(url: &str) -> String {
+    page(&[format!("v: {{url: '{url}', cache: 1m}}")], "{{v.id}}")
+}
+
+/// A JSON answer that stays in memory, so that many of them cost no disk.
+fn unkept() -> String {
+    let headers = [
+        ("content-type", "application/json"),
+        ("cache-control", "no-store"),
+    ];
+    reply("200 OK", &headers, r#"{"id":"1"}"#)
+}
+
+#[test]
+fn a_folder_sends_at_most_600_requests_in_10_minutes_and_has_its_own_budget() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(unkept());
+    let text = one(&server.url("/a"));
+    let mut folders = ["a", "b"].map(|name| Live::open(&world, name, &clock));
+    for live in &mut folders {
+        live.allow(&text);
+        assert_eq!(live.compile("p.mds", &text).unwrap(), "1");
+    }
+    let [a, b] = &folders;
+    let id = a.requests(&text)[0].id();
+
+    for _ in 1..MAX_REQUESTS {
+        a.values.refresh(a.mark, id).unwrap();
+    }
+    assert_eq!(server.count(), MAX_REQUESTS + 1);
+    assert_eq!(
+        a.values.refresh(a.mark, id),
+        Err(ValueError::Window {
+            free_in: Some(WINDOW)
+        })
+    );
+    assert_eq!(server.count(), MAX_REQUESTS + 1);
+    assert_eq!(a.values.due().next, Some(clock.wall() + WINDOW));
+    b.values.refresh(b.mark, id).unwrap();
+
+    clock.pass(WINDOW.as_secs());
+    a.values.refresh(a.mark, id).unwrap();
+    assert_eq!(server.count(), MAX_REQUESTS + 3);
+}
+
+#[test]
+fn a_429_stops_the_origin_and_later_faults_double_the_wait() {
+    let (world, clock) = (World::new(), Hands::new());
+    // The answer to `/a` and the answer to `/b`.
+    let answers = Arc::new(Mutex::new((unkept(), unkept())));
+    let now = Arc::clone(&answers);
+    let server = Server::scripted(move |head| {
+        let (a, b) = now.lock().unwrap().clone();
+        if head.starts_with("get /a") {
+            a
+        } else {
+            b
+        }
+    });
+    let (first, second) = (one(&server.url("/a")), two(&server.url("/b")));
+    let mut live = Live::open(&world, "folder", &clock);
+    live.allow(&first);
+    live.allow(&second);
+    live.compile("a.mds", &first).unwrap();
+    live.compile("b.mds", &second).unwrap();
+    let a = live.requests(&first)[0].id();
+    let b = live.requests(&second)[0].id();
+
+    let fault = |id| live.values.refresh(live.mark, id).unwrap().change;
+    let waits = |id, seconds| {
+        let refused = live.values.refresh(live.mark, id);
+        assert!(
+            matches!(refused, Err(ValueError::Wait { free_in, .. }) if free_in == Duration::from_secs(seconds)),
+            "{refused:?}"
+        );
+    };
+    let status = |status| Change::Faulted(Fault::Answer(BadAnswer::Status(status)));
+    let set = |a: &str, b: &str| {
+        let text = |line: &str| match line {
+            "" => unkept(),
+            line => reply(line, &[("retry-after", "100")], ""),
+        };
+        let failed = reply("500 Oops", &[], "");
+        let pick = |line: &str| match line {
+            "500" => failed.clone(),
+            line => text(line),
+        };
+        *answers.lock().unwrap() = (pick(a), pick(b));
+    };
+
+    // A 404 is the fault of one value.
+    *answers.lock().unwrap() = (reply("404 Not Found", &[], ""), unkept());
+    assert_eq!(fault(a), status(404));
+    assert_eq!(fault(b), Change::Unchanged);
+    waits(a, 5);
+    clock.pass(5);
+
+    set("429 Slow", "");
+    assert_eq!(fault(a), status(429));
+    waits(b, 100);
+    clock.pass(99);
+    waits(b, 1);
+    let sent = server.count();
+    clock.pass(1);
+
+    // Faults of the origin in a row: 5 s, then 10 s.
+    set("500", "500");
+    assert_eq!(fault(b), status(500));
+    waits(a, 5);
+    clock.pass(5);
+    assert_eq!(fault(a), status(500));
+    waits(b, 10);
+    clock.pass(9);
+    waits(b, 1);
+    clock.pass(1);
+    set("500", "");
+    assert_eq!(fault(b), Change::Unchanged);
+
+    // A good answer set the wait back. Value `a` has its own wait of 20 s.
+    clock.pass(10);
+    assert_eq!(fault(a), status(500));
+    waits(b, 5);
+    assert_eq!(server.count(), sent + 4);
 }

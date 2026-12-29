@@ -109,7 +109,7 @@ use crate::{CompileResult, MdsError};
 /// This enum is `#[non_exhaustive]`: obtain answers from [`Response::http`] and
 /// [`Response::failed`].
 #[non_exhaustive]
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Response {
     /// An HTTP answer: the status, the headers in received order and the body.
     #[non_exhaustive]

@@ -3,14 +3,22 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mds::{CacheRule, DeclaredCache, RequestId, Response};
+use mds::{
+    AllowItem, BadAnswer, CacheRule, DeclaredCache, RequestId, Response, Secret, SecretValue,
+};
+use mds_fetch::{Fetcher, Lookup};
+use mds_runtime::refresh::{due, Change, Clock as _, Fault, Timing, ValueError};
 use mds_runtime::state::LiveFolder;
 use mds_runtime::store::{lifetime, Answer, CacheRefused, Keep, Store};
+use mds_runtime::trust;
 
 mod support;
-use support::World;
+use support::live::{page, Hands, Live};
+use support::{reply, Gate, Server, World};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -33,7 +41,8 @@ fn answer(body: &str) -> Answer {
         ),
         fetched: at(10),
         checked: at(20),
-        turned: UNIX_EPOCH,
+        order: 1,
+        turned: 0,
         etag: Some(b"\"tag-of-one\"".to_vec()),
     }
 }
@@ -253,4 +262,511 @@ fn the_shortest_lifetime_of_the_users_counts() {
     store.drop_user("page.mds");
     assert!(!store.used(id(1)));
     assert_eq!(store.end(id(1)), Some(at(20) + 2 * MINUTE));
+}
+
+// ── A new value ─────────────────────────────────────────────────────────────
+
+/// A JSON answer whose `id` is `value`, with the headers `more`.
+fn json(value: &str, more: &[(&str, &str)]) -> String {
+    let mut headers = vec![("content-type", "application/json")];
+    headers.extend_from_slice(more);
+    reply("200 OK", &headers, &format!(r#"{{"id":"{value}"}}"#))
+}
+
+/// A page that shows the `id` of the value of `url`, which is good for a minute.
+fn one(url: &str) -> String {
+    page(&[format!("u: {{url: '{url}', cache: 1m}}")], "{{u.id}}")
+}
+
+/// [`one`] with another name of its entry, so one yes can hold both pages.
+fn two(url: &str) -> String {
+    page(&[format!("v: {{url: '{url}', cache: 1m}}")], "{{v.id}}")
+}
+
+/// A server whose answer the test sets.
+fn switched(first: String) -> (Server, Arc<Mutex<String>>) {
+    let answer = Arc::new(Mutex::new(first));
+    let now = Arc::clone(&answer);
+    let server = Server::scripted(move |_| now.lock().unwrap().clone());
+    (server, answer)
+}
+
+/// A server that answers `first` once, then waits at `gate` and answers `later`.
+fn held_back(gate: &Gate, first: String, later: String) -> Server {
+    let (gate, count) = (gate.clone(), AtomicUsize::new(0));
+    Server::scripted(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return first.clone();
+        }
+        gate.pass();
+        later.clone()
+    })
+}
+
+/// A live folder whose page `p.mds` is permitted and compiled once.
+fn compiled(world: &World, clock: &Arc<Hands>, page: &str) -> (Live, RequestId) {
+    let mut live = Live::open(world, "folder", clock);
+    live.allow(page);
+    live.compile("p.mds", page).unwrap();
+    let id = live.requests(page)[0].id();
+    (live, id)
+}
+
+#[test]
+fn a_direct_call_sends_one_conditional_request_and_a_304_moves_the_check_time_only() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::scripted(|head| {
+        if head.contains("if-none-match") {
+            reply("304 Not Modified", &[("etag", "\"v2\"")], "")
+        } else {
+            json("1", &[("etag", "\"v1\"")])
+        }
+    });
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+    let first = live.first("p.mds", &text).unwrap();
+    assert_eq!(server.count(), 1);
+
+    clock.pass(100);
+    let outcome = live.values.refresh(live.mark, id).unwrap();
+    assert_eq!(server.count(), 2);
+    assert!(server.heads()[1].contains("if-none-match: \"v1\""));
+    assert_eq!(outcome.change, Change::Unchanged);
+    let value = outcome.value.unwrap();
+    assert_eq!(value.checked, first.checked + Duration::from_secs(100));
+    assert_eq!(value.fetched, first.fetched);
+    assert_eq!(value.response, first.response);
+    assert_eq!(value.end, Some(value.checked + MINUTE));
+
+    clock.pass(100);
+    live.values.refresh(live.mark, id).unwrap();
+    assert!(server.heads()[2].contains("if-none-match: \"v2\""));
+}
+
+#[test]
+fn two_calls_for_one_value_at_one_time_send_one_request() {
+    let (world, clock, gate) = (World::new(), Hands::new(), Gate::default());
+    let server = held_back(&gate, json("1", &[]), json("2", &[]));
+    let (live, id) = compiled(&world, &clock, &one(&server.url("/a")));
+
+    let before = clock.wall();
+    let first = live.values.start(live.mark, id).unwrap();
+    server.wait_for(2);
+    let second = live.values.start(live.mark, id).unwrap();
+    clock.pass(7);
+    gate.open();
+    let outcome = first.wait().unwrap();
+    assert_eq!(outcome.change, Change::Changed);
+    assert_eq!(second.wait().unwrap(), outcome);
+    // The check time is the moment before the send.
+    assert_eq!(outcome.value.as_ref().unwrap().checked, before);
+    assert_eq!(server.count(), 2);
+}
+
+#[test]
+fn a_bad_answer_never_replaces_a_good_one() {
+    let (world, clock) = (World::new(), Hands::new());
+    let (server, answer) = switched(json("1", &[]));
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+    let good = live.first("p.mds", &text).unwrap();
+
+    let cut = reply(
+        "200 OK",
+        &[("content-type", "application/json")],
+        "{\"id\":",
+    );
+    let bad = [
+        (cut, Some(BadAnswer::Body)),
+        (reply("500 Oops", &[], ""), Some(BadAnswer::Status(500))),
+        (
+            reply("404 Not Found", &[], ""),
+            Some(BadAnswer::Status(404)),
+        ),
+        (String::new(), None),
+    ];
+    for (sent, fault) in bad {
+        *answer.lock().unwrap() = sent;
+        clock.pass(3600);
+        let outcome = live.values.refresh(live.mark, id).unwrap();
+        let Change::Faulted(Fault::Answer(found)) = outcome.change else {
+            panic!("expected a fault, got {:?}", outcome.change);
+        };
+        match fault {
+            Some(fault) => assert_eq!(found, fault),
+            None => assert!(matches!(found, BadAnswer::Transport(_)), "{found:?}"),
+        }
+        let value = outcome.value.unwrap();
+        assert_eq!(value.response, good.response);
+        assert_eq!((value.fetched, value.checked), (good.fetched, good.checked));
+        assert_eq!((value.end, value.past_end), (good.end, true));
+        assert_eq!(value.fault, Some(Fault::Answer(found)));
+    }
+
+    *answer.lock().unwrap() = json("2", &[]);
+    clock.pass(3600);
+    let outcome = live.values.refresh(live.mark, id).unwrap();
+    assert_eq!(outcome.change, Change::Changed);
+    assert_eq!(outcome.value.unwrap().fault, None);
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "2");
+}
+
+#[test]
+fn with_the_envelope_an_error_status_is_a_value_and_a_429_or_503_still_stops_the_origin() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::scripted(|head| {
+        if head.starts_with("get /a") {
+            let headers = [("content-type", "application/json"), ("retry-after", "100")];
+            reply("503 Busy", &headers, "{}")
+        } else {
+            json("1", &[])
+        }
+    });
+    let entry = format!(
+        "u: {{url: '{}', envelope: true, cache: 1m}}",
+        server.url("/a")
+    );
+    let enveloped = page(&[entry], "{{u.status}}");
+    let other = one(&server.url("/b"));
+    let mut live = Live::open(&world, "folder", &clock);
+    live.allow(&enveloped);
+    live.allow(&other);
+
+    assert_eq!(live.compile("a.mds", &enveloped).unwrap(), "503");
+    let refused = live.first("b.mds", &other).unwrap_err();
+    assert!(
+        matches!(refused, ValueError::Wait { free_in, .. } if free_in == Duration::from_secs(100)),
+        "{refused:?}"
+    );
+    assert_eq!(server.count(), 1);
+    clock.pass(100);
+    assert_eq!(live.compile("b.mds", &other).unwrap(), "1");
+}
+
+#[test]
+fn a_redirect_that_turns_back_never_shows_the_old_target() {
+    let (world, clock) = (World::new(), Hands::new());
+    // The target of `/a`, and the value of `/h1`.
+    let state = Arc::new(Mutex::new(("/h1", "old")));
+    let now = Arc::clone(&state);
+    let server = Server::scripted(move |head| {
+        let (target, value) = *now.lock().unwrap();
+        if head.starts_with("get /a") {
+            reply("302 Found", &[("location", target)], "")
+        } else if head.starts_with("get /h1") {
+            json(value, &[])
+        } else {
+            json("new", &[])
+        }
+    });
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "old");
+
+    *state.lock().unwrap() = ("/h2", "old");
+    clock.pass(100);
+    live.values.refresh(live.mark, id).unwrap();
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "new");
+
+    *state.lock().unwrap() = ("/h1", "newer");
+    clock.pass(100);
+    live.values.refresh(live.mark, id).unwrap();
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "newer");
+}
+
+#[test]
+fn a_new_yes_or_policy_takes_each_name_until_a_compile_names_it_again() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(json("1", &[]));
+    let text = one(&server.url("/a"));
+    let (mut live, id) = compiled(&world, &clock, &text);
+    let old = live.mark;
+
+    live.permit();
+    clock.pass(100);
+    assert_eq!(live.values.refresh(old, id), Err(ValueError::Stale));
+    assert_eq!(
+        live.values.refresh(live.mark, id),
+        Err(ValueError::NotNamed)
+    );
+    assert_eq!(live.values.due().now, Vec::new());
+    assert_eq!(server.count(), 1);
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "1");
+    assert_eq!(live.values.due().now, vec![id]);
+    live.values.refresh(live.mark, id).unwrap();
+    assert_eq!(server.count(), 2);
+
+    // Another program changes the yes of the folder.
+    trust::remove(&live.folder).unwrap();
+    assert_eq!(live.values.refresh(live.mark, id), Err(ValueError::Stale));
+    assert_eq!(server.count(), 2);
+}
+
+#[test]
+fn a_send_that_runs_while_the_yes_goes_enters_no_answer() {
+    for removed in [true, false] {
+        let (world, clock, gate) = (World::new(), Hands::new(), Gate::default());
+        let server = held_back(&gate, json("1", &[]), json("2", &[]));
+        let (mut live, id) = compiled(&world, &clock, &one(&server.url("/a")));
+        clock.pass(100);
+        let pending = live.values.start(live.mark, id).unwrap();
+        server.wait_for(2);
+        if removed {
+            trust::remove(&live.folder).unwrap();
+        } else {
+            live.permit();
+        }
+        gate.open();
+        assert_eq!(pending.wait(), Err(ValueError::Stale), "removed: {removed}");
+
+        let folder = Arc::clone(&live.folder);
+        drop(live);
+        let store = reopen(&folder);
+        assert_eq!(body(store.answer(id).unwrap()), br#"{"id":"1"}"#);
+    }
+}
+
+#[test]
+fn a_value_of_a_secret_request_is_in_no_file() {
+    let (world, clock) = (World::new(), Hands::new());
+    let (server, root) = Server::secure(|head| {
+        if head.starts_with("get /from") {
+            json("marker-of-the-derived-answer", &[])
+        } else if head.starts_with("get /echo") {
+            let echo = [("x-echo", "hush-value-4711")];
+            json("marker-of-the-echo-answer", &echo)
+        } else if head.starts_with("get /closed") {
+            json("marker-of-the-closed-answer", &[])
+        } else {
+            json("marker-of-the-open-answer", &[])
+        }
+    });
+    let entry = format!(
+        "u: {{url: '{}', headers: {{authorization: {{secret: KEY, prefix: ''}}}}}}",
+        server.url("/closed").replace("http:", "https:")
+    );
+    let from = server.url("/from").replace("http:", "https:");
+    let derived = format!("d: {{url: '{from}?x={{{{u.id}}}}'}}");
+    let closed = page(&[entry, derived], "{{u.id}} {{d.id}}");
+    let url = server.url("/echo").replace("http:", "https:");
+    let echo = page(&[format!("w: {{url: '{url}'}}")], "{{w.id}}");
+    let open = two(&server.url("/open").replace("http:", "https:"));
+    let port = server.port;
+    let mut live = Live::sending(&world, "folder", &clock, move |policy| {
+        Fetcher::new(policy, std::slice::from_ref(&root))
+    })
+    .with_policy(move |policy| {
+        let item = AllowItem::parse(&format!("https://127.0.0.1:{port}")).unwrap();
+        let value = SecretValue::new("hush-value-4711".to_owned()).unwrap();
+        let secret = Secret::new("KEY", value, item.origin()).unwrap();
+        policy.with_secret(secret).unwrap()
+    });
+    live.allow(&closed);
+    live.allow(&open);
+    live.allow(&echo);
+    assert_eq!(
+        live.compile("closed.mds", &closed).unwrap(),
+        "marker-of-the-closed-answer marker-of-the-derived-answer"
+    );
+    live.compile("open.mds", &open).unwrap();
+    live.compile("echo.mds", &echo).unwrap();
+    assert!(server.heads()[0].contains("authorization: hush-value-4711"));
+
+    let id = live.requests(&closed)[0].id().as_hex();
+    for needle in [
+        "hush-value-4711",
+        id.as_str(),
+        "marker-of-the-closed-answer",
+        "marker-of-the-derived-answer",
+        "marker-of-the-echo-answer",
+    ] {
+        assert_eq!(holding(&world, needle.as_bytes()), Vec::<PathBuf>::new());
+    }
+    assert_eq!(holding(&world, b"marker-of-the-open-answer").len(), 1);
+}
+
+#[test]
+fn an_answer_that_says_no_store_is_in_no_file() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::scripted(|head| {
+        if head.contains("if-none-match") {
+            reply("304 Not Modified", &[], "")
+        } else {
+            let more = [("cache-control", "private, No-Store"), ("etag", "\"v1\"")];
+            json("marker-of-no-store", &more)
+        }
+    });
+    let (live, id) = compiled(&world, &clock, &one(&server.url("/a")));
+    assert_eq!(
+        holding(&world, b"marker-of-no-store"),
+        Vec::<PathBuf>::new()
+    );
+    live.values.refresh(live.mark, id).unwrap();
+    assert_eq!(
+        holding(&world, b"marker-of-no-store"),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
+fn a_restart_with_no_network_gives_the_values_of_the_disk() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(json("1", &[]));
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+    let first = live.first("p.mds", &text).unwrap();
+    drop(live);
+    drop(server);
+    clock.pass(3600);
+
+    let mut live = Live::open(&world, "folder", &clock);
+    live.permit();
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "1");
+    let value = live.first("p.mds", &text).unwrap();
+    assert_eq!(
+        (value.fetched, value.checked, value.past_end),
+        (first.fetched, first.checked, true)
+    );
+    assert_eq!(live.values.due().now, vec![id]);
+}
+
+#[test]
+fn a_value_is_due_at_80_percent_of_its_lifetime() {
+    let timing = |checked, lifetime, used, not_before| Timing {
+        id: id(1),
+        checked,
+        lifetime,
+        used,
+        not_before,
+    };
+    let hundred = Some(Duration::from_secs(100));
+    let at_100 = |now| due([timing(Some(at(0)), hundred, true, None)], at(now));
+    assert_eq!((at_100(79).now, at_100(79).next), (vec![], Some(at(80))));
+    assert_eq!((at_100(80).now, at_100(80).next), (vec![id(1)], None));
+
+    let now = at(100);
+    let none = [
+        timing(Some(at(0)), hundred, false, None),
+        timing(Some(at(0)), None, true, None),
+    ];
+    for value in none {
+        let found = due([value], now);
+        assert_eq!((found.now, found.next), (vec![], None));
+    }
+    // No answer, and an answer that was checked in the future.
+    for checked in [None, Some(at(101))] {
+        assert_eq!(
+            due([timing(checked, None, true, None)], now).now,
+            vec![id(1)]
+        );
+    }
+    let held = due([timing(None, hundred, true, Some(at(105)))], now);
+    assert_eq!((held.now, held.next), (vec![], Some(at(105))));
+}
+
+#[test]
+fn a_clock_set_back_or_a_day_on_makes_a_value_due() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(json("1", &[]));
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+    let checked = live.first("p.mds", &text).unwrap().checked;
+    let found = live.values.due();
+    assert_eq!(
+        (found.now, found.next),
+        (vec![], Some(checked + Duration::from_secs(48)))
+    );
+
+    clock.set_wall(checked - HOUR);
+    assert_eq!(live.values.due().now, vec![id]);
+    clock.set_wall(checked + 24 * HOUR);
+    assert_eq!(live.values.due().now, vec![id]);
+    live.values.drop_user("p.mds");
+    assert_eq!(live.values.due().now, Vec::new());
+}
+
+/// A lookup with a fault of the program.
+struct Panics;
+
+impl Lookup for Panics {
+    fn lookup(&self, _: &str, _: u16, _: Duration) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        panic!("a fault of this program");
+    }
+}
+
+#[test]
+fn a_panic_in_a_send_keeps_the_value_and_frees_its_waiters() {
+    let (world, clock) = (World::new(), Hands::new());
+    let text = one("https://names.example/a");
+    let id = {
+        let mut live = Live::open(&world, "folder", &clock);
+        live.allow(&text);
+        live.requests(&text)[0].id()
+    };
+    reopen(&world.folder("folder"))
+        .put(id, answer(r#"{"id":"kept"}"#), Keep::Disk)
+        .unwrap();
+
+    let mut live = Live::sending(&world, "folder", &clock, |policy| {
+        Ok(Fetcher::new(policy, &[])?.with_lookup(Panics))
+    });
+    live.permit();
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "kept");
+    for _ in 0..2 {
+        clock.pass(3600);
+        let outcome = live.values.refresh(live.mark, id).unwrap();
+        assert_eq!(outcome.change, Change::Faulted(Fault::Panic));
+        assert_eq!(body(&reopen_answer(&outcome)), br#"{"id":"kept"}"#);
+    }
+}
+
+fn reopen_answer(outcome: &mds_runtime::refresh::Outcome) -> Answer {
+    Answer {
+        response: outcome.value.as_ref().unwrap().response.clone(),
+        ..answer("")
+    }
+}
+
+#[test]
+fn a_hanging_source_stops_only_its_own_origin() {
+    let (world, clock, gate) = (World::new(), Hands::new(), Gate::default());
+    let hanging = held_back(&gate, json("1", &[]), json("1", &[]));
+    let quick = Server::replying(json("1", &[]));
+    let (first, second) = (one(&hanging.url("/a")), two(&quick.url("/a")));
+    let (mut live, a) = compiled(&world, &clock, &first);
+    live.allow(&second);
+    live.compile("p.mds", &first).unwrap();
+    live.compile("q.mds", &second).unwrap();
+    let b = live.requests(&second)[0].id();
+
+    let started = Instant::now();
+    let held = live.values.start(live.mark, a).unwrap();
+    hanging.wait_for(2);
+    live.values.refresh(live.mark, b).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(quick.count(), 2);
+    gate.open();
+    assert_eq!(held.wait().unwrap().change, Change::Unchanged);
+}
+
+#[test]
+fn a_drop_ends_within_the_send_deadline() {
+    let (world, clock, gate) = (World::new(), Hands::new(), Gate::default());
+    let server = held_back(&gate, json("1", &[]), json("2", &[]));
+    let text = one(&server.url("/a"));
+    let mut live = Live::sending(&world, "folder", &clock, |policy| {
+        Ok(Fetcher::new(policy, &[])?.with_deadline(Duration::from_secs(1)))
+    });
+    live.allow(&text);
+    live.compile("p.mds", &text).unwrap();
+    let id = live.requests(&text)[0].id();
+    let pending = live.values.start(live.mark, id).unwrap();
+    server.wait_for(2);
+
+    let started = Instant::now();
+    drop(live);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let change = pending.wait().unwrap().change;
+    assert!(matches!(change, Change::Faulted(_)), "{change:?}");
+    gate.open();
 }

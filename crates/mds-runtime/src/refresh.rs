@@ -1,0 +1,1014 @@
+//! The one way to a new value of a live folder. A first load, a refresh by time and a
+//! direct call all ask [`Values`] for one request that a compile under the policy of now
+//! has named, and one send answers all who ask for it at one time. A fixed number of
+//! threads sends, at most one request at a time to each origin.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+use mds::{
+    AllowItem, BadAnswer, FetchContext, HeaderValue, NetworkPolicy, Origin, PolicyError, Request,
+    RequestId, Response, UsedRequest,
+};
+use mds_fetch::{run_key, Conditional, Driver, Fetcher, SetupError};
+
+use crate::origin_queue::{backoff, retry_after, Health, OriginQueue, Taken, ORIGINS_AT_ONCE};
+use crate::state::{LiveFolder, StateError};
+use crate::store::{self, Answer, CacheRefused, Full, Keep, Store, Trouble};
+use crate::text::safe_inline;
+use crate::trust::Grant;
+
+pub use crate::store::Fault;
+
+/// The most requests of one folder in each [`WINDOW`].
+pub const MAX_REQUESTS: usize = 600;
+pub const WINDOW: Duration = Duration::from_secs(10 * 60);
+/// The redirects that one entry follows, as the core counts them.
+const MAX_HOPS: usize = 5;
+/// The longest `etag` that is kept and sent back.
+const MAX_ETAG_BYTES: usize = 1024;
+
+/// The two clocks of the values: the clock of the computer, which counts a sleep, and a
+/// clock that never goes back, for the waits.
+pub trait Clock: Send + Sync + 'static {
+    fn wall(&self) -> SystemTime;
+    fn mono(&self) -> Instant;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn mono(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Why the values of a folder can not start.
+#[derive(Debug)]
+pub enum StartError {
+    State(StateError),
+    Sender(SetupError),
+    Policy(PolicyError),
+    Thread(io::Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cause: &dyn fmt::Display = match self {
+            Self::State(error) => error,
+            Self::Sender(error) => error,
+            Self::Policy(error) => error,
+            Self::Thread(error) => error,
+        };
+        write!(f, "the values of this folder can not start: {cause}")
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// Which policy a name is from. Each [`Values::permit`] gives a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark(u64);
+
+/// What a compile under one policy uses: the mark of the policy, and a driver that
+/// takes each answer from the values with `drive_from`.
+pub struct Rights {
+    pub mark: Mark,
+    pub driver: Driver,
+}
+
+/// Why the values give no answer or send nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueError {
+    /// The yes or the policy changed after the mark.
+    Stale,
+    /// No compile under this policy named the request.
+    NotNamed,
+    /// The `cache:` of the request is not one of a live page.
+    Cache {
+        origin: Origin,
+        rule: CacheRefused,
+    },
+    Full(Full),
+    /// The origin or the value waits after a fault.
+    Wait {
+        origin: Origin,
+        free_in: Duration,
+    },
+    /// The folder sent [`MAX_REQUESTS`] requests in [`WINDOW`].
+    Window {
+        free_in: Option<Duration>,
+    },
+    /// The send gave no answer, and the value has none.
+    Fault {
+        origin: Origin,
+        fault: Fault,
+    },
+    Stopped,
+}
+
+impl fmt::Display for ValueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = |origin: &Origin| safe_inline(origin.to_string());
+        match self {
+            Self::Stale => f.write_str("the yes of this folder changed; compile the page again"),
+            Self::NotNamed => f.write_str("no page asked for this value"),
+            Self::Cache { origin, rule } => write!(f, "a value from {}: {rule}", name(origin)),
+            Self::Full(full) => full.fmt(f),
+            Self::Wait { origin, free_in } => write!(
+                f,
+                "{} can get the next request in {} s",
+                name(origin),
+                free_in.as_secs()
+            ),
+            Self::Window { .. } => write!(
+                f,
+                "this folder sent {MAX_REQUESTS} requests in {} minutes; try again later",
+                WINDOW.as_secs() / 60
+            ),
+            Self::Fault { origin, fault } => {
+                write!(f, "no value from {}: {fault:?}", name(origin))
+            }
+            Self::Stopped => f.write_str("the program stops"),
+        }
+    }
+}
+
+impl std::error::Error for ValueError {}
+
+/// A good answer of the store, as a page shows it. Its `Debug` shows no data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Given {
+    pub response: Response,
+    pub fetched: SystemTime,
+    pub checked: SystemTime,
+    /// Until when it is good; `None`: it has no end.
+    pub end: Option<SystemTime>,
+    pub past_end: bool,
+    /// Why the last try to make it fresh gave no new answer.
+    pub fault: Option<Fault>,
+}
+
+impl fmt::Debug for Given {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Given")
+            .field("fetched", &self.fetched)
+            .field("checked", &self.checked)
+            .field("past_end", &self.past_end)
+            .field("fault", &self.fault)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The answer is another one now.
+    Changed,
+    /// The answer is the same.
+    Unchanged,
+    /// There is no new answer; the old one stays.
+    Faulted(Fault),
+}
+
+/// What one send did for its value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub change: Change,
+    pub value: Option<Given>,
+}
+
+/// The result of one send, for each who waits for it.
+#[derive(Default)]
+struct Flight {
+    result: Mutex<Option<Result<Outcome, ValueError>>>,
+    landed: Condvar,
+}
+
+impl Flight {
+    fn land(&self, result: Result<Outcome, ValueError>) {
+        let mut slot = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.get_or_insert(result);
+        self.landed.notify_all();
+    }
+}
+
+/// A send that runs or waits.
+pub struct Pending(Arc<Flight>);
+
+impl Pending {
+    /// Wait for the send, which ends with its deadline.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError`] when nothing was sent, or the yes changed meanwhile.
+    pub fn wait(&self) -> Result<Outcome, ValueError> {
+        let mut slot = self.0.result.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(result) = slot.as_ref() {
+                return result.clone();
+            }
+            slot = self
+                .0
+                .landed
+                .wait(slot)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// One send in the queue. A job that is dropped frees its waiters.
+struct Job {
+    id: RequestId,
+    mark: Mark,
+    request: Request,
+    flight: Arc<Flight>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.flight.land(Err(ValueError::Stopped));
+    }
+}
+
+/// The policy of now, with what judges it and sends under it.
+struct Current {
+    mark: Mark,
+    grant: Grant,
+    context: FetchContext,
+    fetcher: Fetcher,
+}
+
+struct State {
+    store: Store,
+    current: Option<Arc<Current>>,
+    marks: u64,
+    /// The requests that a compile under the policy of now named.
+    named: HashMap<RequestId, Request>,
+    flights: HashMap<RequestId, Arc<Flight>>,
+    queue: OriginQueue<Job>,
+    /// When the budget of the folder has room again.
+    window_until: Option<Instant>,
+    stopping: bool,
+}
+
+struct Shared {
+    folder: Arc<LiveFolder>,
+    clock: Arc<dyn Clock>,
+    /// The budget of the folder: its window of requests.
+    budget: Driver,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+/// What a send brought back.
+enum Got {
+    Answer(Response, Result<(), BadAnswer>),
+    Same {
+        etag: Option<Vec<u8>>,
+        cache_control: Vec<Vec<u8>>,
+    },
+}
+
+type MakeFetcher = dyn Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync;
+
+/// The values of one live folder. A drop stops it, and waits at most as long as one
+/// send may take, [`mds::REQUEST_TIMEOUT`].
+pub struct Values {
+    shared: Arc<Shared>,
+    /// Holds the run key, so a request keeps its ID under each policy.
+    base: FetchContext,
+    fetcher: Box<MakeFetcher>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Values {
+    /// The values of `folder`, with those of its disk. `fetcher` makes the sender of a
+    /// policy.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`].
+    pub fn open(
+        folder: Arc<LiveFolder>,
+        clock: Arc<dyn Clock>,
+        fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
+    ) -> Result<Self, StartError> {
+        let store = Store::open(&folder).map_err(StartError::State)?;
+        // The core needs one source, and no name below `.invalid` exists.
+        let nothing = AllowItem::parse("nothing.invalid")
+            .and_then(|item| NetworkPolicy::new(vec![item]))
+            .map_err(StartError::Policy)?;
+        let base = FetchContext::new(nothing.clone(), run_key().map_err(StartError::Sender)?);
+        let sender = fetcher(Arc::new(nothing.clone())).map_err(StartError::Sender)?;
+        let mono = Arc::clone(&clock);
+        let budget = Driver::new(base.with_policy(nothing), sender)
+            .with_window(MAX_REQUESTS, WINDOW)
+            .with_clock(move || mono.mono());
+        let shared = Arc::new(Shared {
+            folder,
+            clock,
+            budget,
+            state: Mutex::new(State {
+                store,
+                current: None,
+                marks: 0,
+                named: HashMap::new(),
+                flights: HashMap::new(),
+                queue: OriginQueue::default(),
+                window_until: None,
+                stopping: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let mut values = Self {
+            shared,
+            base,
+            fetcher: Box::new(fetcher),
+            workers: Vec::with_capacity(ORIGINS_AT_ONCE),
+        };
+        for _ in 0..ORIGINS_AT_ONCE {
+            let shared = Arc::clone(&values.shared);
+            let worker = thread::Builder::new()
+                .name("mds-values".to_owned())
+                .spawn(move || shared.work())
+                .map_err(StartError::Thread)?;
+            values.workers.push(worker);
+        }
+        Ok(values)
+    }
+
+    /// Take `policy`, which is the one of `grant`, from now on. Each name of the policy
+    /// before goes: a compile has to name its requests again.
+    ///
+    /// # Errors
+    ///
+    /// [`SetupError`] of the sender.
+    pub fn permit(&self, grant: Grant, policy: NetworkPolicy) -> Result<Rights, SetupError> {
+        let shared_policy = Arc::new(policy.clone());
+        let fetcher = (self.fetcher)(Arc::clone(&shared_policy))?;
+        let driver = Driver::new(
+            self.base.with_policy(policy.clone()),
+            (self.fetcher)(shared_policy)?,
+        );
+        let mut state = self.shared.held();
+        state.marks += 1;
+        let mark = Mark(state.marks);
+        state.forget();
+        state.current = Some(Arc::new(Current {
+            mark,
+            grant,
+            context: self.base.with_policy(policy),
+            fetcher,
+        }));
+        Ok(Rights { mark, driver })
+    }
+
+    /// The values of `requests`, which a compile of the page `user` under `mark` needs,
+    /// in the same order. A stored answer is given with no send, also past its end. The
+    /// others are sent, those of different origins at one time.
+    pub fn give(
+        &self,
+        mark: Mark,
+        user: &str,
+        requests: &[Request],
+    ) -> Vec<Result<Given, ValueError>> {
+        let asked: Vec<_> = requests
+            .iter()
+            .map(|request| self.name(mark, user, request))
+            .collect();
+        asked
+            .into_iter()
+            .zip(requests)
+            .map(|(asked, request)| {
+                let pending = match asked? {
+                    Ok(given) => return Ok(given),
+                    Err(pending) => pending,
+                };
+                let outcome = pending.wait()?;
+                match (outcome.value, outcome.change) {
+                    (Some(given), _) => Ok(given),
+                    (None, Change::Faulted(fault)) => Err(ValueError::Fault {
+                        origin: request.url().origin(),
+                        fault,
+                    }),
+                    (None, _) => Err(ValueError::NotNamed),
+                }
+            })
+            .collect()
+    }
+
+    /// Name `request`, and give its stored answer or the send that gets one.
+    fn name(
+        &self,
+        mark: Mark,
+        user: &str,
+        request: &Request,
+    ) -> Result<Result<Given, Pending>, ValueError> {
+        let mut state = self.shared.held();
+        self.shared.current(&mut state, mark)?;
+        let lifetime =
+            store::lifetime(request.declared_cache()).map_err(|rule| ValueError::Cache {
+                origin: request.url().origin(),
+                rule,
+            })?;
+        let id = request.id();
+        state
+            .store
+            .add_use(user, id, lifetime)
+            .map_err(ValueError::Full)?;
+        state
+            .named
+            .entry(id)
+            .and_modify(|known| known.join(request))
+            .or_insert_with(|| request.clone());
+        match state.given(id, self.shared.clock.wall()) {
+            Some(given) => Ok(Ok(given)),
+            None => self.shared.send(&mut state, mark, id).map(Err),
+        }
+    }
+
+    /// Make the value `id` fresh now, or join the send that does.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError`]; nothing is sent then.
+    pub fn start(&self, mark: Mark, id: RequestId) -> Result<Pending, ValueError> {
+        let mut state = self.shared.held();
+        self.shared.current(&mut state, mark)?;
+        self.shared.send(&mut state, mark, id)
+    }
+
+    /// [`Values::start`], then wait.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError`].
+    pub fn refresh(&self, mark: Mark, id: RequestId) -> Result<Outcome, ValueError> {
+        self.start(mark, id)?.wait()
+    }
+
+    /// The page `user` uses the values of `used`, the list of its last compile, and no
+    /// other one.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError`]; the uses then stay as they were.
+    pub fn set_uses(&self, mark: Mark, user: &str, used: &[UsedRequest]) -> Result<(), ValueError> {
+        let mut state = self.shared.held();
+        self.shared.current(&mut state, mark)?;
+        let mut uses = Vec::with_capacity(used.len());
+        for request in used {
+            let named = state.named.get(&request.id).ok_or(ValueError::NotNamed)?;
+            let lifetime = store::lifetime(request.cache).map_err(|rule| ValueError::Cache {
+                origin: named.url().origin(),
+                rule,
+            })?;
+            uses.push((request.id, lifetime));
+        }
+        state.store.set_uses(user, &uses).map_err(ValueError::Full)
+    }
+
+    /// The page `user` is gone.
+    pub fn drop_user(&self, user: &str) {
+        self.shared.held().store.drop_user(user);
+    }
+
+    /// The values that are due now, and when the next one is.
+    #[must_use]
+    pub fn due(&self) -> Due {
+        let state = self.shared.held();
+        let (wall, mono) = (self.shared.clock.wall(), self.shared.clock.mono());
+        let timings = state
+            .named
+            .iter()
+            .filter(|(id, _)| !state.flights.contains_key(id))
+            .map(|(&id, request)| Timing {
+                id,
+                checked: state.usable(id).map(|answer| answer.checked),
+                lifetime: state.store.lifetime_of(id),
+                used: state.store.used(id),
+                not_before: state
+                    .wait(id, &request.url().origin(), mono)
+                    .and_then(|wait| wall.checked_add(wait.free_in())),
+            });
+        due(timings, wall)
+    }
+
+    /// Send nothing more. A send that runs ends with its deadline.
+    pub fn stop(&self) {
+        let mut state = self.shared.held();
+        state.stopping = true;
+        drop(state.queue.drain());
+        self.shared.changed.notify_all();
+    }
+}
+
+impl Drop for Values {
+    fn drop(&mut self) {
+        self.stop();
+        for worker in self.workers.drain(..) {
+            // A worker that stopped with a fault has freed its waiters already.
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Why no send of a value may go now.
+enum Waits {
+    Window(Duration),
+    Other(Duration),
+}
+
+impl Waits {
+    fn free_in(&self) -> Duration {
+        match *self {
+            Self::Window(free_in) | Self::Other(free_in) => free_in,
+        }
+    }
+}
+
+impl State {
+    fn forget(&mut self) {
+        self.current = None;
+        self.named.clear();
+        self.flights.clear();
+    }
+
+    /// The longest of the waits of the value, of its origin and of the folder.
+    fn wait(&self, id: RequestId, origin: &Origin, now: Instant) -> Option<Waits> {
+        let left = |until: Instant| until.checked_duration_since(now);
+        let value = self.store.trouble(id).and_then(|t| left(t.retry_at));
+        let other = value.max(self.queue.wait(origin, now));
+        let window = self.window_until.and_then(left);
+        let wait = match (window, other) {
+            (Some(window), other) if Some(window) >= other => Waits::Window(window),
+            (_, Some(other)) => Waits::Other(other),
+            (window, None) => Waits::Window(window?),
+        };
+        (!wait.free_in().is_zero()).then_some(wait)
+    }
+
+    /// The answer of `id` that a page may show. An answer from before a redirect that
+    /// leads to it turned to another address is none: a page never shows a mix of an old
+    /// and a new chain.
+    fn usable(&self, id: RequestId) -> Option<&Answer> {
+        let answer = self.store.answer(id)?;
+        (answer.order >= self.turned_above(id)).then_some(answer)
+    }
+
+    /// The latest turn of a redirect whose chain holds `id`.
+    fn turned_above(&self, id: RequestId) -> u64 {
+        let mut latest = 0;
+        for (from, request) in &self.named {
+            let Some(answer) = self.store.answer(*from) else {
+                continue;
+            };
+            if answer.turned <= latest {
+                continue;
+            }
+            let mut next = request.redirect_target(&answer.response);
+            for _ in 0..MAX_HOPS {
+                let Some(url) = next.take().map(|url| url.to_text()) else {
+                    break;
+                };
+                for (to, hop) in &self.named {
+                    if hop.url().to_text() != url {
+                        continue;
+                    }
+                    if *to == id {
+                        latest = answer.turned;
+                    }
+                    if next.is_none() {
+                        next = self
+                            .store
+                            .answer(*to)
+                            .and_then(|held| hop.redirect_target(&held.response));
+                    }
+                }
+            }
+        }
+        latest
+    }
+
+    fn given(&self, id: RequestId, now: SystemTime) -> Option<Given> {
+        let answer = self.usable(id)?;
+        Some(Given {
+            response: answer.response.clone(),
+            fetched: answer.fetched,
+            checked: answer.checked,
+            end: self.store.end(id),
+            past_end: self.store.past_end(id, now),
+            fault: self.store.trouble(id).map(|trouble| trouble.fault),
+        })
+    }
+
+    /// The send of `job` is over.
+    fn end(&mut self, job: Job, result: Result<Outcome, ValueError>) {
+        let ours = self.flights.get(&job.id);
+        if ours.is_some_and(|flight| Arc::ptr_eq(flight, &job.flight)) {
+            self.flights.remove(&job.id);
+        }
+        self.store.unpin(job.id);
+        job.flight.land(result);
+    }
+}
+
+impl Shared {
+    fn held(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The policy of `mark`, when it is the one of now and the yes is still the same.
+    fn current(&self, state: &mut State, mark: Mark) -> Result<Arc<Current>, ValueError> {
+        let current = state
+            .current
+            .as_ref()
+            .filter(|current| current.mark == mark)
+            .ok_or(ValueError::Stale)?;
+        if !current.grant.is_current(&self.folder) {
+            state.forget();
+            return Err(ValueError::Stale);
+        }
+        Ok(Arc::clone(current))
+    }
+
+    /// Queue a send of the value `id`, or join the one that is there. Each limit is
+    /// checked here, before the work.
+    fn send(&self, state: &mut State, mark: Mark, id: RequestId) -> Result<Pending, ValueError> {
+        let request = state.named.get(&id).ok_or(ValueError::NotNamed)?;
+        if let Some(flight) = state.flights.get(&id) {
+            return Ok(Pending(Arc::clone(flight)));
+        }
+        if state.stopping {
+            return Err(ValueError::Stopped);
+        }
+        let origin = request.url().origin();
+        match state.wait(id, &origin, self.clock.mono()) {
+            Some(Waits::Window(free_in)) => {
+                return Err(ValueError::Window {
+                    free_in: Some(free_in),
+                })
+            }
+            Some(Waits::Other(free_in)) => return Err(ValueError::Wait { origin, free_in }),
+            None => {}
+        }
+        let request = request.clone();
+        state.store.pin(id).map_err(ValueError::Full)?;
+        let flight = Arc::new(Flight::default());
+        state.flights.insert(id, Arc::clone(&flight));
+        let job = Job {
+            id,
+            mark,
+            request,
+            flight: Arc::clone(&flight),
+        };
+        state.queue.push(origin, job);
+        self.changed.notify_all();
+        Ok(Pending(flight))
+    }
+
+    /// One thread of the sends, until the values stop.
+    fn work(&self) {
+        let mut state = self.held();
+        while !state.stopping {
+            match state.queue.take(self.clock.mono()) {
+                Some(Taken::Send(origin, job)) => {
+                    drop(state);
+                    self.run(&origin, job);
+                    state = self.held();
+                }
+                Some(Taken::Wait(job, free_in)) => {
+                    let origin = job.request.url().origin();
+                    state.end(job, Err(ValueError::Wait { origin, free_in }));
+                }
+                None => {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    /// The policy to send `job` under, with room in the budget taken.
+    fn ready(&self, state: &mut State, job: &Job) -> Result<Arc<Current>, ValueError> {
+        let current = self.current(state, job.mark)?;
+        if let Err(refused) = self.budget.try_reserve(1) {
+            let free_in = refused.free_in();
+            state.window_until = free_in.and_then(|free| self.clock.mono().checked_add(free));
+            return Err(ValueError::Window { free_in });
+        }
+        Ok(current)
+    }
+
+    fn run(&self, origin: &Origin, job: Job) {
+        let mut state = self.held();
+        let current = match self.ready(&mut state, &job) {
+            Ok(current) => current,
+            Err(refused) => {
+                state.queue.done(origin, Health::Neutral, self.clock.mono());
+                state.end(job, Err(refused));
+                self.changed.notify_all();
+                return;
+            }
+        };
+        let etag = state.store.answer(job.id).and_then(|a| a.etag.clone());
+        drop(state);
+
+        // The check time is the moment before the send, so it is never too late.
+        let sent = self.clock.wall();
+        let deadline = Instant::now() + mds::REQUEST_TIMEOUT;
+        let got = mds::host_panic::catching(AssertUnwindSafe(|| {
+            let etag = etag.unwrap_or_default();
+            match current
+                .fetcher
+                .send_conditional(&job.request, &etag, deadline)
+            {
+                Conditional::Response(response) => {
+                    let check = current.context.check_answer(&job.request, &response);
+                    Some(Got::Answer(response, check))
+                }
+                Conditional::NotModified(same) => Some(Got::Same {
+                    etag: same.etag().map(<[u8]>::to_vec),
+                    cache_control: same.cache_control().to_vec(),
+                }),
+                // A result that this code does not know is no answer.
+                _ => None,
+            }
+        }))
+        .ok()
+        .flatten();
+
+        let mut state = self.held();
+        // A yes or a policy that went while the send ran takes the answer with it.
+        let (health, result) = match self.current(&mut state, job.mark) {
+            Ok(current) => {
+                let (health, change) = self.take_in(&mut state, &current, &job, sent, got);
+                let value = state.given(job.id, self.clock.wall());
+                (health, Ok(Outcome { change, value }))
+            }
+            Err(stale) => (Health::Neutral, Err(stale)),
+        };
+        state.queue.done(origin, health, self.clock.mono());
+        state.end(job, result);
+        self.changed.notify_all();
+    }
+
+    /// Keep what the send brought, or record why the old answer stays; `None` for a send
+    /// that stopped with a fault. Returns what it says about the origin.
+    fn take_in(
+        &self,
+        state: &mut State,
+        current: &Current,
+        job: &Job,
+        sent: SystemTime,
+        got: Option<Got>,
+    ) -> (Health, Change) {
+        let id = job.id;
+        // The named request holds what each page reads, also one that came meanwhile.
+        let request = state.named.get(&id).unwrap_or(&job.request).clone();
+        let order = state.store.next_order();
+        let before = state.store.answer(id).cloned();
+        let judged = match got {
+            None => Err((Fault::Panic, Health::Fault(None))),
+            Some(Got::Same {
+                etag,
+                cache_control,
+            }) => match before.clone() {
+                Some(mut answer) => {
+                    answer.checked = sent;
+                    answer.order = order;
+                    answer.etag = etag.filter(|e| e.len() <= MAX_ETAG_BYTES).or(answer.etag);
+                    let keep = keep(current, &request, &answer.response, &cache_control);
+                    Ok((answer, keep, Health::Good))
+                }
+                // A 304 to a request with no condition.
+                None => Err((Fault::Answer(BadAnswer::Status(304)), Health::Neutral)),
+            },
+            Some(Got::Answer(response, Err(bad))) => {
+                Err((Fault::Answer(bad), of_fault(bad, &response, sent)))
+            }
+            Some(Got::Answer(response, Ok(()))) => {
+                let health = asked(&response, sent).map_or(Health::Good, Health::Asked);
+                let (response, etag) = kept(response);
+                let turned = before.as_ref().map_or(0, |old| {
+                    let target = |answer: &Response| {
+                        request.redirect_target(answer).map(|url| url.to_text())
+                    };
+                    if target(&old.response) == target(&response) {
+                        old.turned
+                    } else {
+                        order
+                    }
+                });
+                let keep = keep(current, &request, &response, &[]);
+                let answer = Answer {
+                    response,
+                    fetched: sent,
+                    checked: sent,
+                    order,
+                    turned,
+                    etag,
+                };
+                Ok((answer, keep, health))
+            }
+        };
+        let judged = judged.and_then(|(answer, keep, health)| {
+            let same = before
+                .as_ref()
+                .is_some_and(|old| same(&old.response, &answer.response));
+            match state.store.put(id, answer, keep) {
+                Ok(()) if same => Ok((health, Change::Unchanged)),
+                Ok(()) => Ok((health, Change::Changed)),
+                Err(full) => Err((Fault::Full(full), Health::Neutral)),
+            }
+        });
+        match judged {
+            Ok(done) => {
+                state.store.set_trouble(id, None);
+                done
+            }
+            Err((fault, health)) => {
+                let count = state.store.trouble(id).map_or(0, |t| t.count);
+                let count = count.saturating_add(1);
+                let asked = match health {
+                    Health::Fault(Some(asked)) | Health::Asked(asked) => asked,
+                    _ => Duration::ZERO,
+                };
+                let now = self.clock.mono();
+                let trouble = now
+                    .checked_add(backoff(count).max(asked))
+                    .map(|retry_at| Trouble {
+                        fault,
+                        count,
+                        retry_at,
+                    });
+                state.store.set_trouble(id, trouble);
+                (health, Change::Faulted(fault))
+            }
+        }
+    }
+}
+
+/// The time that an error answer asks for. Only a status of a server that is busy or
+/// broken counts.
+fn asked(response: &Response, now: SystemTime) -> Option<Duration> {
+    match response {
+        Response::Http {
+            status: 408 | 429 | 500..=599,
+            headers,
+            ..
+        } => retry_after(headers, now),
+        _ => None,
+    }
+}
+
+/// What a bad answer says about its origin: a 4xx other than 408 and 429 is the fault
+/// of one value, and each other one stops the origin for a while.
+fn of_fault(bad: BadAnswer, response: &Response, now: SystemTime) -> Health {
+    match bad {
+        BadAnswer::Status(status @ 400..=499) if status != 408 && status != 429 => Health::Neutral,
+        _ => Health::Fault(asked(response, now)),
+    }
+}
+
+/// The part of `response` that the values keep, with its `etag`.
+fn kept(response: Response) -> (Response, Option<Vec<u8>>) {
+    let Response::Http {
+        status,
+        headers,
+        body,
+        ..
+    } = response
+    else {
+        return (response, None);
+    };
+    let etag = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+        .map(|(_, value)| value.clone())
+        .filter(|etag| etag.len() <= MAX_ETAG_BYTES);
+    let headers = headers
+        .into_iter()
+        .filter(|(name, _)| mds::envelope_keeps_header(name))
+        .collect();
+    (Response::http(status, headers, body), etag)
+}
+
+/// Whether `new` shows what `old` shows. The time of the server is no change.
+fn same(old: &Response, new: &Response) -> bool {
+    let parts = |response: &Response| match response {
+        Response::Http {
+            status,
+            headers,
+            body,
+            ..
+        } => {
+            let headers: Vec<_> = headers
+                .iter()
+                .filter(|(name, _)| {
+                    !name.eq_ignore_ascii_case("date") && !name.eq_ignore_ascii_case("age")
+                })
+                .cloned()
+                .collect();
+            Some((*status, headers, body.clone()))
+        }
+        _ => None,
+    };
+    parts(old) == parts(new)
+}
+
+/// Where an answer may be. It stays in memory when the request carries a secret, when
+/// the answer holds one, or when the server says `no-store`, now or for the answer
+/// that is kept.
+fn keep(current: &Current, request: &Request, response: &Response, more: &[Vec<u8>]) -> Keep {
+    let Response::Http { headers, body, .. } = response else {
+        return Keep::Memory;
+    };
+    let secret = request
+        .headers()
+        .iter()
+        .any(|header| matches!(header.value(), HeaderValue::Secret { .. }))
+        || current.grant.carries_secret(request.sends());
+    let policy = current.context.policy();
+    let holds = policy.holds_secret_value(body)
+        || headers
+            .iter()
+            .any(|(_, value)| policy.holds_secret_value(value));
+    let no_store = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+        .map(|(_, value)| value)
+        .chain(more)
+        .any(|value| {
+            String::from_utf8_lossy(value)
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("no-store"))
+        });
+    if secret || holds || no_store {
+        Keep::Memory
+    } else {
+        Keep::Disk
+    }
+}
+
+/// What the time of a refresh depends on, for one value.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub id: RequestId,
+    /// The check time of its answer; `None` with no answer.
+    pub checked: Option<SystemTime>,
+    /// `None`: the value has no end.
+    pub lifetime: Option<Duration>,
+    /// A page or a waiter uses it.
+    pub used: bool,
+    /// The end of a wait after a fault.
+    pub not_before: Option<SystemTime>,
+}
+
+/// The values that are due, and the time of the next one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Due {
+    pub now: Vec<RequestId>,
+    pub next: Option<SystemTime>,
+}
+
+/// Which of `values` are due at `now`: a used value from 80 % of its lifetime, one
+/// with no answer, and one whose check time is after `now`, as after a clock that was
+/// set back.
+#[must_use]
+pub fn due(values: impl IntoIterator<Item = Timing>, now: SystemTime) -> Due {
+    let mut found = Due {
+        now: Vec::new(),
+        next: None,
+    };
+    for value in values.into_iter().filter(|value| value.used) {
+        let at = match value.checked {
+            Some(checked) if checked <= now => {
+                let ahead = value.lifetime.map(|lifetime| lifetime / 5 * 4);
+                match ahead.and_then(|ahead| checked.checked_add(ahead)) {
+                    Some(at) => at,
+                    None => continue,
+                }
+            }
+            _ => now,
+        };
+        let at = value.not_before.map_or(at, |wait| at.max(wait));
+        if at <= now {
+            found.now.push(value.id);
+        } else {
+            found.next = Some(found.next.map_or(at, |next| next.min(at)));
+        }
+    }
+    found
+}
