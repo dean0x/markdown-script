@@ -2,6 +2,7 @@
 //! folders in a temporary folder with a given base. Each test file uses a part of it.
 #![allow(dead_code)]
 
+pub mod git;
 pub mod live;
 pub mod pages;
 pub mod site;

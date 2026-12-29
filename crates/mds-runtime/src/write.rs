@@ -945,6 +945,43 @@ pub fn create_new_private(target: &WriteTarget, content: &[u8]) -> Result<(), Pr
     }
 }
 
+/// Replace the file `target` that holds `old` with `new`, or make it where `old` is
+/// `None`, only while it is as it was read: `false` when it changed or came since. A file
+/// that is there keeps its mode. Missing directories are made. The write and its folder
+/// are synced: the file holds text of a person.
+///
+/// # Errors
+///
+/// [`PrivateIo`]; a link at the file is one.
+pub fn replace_shared(
+    target: &WriteTarget,
+    old: Option<&[u8]>,
+    new: &[u8],
+) -> Result<bool, PrivateIo> {
+    let written = match old {
+        None => write_bytes(
+            target,
+            new,
+            Durability::Fsync,
+            Parents::Create,
+            Commit::New,
+            Access::Shared,
+        ),
+        Some(old) => {
+            let below = Below::of(target).map_err(PrivateIo::Io)?;
+            imp::read_stamped(&below, target.checked_anchor(), old).and_then(|held| {
+                pause_before_replace();
+                imp::replace_held(held, new, Durability::Fsync)
+            })
+        }
+    };
+    match written {
+        Ok(_) => Ok(true),
+        Err(Failure::Changed | Failure::Exists) => Ok(false),
+        Err(failure) => Err(failure.into()),
+    }
+}
+
 /// Replace a record in a folder that is there, and sync the record and its folder.
 /// Request owner-only access.
 pub fn replace_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {

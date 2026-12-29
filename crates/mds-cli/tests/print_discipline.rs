@@ -686,6 +686,12 @@ const PATH_TEXT_METHODS: &[&str] = &["display", "to_string_lossy", "to_str"];
 /// the carve-outs, each saying why it shows or keeps a path some other way.
 const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
     (
+        "repo.rs",
+        "locate",
+        1,
+        "`to_str` is the UTF-8 test of the folder of a Git pattern; the text is not shown.",
+    ),
+    (
         "jobs.rs",
         "compile",
         1,

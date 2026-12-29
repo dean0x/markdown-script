@@ -479,3 +479,481 @@ fn a_page_that_is_gone_edited_or_of_another_kind_is_named() {
         "it is said until it is repaired"
     );
 }
+
+// ── What Git says ───────────────────────────────────────────────────────────
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use mds_runtime::exclude;
+use mds_runtime::repo::{ask, in_repository, Answers, Question};
+use support::git::{git, init, program, status};
+
+/// A repository with the live folder `below` it.
+struct Repo {
+    temp: tempfile::TempDir,
+    top: PathBuf,
+    folder: PathBuf,
+}
+
+impl Repo {
+    fn with(below: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let top = init(temp.path(), &temp.path().join("repo"));
+        let folder = top.join(below);
+        fs::create_dir_all(&folder).unwrap();
+        Self { temp, top, folder }
+    }
+
+    fn home(&self) -> &Path {
+        self.temp.path()
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        git(self.home(), &self.top, args)
+    }
+
+    fn exclude_file(&self) -> PathBuf {
+        self.top.join(".git/info/exclude")
+    }
+
+    fn block(&self) -> String {
+        fs::read_to_string(self.exclude_file()).unwrap()
+    }
+
+    /// Ask about `pages`, each of which also goes into the block.
+    fn ask_in(&self, folder: &Path, id: &str, pages: &[&str]) -> Answers {
+        let pages: BTreeSet<String> = pages.iter().map(|page| (*page).to_owned()).collect();
+        ask(
+            &program(self.home()),
+            &Question {
+                folder,
+                id,
+                pages: &pages,
+                block: &pages,
+                during: &|| {},
+            },
+        )
+    }
+
+    fn ask(&self, pages: &[&str]) -> Answers {
+        self.ask_in(&self.folder, "a1", pages)
+    }
+
+    /// Ask, and give the reason for each page that Git does not admit.
+    fn refused(&self, pages: &[&str]) -> Vec<(String, String)> {
+        let answers = self.ask(pages);
+        let mut refused: Vec<(String, String)> = pages
+            .iter()
+            .filter_map(|page| {
+                let why = answers.pages[*page].answer.clone().err()?;
+                Some(((*page).to_owned(), why))
+            })
+            .collect();
+        refused.sort();
+        refused
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.top.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn commit(&self, rel: &str) {
+        self.git(&["add", "-f", rel]);
+        self.git(&["commit", "-qm", "a file"]);
+    }
+}
+
+#[test]
+fn git_admits_a_page_that_the_block_names_and_reports_no_page() {
+    let repo = Repo::with("notes");
+    assert!(repo.refused(&["node", "deploy/service-a"]).is_empty());
+    let block = repo.block();
+    for line in [
+        "/notes/.ignore",
+        "/notes/.mds-tmp-*.tmp",
+        "/notes/deploy/.mds-tmp-*.tmp",
+        "/notes/deploy/service-a.md",
+        "/notes/node.md",
+    ] {
+        assert!(block.lines().any(|found| found == line), "{line}: {block}");
+    }
+    for file in [
+        "notes/node.md",
+        "notes/deploy/service-a.md",
+        "notes/.ignore",
+        "notes/.mds-tmp-0123456789abcdef.tmp",
+        "notes/deploy/.mds-tmp-0123456789abcdef.tmp",
+    ] {
+        repo.write(file, "a file");
+    }
+    repo.write("notes/_templates/node.mds", "a template");
+    assert_eq!(
+        status(repo.home(), &repo.top),
+        ["?? notes/_templates/node.mds"]
+    );
+}
+
+#[test]
+fn a_negated_rule_a_tracked_name_and_a_nested_repository_refuse_a_page() {
+    let repo = Repo::with("notes");
+    repo.write("notes/.gitignore", "!negated.md\n");
+    repo.write("notes/Tracked.md", "a tracked page");
+    repo.commit("notes/Tracked.md");
+    init(repo.home(), &repo.folder.join("sub/inner"));
+    let refused = repo.refused(&["negated", "tracked", "sub/inner/page", "sub/page", "node"]);
+    let names: Vec<&str> = refused.iter().map(|(page, _)| page.as_str()).collect();
+    assert_eq!(names, ["negated", "sub/inner/page", "tracked"]);
+    assert!(refused[0].1.contains("does not ignore"), "{refused:?}");
+    assert!(refused[1].1.contains("repository is inside"), "{refused:?}");
+    assert!(refused[2].1.contains("Git tracks"), "{refused:?}");
+}
+
+#[test]
+fn a_tracked_name_of_a_folder_with_other_capitals_refuses_the_page() {
+    let repo = Repo::with("notes");
+    repo.write("Notes2/x", "x");
+    repo.write("notes/Deploy/Node.md", "a tracked page");
+    repo.commit("notes/Deploy/Node.md");
+    let refused = repo.refused(&["deploy/node"]);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(repo.refused(&["Deploy/NODE"]).len(), 1);
+    // The live folder itself has other capitals in the index.
+    repo.write("seed", "x");
+    let blob = repo.git(&["hash-object", "-w", "seed"]);
+    let entry = format!("100644,{},NOTES/other.md", blob.trim());
+    repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    let refused = repo.refused(&["other"]);
+    assert!(refused[0].1.contains("Git tracks"), "{refused:?}");
+}
+
+#[test]
+fn a_git_program_that_fails_refuses_each_page() {
+    let repo = Repo::with("notes");
+    let pages: BTreeSet<String> = ["node".to_owned()].into();
+    for program in [
+        mds_runtime::repo::GitProgram::new(repo.home().join("no-git")),
+        // The repository is broken.
+        {
+            fs::write(repo.top.join(".git/HEAD"), "not a repository").unwrap();
+            program(repo.home())
+        },
+    ] {
+        let answers = ask(
+            &program,
+            &Question {
+                folder: &repo.folder,
+                id: "a1",
+                pages: &pages,
+                block: &pages,
+                during: &|| {},
+            },
+        );
+        assert!(answers.pages["node"].answer.is_err());
+    }
+}
+
+#[test]
+fn a_repository_is_found_in_the_folder_and_in_each_folder_above_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = fs::canonicalize(temp.path()).unwrap();
+    assert!(
+        !in_repository(&outside),
+        "the temporary folder is in no repository"
+    );
+    let repo = Repo::with("a/b");
+    assert!(in_repository(&repo.folder));
+    assert!(in_repository(&repo.top));
+    // A linked worktree has a file, not a folder.
+    fs::write(outside.join(".git"), "gitdir: elsewhere\n").unwrap();
+    assert!(in_repository(&outside));
+}
+
+#[test]
+fn a_folder_path_with_the_signs_of_the_pattern_language_is_named_exactly() {
+    let repo = Repo::with("my notes [1] !#/live");
+    assert!(repo.refused(&["node"]).is_empty());
+    repo.write("my notes [1] !#/live/node.md", "a page");
+    repo.write("my notes 1 !#/live/node.md", "of another folder");
+    assert_eq!(
+        status(repo.home(), &repo.top),
+        ["?? \"my notes 1 !#/live/node.md\""]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_path_with_a_line_break_is_refused_with_a_clear_text() {
+    let repo = Repo::with("two\nlines");
+    let refused = repo.refused(&["node"]);
+    assert!(refused[0].1.contains("line break"), "{refused:?}");
+}
+
+#[test]
+fn all_text_outside_the_block_stays_byte_for_byte() {
+    let other = "# >>> mds live folder b2 >>>\n/other/node.md\n# <<< mds live folder b2 <<<\n";
+    for before in [
+        String::new(),
+        "*.log\n".to_owned(),
+        "*.log".to_owned(),
+        "*.log\r\n!keep.log\r\n".to_owned(),
+        format!("*.log\n{other}# after\r\n"),
+        "# >>> mds live folder a1 >>>\n/broken\n".to_owned(),
+    ] {
+        let repo = Repo::with("notes");
+        fs::write(repo.exclude_file(), &before).unwrap();
+        repo.ask(&["node"]);
+        let after = repo.block();
+        assert!(after.starts_with(&before), "{before:?}: {after:?}");
+        // A second question changes only our block.
+        repo.ask(&["node", "more"]);
+        let again = repo.block();
+        assert!(again.starts_with(&before), "{before:?}: {again:?}");
+        assert_eq!(
+            again.matches("# <<< mds live folder a1 <<<").count(),
+            1,
+            "{again:?}"
+        );
+        assert!(again.contains("/notes/more.md\n"), "{again:?}");
+    }
+    // A block in the middle of the file is replaced there.
+    let repo = Repo::with("notes");
+    let block = "# >>> mds live folder a1 >>>\r\n/notes/old.md\r\n# <<< mds live folder a1 <<<\r\n";
+    fs::write(repo.exclude_file(), format!("top\r\n{block}end")).unwrap();
+    repo.ask(&["node"]);
+    let after = repo.block();
+    assert!(after.starts_with("top\r\n# >>> mds"), "{after:?}");
+    assert!(after.ends_with("<<<\nend"), "{after:?}");
+}
+
+#[test]
+fn a_name_leaves_the_block_only_after_its_file_is_gone() {
+    let repo = Repo::with("notes");
+    repo.ask(&["kept", "gone", "node"]);
+    repo.write("notes/kept.md", "a page");
+    repo.ask(&["node"]);
+    let block = repo.block();
+    assert!(block.contains("/notes/kept.md\n"), "{block}");
+    assert!(!block.contains("/notes/gone.md"), "{block}");
+    fs::remove_file(repo.folder.join("kept.md")).unwrap();
+    repo.ask(&["node"]);
+    assert!(!repo.block().contains("/notes/kept.md"));
+}
+
+#[test]
+fn two_live_folders_of_two_worktrees_share_one_exclude_file() {
+    let repo = Repo::with("notes");
+    repo.write("seed", "x");
+    repo.commit("seed");
+    let second = repo.home().join("second");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "other",
+        second.to_str().unwrap(),
+    ]);
+    let second = fs::canonicalize(second).unwrap().join("live");
+    fs::create_dir_all(&second).unwrap();
+
+    assert!(repo.refused(&["node"]).is_empty());
+    let answers = repo.ask_in(&second, "b2", &["page"]);
+    assert_eq!(answers.pages["page"].answer, Ok(()));
+    let block = repo.block();
+    assert!(block.contains("/notes/node.md\n"), "{block}");
+    assert!(block.contains("/live/page.md\n"), "{block}");
+    assert!(repo.refused(&["node"]).is_empty());
+    assert!(repo.block().contains("/live/page.md\n"));
+}
+
+#[test]
+fn two_writers_of_the_exclude_file_lose_no_block() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("info/exclude");
+    let pages: BTreeSet<String> = ["node".to_owned()].into();
+    let update = |id: &str, between: &mut dyn FnMut()| {
+        exclude::write_block(&file, id, "", &pages, &|_| true, between)
+    };
+    for there in [false, true] {
+        if there {
+            fs::remove_file(&file).unwrap();
+            fs::write(&file, "mine\n").unwrap();
+        }
+        let mut once = true;
+        update("a1", &mut || {
+            if std::mem::take(&mut once) {
+                update("b2", &mut || {}).unwrap();
+            }
+        })
+        .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("folder a1 >>>") && text.contains("folder b2 >>>"),
+            "{text}"
+        );
+    }
+    // A file that changes at each try is not written for ever.
+    fs::write(&file, "0\n").unwrap();
+    let mut tries = 0;
+    let failed = update("a1", &mut || {
+        tries += 1;
+        fs::write(&file, format!("{tries}\n")).unwrap();
+    });
+    assert!(failed.is_err());
+    assert_eq!(tries, exclude::MAX_TRIES);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exclude_file_that_is_a_link_is_not_written() {
+    let repo = Repo::with("notes");
+    let target = repo.home().join("shared-exclude");
+    fs::write(&target, "mine\n").unwrap();
+    fs::remove_file(repo.exclude_file()).unwrap();
+    std::os::unix::fs::symlink(&target, repo.exclude_file()).unwrap();
+    let refused = repo.refused(&["node"]);
+    assert!(refused[0].1.contains("exclude"), "{refused:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine\n");
+}
+
+#[test]
+fn an_index_that_changes_during_the_question_is_asked_again_a_fixed_number_of_times() {
+    let repo = Repo::with("notes");
+    repo.write("seed", "x");
+    let pages: BTreeSet<String> = ["node".to_owned()].into();
+    for changes in [1, 100] {
+        let asked = std::cell::Cell::new(0);
+        let answers = ask(
+            &program(repo.home()),
+            &Question {
+                folder: &repo.folder,
+                id: "a1",
+                pages: &pages,
+                block: &pages,
+                during: &|| {
+                    asked.set(asked.get() + 1);
+                    if asked.get() <= changes {
+                        repo.write(&format!("seed{changes}-{}", asked.get()), "x");
+                        repo.git(&["add", "-A"]);
+                    }
+                },
+            },
+        );
+        let answer = &answers.pages["node"].answer;
+        if changes == 1 {
+            assert_eq!(answer, &Ok(()));
+            assert_eq!(asked.get(), 2);
+        } else {
+            assert!(
+                answer.as_ref().is_err_and(|why| why.contains("changed")),
+                "{answer:?}"
+            );
+            assert_eq!(asked.get(), 3);
+        }
+    }
+}
+
+#[test]
+fn an_answer_holds_until_the_index_the_exclude_file_or_an_ignore_file_changes() {
+    let repo = Repo::with("notes");
+    let holds = |answers: &Answers| answers.pages["deploy/node"].holds();
+    let changes: [(&str, &dyn Fn()); 5] = [
+        ("index", &|| {
+            repo.write("x", "x");
+            repo.commit("x");
+        }),
+        ("exclude", &|| {
+            let text = repo.block();
+            fs::write(repo.exclude_file(), format!("{text}# more\n")).unwrap();
+        }),
+        ("the top ignore file", &|| repo.write(".gitignore", "a\n")),
+        ("the folder ignore file", &|| {
+            repo.write("notes/.gitignore", "b\n")
+        }),
+        ("the page folder ignore file", &|| {
+            repo.write("notes/deploy/.gitignore", "c\n")
+        }),
+    ];
+    for (name, change) in changes {
+        let answers = repo.ask(&["deploy/node"]);
+        assert!(holds(&answers), "{name}");
+        std::thread::sleep(Duration::from_millis(5));
+        change();
+        assert!(!holds(&answers), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_page_below_a_link_refuses_that_page_alone() {
+    let repo = Repo::with("notes");
+    let elsewhere = repo.home().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, repo.folder.join("linked")).unwrap();
+    let refused = repo.refused(&["linked/page", "node"]);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].1.contains("is a link"), "{refused:?}");
+}
+
+/// Runs in a process of its own, whose environment points Git at another repository.
+#[test]
+#[ignore = "run by variables_that_point_git_elsewhere_are_not_used"]
+fn asks_with_variables_that_point_elsewhere() {
+    let home = PathBuf::from(std::env::var_os("MDS_TEST_HOME").unwrap());
+    let folder = PathBuf::from(std::env::var_os("MDS_TEST_FOLDER").unwrap());
+    // Only the settings of a test: no variable of the parent is taken away here.
+    let program = mds_runtime::repo::GitProgram::default().set_up(move |command| {
+        command
+            .env("HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    });
+    let pages: BTreeSet<String> = ["node".to_owned()].into();
+    let answers = ask(
+        &program,
+        &Question {
+            folder: &folder,
+            id: "a1",
+            pages: &pages,
+            block: &pages,
+            during: &|| {},
+        },
+    );
+    assert_eq!(answers.pages["node"].answer, Ok(()));
+}
+
+#[test]
+fn variables_that_point_git_elsewhere_are_not_used() {
+    let repo = Repo::with("notes");
+    let other = Repo::with("notes");
+    other.write("notes/node.md", "a tracked page");
+    other.commit("notes/node.md");
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "asks_with_variables_that_point_elsewhere",
+        ])
+        .env("MDS_TEST_HOME", repo.home())
+        .env("MDS_TEST_FOLDER", &repo.folder)
+        .env("GIT_DIR", other.top.join(".git"))
+        .env("GIT_WORK_TREE", &other.top)
+        .env("GIT_INDEX_FILE", other.top.join(".git/index"))
+        .env("GIT_COMMON_DIR", other.top.join(".git"))
+        .env("GIT_OBJECT_DIRECTORY", other.top.join(".git/objects"))
+        .env("GIT_NAMESPACE", "other")
+        .env("GIT_CEILING_DIRECTORIES", &repo.top)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.bare")
+        .env("GIT_CONFIG_VALUE_0", "true")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(run.status.success() && said.contains("1 passed"), "{said}");
+    assert!(repo.block().contains("/notes/node.md\n"));
+    assert!(!other.block().contains("mds live folder"));
+}
