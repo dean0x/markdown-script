@@ -1566,6 +1566,10 @@ fn the_random_part_and_the_text_are_in_no_other_output() {
     running.stop();
     let refused = client::page(&live.folder, "a", &short()).unwrap_err();
     outputs.push(format!("{refused:?} {refused}"));
+    // The program holds the lock file of the folder until it is dropped, and Windows lets
+    // no other open read a held lock file.
+    drop(running);
+    assert!(live.folder.owner_now().unwrap().is_none());
     let mut files = live.world.state_files();
     files.retain(|path| path.file_name().is_some_and(|name| name != "address.json"));
     for entry in fs::read_dir(live.folder.path()).unwrap() {
