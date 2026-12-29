@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use mds::{AllowItem, EntrySends, Host, MdsError, Origin, SentSource};
 use mds_runtime::folder::{NotListed, PageSends};
-use mds_runtime::trust::{Check, Grant, Refused, TrustError};
+use mds_runtime::trust::{Check, Grant, Refused, SinceYes, TextPart, TrustError};
 
 use super::Folder;
 use crate::output::{eprint_error, ewrite, ewriteln, safe_inline};
@@ -194,8 +194,9 @@ impl Review {
         }
     }
 
-    /// The text before the question: for each address, each request and all that it sends.
-    /// Each record is shown; no list is cut.
+    /// The text before the question: for each address, each request and all that it sends,
+    /// and what a request changed since the yes of its entry. Each record is shown; no list
+    /// is cut.
     pub(super) fn show(&self, folder: &Folder, stored: &Grant) {
         let mut origins: Vec<&Origin> = Vec::new();
         let mut reading: Vec<&str> = Vec::new();
@@ -248,6 +249,9 @@ impl Review {
                     safe_inline(from),
                     safe_inline(sent(&asked.record))
                 );
+                if let Some(since) = stored.since_yes(&asked.record) {
+                    ewriteln!("      {}", safe_inline(changed(&since, origin)));
+                }
             }
         }
         let before = if had_a_yes {
@@ -322,7 +326,28 @@ fn tell_secret(template: &str, names: &[String]) {
     );
 }
 
-/// All that the request of a record sends. The records name no fixed text of the template,
+/// What a request changed since the yes of its entry; `now` is its origin. A record holds
+/// only hashes of the fixed text of its template, and a print of that text could show a
+/// key, so the line names the parts.
+fn changed(since: &SinceYes, now: &Origin) -> String {
+    match since {
+        SinceYes::Origin(was) => format!("was: {was}, now: {now}"),
+        SinceYes::Text(parts) => {
+            let names: Vec<&str> = parts
+                .iter()
+                .map(|part| match part {
+                    TextPart::Address => "the address",
+                    TextPart::Query => "the query",
+                    TextPart::Headers => "the headers",
+                    TextPart::Body => "the body",
+                })
+                .collect();
+            format!("changed since your yes: {}", names.join(", "))
+        }
+    }
+}
+
+/// All that the request of a record sends. No record holds the fixed text of the template,
 /// and a template can hold any text in an address, so the line says that it leaves.
 fn sent(record: &EntrySends) -> String {
     let fixed = "the address and the headers in the template";
@@ -470,6 +495,27 @@ mod tests {
              the entry `o` of `m.mds` (https://a.test), the answer to the question `q` (a \
              reader can type any text), the answer to the question `c`, the value `r` of this \
              run, the value `v` in the header of `m.mds`"
+        );
+    }
+
+    /// No page can ask for a yes of a body yet, so the words of each part are tested
+    /// here.
+    #[test]
+    fn a_change_since_the_yes_names_each_part() {
+        let origin = |host: &str| AllowItem::parse(host).unwrap().origin();
+        let parts = SinceYes::Text(vec![
+            TextPart::Address,
+            TextPart::Query,
+            TextPart::Headers,
+            TextPart::Body,
+        ]);
+        assert_eq!(
+            changed(&parts, &origin("new.test")),
+            "changed since your yes: the address, the query, the headers, the body"
+        );
+        assert_eq!(
+            changed(&SinceYes::Origin(origin("old.test")), &origin("new.test")),
+            "was: https://old.test, now: https://new.test"
         );
     }
 

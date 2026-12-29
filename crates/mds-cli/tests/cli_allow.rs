@@ -213,7 +213,7 @@ fn remove_takes_the_yes_and_needs_no_terminal() {
 #[cfg(unix)]
 mod at_a_terminal {
     use super::*;
-    use live_support::{until, On, Terminal};
+    use live_support::{outputs, stopped, until, On, Terminal};
 
     #[test]
     fn a_yes_stores_what_was_shown() {
@@ -285,6 +285,114 @@ mod at_a_terminal {
         let (code, text) = terminal.run.finish();
         assert_eq!(code, Some(0), "{text}");
         assert!(server.connections() >= 1);
+    }
+
+    /// A mark in each fixed text of [`fixed`], so a print of that text is found.
+    const MARK: &str = "PLANTEDMARK";
+
+    /// A template whose entry has the address path `path`, the query `query` and the
+    /// header value `header`, each with [`MARK`], at the port `port`.
+    fn fixed(port: u16, path: &str, query: &str, header: &str) -> String {
+        format!(
+            "---\ndata:\n  g: {{url: 'http://127.0.0.1:{port}/{path}-{MARK}?x={query}-{MARK}', \
+             headers: {{x-a: '{header}-{MARK}'}}, cache: 1h}}\n---\nid {{{{g.id}}}}\n"
+        )
+    }
+
+    /// No file of the home or of the live folder holds [`MARK`], but for the templates.
+    #[track_caller]
+    fn no_file_holds_the_mark(home: &Home) {
+        let holds = |bytes: &[u8]| {
+            bytes
+                .windows(MARK.len())
+                .any(|part| part == MARK.as_bytes())
+        };
+        let templates = home.notes().join("_templates");
+        for (path, bytes) in home.files() {
+            if path.starts_with(&templates) {
+                assert!(path == templates || holds(&bytes), "control: {path:?}");
+            } else {
+                assert!(!holds(&bytes), "{path:?}");
+            }
+        }
+    }
+
+    #[track_caller]
+    fn has_line(text: &str, line: &str) {
+        assert!(text.lines().any(|found| found == line), "{line:?}:\n{text}");
+    }
+
+    #[test]
+    fn the_question_says_what_changed_since_the_yes() {
+        let (server, other) = (server(), server());
+        let (port, moved) = (server.port, other.port);
+        let home = Home::new();
+        home.template("node", &fixed(port, "a", "b", "c"));
+        let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+        terminal.answer("y\n");
+        let (code, text) = terminal.run.finish();
+        assert_eq!(code, Some(0), "{text}");
+        assert!(!text.contains("changed since"), "no yes before: {text}");
+        assert!(!text.contains("was:"), "no yes before: {text}");
+
+        let changed = |parts: &str| format!("      changed since your yes: {parts}");
+        let origin = format!("      was: http://127.0.0.1:{port}, now: http://127.0.0.1:{moved}");
+        let cases = [
+            (fixed(port, "d", "b", "c"), changed("the address")),
+            (fixed(port, "a", "d", "c"), changed("the query")),
+            (fixed(port, "a", "b", "d"), changed("the headers")),
+            (
+                fixed(port, "d", "d", "d"),
+                changed("the address, the query, the headers"),
+            ),
+            (fixed(moved, "d", "b", "c"), origin),
+        ];
+        for (template, line) in cases {
+            home.template("node", &template);
+            let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+            terminal.answer("n\n");
+            let (code, text) = terminal.run.finish();
+            assert_eq!(code, Some(1), "{text}");
+            has_line(&text, &line);
+            assert!(!text.contains(MARK), "{text}");
+            no_file_holds_the_mark(&home);
+        }
+        assert_eq!(server.connections() + other.connections(), 0);
+    }
+
+    #[test]
+    fn a_changed_template_waits_with_its_last_text_and_prints_no_fixed_text() {
+        let server = server();
+        let port = server.port;
+        let home = Home::new();
+        home.template("node", &fixed(port, "a", "b", "c"));
+        let mut terminal = Terminal::start(home.mds(&["start", "notes"]), On::Both);
+        terminal.answer("y\n");
+        terminal.run.wait("This window keeps it fresh.");
+        assert!(home.page("node").contains("id seven"));
+        stopped(&home, terminal.run);
+        let asked = server.connections();
+
+        home.template("node", &fixed(port, "a", "d", "c"));
+        let mut terminal = Terminal::start(home.mds(&["start", "notes"]), On::Both);
+        terminal.answer("n\n");
+        let text = terminal.run.wait("Ctrl-C stops it");
+        has_line(&text, "      changed since your yes: the query");
+        let page = home.page("node");
+        assert!(page.contains("This page waits for a yes"), "{page}");
+        assert!(page.contains("OLD: The value below is from "), "{page}");
+        assert!(page.contains("\nid seven\n"), "{page}");
+        let (code, out, errors) = outputs(home.mds(&["read", "notes/node.md"]));
+        assert_eq!((code, out.as_str()), (Some(7), ""), "{errors}");
+        let (code, status) = live_support::run(home.mds(&["status", "notes"]));
+        assert_eq!(code, Some(0), "{status}");
+        for said in [&text, &errors, &status] {
+            assert!(!said.contains(MARK), "{said}");
+        }
+        no_file_holds_the_mark(&home);
+        stopped(&home, terminal.run);
+        assert_eq!(server.connections(), asked);
+        no_file_holds_the_mark(&home);
     }
 
     #[test]

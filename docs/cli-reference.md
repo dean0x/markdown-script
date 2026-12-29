@@ -450,8 +450,24 @@ The yes:
 
 - Before a template reads a network address, a person must say yes. The question shows the
   address (origin) and what each request sends.
+- A yes is also for the fixed text of each request: the address (the URL up to the first `?`),
+  the query (after it), the headers and the body. When a template changes this text, the request
+  needs a new yes, and nothing of the new request leaves before it. The reason: a program that
+  can edit a template must not be able to send other text with an old yes.
+- A change of the text of the page, of `cache`, `accept` or `envelope`, or of spaces and
+  comments in the frontmatter needs no new yes.
+- A yes names each value that a request takes from a file, from the frontmatter or from a
+  question. The content of these values can change with no new question.
+- When a request needs a new yes, the question says what changed:
+  `was: https://old.example, now: https://new.example` for another origin, or for example
+  `changed since your yes: the query`. It does not print the text, which can hold a key. Look
+  at the template that the question names.
+- A page that waits for a yes says so, and keeps its last good values with their time. A page
+  that shows no old value, for example one that decides or has a question, says only that it
+  waits. `mds read` gives exit code 7 and no text on standard output.
 - The question needs a person at a terminal. No flag says yes.
-- `--allow-net` is for one run, and MDS does not store it.
+- `--allow-net` is for one run, and MDS does not store it. It names addresses, so it covers
+  each fixed text of a request to them.
 - On Windows, wait 15 seconds before you make a new folder with the name of a live folder that
   you deleted, or the old yes stays.
 
@@ -494,6 +510,8 @@ Asks for each address that the stored yes does not cover.
 ```bash
 mds allow ./notes --remove
 ```
+
+After `--remove`, each page that reads a network address waits for a yes, as above.
 
 Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed; `1` for "no";
 `2` with no terminal, or for a fault.
