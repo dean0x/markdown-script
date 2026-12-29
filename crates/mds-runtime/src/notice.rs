@@ -1,0 +1,279 @@
+//! The text of a live page file: the notice, the text of the page and the last line.
+//!
+//! A reader has no clock of the engine and often no other help, so the notice says when
+//! not to act. Nothing that a source sent is in a notice: a source is named by its entry
+//! and origin, and a fault by one of a fixed list of reasons.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mds::Date;
+
+use crate::page::{safe_label, Broken, Cause, Confirmed, Good, Kept, Reason, State};
+use crate::refresh::{Fault, ValueError};
+use crate::store::{CacheRefused, Full};
+use crate::text::safe_inline;
+
+const NEEDS_YES: &str =
+    "This page waits for a yes of the owner of this computer. Do not give it for them.";
+const START: &str = "LIVE.md says how a person starts it.";
+
+/// The text of the file of a page in `state`, made from the template `template`.
+#[must_use]
+pub fn page_text(state: &State, template: &str) -> String {
+    let (notice, body) = match state {
+        State::Now { body, good } => (current(good), Some(body)),
+        State::Old {
+            body, cause, from, ..
+        } => (old(cause, *from), Some(body)),
+        State::NoAnswer { cause } => (no_answer(cause), None),
+        State::NeedsYes => (NEEDS_YES.to_owned(), None),
+        State::Broken(error) => (broken(error), None),
+        State::Stopped { since, kept } => match kept {
+            Some(Kept { body, old: fault }) => {
+                let mut notice = format!(
+                    "NOT LIVE since {}: the engine stopped. This page can be old. {START}",
+                    utc(*since)
+                );
+                if let Some((cause, from)) = fault {
+                    notice = format!("{notice}\n{}", old(cause, *from));
+                }
+                (notice, Some(body))
+            }
+            None => (
+                format!(
+                    "No answer now. The engine stopped, since {}. Do not use an earlier copy. \
+                     {START}",
+                    utc(*since)
+                ),
+                None,
+            ),
+        },
+    };
+    assemble(&notice, body.map_or("", |body| body.text()), template)
+}
+
+fn current(good: &Good) -> String {
+    match good {
+        Good::Until(end) => format!(
+            "Valid until {}. If it is later now, or you can not get the time (date -u), do not \
+             act on this page. Read it again; if it is still too old, tell a person that the \
+             MDS engine does not run.",
+            utc(*end)
+        ),
+        Good::Confirmed(confirmed) => day_line(confirmed),
+    }
+}
+
+fn day_line(confirmed: &Confirmed) -> String {
+    let Confirmed {
+        day,
+        today,
+        longest,
+        once,
+    } = confirmed;
+    let mut line = String::new();
+    if let Some(longest) = longest {
+        line = format!(
+            "Values were at most {} old at the last check. ",
+            span(*longest)
+        );
+    }
+    if *once {
+        line.push_str("Some values are read one time and not checked again. ");
+    }
+    let last = if *today {
+        "today"
+    } else {
+        "today or yesterday"
+    };
+    format!(
+        "{line}Confirmed on {day} (UTC). If that is not {last}, the MDS engine does not run and \
+         this page can be old. {START}"
+    )
+}
+
+/// The source that a notice names, and how many others have a fault.
+fn named(cause: &Cause) -> String {
+    match cause.more() {
+        0 => cause.source().to_owned(),
+        more => format!("{} and {more} more", cause.source()),
+    }
+}
+
+fn old(cause: &Cause, from: SystemTime) -> String {
+    let gives = if cause.more() == 0 { "gives" } else { "give" };
+    format!(
+        "OLD: {} {gives} no answer since {}. The value below is from {}.",
+        named(cause),
+        utc(cause.since()),
+        utc(from)
+    )
+}
+
+fn no_answer(cause: &Cause) -> String {
+    format!(
+        "No answer now. {}: {}, since {}. Do not use an earlier copy.",
+        named(cause),
+        reason(cause.reason()),
+        utc(cause.since())
+    )
+}
+
+fn broken(template: &Broken) -> String {
+    let line = template
+        .line
+        .map(|number| format!(", line {number}"))
+        .unwrap_or_default();
+    format!(
+        "No answer now. The template of this page has an error ({}{line}), since {}. Do not use \
+         an earlier copy. mds status shows the error.",
+        safe_label(&template.code),
+        utc(template.since)
+    )
+}
+
+fn reason(reason: &Reason) -> String {
+    match reason {
+        Reason::NoAnswerInTime => "no answer in time".to_owned(),
+        Reason::NotReadAgain => "not read again in time".to_owned(),
+        Reason::Fault(fault) => of_fault(*fault),
+        Reason::Error(error) => of_error(error),
+    }
+}
+
+fn of_fault(fault: Fault) -> String {
+    match fault {
+        Fault::Full(full) => of_full(full).to_owned(),
+        // Their texts are fixed: they hold no text of the server.
+        Fault::Answer(_) | Fault::Panic => fault.to_string(),
+    }
+}
+
+fn of_full(full: Full) -> &'static str {
+    match full {
+        Full::Values => "the folder has too many values",
+        Full::Bytes => "the values of the folder are too large",
+        Full::Users => "too many pages use values",
+    }
+}
+
+fn of_error(error: &ValueError) -> String {
+    let text = match error {
+        ValueError::Stale => "the yes of this folder changed",
+        ValueError::NotNamed => "no page asked for this value",
+        ValueError::Cache {
+            rule: CacheRefused::Off,
+            ..
+        } => "a live page can not use `cache: off`",
+        ValueError::Cache {
+            rule: CacheRefused::TooShort,
+            ..
+        } => "the `cache` time is too short for a live page",
+        ValueError::Full(full) => of_full(*full),
+        ValueError::Wait { .. } => "the engine waits before the next request",
+        ValueError::Window { .. } => "the folder sent too many requests",
+        ValueError::Fault { fault, .. } => return of_fault(*fault),
+        ValueError::Stopped => "the engine stopped",
+    };
+    text.to_owned()
+}
+
+/// A lifetime in the largest unit that holds it in whole numbers.
+fn span(lifetime: Duration) -> String {
+    // Up, so that "at most" stays true.
+    let seconds = lifetime
+        .as_secs()
+        .saturating_add(u64::from(lifetime.subsec_nanos() > 0));
+    let (size, unit) = [(86_400, "day"), (3600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(size, _)| seconds % size == 0)
+        .unwrap_or((1, "second"));
+    let count = seconds / size;
+    let many = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{many}")
+}
+
+/// `time` as `2026-12-28T12:05:00Z`, rounded down to its second. A time that can not be
+/// written reads as one that is long past.
+fn utc(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).ok();
+    match since.zip(Date::of_time(time)) {
+        Some((since, day)) => {
+            let second = since.as_secs() % 86_400;
+            format!(
+                "{day}T{:02}:{:02}:{:02}Z",
+                second / 3600,
+                second / 60 % 60,
+                second % 60
+            )
+        }
+        None => "1970-01-01T00:00:00Z".to_owned(),
+    }
+}
+
+/// Where the notice goes: after the header, else under a first line that is a heading,
+/// else at the top.
+fn place(body: &str) -> usize {
+    if let Some(end) = mds::header_end(body) {
+        return end;
+    }
+    let line = body.split_inclusive('\n').next().unwrap_or_default();
+    if is_heading(line.trim_end_matches(['\n', '\r'])) {
+        line.len()
+    } else {
+        0
+    }
+}
+
+/// A `#` heading: up to three spaces, one to six `#`, then a blank or the end.
+fn is_heading(line: &str) -> bool {
+    let marks = line.trim_start_matches(' ');
+    let tail = marks.trim_start_matches('#');
+    line.len() - marks.len() <= 3
+        && (1..=6).contains(&(marks.len() - tail.len()))
+        && (tail.is_empty() || tail.starts_with([' ', '\t']))
+}
+
+/// The notice, with an empty line on each side of it, in the text of the page, and then
+/// the last line. The page keeps its own line ends.
+fn assemble(notice: &str, body: &str, template: &str) -> String {
+    let first = body.split_inclusive('\n').next().unwrap_or_default();
+    let line_end = if first.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let (head, rest) = body.split_at(place(body));
+
+    let mut page = String::with_capacity(body.len() + notice.len() + 128);
+    if !head.is_empty() {
+        page.push_str(head);
+        if !head.ends_with('\n') {
+            page.push_str(line_end);
+        }
+        page.push_str(line_end);
+    }
+    for line in notice.split('\n') {
+        page.push_str(line);
+        page.push_str(line_end);
+    }
+    if !rest.is_empty() {
+        if !rest.starts_with('\n') && !rest.starts_with("\r\n") {
+            page.push_str(line_end);
+        }
+        page.push_str(rest);
+        if !rest.ends_with('\n') {
+            page.push_str(line_end);
+        }
+    }
+    if !page.ends_with("\n\n") && !page.ends_with("\n\r\n") {
+        page.push_str(line_end);
+    }
+    // A `>` in the path would let it close the comment.
+    let template = safe_inline(template).replace('>', "%3E");
+    page.push_str("<!-- live page, made by mds start from ");
+    page.push_str(&template);
+    page.push_str(" -->");
+    page.push_str(line_end);
+    page
+}

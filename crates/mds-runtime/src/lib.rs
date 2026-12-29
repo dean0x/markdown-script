@@ -9,6 +9,8 @@
 #[doc(hidden)]
 pub mod base;
 #[doc(hidden)]
+pub mod notice;
+#[doc(hidden)]
 pub mod origin_queue;
 #[doc(hidden)]
 pub mod page;
