@@ -180,8 +180,8 @@ pub fn safe_line(value: &str) -> Result<String, MdsError> {
 /// The byte length of the header of `source`, its closing line included, by the rule of
 /// the lexer; `None` with no header. For a Rust host that adds text to a compiled page.
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn header_end(source: &str) -> Option<usize> {
     lexer::header_end(source)
 }
@@ -309,20 +309,20 @@ pub struct CompileResult {
     /// reads each parsed file, not the branches that the output takes, so it can mark a
     /// page whose output does not depend on the data. It does not miss one that has such
     /// a condition or list. Not serialized.
-    #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub decides: bool,
     /// The output read the built-in `today`, so it can be another one on the next UTC
     /// day. A variable of the template with the name `today` does not set it. Not
     /// serialized.
-    #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub read_today: bool,
     /// The requests whose responses a step compile read, in the order of their first
     /// use, also one whose value the output skips. Empty for a compile that is not a
     /// step compile. Not serialized.
-    #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub used_requests: Vec<UsedRequest>,
     /// Absent bundle-root `index.md` probes, in the same path form as `dependencies`.
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
@@ -2313,8 +2313,8 @@ pub fn compile_step_virtual_fs(
 /// # Errors
 /// Returns the errors of a check, and `mds::network_denied` for a value whose source is
 /// not known.
-#[cfg(not(target_arch = "wasm32"))]
 #[must_use = "the list is the result"]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn list_sends_native_fs(
     fs: NativeFs,
     entry: impl AsRef<Path>,
@@ -2330,8 +2330,8 @@ pub fn list_sends_native_fs(
 ///
 /// # Errors
 /// Returns the errors of [`list_sends_native_fs`].
-#[cfg(not(target_arch = "wasm32"))]
 #[must_use = "the list is the result"]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn list_sends_virtual_fs(
     fs: impl FileSystem + 'static,
     entry: &str,
