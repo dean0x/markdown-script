@@ -853,9 +853,9 @@ fn a_closed_list_permits_only_what_one_record_names() {
         EntrySends::new("main.mds", "u", origin("b.example"), Method::Get),
         EntrySends::new("main.mds", "u", origin("a.example"), Method::Head),
     ];
-    for sends in outside {
-        let refusal = listed.check_closed_list(&sends).unwrap_err();
-        assert_eq!(refusal.layer(), Layer::ClosedList, "{sends:?}");
+    for (row, sends) in outside.iter().enumerate() {
+        let refusal = listed.check_closed_list(sends).unwrap_err();
+        assert_eq!(refusal.layer(), Layer::ClosedList, "row {row}");
     }
     let empty = base.clone().with_closed_list(Vec::new());
     assert!(empty.check_closed_list(&fewer).is_err());
