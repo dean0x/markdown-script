@@ -95,6 +95,11 @@ mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safe
 mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (15 rules; --fix, --format json)
 mds init [FILENAME]             Create a starter MDS file
 mds cache clear [--cache-dir <DIR>]  Remove recognized response cache entries
+mds start [FOLDER] [--allow-net ORIGINS]  Keep the pages of a live folder current
+mds allow [FOLDER] [--remove]   Say yes to the network addresses of a live folder
+mds stop [FOLDER]               Stop the program that keeps a live folder
+mds status [FOLDER]             Show what a live folder does
+mds read PAGE [--ask NAME=VALUE]  Print one live page
 
 Global options:
   -q, --quiet                 Suppress status and diagnostic output; errors always print; exit codes unaffected
@@ -222,11 +227,14 @@ For `--locked`, see the [manifest and lock rules](../spec.md#712-build-manifest)
       any of its files exceeds one)
   4   `mds build --locked` found a difference from the manifest
   5   An output of `mds build` is over `build.token_budget`
+  6   `mds read`: the page has no answer now
+  7   `mds read`: the page needs a yes of a person
+  8   `mds read`: the page needs a value for a question
   101 Internal compiler error: a panic, a bug in mds. It wins over every other code. A panic
       while one file of a directory run or a watch session compiles fails that file alone:
       the run goes on, and `mds watch` keeps watching; both exit 101 when they end
 
-When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 4 > 5 > 0.
+When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 8 > 7 > 6 > 4 > 5 > 0.
 ```
 
 `mds lint` uses its own table: see [its exit codes](#lint-exit-codes).
@@ -411,6 +419,122 @@ shared partial rebuilds **all transitive importers** automatically.
   continues; the next rebuild writes again, even when its output has not changed. A closed stderr
   does not stop the watcher, and once it is watching, no output failure changes its exit code.
 - `--vars` file is reloaded from disk on every rebuild; edits to it trigger a recompile.
+
+## Live pages
+
+A template is a Markdown file with places for values, and MDS writes a finished page from it.
+A live folder holds templates in `_templates/`, and `mds` keeps one page current for each.
+In the examples, `notes` is the name of a folder. Its template `_templates/deploy.mds` has the
+question `service`, with the choice `billing`.
+
+```bash
+mds start ./notes
+```
+
+This command runs in its window until you stop it. The page of `_templates/deploy.mds` is
+`deploy.md`. For a folder with no template, the command offers one example page. It also writes
+`LIVE.md`, which says how to make a page. In a Git repository, Git does not report the pages as
+new files.
+
+Use these commands in another window:
+
+```bash
+mds status
+mds status ./notes
+mds read ./notes/deploy.md --ask service=billing
+mds allow ./notes
+mds stop ./notes
+```
+
+The yes:
+
+- Before a template reads a network address, a person must say yes. The question shows the
+  address (origin) and what each request sends.
+- The question needs a person at a terminal. No flag says yes.
+- `--allow-net` is for one run, and MDS does not store it.
+- On Windows, wait 15 seconds before you make a new folder with the name of a live folder that
+  you deleted, or the old yes stays.
+
+The stop:
+
+- Ctrl-C, terminate and, on macOS and Linux, a closed terminal write the stop texts. Each page
+  then says that it is not kept current.
+- A kill does not write them. Then the end time or the day on the page is the only safety.
+
+### `mds start [FOLDER]`
+
+Keeps the pages of the folder current. The default folder is `.`.
+
+| Flag | Meaning |
+|------|---------|
+| `--allow-net <ORIGINS>` | Allow these addresses for this run only. Nothing is asked and nothing is stored. The form is that of `mds build --allow-net`. |
+| `-q`, `--quiet` | Hide the status lines. A page that is not good is still reported. |
+
+With no `--allow-net`, the command asks for each address that the stored yes does not cover.
+If you say no, the folder starts, and each page that needs the address waits for it.
+With no terminal and something to ask, the command starts nothing.
+
+```bash
+mds start ./notes --allow-net endoflife.date
+```
+
+Exit codes: `0` after a stop, or after a "no" to the example; `2` for a folder that another
+program keeps, a question with no terminal, or a fault; `101` after a panic. A second Ctrl-C
+ends the program at once with `1`, and pages can then lack the stop text.
+
+### `mds allow [FOLDER]`
+
+Asks for each address that the stored yes does not cover.
+
+| Flag | Meaning |
+|------|---------|
+| `--remove` | Take the yes away for the whole folder. It asks nothing and needs no terminal. |
+| `-q`, `--quiet` | Hide the status lines. |
+
+```bash
+mds allow ./notes --remove
+```
+
+Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed; `1` for "no";
+`2` with no terminal, or for a fault.
+
+### `mds stop [FOLDER]`
+
+Asks the program that keeps the folder to stop, and waits until it did. `-q`, `--quiet` hides
+the status line.
+
+Exit codes: `0` when the program stopped, or no program keeps the folder; `2` when it did not
+stop in 30 seconds, is another version of `mds`, or for a fault.
+
+### `mds status [FOLDER]`
+
+With a folder, shows the program that keeps it, each page with its state, what is not written,
+the edits that were kept, and the addresses of the stored yes. With no folder, shows one line for
+each live folder that this computer knows. It only reads. `--quiet` hides nothing of it.
+
+Exit codes: `0` when the status was read, also if a page has an error or no program runs; `2`
+when it could not be read, for example when the program of the folder gives no answer.
+
+### `mds read <PAGE>`
+
+Prints one live page. `PAGE` is the page file or its template. A program must keep the folder.
+The text goes to standard output only with exit code 0, so `$(mds read ./notes/deploy.md)` never
+holds a text that is not good. Each other text goes to standard error.
+
+| Flag | Meaning |
+|------|---------|
+| `--ask <NAME=VALUE>` | Give a text answer (repeatable). If a name repeats, the last answer wins. |
+| `-q`, `--quiet` | Hide the warning of a name that repeats. |
+
+| Exit code | When |
+|-----------|------|
+| `0` | The page is on standard output. It is live, or it is old and says so. |
+| `1` | The template has an error, or the live folder has no such page. |
+| `2` | Wrong use (an answer in a wrong form, answers that are too large), a path in no live folder, or a fault of the state folder or of the output. |
+| `6` | No answer now. Also: no program keeps the folder, the program stops or gives no answer, or too many readers wait. |
+| `7` | The page needs a yes. A person must run `mds allow` in a terminal. A program must not do it for them. |
+| `8` | The page needs a value. The message names each question and gives the command that answers it. |
+| `101` | Internal compiler error: a panic. |
 
 ## Formatting with `mds fmt`
 

@@ -3353,12 +3353,17 @@ by the bindings and do not exist in `mds-core`.
 | `mds build [FILE\|DIR]` | Compile a template or directory. Select named variants with `--variant` or `--all-variants` (§7.2). Use `--manifest` to record the build or `--locked` to check it (§7.12). |
 | `mds diff <FILE> --variant <OLD> --variant <NEW>` | Compare the compiled outputs of two named variants (§7.13). |
 | `mds diff <FILE> --rev <OLD> --rev <NEW>` | Compare the compiled outputs of two Git revisions (§7.13). |
-| `mds watch [FILE\|DIR]` | Recompile on changes. Use `--ask` for questions. Use `mds build --today` if the page needs the UTC day. |
+| `mds watch [FILE\|DIR]` | Recompile on changes. Use `--ask` for questions. Use `mds build --today` if the page needs the UTC day. It ends on Ctrl-C, terminate and hang-up (`watch_ends_on_terminate_and_hang_up_as_on_ctrl_c`). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
 | `mds init [FILENAME]` | Create a starter `.mds` file |
 | `mds cache clear [--cache-dir <DIR>]` | Remove recognized response cache entries |
+| `mds start [FOLDER] [--allow-net <ORIGINS>]` | Keep the pages of a live folder current until a stop. A live folder holds templates in `_templates/`, and `mds` keeps one page for each. |
+| `mds allow [FOLDER] [--remove]` | Give or take away the yes for the network addresses of a live folder |
+| `mds stop [FOLDER]` | Stop the program that keeps a live folder |
+| `mds status [FOLDER]` | Show what a live folder does, or one line for each live folder that this computer knows |
+| `mds read <PAGE> [--ask NAME=VALUE]` | Print one live page, or say why it has no good text |
 
 ### 7.2 `mds build`
 
@@ -4280,17 +4285,20 @@ Maximum config file size: 1 MiB (1,048,576 bytes).
 The empty-directory rule for exit 1 does not apply to `mds build --locked`.
 It checks for removed outputs instead (§7.12, `a_removed_output_key_is_not_opened`).
 
-If more than one code applies to a batch run, the highest rank wins: `101 > 3 > 2 > 1 > 4 > 5 > 0`.
+If more than one code applies to a batch run, the highest rank wins: `101 > 3 > 2 > 1 > 8 > 7 > 6 > 4 > 5 > 0`.
 See `each_pair_of_exit_codes_gives_the_higher_rank` in `crates/mds-cli/src/output.rs`,
 `a_directory_output_read_failure_outranks_a_lock_difference` in `crates/mds-cli/tests/cli_lock.rs`,
 and `directory_template_error_outranks_a_budget_breach` in `crates/mds-cli/tests/cli_tokens.rs`.
 
-| Rank (7 is highest) | Code |
+| Rank (10 is highest) | Code |
 |---|---|
-| 7 | `101` |
-| 6 | `3` |
-| 5 | `2` |
-| 4 | `1` |
+| 10 | `101` |
+| 9 | `3` |
+| 8 | `2` |
+| 7 | `1` |
+| 6 | `8` |
+| 5 | `7` |
+| 4 | `6` |
 | 3 | `4` |
 | 2 | `5` |
 | 1 | `0` |
@@ -4316,11 +4324,33 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | `3` | Resource limit exceeded (stdin over 10 MiB included — changed in v0.5.0; previously exit 2); a source file over 10 MiB in every mode and format, a directory's entry included, unless its `mds.json` cannot load (§7.5) (changed in v0.5.0 for a directory under `--format human`; previously exit 2, #309); a `--vars` file over 10 MiB (changed in v0.5.0; previously exit 2, #309) |
 | `101` | Internal compiler error: a panic (§5 "Panics on the CLI", #389), or a failed memory-counter check (`mds::internal`, §5 "Compile memory budget") — wins over every other code |
 
+**`mds start`, `mds allow`, `mds stop`, `mds status`, `mds read`** (live pages):
+
+| Code | Command | Meaning | Test |
+|------|---------|---------|------|
+| `0` | `start` | A stop ended the run | `a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window` |
+| `0` | `allow` | The yes is stored or removed, or nothing is new | `remove_takes_the_yes_and_needs_no_terminal` |
+| `0` | `stop` | The program stopped, or no program keeps the folder | `stop_with_no_program_says_so_and_makes_nothing` |
+| `0` | `status` | The status was read, also with a page that has an error or with no program | `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
+| `0` | `read` | The page is live or old, and its text is on standard output | `a_live_page_goes_to_standard_output_byte_for_byte_by_both_of_its_paths`, `an_old_page_is_given_with_exit_0` |
+| `1` | `allow` | A person said no | `each_other_answer_is_no` |
+| `1` | `read` | The template has an error, or the live folder has no such page | `a_template_with_an_error_exits_1` |
+| `2` | `start`, `allow` | A question with no terminal | `with_no_terminal_start_and_allow_print_the_question_and_change_nothing` |
+| `2` | `start`, `allow`, `stop` | A program of another version keeps the folder; for `start`, any program | `a_program_of_another_version_is_not_touched`, `a_second_start_names_the_first_and_changes_nothing` |
+| `2` | `status` | The status could not be read | `a_program_of_another_version_is_shown_and_one_with_no_answer_exits_2` |
+| `2` | `read` | Wrong use, a path in no live folder, or a fault of the state folder | `wrong_use_and_a_path_in_no_live_folder_exit_2`, `a_fault_of_the_state_folder_exits_2` |
+| `6` | `read` | No answer now | `a_page_whose_source_gives_no_answer_exits_6`, `with_no_program_and_after_a_stop_read_exits_6_and_names_start` |
+| `7` | `read` | The page needs a yes | `a_page_that_needs_a_yes_exits_7` |
+| `8` | `read` | The page needs a value | `a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers` |
+| `101` | `start` | Internal compiler error: a page panicked during the run | `a_page_that_panics_leaves_the_others_and_the_run_exits_101` |
+
+`mds read` writes to standard output only with exit code 0.
+
 The code-by-code classification behind these tables is the "Error Codes" registry in §5.
 
 ### 7.10 Path labels
 
-The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` and `mds init` that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. The table also lists the diff headers and the lock warning and help line. The warning and help line name no path. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
+The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch`, `mds init` and of the commands of a live folder that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. The table also lists the diff headers and the lock warning and help line. The warning and help line name no path. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
 
 The forms:
 
@@ -4380,6 +4410,13 @@ On Windows a `/` the user typed stays `/`, and the parts `mds` joins to it take 
 | `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` | auto-detection in a working directory that cannot be listed: `cannot read directory .: <reason>` | `.` | `auto_detection_in_a_working_directory_it_cannot_list_names_it_as_a_dot` |
 | `mds build` (Windows) | `Compiled to` and `Source map written to` below an `--out-dir` that exists | below `--out-dir` as typed, with no verbatim `\\?\` prefix | `compiled_to_and_map_lines_under_an_existing_out_dir_carry_no_verbatim_prefix`, `dir_build_out_dir_status_line_has_no_verbatim_prefix_on_windows` |
 | `mds watch` (Windows) | `Watching`, `Watching directory` and `Recompiled` | as typed, with no verbatim `\\?\` prefix | `watch_banner_and_recompiled_lines_carry_no_verbatim_prefix` |
+| `mds stop`, `mds status` | `no folder at <folder>` | as typed: `missing` | `a_folder_that_this_computer_does_not_know_is_said_and_nothing_is_made` |
+| `mds start` | the live pages and `LIVE.md` | below the folder as typed: `notes/plain.md` | `a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window` |
+| `mds status <folder>` | a page, `.ignore` and the page of a kept edit | below the folder as typed: `notes/in.md` | `each_state_of_a_page_and_each_note_of_a_folder_has_its_line`, `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
+| `mds status <folder>` | **carve-out:** the private file of a kept edit | its full path in the state folder, which no typed path leads to | `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
+| `mds status` | **carve-out:** each folder of the list, and a folder of the state folder that cannot be read | the full path: no argument names it | `with_no_folder_each_known_folder_has_one_line_by_path` |
+| `mds read` | the page at the start of each message, and in the command that answers a question | as typed: `notes/two.md`; in double quotes when it has a space | `a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers`, `the_printed_command_works_for_a_page_with_a_space_in_its_path` |
+| `mds read` | the folder in `mds start <folder>`, `mds allow <folder>` and `mds status <folder>` | the part of the typed path that is the folder: `notes`; `.` for a page named from inside it | `with_no_program_and_after_a_stop_read_exits_6_and_names_start`, `a_page_that_needs_a_yes_exits_7`, `wrong_use_and_a_path_in_no_live_folder_exit_2` |
 
 The `failed to watch` lines print only when the file watcher refuses a directory, which these tests have no way to make it do for a directory that exists, so their rule is pinned by a unit test of the function that names the directory — and `crates/mds-cli/tests/print_discipline.rs` checks that each of them names it through that function — and the cause after the colon by a unit test of the function that drops the paths the watcher lists. The `--vars` file's directory is pinned by a run as well, whole line and cause included, its bare-file-name arm on macOS only: its watcher refuses the empty path that stands for the working directory, where the Linux and Windows watchers watch the working directory instead. The case-variant row's test runs where the volume does not tell case apart (macOS by default), and each Windows row's tests on Windows only. `crates/mds-cli/tests/path_labels.rs` checks that every row cites at least one test, that each test the table cites is defined in exactly one file and not marked ignored, and that the table cites, row by row, the tests that file lists for it.
 

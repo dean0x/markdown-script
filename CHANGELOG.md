@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Live pages: `mds start`, `mds allow`, `mds stop`, `mds status` and `mds read` keep the pages of a folder current and read them. A template reads a network address only after a yes of a person. See [live pages](docs/cli-reference.md#live-pages).
+
+### Changed
+
+- `mds watch` ends on terminate and hang-up, with the same stop as on Ctrl-C. So `nohup mds watch` also ends when its terminal closes.
+
 ## [0.14.0] — 2026-12-29
 
 ### Before you upgrade

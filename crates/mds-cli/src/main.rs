@@ -28,7 +28,7 @@ use build::{
 #[command(
     name = "mds",
     about = "MDS (Markdown Script) compiler",
-    long_about = "MDS (Markdown Script) compiler — composable LLM prompt templates\n\nCompile .mds template files into Markdown. Use variables, loops,\nconditionals, functions, and imports to build reusable prompts.\n\nQuick start:\n  mds init                       Create a starter template\n  mds build hello.mds            Compile to hello.md\n  mds build hello.mds -o -       Compile to stdout\n  mds build hello.mds -o out.md  Compile to a specific file\n  mds watch hello.mds            Watch and recompile on save",
+    long_about = "MDS (Markdown Script) compiler — composable LLM prompt templates\n\nCompile .mds template files into Markdown. Use variables, loops,\nconditionals, functions, and imports to build reusable prompts.\n\nQuick start:\n  mds init                       Create a starter template\n  mds build hello.mds            Compile to hello.md\n  mds build hello.mds -o -       Compile to stdout\n  mds build hello.mds -o out.md  Compile to a specific file\n  mds watch hello.mds            Watch and recompile on save\n\nLive pages (notes is the name of a folder):\n  mds start ./notes              Keep the pages of notes/ current\n  mds status ./notes             Show what the folder does\n  mds read ./notes/deploy.md     Print one page\n  mds allow ./notes              Say yes to the addresses that the pages read\n  mds stop ./notes               Stop the program of the folder",
     version
 )]
 struct Cli {
@@ -421,7 +421,7 @@ enum Commands {
     /// A program must keep the folder of the page: see `mds start`. The text goes to
     /// standard output only when it is good, so a script never takes a bad text.
     #[command(
-        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes, 8 needs a value.\n\nExamples:\n  mds read ./notes/node.md                             Print the page node.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
+        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes, 8 needs a value.\n\nExamples:\n  mds read ./notes/deploy.md                           Print the page deploy.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
     )]
     Read {
         /// The page file or its template
