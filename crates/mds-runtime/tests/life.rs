@@ -894,3 +894,90 @@ fn the_processor_time_of_an_idle_folder() {
     );
     println!("{}", output("uptime", &[]).trim());
 }
+
+// ── Looks that must end ─────────────────────────────────────────────────────
+
+#[test]
+fn a_folder_that_went_while_a_change_was_held_is_not_looked_at_without_a_pause() {
+    let (live, running) = one_page();
+    live.template("node", "");
+    looked(&running);
+    let notes = live.folder.path().to_owned();
+    fs::rename(&notes, notes.with_extension("away")).unwrap();
+    live.clock.pass(1);
+    looked(&running);
+    let before = running.counts().looks;
+    thread::sleep(Duration::from_millis(300));
+    let more = running.counts().looks - before;
+    assert!(more <= 1, "{more} looks with nothing to do");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_template_that_uses_a_link_with_no_end_is_not_read_at_each_look() {
+    let live = Folder::new();
+    std::os::unix::fs::symlink("no-file", live.path("_templates/_part.mds")).unwrap();
+    live.template("node", "@import \"./_part.mds\"\n\nA\n");
+    let running = live.start_with(still(&live));
+    until("no page", || live.read("node.md"));
+    looked(&running);
+    looked(&running);
+    let before = running.counts();
+    looked(&running);
+    looked(&running);
+    let after = running.counts();
+    assert_eq!((after.told, after.reads), (before.told, before.reads));
+}
+
+#[test]
+fn a_template_name_loses_its_last_ending_only() {
+    let (live, running) = one_page();
+    live.template("node.mds", "C\n");
+    looked(&running);
+    live.holds("node.mds.md", "C\n");
+    live.holds("node.md", "A\n");
+}
+
+#[test]
+fn a_deleted_template_that_the_watch_told_of_makes_no_new_watcher() {
+    let (live, running, told) = watched(Act::Listen);
+    live.template("other", "O\n");
+    wait_watching(&running, true);
+    let heard = told.heard.lock().unwrap().clone().unwrap();
+    heard.changed();
+    looked(&running);
+    live.holds("other.md", "O\n");
+    fs::remove_file(live.path("_templates/other.mds")).unwrap();
+    heard.changed();
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    live.gone("other.md");
+    live.clock.pass(1);
+    looked(&running);
+    looked(&running);
+    assert_eq!(running.counts().watchers, 1);
+}
+
+#[test]
+fn a_page_that_used_a_live_page_is_made_when_that_one_is_an_ordinary_file() {
+    let live = Folder::new();
+    live.template("data", "made\n");
+    live.template("node", "@import \"../data.md\" as d\n\n{{d.body}}\n");
+    let running = live.start_with(still(&live));
+    live.holds("data.md", "made\n");
+    until("node has no error", || {
+        let error = running.published().snapshot().page("node")?.error.clone()?;
+        error.contains("is a live page").then_some(())
+    });
+    looked(&running);
+    fs::remove_file(live.path("_templates/data.mds")).unwrap();
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    live.gone("data.md");
+    looked(&running);
+    live.put("data.md", "---\ntype: rule\n---\nof a person\n");
+    looked(&running);
+    live.holds("node.md", "of a person");
+}

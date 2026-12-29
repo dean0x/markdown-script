@@ -163,6 +163,8 @@ pub struct Scan {
     pub complete: bool,
     /// Each file and link below `_templates`, as it was.
     pub files: HashMap<PathBuf, FileStamp>,
+    /// The links of `files`.
+    pub links: BTreeSet<PathBuf>,
 }
 
 impl fmt::Debug for Scan {
@@ -180,6 +182,7 @@ struct Walk {
     names: Vec<String>,
     refused: Vec<(String, &'static str)>,
     files: HashMap<PathBuf, FileStamp>,
+    links: BTreeSet<PathBuf>,
     limit: Option<&'static str>,
 }
 
@@ -188,6 +191,7 @@ fn walk_templates(templates: &Path) -> Walk {
         names: Vec::new(),
         refused: Vec::new(),
         files: HashMap::new(),
+        links: BTreeSet::new(),
         limit: None,
     };
     let mut pending = vec![(templates.to_owned(), String::new(), 0)];
@@ -216,7 +220,8 @@ fn walk_templates(templates: &Path) -> Walk {
                 if template || path.is_dir() {
                     found.refused.push((shown, A_LINK));
                 }
-                found.files.insert(path, FileStamp::of_meta(&meta));
+                found.files.insert(path.clone(), FileStamp::of_meta(&meta));
+                found.links.insert(path);
             } else if meta.is_dir() {
                 match name.to_str() {
                     Some(_) if depth == MAX_DEPTH => found.limit = Some(TOO_DEEP),
@@ -229,7 +234,8 @@ fn walk_templates(templates: &Path) -> Walk {
                     _ if !template => {}
                     Some(name) if name.starts_with('_') => {}
                     Some(_) => {
-                        found.names.push(shown.trim_end_matches(".mds").to_owned());
+                        let page = shown.strip_suffix(".mds").unwrap_or(&shown);
+                        found.names.push(page.to_owned());
                     }
                     None => found.refused.push((shown, NOT_TEXT)),
                 }
@@ -257,6 +263,7 @@ pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
                 _ => Vec::new(),
             },
             files: HashMap::new(),
+            links: BTreeSet::new(),
             limit: match other {
                 Err(e) if e.kind() != ErrorKind::NotFound => Some(UNREADABLE),
                 _ => None,
@@ -295,6 +302,7 @@ pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
         limit,
         complete,
         files: walk.files,
+        links: walk.links,
     }
 }
 

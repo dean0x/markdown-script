@@ -396,8 +396,9 @@ impl Looker {
             held(&self.notes).gone = gone;
             watcher.wanted = !gone;
         }
-        // No write into another folder, and no look at it.
+        // No write into another folder, and no look at it. A held change has no end there.
         if gone {
+            memory.hold = EmptyHold::default();
             return;
         }
 
@@ -406,6 +407,14 @@ impl Looker {
         let now = |path: &Path| {
             let scanned = found.files.get(path).cloned();
             scanned.unwrap_or_else(|| FileStamp::of(path))
+        };
+        // The scan has the stamp of a link itself, and a compile that of its target.
+        let as_read = |path: &Path| {
+            if found.links.contains(path) {
+                FileStamp::of(path)
+            } else {
+                now(path)
+            }
         };
         let (mut changed, mut emptied) = (BTreeSet::new(), false);
         let templates = self.files.iter().map(|(path, then)| (path, Some(then)));
@@ -418,9 +427,11 @@ impl Looker {
         let template_changed = !changed.is_empty();
         let read = memory.watched.list();
         let read_then = read.iter().map(|(path, then)| (path, then.as_ref()));
-        compare(read_then, now, &mut changed, &mut emptied);
+        compare(read_then, as_read, &mut changed, &mut emptied);
 
-        watcher.heard(template_changed);
+        // A held change was told of when its hold began.
+        let held_before = memory.hold.deadline().is_some();
+        watcher.heard(template_changed && !held_before);
         if memory.hold.on_rebuild(emptied, self.clock.mono()) == HoldVerdict::Hold {
             return;
         }
@@ -436,6 +447,13 @@ impl Looker {
         changed: BTreeSet<PathBuf>,
         tally: &Tally,
     ) {
+        // The list goes first: a page that a file makes again can depend on it.
+        if found.pages != self.pages {
+            self.writer.set_pages(&found.pages);
+            self.publisher.set_pages(found.pages.clone());
+            self.tell(tally);
+            self.pages.clone_from(&found.pages);
+        }
         if !changed.is_empty() {
             memory.watched.forget(&changed);
             self.publisher.files_changed(changed.into_iter().collect());
@@ -443,12 +461,6 @@ impl Looker {
         }
         self.files = found.files;
         self.complete = found.complete;
-        if found.pages != self.pages {
-            self.writer.set_pages(&found.pages);
-            self.publisher.set_pages(found.pages.clone());
-            self.tell(tally);
-            self.pages.clone_from(&found.pages);
-        }
         if let Some(then) = &mut self.yes {
             let now = yes_stamp(&self.folder);
             if *then != now {
