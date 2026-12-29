@@ -942,6 +942,12 @@ const MESSAGE_FIELD: &str = "message";
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
+        "publish.rs",
+        "failed.why",
+        2,
+        "The reason of the page writer: a fixed text, or an escaped cause with no path.",
+    ),
+    (
         "cache.rs",
         "why",
         1,
