@@ -1208,3 +1208,24 @@ fn die(world: &World, publisher: Publisher) {
         std::fs::rename(aside.join(number.to_string()), note).unwrap();
     }
 }
+
+#[test]
+fn a_service_that_never_answered_comes_back_by_the_clock() {
+    let world = World::new();
+    let ops = Ops::new(&["billing", "search"]);
+    ops.broken.lock().unwrap().insert("/gate/search".to_owned());
+    let (site, publisher) = started(&world, &ops.template("1h", "1h"));
+    site.writer.wait_for("deploy", &present("billing", 1));
+    site.writer.wait_for(
+        "deploy",
+        "- [search](deploy/service-search.md): No answer now.",
+    );
+    settle(&publisher);
+    ops.broken.lock().unwrap().clear();
+
+    pass(&site, &publisher, 20 * 60);
+
+    site.writer.wait_for("deploy", &present("search", 1));
+    site.writer
+        .wait_for(&answer_name("search"), "open search 1 for search.");
+}
