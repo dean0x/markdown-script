@@ -4,9 +4,12 @@
 //! page from the top of the work tree, `.ignore` of the live folder and the temporary
 //! files of the writer. A name stays in the block while its file is a live page. All text
 //! outside the block stays byte for byte, so two live folders, or a person, can share
-//! the file. The file is replaced only while it is unchanged since it was read.
+//! the file. The file is replaced only while it is unchanged since it was read. No link
+//! below the folder of the repository is followed on the way to it.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use crate::text::{io_cause, safe_inline};
@@ -14,28 +17,40 @@ use crate::write::{
     read_capped, replace_shared, CappedRead, PrivateIo, WriteTarget, TEMP_PREFIX, TEMP_SUFFIX,
 };
 
+/// Where the exclude file is, below the folder that all work trees of a repository share.
+pub const FILE: &str = "info/exclude";
 /// The most tries to replace an exclude file that changes.
 pub const MAX_TRIES: u32 = 8;
 /// The largest exclude file that is changed.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Write the block of the folder `id` into the exclude file `file`: the pages `pages` of
-/// the folder `prefix`, which is empty at the top of the work tree and else ends with
-/// `/`. `is_live` says whether a path from the top is a live page. `between` runs after each
-/// read, for a test.
+/// Write the block of the folder `id` into the exclude file of the repository whose
+/// common folder is `common`: the pages `pages` of the folder `prefix`, which is empty
+/// at the top of the work tree and else ends with `/`. `is_live` says whether a path from
+/// the top is a live page. `between` runs after each read, for a test.
 ///
 /// # Errors
 ///
 /// The reason, with no path.
 pub fn write_block(
-    file: &Path,
+    common: &Path,
     id: &str,
     prefix: &str,
     pages: &BTreeSet<String>,
     is_live: &dyn Fn(&str) -> bool,
     between: &mut dyn FnMut(),
 ) -> Result<(), String> {
-    let target = WriteTarget::as_typed(file.to_owned());
+    // A link at `info` would take the write to another folder.
+    match fs::symlink_metadata(common.join("info")) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(refused("info in the repository is a link or not a folder"));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(refused(&safe_inline(io_cause(&e))));
+        }
+        _ => {}
+    }
+    let target = WriteTarget::below(common, common, Path::new(FILE));
     for _ in 0..MAX_TRIES {
         let old = match read_capped(&target, MAX_BYTES).map_err(failed)? {
             None => None,
@@ -66,6 +81,11 @@ fn failed(failure: PrivateIo) -> String {
         PrivateIo::Io(e) | PrivateIo::NotSynced(e) => safe_inline(io_cause(&e)),
         _ => "it can not be used".to_owned(),
     };
+    refused(&cause)
+}
+
+/// The reason why the exclude file is not written, from its cause.
+pub(crate) fn refused(cause: &str) -> String {
     format!("the exclude file of Git can not be written: {cause}")
 }
 

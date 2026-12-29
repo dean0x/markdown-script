@@ -4818,7 +4818,13 @@ replace a file of a person, and it keeps a copy of an edit of a live page
 (`an_edited_page_is_kept_and_written_again`). In a Git repository, it names its pages in the exclude
 file, and it does not write a page that Git tracks
 (`git_reports_only_live_md_and_the_templates_during_a_run_and_after_the_stop`,
-`a_tracked_page_is_refused_also_after_a_branch_switch_and_keeps_its_bytes`).
+`a_tracked_page_is_refused_also_after_a_branch_switch_and_keeps_its_bytes`). It writes the exclude
+file only when the common folder of the repository is in the work tree, or names that work tree
+as for a linked worktree or a submodule, and when `info` in it is not a link
+(`each_repository_of_the_folder_itself_ignores_its_pages`,
+`a_git_file_that_names_another_repository_writes_nothing_there`,
+`an_info_folder_that_is_a_link_is_not_written_through`). Else it writes no page, and the start
+stops.
 
 **Time.** A page *decides* when it has a question, or when an `@if` or `@elseif` condition or an
 `@for` list reads data. A page that decides names an end time. The end is the first of: the end of

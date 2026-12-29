@@ -347,6 +347,7 @@ For the entry that `mds` adds to the system, and for the cases in which it adds 
 ## Git
 
 In a Git repository, `mds` writes the names of the live pages into the exclude file of the repository (`.git/info/exclude`).
+`mds` writes this file only in the repository of the folder.
 Git then reports only the templates and `LIVE.md` as new files:
 
 ```console

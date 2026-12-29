@@ -6,6 +6,9 @@
 //! other capitals. Each failure of Git admits no page. An answer holds while the index,
 //! the exclude file and the ignore files on the way to the page are unchanged.
 //!
+//! The exclude file is written only in the repository of the folder: a `.git` entry can
+//! name the data of another one.
+//!
 //! No error names a path or shows what Git wrote.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -29,6 +32,7 @@ use mds::MdsError;
 use crate::exclude;
 use crate::notice::last_line_template;
 use crate::publish::MAX_LOOK_BYTES;
+use crate::text::{io_cause, safe_inline};
 use crate::write::{read_capped, CappedRead, WriteTarget};
 
 /// The longest time of one run of Git commands.
@@ -292,6 +296,8 @@ pub fn git_error(message: &'static str) -> MdsError {
 
 /// The most bytes that a question about one place reads.
 const MAX_PLACE_BYTES: u64 = 64 * 1024;
+/// The largest config file of a repository that is read.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// The most bytes of names that Git gives back.
 const MAX_NAMES_BYTES: u64 = 64 * 1024 * 1024;
 /// The most times that a question is asked while the Git files change.
@@ -307,6 +313,9 @@ const NESTED: &str = "a Git repository is inside the folder, on the way to the p
 const NOT_A_PATTERN: &str = "the folder path can not be written as a Git pattern";
 const CHANGED: &str = "the Git files changed each time Git was asked";
 const LINKED: &str = "a folder on the way to the page is a link";
+const OUTSIDE_TREE: &str = "the folder is not in the work tree that Git names";
+const NOT_OF_TREE: &str = "the repository is outside the work tree and does not name it";
+const NO_CONFIG: &str = "Git can not read the config file of the repository";
 
 /// Whether the variable `key` can point Git at another repository, or change how it
 /// reads names.
@@ -493,7 +502,8 @@ struct Place {
     top: PathBuf,
     /// The folder from the top: empty, or with `/` at its end.
     prefix: String,
-    exclude: PathBuf,
+    /// The real path of the folder that holds the exclude file.
+    common: PathBuf,
     index: PathBuf,
 }
 
@@ -542,7 +552,7 @@ fn ask_at(
 ) -> Result<HashMap<String, Admission>, String> {
     let is_live = |name: &str| holds_a_live_page(&place.top.join(name));
     exclude::write_block(
-        &place.exclude,
+        &place.common,
         question.id,
         &place.prefix,
         question.block,
@@ -607,7 +617,7 @@ impl Place {
         let ignores = std::iter::once("")
             .chain(folders)
             .map(|folder| self.top.join(folder).join(".gitignore"));
-        [self.index.clone(), self.exclude.clone()]
+        [self.index.clone(), self.common.join(exclude::FILE)]
             .into_iter()
             .chain(ignores)
             .map(|path| {
@@ -649,8 +659,8 @@ fn locate(process: &GitProcess, folder: &Path) -> Result<Place, String> {
         "rev-parse",
         "--show-toplevel",
         "--show-prefix",
-        "--git-path",
-        "info/exclude",
+        "--git-dir",
+        "--git-common-dir",
         "--git-path",
         "index",
     ];
@@ -661,18 +671,132 @@ fn locate(process: &GitProcess, folder: &Path) -> Result<Place, String> {
         .map_err(reason)?;
     let said = String::from_utf8(said).map_err(|_| NO_PLACE.to_owned())?;
     let lines: Vec<&str> = said.split('\n').collect();
-    let [top, prefix, exclude, index, ""] = lines[..] else {
+    let [top, prefix, own, common, index, ""] = lines[..] else {
         return Err(NO_PLACE.to_owned());
     };
     if !Path::new(top).is_absolute() {
         return Err(NO_PLACE.to_owned());
     }
+    // Git names these from the folder that it was run in.
+    let common = common_folder(
+        process,
+        folder,
+        Path::new(top),
+        &folder.join(own),
+        &folder.join(common),
+    )?;
     Ok(Place {
         top: PathBuf::from(top),
         prefix: prefix.to_owned(),
-        // Git names these from the folder that it was run in.
-        exclude: folder.join(exclude),
+        common,
         index: folder.join(index),
+    })
+}
+
+/// The real path of the folder `common`, only when it is of the repository of `folder`:
+/// it is in the work tree `top`, or it names that work tree, as for a linked worktree
+/// with the Git folder `own` and for a submodule.
+fn common_folder(
+    process: &GitProcess,
+    folder: &Path,
+    top: &Path,
+    own: &Path,
+    common: &Path,
+) -> Result<PathBuf, String> {
+    let real = |path: &Path| {
+        fs::canonicalize(path).map_err(|e| exclude::refused(&safe_inline(io_cause(&e))))
+    };
+    let top = real(top)?;
+    // A `.git` file can lead Git to a work tree elsewhere.
+    if !real(folder)?.starts_with(&top) {
+        return Err(exclude::refused(OUTSIDE_TREE));
+    }
+    let (own, common) = (real(own)?, real(common)?);
+    if common.starts_with(&top)
+        || is_linked_worktree(&top, &own, &common)
+        || is_submodule(process, folder, &top, &common)?
+    {
+        Ok(common)
+    } else {
+        Err(exclude::refused(NOT_OF_TREE))
+    }
+}
+
+/// Whether `own` is the folder of a linked worktree in `common`, and its `gitdir` file
+/// names the `.git` file of the work tree `top`. All three are real paths.
+fn is_linked_worktree(top: &Path, own: &Path, common: &Path) -> bool {
+    let dot_git = top.join(".git");
+    own.parent() == Some(&common.join("worktrees"))
+        && fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.is_file())
+        && text_of(&own.join("gitdir"), MAX_PLACE_BYTES).is_some_and(|text| {
+            let named = own.join(text.trim_end_matches(['\n', '\r']));
+            fs::canonicalize(named).is_ok_and(|named| named == dot_git)
+        })
+}
+
+/// Whether the config file of `common` names `top` as its work tree, as that of a
+/// submodule does. Both are real paths.
+fn is_submodule(
+    process: &GitProcess,
+    folder: &Path,
+    top: &Path,
+    common: &Path,
+) -> Result<bool, String> {
+    let Some(config) = text_of(&common.join("config"), MAX_CONFIG_BYTES) else {
+        return Ok(false);
+    };
+    // Git reads the text from its input: this one file, with no includes.
+    let args = [
+        "config",
+        "--file",
+        "-",
+        "--no-includes",
+        "--null",
+        "--get",
+        "core.worktree",
+    ];
+    // Exit code 1: the file does not name a work tree.
+    let said = process
+        .run_accepting(
+            &[0, 1],
+            Some(folder),
+            &args,
+            Stdio::piped(),
+            NO_CONFIG,
+            move |out, child_in| exchange(out, child_in, config.as_bytes(), MAX_PLACE_BYTES),
+        )
+        .map_err(|error| exclude::refused(&reason(error)))?;
+    Ok(said
+        .split(|byte| *byte == 0)
+        .next()
+        .and_then(|tree| std::str::from_utf8(tree).ok())
+        .filter(|tree| !tree.is_empty())
+        .is_some_and(|tree| fs::canonicalize(common.join(tree)).is_ok_and(|tree| tree == top)))
+}
+
+/// The text of the regular file `path`, which is not a link and has at most `cap` bytes.
+fn text_of(path: &Path, cap: u64) -> Option<String> {
+    match read_capped(&WriteTarget::as_typed(path.to_owned()), cap) {
+        Ok(Some(CappedRead::Bytes { bytes, .. })) => String::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
+/// Send `input` to Git and read at most `cap` bytes of its answer.
+fn exchange(
+    out: ChildStdout,
+    child_in: Option<ChildStdin>,
+    input: &[u8],
+    cap: u64,
+) -> Result<Vec<u8>, MdsError> {
+    let mut child_in = child_in.ok_or_else(|| git_error(PIPE_ERROR))?;
+    // Git can answer while it reads, so both pipes are served at one time.
+    thread::scope(|scope| {
+        let sent = scope.spawn(move || child_in.write_all(input));
+        let said = all_of(out, cap);
+        let sent = sent.join().map_err(|_| git_error(PIPE_ERROR))?;
+        sent.map_err(|_| git_error(PIPE_ERROR))?;
+        said
     })
 }
 
@@ -696,17 +820,7 @@ fn ignored<'a>(
             &args,
             Stdio::piped(),
             NO_IGNORE_ANSWER,
-            move |out, child_in| {
-                let mut child_in = child_in.ok_or_else(|| git_error(PIPE_ERROR))?;
-                // Git answers while it reads, so both pipes are served at one time.
-                thread::scope(|scope| {
-                    let sent = scope.spawn(move || child_in.write_all(&input));
-                    let said = all_of(out, MAX_NAMES_BYTES);
-                    let sent = sent.join().map_err(|_| git_error(PIPE_ERROR))?;
-                    sent.map_err(|_| git_error(PIPE_ERROR))?;
-                    said
-                })
-            },
+            move |out, child_in| exchange(out, child_in, &input, MAX_NAMES_BYTES),
         )
         .map_err(reason)?;
     Ok(names_of(&said))

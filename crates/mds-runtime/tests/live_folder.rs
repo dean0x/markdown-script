@@ -544,19 +544,8 @@ impl Repo {
         fs::read_to_string(self.exclude_file()).unwrap()
     }
 
-    /// Ask about `pages`, each of which also goes into the block.
     fn ask_in(&self, folder: &Path, id: &str, pages: &[&str]) -> Answers {
-        let pages: BTreeSet<String> = pages.iter().map(|page| (*page).to_owned()).collect();
-        ask(
-            &program(self.home()),
-            &Question {
-                folder,
-                id,
-                pages: &pages,
-                block: &pages,
-                during: &|| {},
-            },
-        )
+        ask_for(self.home(), folder, id, pages)
     }
 
     fn ask(&self, pages: &[&str]) -> Answers {
@@ -587,6 +576,21 @@ impl Repo {
         self.git(&["add", "-f", rel]);
         self.git(&["commit", "-qm", "a file"]);
     }
+}
+
+/// Ask about `pages` of `folder`, each of which also goes into the block.
+fn ask_for(home: &Path, folder: &Path, id: &str, pages: &[&str]) -> Answers {
+    let pages: BTreeSet<String> = pages.iter().map(|page| (*page).to_owned()).collect();
+    ask(
+        &program(home),
+        &Question {
+            folder,
+            id,
+            pages: &pages,
+            block: &pages,
+            during: &|| {},
+        },
+    )
 }
 
 #[test]
@@ -798,7 +802,7 @@ fn two_writers_of_the_exclude_file_lose_no_block() {
     let file = temp.path().join("info/exclude");
     let pages: BTreeSet<String> = ["node".to_owned()].into();
     let update = |id: &str, between: &mut dyn FnMut()| {
-        exclude::write_block(&file, id, "", &pages, &|_| true, between)
+        exclude::write_block(temp.path(), id, "", &pages, &|_| true, between)
     };
     for there in [false, true] {
         if there {
@@ -840,6 +844,187 @@ fn an_exclude_file_that_is_a_link_is_not_written() {
     let refused = repo.refused(&["node"]);
     assert!(refused[0].1.contains("exclude"), "{refused:?}");
     assert_eq!(fs::read_to_string(&target).unwrap(), "mine\n");
+}
+
+/// How each reason starts when `mds` does not write the exclude file.
+const NO_EXCLUDE: &str = "the exclude file of Git can not be written";
+
+/// Ask about one page of `folder`: it is not admitted, and `exclude` keeps its bytes.
+#[track_caller]
+fn refused_and_unchanged(home: &Path, folder: &Path, exclude: &Path) {
+    let before = fs::read(exclude).unwrap();
+    let answers = ask_for(home, folder, "a1", &["node"]);
+    let why = answers.pages["node"].answer.clone().unwrap_err();
+    assert!(why.starts_with(NO_EXCLUDE), "{why}");
+    assert_eq!(answers.failed, Some(why));
+    assert_eq!(fs::read(exclude).unwrap(), before);
+}
+
+/// A repository with one commit at `<home>/<name>`, to add to another one.
+fn library(home: &Path, name: &str) -> PathBuf {
+    let library = init(home, &home.join(name));
+    fs::write(library.join("seed"), "x").unwrap();
+    git(home, &library, &["add", "seed"]);
+    git(home, &library, &["commit", "-qm", "a file"]);
+    library
+}
+
+/// A repository with a linked worktree `second` and a submodule `sub`.
+fn repository_with_a_worktree_and_a_submodule() -> Repo {
+    let repo = Repo::with("notes");
+    repo.write("seed", "x");
+    repo.commit("seed");
+    repo.git(&["worktree", "add", "-q", "-b", "other", "../second"]);
+    library(repo.home(), "lib");
+    repo.git(&["submodule", "--quiet", "add", "../lib", "sub"]);
+    repo
+}
+
+/// A new folder `<home>/<name>` whose `.git` file names the folder `gitdir`.
+fn folder_with_a_git_file(home: &Path, name: &str, gitdir: &str) -> PathBuf {
+    let folder = home.join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+    folder
+}
+
+#[test]
+fn a_git_file_that_names_another_repository_writes_nothing_there() {
+    let other = repository_with_a_worktree_and_a_submodule();
+    let data = other.top.join(".git");
+    for (name, gitdir, exclude) in [
+        ("main", "../repo/.git", "info/exclude"),
+        ("worktree", "../repo/.git/worktrees/second", "info/exclude"),
+        (
+            "submodule",
+            "../repo/.git/modules/sub",
+            "modules/sub/info/exclude",
+        ),
+    ] {
+        let folder = folder_with_a_git_file(other.home(), name, gitdir);
+        refused_and_unchanged(other.home(), &folder, &data.join(exclude));
+    }
+}
+
+#[test]
+fn a_commondir_file_that_names_another_repository_writes_nothing_there() {
+    let other = repository_with_a_worktree_and_a_submodule();
+    let data = other.top.join(".git");
+    for (name, common) in [("main", ""), ("submodule", "modules/sub")] {
+        let folder = init(other.home(), &other.home().join(name));
+        fs::write(
+            folder.join(".git/commondir"),
+            format!("../../repo/.git/{common}\n"),
+        )
+        .unwrap();
+        let exclude = data.join(common).join("info/exclude");
+        refused_and_unchanged(other.home(), &folder, &exclude);
+    }
+}
+
+#[test]
+fn a_data_folder_that_says_it_is_a_linked_worktree_writes_nothing_there() {
+    // Its `gitdir` file names this work tree, but it is not a folder of the repository.
+    let other = repository_with_a_worktree_and_a_submodule();
+    let folder = folder_with_a_git_file(other.home(), "unpacked", "data");
+    fs::create_dir(folder.join("data")).unwrap();
+    for (file, text) in [
+        ("HEAD", "ref: refs/heads/main\n"),
+        ("commondir", "../../repo/.git\n"),
+        ("gitdir", "../.git\n"),
+    ] {
+        fs::write(folder.join("data").join(file), text).unwrap();
+    }
+    refused_and_unchanged(other.home(), &folder, &other.exclude_file());
+}
+
+#[test]
+fn a_git_folder_that_names_itself_is_no_linked_worktree() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let outer = home.join("outer");
+    git(home, home, &["init", "-q", "--bare", "outer"]);
+    let folder = init(home, &outer.join("worktrees"));
+    fs::write(folder.join(".git/commondir"), "../..\n").unwrap();
+    fs::write(folder.join(".git/gitdir"), ".\n").unwrap();
+    refused_and_unchanged(home, &folder, &outer.join("info/exclude"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_link_to_another_repository_writes_nothing_there() {
+    let other = Repo::with("notes");
+    let folder = other.home().join("unpacked");
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(other.top.join(".git"), folder.join(".git")).unwrap();
+    refused_and_unchanged(other.home(), &folder, &other.exclude_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_info_folder_that_is_a_link_is_not_written_through() {
+    let repo = Repo::with("notes");
+    let outside = repo.home().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::remove_dir_all(repo.top.join(".git/info")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.top.join(".git/info")).unwrap();
+    let refused = repo.refused(&["node"]);
+    assert!(refused[0].1.starts_with(NO_EXCLUDE), "{refused:?}");
+    assert!(refused[0].1.contains("info"), "{refused:?}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn each_repository_of_the_folder_itself_ignores_its_pages() {
+    let repo = repository_with_a_worktree_and_a_submodule();
+    let home = repo.home().to_path_buf();
+    let bare_info = Repo::with("notes");
+    fs::remove_dir_all(bare_info.top.join(".git/info")).unwrap();
+    git(
+        &home,
+        &repo.top.join("sub"),
+        &["worktree", "add", "-q", "-b", "other", "../../sub-second"],
+    );
+    for (kind, home, tree) in [
+        ("a repository", home.as_path(), repo.top.clone()),
+        ("no info folder", bare_info.home(), bare_info.top.clone()),
+        ("a linked worktree", &home, home.join("second")),
+        ("a submodule", &home, repo.top.join("sub")),
+        ("a worktree of a submodule", &home, home.join("sub-second")),
+    ] {
+        let folder = tree.join("notes");
+        fs::create_dir_all(&folder).unwrap();
+        let answers = ask_for(home, &folder, "a1", &["node"]);
+        assert_eq!(answers.pages["node"].answer, Ok(()), "{kind}");
+        fs::write(folder.join("node.md"), "a page").unwrap();
+        let new = status(home, &tree);
+        assert!(
+            !new.iter().any(|line| line.contains("node.md")),
+            "{kind}: {new:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_of_a_repository_over_its_size_limit_is_not_read() {
+    let repo = repository_with_a_worktree_and_a_submodule();
+    for (file, bytes, tree) in [
+        ("modules/sub/config", 1024 * 1024, repo.top.join("sub")),
+        (
+            "worktrees/second/gitdir",
+            64 * 1024,
+            repo.home().join("second"),
+        ),
+    ] {
+        let file = repo.top.join(".git").join(file);
+        let mut text = fs::read(&file).unwrap();
+        // Empty lines change nothing for Git.
+        text.resize(text.len() + bytes, b'\n');
+        fs::write(&file, text).unwrap();
+        let answers = ask_for(repo.home(), &tree, "a1", &["node"]);
+        let why = answers.pages["node"].answer.clone().unwrap_err();
+        assert!(why.starts_with(NO_EXCLUDE), "{why}");
+    }
 }
 
 #[test]
