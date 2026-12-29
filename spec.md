@@ -1779,13 +1779,15 @@ host secrets. The core checks each request against it before the request leaves 
   through other entries. A policy with a closed list of these records
   (`NetworkPolicy::with_closed_list`) refuses a request that no record covers with
   `mds::network_denied` (`closed-list`), before any send and before a stored response is used.
+  It also refuses a redirect to an origin that no record of the entry names. A value with no
+  known source fails the same way.
   A record from these list functions also holds a hash of each part of the fixed text of the
   request (`FixedText`): the address (the URL up to the first `?`), the query, the headers and
   the body, as the template declares them. Such a record covers only a request with the same
   text. A record with no hashes (`EntrySends::new`) covers each fixed text.
-  It also refuses a redirect to an origin that no record of the entry names. A value with no
-  known source fails the same way. A list only narrows the policy. A policy with no closed
-  list does not change. The CLI, Node and Python have no closed list. Tests:
+  A list only narrows the policy. A policy with no closed list does not change. The commands
+  of live pages (`mds start`) use a closed list. The other commands, Node and Python have
+  none. Tests:
   `what_leaves.rs`.
 - **Narrowing.** A host can make a narrower policy from a wider one. Each item must permit no
   request that the wider list refuses, and the import opt-in can be on only when the wider
