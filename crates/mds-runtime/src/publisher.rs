@@ -12,10 +12,14 @@
 //! The order of a publish: make the text, drop a result that is older than the newest
 //! one of its page, give the text to the writer, switch the snapshot, wake the waiters.
 //!
-//! Locks: those of the job queue, of the permits, of the snapshot switch, of the files
-//! ([`crate::snapshot`]) and of the values. No thread holds two of them at one time, and
-//! none is held during a compile, a send or a write. The pages belong to the publisher
-//! thread alone and have no lock.
+//! A bad page harms no other one. A panic, caught by the [`Guard`] of the host, breaks
+//! that page only. A compile that ends the whole program leaves a note on disk, so the
+//! next start does not make the same compile again.
+//!
+//! Locks: those of the job queue, of the permits, of the notes, of the snapshot switch,
+//! of the files ([`crate::snapshot`]) and of the values. No thread holds two of them at
+//! one time, and none is held during a compile, a send or a write. The pages belong to
+//! the publisher thread alone and have no lock.
 //!
 //! No error and no `Debug` shows the text of a page or a value.
 
@@ -31,8 +35,11 @@ use mds::{CompileResult, CompiledOutput, Date, EntrySends, Request, RequestId, R
 use mds_fetch::Driver;
 
 use crate::jobs::{Finished, Jobs, Round, Work};
+use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
-use crate::page::{new_day_at, Broken, Compiled, Good, Held, PageValue, Refused, Source, State};
+use crate::page::{
+    new_day_at, Broken, Compiled, Good, Held, PageValue, Refused, Source, State, CRASH_CODE,
+};
 use crate::policy::folder_policy;
 use crate::refresh::{same, Change, Clock, Given, Mark, Outcome, StartError, ValueError, Values};
 use crate::snapshot::{Files, PageView, Published, Shown, Snapshot};
@@ -42,6 +49,9 @@ use crate::trust::{self, Check, Grant};
 
 pub use crate::jobs::{Guard, Permits, MAX_COMPILES, MAX_COMPILES_OF_FOLDER};
 
+/// The error of a page whose compile ended the program.
+const CRASHED: &str = "The program stopped while it made this page. The page waits until its \
+                       template or a file that it reads changes.";
 /// The most values that one page asks for in its rounds.
 const MAX_ANSWERS: usize = 128;
 /// The most changes that one revision takes from the queue.
@@ -206,6 +216,12 @@ struct Page {
     template: String,
     /// A new compile is due.
     dirty: bool,
+    /// Its compile ended the program: it is not made until one of these files changes.
+    blocked: Option<Vec<Hashed>>,
+    /// It can be the page whose compile ended the program, so it is compiled alone.
+    suspect: bool,
+    /// The files that the last good compile read.
+    read: Vec<String>,
     /// The revision of the newest result.
     landed: u64,
     drive: Option<Drive>,
@@ -232,6 +248,9 @@ impl Page {
         Self {
             template,
             dirty: true,
+            blocked: None,
+            suspect: false,
+            read: Vec::new(),
             landed: 0,
             drive: None,
             checks: HashSet::new(),
@@ -312,6 +331,9 @@ struct Core {
     views: BTreeMap<String, Arc<PageView>>,
     published: Arc<Published>,
     jobs: Arc<Jobs>,
+    notes: Arc<Notes>,
+    /// What earlier runs say about pages that are not listed yet.
+    earlier: HashMap<String, Earlier>,
     /// The rounds that are queued or run.
     outstanding: usize,
     settles: Vec<Sender<()>>,
@@ -396,7 +418,10 @@ impl Core {
                 let _ = self.host.writer.remove(&name);
             }
         }
+        let mut crashed = Vec::new();
         for spec in specs {
+            let earlier = self.earlier.remove(&spec.name);
+            let now = self.now();
             let page = self
                 .pages
                 .entry(spec.name.clone())
@@ -405,7 +430,32 @@ impl Core {
                     landed: self.revision,
                     ..Page::new(spec.template.clone())
                 });
+            match earlier {
+                Some(Earlier::Blocked(files)) => {
+                    let same = files.iter().any(|(file, _)| *file == spec.template);
+                    if same && !self.notes.changed(&files) {
+                        page.blocked = Some(files);
+                        page.basis = Basis::Fixed(fixed(CRASH_CODE, now));
+                        page.error = Some(CRASHED.to_owned());
+                        crashed.push(spec.name.clone());
+                    } else {
+                        self.notes.release(&spec.name);
+                    }
+                }
+                Some(Earlier::Suspect(files)) => {
+                    page.suspect = true;
+                    page.read = files
+                        .into_iter()
+                        .map(|(file, _)| file)
+                        .filter(|file| *file != spec.template)
+                        .collect();
+                }
+                None => {}
+            }
             if page.template != spec.template {
+                if page.blocked.take().is_some() {
+                    self.notes.release(&spec.name);
+                }
                 page.template = spec.template;
                 // No result of the old template comes back.
                 (page.drive, page.dirty, page.landed) = (None, true, self.revision);
@@ -414,11 +464,21 @@ impl Core {
                 .insert(spec.name.clone(), Arc::new(page.view(&spec.name)));
         }
         self.switch();
+        for name in crashed {
+            self.render(&name);
+        }
     }
 
     fn changed_files(&mut self, changed: &[PathBuf]) {
         self.files = self.files.without(changed);
-        for page in self.pages.values_mut() {
+        for (name, page) in &mut self.pages {
+            if let Some(files) = &page.blocked {
+                if self.notes.changed(files) {
+                    (page.blocked, page.dirty) = (None, true);
+                    self.notes.release(name);
+                }
+                continue;
+            }
             // A page with no good compile can see any change.
             page.dirty |= match &page.basis {
                 Basis::Compiled(kept) => page.drive.is_some() || kept.sees(changed),
@@ -461,10 +521,14 @@ impl Core {
     /// Queue the next compile of each page that is due for one.
     fn dispatch(&mut self) {
         let Some(day) = self.today() else { return };
-        for (name, page) in &mut self.pages {
-            if !page.dirty || !page.checks.is_empty() {
-                continue;
-            }
+        let mut due: Vec<(&String, &mut Page)> = self
+            .pages
+            .iter_mut()
+            .filter(|(_, page)| page.dirty && page.checks.is_empty() && page.blocked.is_none())
+            .collect();
+        // A suspect is queued before the others, which then wait for it.
+        due.sort_by_key(|(_, page)| !page.suspect);
+        for (name, page) in due {
             page.dirty = false;
             let drive = Drive {
                 revision: self.revision,
@@ -482,7 +546,8 @@ impl Core {
                 &self.rights,
                 &self.folder,
                 self.host.own_port,
-            );
+            )
+            .noted(&page.read, page.suspect);
             page.drive = Some(drive);
             if self.jobs.push(work) {
                 self.outstanding += 1;
@@ -568,7 +633,8 @@ impl Core {
                 &self.rights,
                 &self.folder,
                 self.host.own_port,
-            );
+            )
+            .noted(&page.read, page.suspect);
             if self.jobs.push(work) {
                 self.outstanding += 1;
             }
@@ -594,6 +660,11 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
+        // A compile that is over did not end the program.
+        if page.suspect && matches!(round, Round::Done(_) | Round::Failed(_) | Round::Panicked) {
+            page.suspect = false;
+            self.notes.release(name);
+        }
         // A result of an old yes, or older than the newest result of the page.
         if mark != self.rights.mark || revision < page.landed {
             return;
@@ -674,6 +745,7 @@ impl Core {
                 })
             })
             .collect();
+        page.read = done.result.dependencies.clone();
         // A compile that read a value it did not get is made again.
         let Some(used) = used else {
             page.dirty = true;
@@ -1108,6 +1180,7 @@ impl Core {
     /// pages that the writer did not take.
     fn stop(&mut self) -> Vec<String> {
         self.jobs.stop();
+        self.notes.end_all();
         self.host.permits.wake();
         self.values.stop();
         let since = self.now();
@@ -1173,6 +1246,8 @@ fn work_of(
         page: name.to_owned(),
         revision: drive.revision,
         mark: rights.mark,
+        read: vec![template.to_owned()],
+        alone: false,
         entry: template
             .split('/')
             .fold(folder.path().to_owned(), |path: PathBuf, part| {
@@ -1325,6 +1400,8 @@ impl Publisher {
             let _ = landed.send(Event::Landed(id, result.clone()));
         });
         let rights = permit(&values, grant, host.own_port)?;
+        let notes = Arc::new(Notes::of_folder(&folder).map_err(StartError::State)?);
+        let earlier = notes.earlier().map_err(StartError::State)?;
         let jobs = Arc::new(Jobs::default());
         let published = Arc::new(Published::new());
         let core = Core {
@@ -1340,16 +1417,19 @@ impl Publisher {
             views: BTreeMap::new(),
             published: Arc::clone(&published),
             jobs: Arc::clone(&jobs),
+            notes: Arc::clone(&notes),
+            earlier,
             outstanding: 0,
             settles: Vec::new(),
             stale: false,
         };
         for _ in 0..MAX_COMPILES_OF_FOLDER {
             let (jobs, done) = (Arc::clone(&jobs), events.clone());
+            let notes = Arc::clone(&notes);
             let (permits, guard) = (Arc::clone(&core.host.permits), Arc::clone(&core.host.guard));
             thread::Builder::new()
                 .name("mds-compile".to_owned())
-                .spawn(move || jobs.work(&permits, guard.as_ref(), &done))
+                .spawn(move || jobs.work(&permits, guard.as_ref(), &notes, &done))
                 .map_err(|error| {
                     core.jobs.stop();
                     StartError::Thread(error)

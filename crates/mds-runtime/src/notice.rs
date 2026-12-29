@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mds::Date;
 
-use crate::page::{safe_label, Broken, Cause, Confirmed, Good, Kept, Reason, State};
+use crate::page::{safe_label, Broken, Cause, Confirmed, Good, Kept, Reason, State, CRASH_CODE};
 use crate::refresh::{Fault, ValueError};
 use crate::store::{CacheRefused, Full};
 use crate::text::safe_inline;
@@ -120,6 +120,14 @@ fn no_answer(cause: &Cause) -> String {
 }
 
 fn broken(template: &Broken) -> String {
+    if template.code == CRASH_CODE {
+        return format!(
+            "No answer now. The program stopped while it made this page, since {}. The page \
+             waits until its template or a file that it reads changes. Do not use an earlier \
+             copy.",
+            utc(template.since)
+        );
+    }
     let line = template
         .line
         .map(|number| format!(", line {number}"))

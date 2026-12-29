@@ -24,6 +24,8 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const DAY_SPREAD_SECONDS: u64 = 60 * 60;
 /// The code of a page whose compile panicked.
 const PANIC_CODE: &str = "mds::internal";
+/// The code of a page whose compile ended the program.
+pub(crate) const CRASH_CODE: &str = "mds::live_crash";
 
 /// The entry of a value and the origin that it is from.
 #[derive(Clone, Debug)]

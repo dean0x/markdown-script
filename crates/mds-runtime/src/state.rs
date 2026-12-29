@@ -306,6 +306,11 @@ impl LiveFolder {
         self.state.child("values")
     }
 
+    /// The folder of the notes about compiles, made when it is missing.
+    pub(crate) fn notes_folder(&self) -> Result<Dir, StateError> {
+        self.state.child("notes")
+    }
+
     /// Become the one owner of the folder, until the lock is dropped or the process
     /// ends.
     ///

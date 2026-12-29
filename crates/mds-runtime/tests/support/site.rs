@@ -341,6 +341,17 @@ impl Site {
         }
     }
 
+    /// The same folder and files for the program that runs next, with a guard of its
+    /// own.
+    pub fn after_a_crash(&self) -> Site {
+        Site {
+            folder: Arc::clone(&self.folder),
+            clock: Arc::clone(&self.clock),
+            writer: Arc::clone(&self.writer),
+            checks: Arc::default(),
+        }
+    }
+
     pub fn start(&self, pages: &[&str]) -> Publisher {
         self.start_with(&Permits::new(), pages)
     }

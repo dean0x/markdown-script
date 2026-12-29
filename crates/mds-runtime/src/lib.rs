@@ -9,6 +9,7 @@
 #[doc(hidden)]
 pub mod base;
 mod jobs;
+mod notes;
 #[doc(hidden)]
 pub mod notice;
 #[doc(hidden)]

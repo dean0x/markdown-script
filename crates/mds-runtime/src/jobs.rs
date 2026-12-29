@@ -17,6 +17,7 @@ use mds::{
 };
 use mds_fetch::{Driven, Driver};
 
+use crate::notes::Notes;
 use crate::page::Source;
 use crate::refresh::{Given, Mark};
 use crate::snapshot::Files;
@@ -106,8 +107,22 @@ pub(crate) struct Work {
     pub(crate) grant: Arc<Grant>,
     pub(crate) own_port: u16,
     pub(crate) day: Date,
+    /// The files that the note of this compile names.
+    pub(crate) read: Vec<String>,
+    /// No other compile of the folder runs beside this one.
+    pub(crate) alone: bool,
     /// The values that the rounds before this one asked for.
     pub(crate) values: HashMap<RequestId, (Source, Given)>,
+}
+
+impl Work {
+    /// The round with what its note names besides the template, and whether it runs
+    /// alone.
+    pub(crate) fn noted(mut self, read: &[String], alone: bool) -> Self {
+        self.read.extend_from_slice(read);
+        self.alone = alone;
+        self
+    }
 }
 
 /// What one round gave.
@@ -139,15 +154,36 @@ struct Queue {
     /// At most one round of each page, in the order in which they came.
     waiting: Vec<Work>,
     running: HashMap<String, usize>,
+    /// The round that runs is one that runs alone.
+    alone_runs: bool,
 }
 
 impl Queue {
     /// The first round that may start now.
     fn next(&self) -> Option<usize> {
-        self.waiting
+        let waiting = self
+            .waiting
             .iter()
-            .position(|work| self.running.get(&work.page) < Some(&MAX_RUNS_OF_PAGE))
+            .map(|work| (work.page.as_str(), work.alone));
+        first_to_start(waiting, &self.running, self.alone_runs)
     }
+}
+
+/// The place in `waiting`, each a page and whether it runs alone, of the first round
+/// that may start. A round that runs alone comes before all others, once nothing else
+/// runs.
+fn first_to_start<'a>(
+    mut waiting: impl Iterator<Item = (&'a str, bool)> + Clone,
+    running: &HashMap<String, usize>,
+    alone_runs: bool,
+) -> Option<usize> {
+    if let Some(alone) = waiting.clone().position(|(_, alone)| alone) {
+        return running.is_empty().then_some(alone);
+    }
+    if alone_runs {
+        return None;
+    }
+    waiting.position(|(page, _)| running.get(page) < Some(&MAX_RUNS_OF_PAGE))
 }
 
 #[derive(Default)]
@@ -212,11 +248,14 @@ impl Jobs {
         let index = queue.next()?;
         let work = queue.waiting.remove(index);
         *queue.running.entry(work.page.clone()).or_default() += 1;
+        queue.alone_runs |= work.alone;
         Some(work)
     }
 
     fn finished(&self, page: &str) {
         let mut queue = held(&self.queue);
+        // A round that runs alone is the only one that runs.
+        queue.alone_runs = false;
         if let Some(count) = queue.running.get_mut(page) {
             *count -= 1;
             if *count == 0 {
@@ -231,6 +270,7 @@ impl Jobs {
         &self,
         permits: &Permits,
         guard: &dyn Guard,
+        notes: &Notes,
         done: &Sender<E>,
     ) {
         while self.ready() {
@@ -241,7 +281,20 @@ impl Jobs {
                 continue;
             };
             let page = work.page.clone();
-            let finished = run(work, guard);
+            let finished = match notes.begin(&page, &work.read) {
+                // A stop that came now removes the note, or this does.
+                Ok(note) if self.stopping.load(Ordering::SeqCst) => {
+                    notes.end(&note);
+                    break;
+                }
+                Ok(note) => {
+                    let finished = run(work, guard);
+                    notes.end(&note);
+                    finished
+                }
+                // A compile that ends the program must be known, so none is made.
+                Err(error) => unmade(&work, error.to_string()),
+            };
             drop(permit);
             self.finished(&page);
             if done.send(finished.into()).is_err() {
@@ -251,9 +304,9 @@ impl Jobs {
     }
 }
 
-/// Run one round behind the guard of the host.
-fn run(work: Work, guard: &dyn Guard) -> Finished {
-    let mut finished = Finished {
+/// A round that has no result yet.
+fn unfinished(work: &Work) -> Finished {
+    Finished {
         page: work.page.clone(),
         revision: work.revision,
         mark: work.mark,
@@ -264,7 +317,19 @@ fn run(work: Work, guard: &dyn Guard) -> Finished {
         header: RuntimeHeader::default(),
         sends: None,
         round: Round::Panicked,
-    };
+    }
+}
+
+fn unmade(work: &Work, message: String) -> Finished {
+    Finished {
+        round: Round::Failed(MdsError::Io { message }),
+        ..unfinished(work)
+    }
+}
+
+/// Run one round behind the guard of the host.
+fn run(work: Work, guard: &dyn Guard) -> Finished {
+    let mut finished = unfinished(&work);
     let mut round = None;
     let panicked = guard.run(&work.page, &mut || {
         round = Some(compile(&work, &mut finished).unwrap_or_else(Round::Failed));
@@ -309,4 +374,37 @@ fn compile(work: &Work, finished: &mut Finished) -> Result<Round, MdsError> {
         // A result that this code does not know gives no page.
         _ => return Err(MdsError::Internal),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(
+        waiting: &[(&str, bool)],
+        running: &[(&str, usize)],
+        alone_runs: bool,
+    ) -> Option<usize> {
+        let running = running
+            .iter()
+            .map(|(page, count)| ((*page).to_owned(), *count))
+            .collect();
+        first_to_start(waiting.iter().copied(), &running, alone_runs)
+    }
+
+    #[test]
+    fn a_round_that_runs_alone_comes_first_and_has_no_other_beside_it() {
+        let waiting = [("a", false), ("b", true)];
+        assert_eq!(start(&waiting, &[], false), Some(1));
+        assert_eq!(start(&waiting, &[("c", 1)], false), None);
+        assert_eq!(start(&[("a", false)], &[("b", 1)], true), None);
+        assert_eq!(start(&[("a", false)], &[("b", 1)], false), Some(0));
+    }
+
+    #[test]
+    fn a_page_runs_at_most_two_compiles_at_one_time() {
+        let waiting = [("a", false), ("b", false)];
+        assert_eq!(start(&waiting, &[("a", 1)], false), Some(0));
+        assert_eq!(start(&waiting, &[("a", 2)], false), Some(1));
+    }
 }
