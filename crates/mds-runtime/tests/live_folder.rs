@@ -1733,7 +1733,11 @@ fn a_template_that_was_deleted_while_nothing_ran_loses_its_page_at_the_start() {
     running.stop();
     drop(running);
     fs::remove_file(live.path("_templates/b.mds")).unwrap();
-    let running = live.start();
+    // With no look in time, only the start can remove the page.
+    let mut setup = live.setup();
+    setup.watchers = None;
+    setup.look_every = Duration::from_secs(3600);
+    let running = live.start_with(setup);
     live.gone("b.md");
     assert!(running.settle(LIMIT));
     assert!(live.exists("a.md") && live.exists("list/n-x.md") && live.exists("list/n-y.md"));
