@@ -4818,7 +4818,9 @@ use `cache: forever`. A folder has at most 2,000 pages, answer pages included.
 `<!-- live page, made by mds start from <template> -->`
 (`the_notice_stands_after_the_header_under_the_first_heading_or_at_the_top`). `mds` does not
 replace a file of a person, and it keeps a copy of an edit of a live page
-(`an_edited_page_is_kept_and_written_again`). When a template goes, `mds` removes its page only
+(`an_edited_page_is_kept_and_written_again`). It keeps the last 10 edits of a page, each of at most
+10 MiB (`an_edit_that_is_saved_again_is_the_newest_one`,
+`an_edit_that_is_too_large_to_keep_is_not_written_over`). When a template goes, `mds` removes its page only
 while the file has the text that `mds` wrote or the last line of a live page; an edit is kept first.
 Each other file at that name stays, and its name leaves the exclude file
 (`a_template_that_a_person_moves_to_the_name_of_its_page_stays`,

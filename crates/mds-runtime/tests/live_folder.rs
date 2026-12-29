@@ -181,6 +181,35 @@ fn the_same_edit_is_not_kept_two_times() {
 }
 
 #[test]
+fn an_edit_that_is_saved_again_is_the_newest_one() {
+    let pages = Pages::new();
+    let writer = pages.writer();
+    let edit = |round: usize| node(&format!("edit {round}"));
+    let save = |text: &str| {
+        pages.edit("node.md", text);
+        put(&writer, "node", &node("page"));
+    };
+    put(&writer, "node", &node("page"));
+    for round in 1..=MAX_KEPT {
+        save(&edit(round));
+    }
+    save(&edit(1));
+    let listed = writer.report().unwrap().kept;
+    assert_eq!(listed.len(), MAX_KEPT);
+    let last = &listed.last().unwrap().file;
+    assert_eq!(fs::read_to_string(last).unwrap(), edit(1), "by its time");
+    // The newest one saved again changes nothing.
+    let files = pages.state_files("edits");
+    save(&edit(1));
+    assert_eq!(pages.state_files("edits"), files);
+
+    save(&edit(MAX_KEPT + 1));
+    let mut expected: Vec<String> = (3..=MAX_KEPT).map(edit).collect();
+    expected.extend([edit(1), edit(MAX_KEPT + 1)]);
+    assert_eq!(pages.kept(), expected);
+}
+
+#[test]
 fn an_edit_that_is_too_large_to_keep_is_not_written_over() {
     let pages = Pages::new();
     let writer = pages.writer();

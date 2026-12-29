@@ -90,7 +90,8 @@ impl Kept {
         Ok(entries)
     }
 
-    /// Keep `text`, an edit of the page `page`, unless it is kept already.
+    /// Keep `text`, an edit of the page `page`, as the newest one. A text that is kept
+    /// already is there one time.
     ///
     /// # Errors
     ///
@@ -107,7 +108,7 @@ impl Kept {
                 && read_private(&self.folder.file(&entry.file), MAX_KEPT_BYTES)
                     .is_some_and(|kept| text_hash(&kept) == hash)
         };
-        if entries.iter().any(is_kept) {
+        if entries.last().is_some_and(is_kept) {
             return Ok(());
         }
         let named = self.folder.file(format!("{key}.page"));
@@ -129,10 +130,12 @@ impl Kept {
             written = new(number);
         }
         written.map_err(cause)?;
-        let over = (entries.len() + 1).saturating_sub(MAX_KEPT);
-        for oldest in entries.iter().take(over) {
+        // The new file is there, so an older one with the same text can go.
+        let (same, others): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(is_kept);
+        let over = (others.len() + 1).saturating_sub(MAX_KEPT);
+        for old in same.iter().chain(others.iter().take(over)) {
             // One more file than the limit stays until the next edit.
-            let _ = remove_proven(&self.folder.file(&oldest.file), |_| Ok(true));
+            let _ = remove_proven(&self.folder.file(&old.file), |_| Ok(true));
         }
         Ok(())
     }

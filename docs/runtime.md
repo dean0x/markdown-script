@@ -424,7 +424,9 @@ It keeps the name of a file that it can not read.
 - A request of a live page is a `GET` or a `HEAD`.
 - A value from outside is printed as [one safe line](../spec.md#the-safe-line). Its words still reach a model that reads the page.
 - A reader with no clock can not judge an end time.
-- `mds` keeps an edit of a live page. An edit at the same moment as a write of `mds` can be lost.
+- `mds` keeps the last 10 edits of a page, each of at most 10 MiB. A text that you save again counts as the newest.
+- A larger edit stays in the page file, and `mds` does not write the page. `mds status` says why.
+- An edit at the same moment as a write of `mds` can be lost.
 - A live page can not read a value from Git, from an environment variable or from the system.
 - A program that runs as you can change the state folder, and so the yes.
 - On Windows, wait 15 seconds before you make a new folder with the name of a live folder that you deleted, or the old yes stays.
