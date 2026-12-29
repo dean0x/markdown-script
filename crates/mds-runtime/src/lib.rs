@@ -19,6 +19,8 @@ pub mod policy;
 #[doc(hidden)]
 pub mod refresh;
 #[doc(hidden)]
+pub mod snapshot;
+#[doc(hidden)]
 pub mod state;
 #[doc(hidden)]
 pub mod store;
