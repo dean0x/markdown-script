@@ -11,6 +11,8 @@
 //!
 //! The order of a publish: make the text, drop a result that is older than the newest
 //! one of its page, give the text to the writer, switch the snapshot, wake the waiters.
+//! A writer that can not take a page yet answers "later": the page shows what its file
+//! has, and the writer says when it can take it.
 //! A page with one question has a page for each answer and a list page (`family`):
 //! those are shown together at the end of a round.
 //!
@@ -79,10 +81,23 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// The first try after a write that the writer refused, and the longest wait.
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
+/// The next try of a page that the writer takes later, if it says nothing.
+const LATER_AGAIN: Duration = Duration::from_secs(30);
+/// The longest wait of a stop for the pages that the writer takes later.
+const STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// Why the writer did not take a page. The text is one line for status.
+/// Why the writer did not take a page.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WriteRefused(pub String);
+pub enum WriteRefused {
+    /// The text is one line for status.
+    Failed(String),
+    /// The writer can not take the page yet, and it says when it can: no error.
+    Later,
+}
+
+/// What a writer calls with the names of the pages that it answered later and can take
+/// now.
+pub type Ready = Box<dyn Fn(Vec<String>) + Send + Sync>;
 
 /// Who writes the files of the live folder. Each call comes from the publisher thread.
 pub trait PageWriter: Send + Sync + 'static {
@@ -107,6 +122,14 @@ pub trait PageWriter: Send + Sync + 'static {
     ///
     /// [`WriteRefused`].
     fn remove(&self, page: &str) -> Result<(), WriteRefused>;
+
+    /// Called once at the start: the writer keeps `ready` for the pages that it answers
+    /// later.
+    fn on_ready(&self, _ready: Ready) {}
+
+    /// Wait, at most `limit`, while the writer still looks at one of `pages`, which it
+    /// answered later.
+    fn await_later(&self, _pages: &[String], _limit: Duration) {}
 }
 
 /// One page of the folder.
@@ -133,6 +156,7 @@ enum Event {
     Pages(Vec<PageSpec>),
     Files(Vec<PathBuf>),
     Grant(Box<Grant>),
+    WriteAgain(Vec<String>),
     Wake,
     Landed(RequestId, Result<Outcome, ValueError>),
     Compiled(Box<Finished>),
@@ -226,6 +250,7 @@ struct Drive {
 
 struct Retry {
     at: SystemTime,
+    /// The wait after the last failed write; zero when none failed.
     delay: Duration,
 }
 
@@ -251,6 +276,10 @@ struct Page {
     error: Option<String>,
     refused: Option<String>,
     retry: Option<Retry>,
+    /// The file is to be written, also with the shown text.
+    unwritten: bool,
+    /// The writer answered the last write with "later".
+    later: bool,
     /// When the state can change with no word from anywhere.
     next: Option<SystemTime>,
     sends: Vec<EntrySends>,
@@ -284,6 +313,8 @@ impl Page {
             error: None,
             refused: None,
             retry: None,
+            unwritten: false,
+            later: false,
             next: None,
             sends: Vec::new(),
             missing: HashMap::new(),
@@ -428,6 +459,11 @@ impl Core {
             Event::Pages(pages) => self.list(pages),
             Event::Files(changed) => self.changed_files(&changed),
             Event::Grant(grant) => self.regrant(*grant),
+            Event::WriteAgain(names) => {
+                for name in &names {
+                    self.write_again(name);
+                }
+            }
             Event::Wake | Event::Stop(_) => {}
             Event::Landed(id, result) => self.landed(id, &result),
             Event::Compiled(finished) => self.compiled(*finished),
@@ -1139,6 +1175,20 @@ impl Core {
         self.write(name);
     }
 
+    /// Write the page now, whatever its file held and however long its next try was to
+    /// wait.
+    fn write_again(&mut self, name: &str) {
+        let now = self.now();
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        page.unwritten = true;
+        if let Some(retry) = &mut page.retry {
+            retry.at = now;
+        }
+        self.write(name);
+    }
+
     /// Give the text of the page to the writer, and then show it.
     fn write(&mut self, name: &str) {
         let (now, revision) = (self.now(), self.revision);
@@ -1156,32 +1206,50 @@ impl Core {
             .shown
             .as_ref()
             .is_some_and(|shown| *shown.text == *text);
-        if same_text {
+        if same_text && !page.unwritten {
             page.retry = None;
             page.refused = None;
         } else {
             match self.host.writer.write(name, &text) {
                 Ok(()) => {
-                    page.shown = Some(Shown {
-                        text: text.into(),
-                        version: state.version(),
-                        end: match &state {
-                            State::Now {
-                                good: Good::Until(end),
-                                ..
-                            } => Some(*end),
-                            _ => None,
-                        },
-                        state,
-                        revision,
-                    });
-                    page.retry = None;
-                    page.refused = None;
+                    // A text that is written again is shown as it was.
+                    if !same_text {
+                        page.shown = Some(Shown {
+                            text: text.into(),
+                            version: state.version(),
+                            end: match &state {
+                                State::Now {
+                                    good: Good::Until(end),
+                                    ..
+                                } => Some(*end),
+                                _ => None,
+                            },
+                            state,
+                            revision,
+                        });
+                    }
+                    (page.retry, page.refused) = (None, None);
+                    (page.unwritten, page.later) = (false, false);
                 }
-                Err(WriteRefused(why)) => {
-                    let delay = page.retry.as_ref().map_or(FIRST_RETRY, |retry| {
-                        retry.delay.saturating_mul(2).min(LONGEST_RETRY)
-                    });
+                // No error, and the wait after a failure does not grow.
+                Err(WriteRefused::Later) => {
+                    page.later = true;
+                    let delay = page
+                        .retry
+                        .as_ref()
+                        .map_or(Duration::ZERO, |retry| retry.delay);
+                    page.retry = now.checked_add(LATER_AGAIN).map(|at| Retry { at, delay });
+                }
+                Err(WriteRefused::Failed(why)) => {
+                    page.later = false;
+                    let delay = page
+                        .retry
+                        .as_ref()
+                        .map(|retry| retry.delay)
+                        .filter(|delay| !delay.is_zero())
+                        .map_or(FIRST_RETRY, |delay| {
+                            delay.saturating_mul(2).min(LONGEST_RETRY)
+                        });
                     page.retry = now.checked_add(delay).map(|at| Retry { at, delay });
                     page.refused = Some(format!("the page was not written: {}", safe_inline(why)));
                 }
@@ -1340,8 +1408,9 @@ impl Core {
         })
     }
 
-    /// Write the stop texts, those of the pages that decide first, and end. Returns the
-    /// pages that the writer did not take.
+    /// Write the stop texts, those of the pages that decide first, and end. The pages
+    /// that the writer takes later get a second try after one wait of at most
+    /// [`STOP_WAIT`]. Returns the pages that it did not take.
     fn stop(&mut self) -> Vec<String> {
         self.jobs.stop();
         self.notes.end_all();
@@ -1354,7 +1423,7 @@ impl Core {
             .map(|(name, page)| (!page.decides(), name.clone()))
             .collect();
         order.sort();
-        let mut failed = Vec::new();
+        let mut refused = Vec::new();
         for (_, name) in order {
             let Some(page) = self.pages.get_mut(&name) else {
                 continue;
@@ -1373,18 +1442,33 @@ impl Core {
             page.state = Some(state);
             page.retry = None;
             self.write(&name);
-            if self
-                .pages
-                .get(&name)
-                .is_some_and(|page| page.retry.is_some())
-            {
-                failed.push(name);
+            if self.is_not_written(&name) {
+                refused.push(name);
             }
+        }
+        let waiting: Vec<String> = refused
+            .iter()
+            .filter(|name| self.pages.get(*name).is_some_and(|page| page.later))
+            .cloned()
+            .collect();
+        if !waiting.is_empty() {
+            self.host.writer.await_later(&waiting, STOP_WAIT);
+            for name in &waiting {
+                self.write_again(name);
+            }
+            refused.retain(|name| self.is_not_written(name));
         }
         self.relist.clear();
         self.show_held();
         self.published.end();
-        failed
+        refused
+    }
+
+    /// Whether the writer did not take the last text of the page.
+    fn is_not_written(&self, name: &str) -> bool {
+        self.pages
+            .get(name)
+            .is_some_and(|page| page.retry.is_some())
     }
 }
 
@@ -1574,6 +1658,11 @@ impl Publisher {
             // A publisher that ended hears nothing.
             let _ = landed.send(Event::Landed(id, result.clone()));
         });
+        let again = events.clone();
+        host.writer.on_ready(Box::new(move |names| {
+            // A publisher that ended hears nothing.
+            let _ = again.send(Event::WriteAgain(names));
+        }));
         let rights = permit(&values, grant, host.own_port)?;
         let notes = Arc::new(Notes::of_folder(&folder).map_err(StartError::State)?);
         let earlier = notes.earlier().map_err(StartError::State)?;
@@ -1646,6 +1735,12 @@ impl Publisher {
     /// The yes of the folder is `grant` now.
     pub fn grant(&self, grant: Grant) {
         self.post(Event::Grant(Box::new(grant)));
+    }
+
+    /// Write the shown text of each page of `names` again, with no new version and no
+    /// wake of a waiter. A page whose newest text is not written yet gets that one.
+    pub fn write_again(&self, names: Vec<String>) {
+        self.post(Event::WriteAgain(names));
     }
 
     /// The time changed: a new day, or a clock that jumped.

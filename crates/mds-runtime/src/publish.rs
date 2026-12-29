@@ -12,6 +12,9 @@
 //! A text that a person wrote is never lost: a changed page is kept before it is written
 //! again, and each other file stays.
 //!
+//! In a repository a page is written and removed only when Git ignores it and tracks no
+//! file of its name; until Git said so, the write is answered "later".
+//!
 //! No lock is held during a read or a write. No error and no `Debug` shows the text of a
 //! page or a value.
 
@@ -21,13 +24,14 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::answers::parts_of;
 use crate::notice::{last_line_template, template_in_last_line};
-use crate::publisher::{PageSpec, PageWriter, WriteRefused};
+use crate::publisher::{PageSpec, PageWriter, Ready, WriteRefused};
+use crate::repo::GitProgram;
 use crate::state::{read_private, Dir, LiveFolder, StateError};
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
@@ -35,12 +39,16 @@ use crate::write::{
     LiveNotWritten, LiveSteps, NotRemoved, PrivateIo, Removal, WriteTarget,
 };
 
+mod gate;
 mod kept;
 
+use self::gate::{Admit, Gate};
 use self::kept::Kept;
 
 pub use self::kept::{kept_edits, KeptEdit, MAX_KEPT, MAX_KEPT_BYTES};
 
+/// How long a write waits for one `index.lock` of Git, unless the host says else.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The most bytes of a page file that are looked at: above the largest output.
 const MAX_LOOK_BYTES: u64 = 64 * 1024 * 1024;
 const RECORD_VERSION: u32 = 1;
@@ -151,12 +159,18 @@ impl Faults for NoFaults {
 /// What a [`Writer`] takes from its host.
 pub struct Options {
     pub faults: Arc<dyn Faults>,
+    /// The Git that the writer asks.
+    pub git: GitProgram,
+    /// How long a write waits for one `index.lock` of Git.
+    pub lock_wait: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             faults: Arc::new(NoFaults),
+            git: GitProgram::default(),
+            lock_wait: LOCK_WAIT,
         }
     }
 }
@@ -287,11 +301,26 @@ struct Failed {
     why: String,
     /// The program stops here: nothing is set back.
     stop: bool,
+    /// Git is asked first: no failure.
+    later: bool,
+}
+
+impl Failed {
+    fn later() -> Self {
+        Self {
+            later: true,
+            ..Self::from(String::new())
+        }
+    }
 }
 
 impl From<String> for Failed {
     fn from(why: String) -> Self {
-        Self { why, stop: false }
+        Self {
+            why,
+            stop: false,
+            later: false,
+        }
     }
 }
 
@@ -310,6 +339,7 @@ pub struct Writer {
     kept: Kept,
     faults: Arc<dyn Faults>,
     state: Mutex<State>,
+    gate: Gate,
 }
 
 impl fmt::Debug for Writer {
@@ -330,7 +360,9 @@ impl Writer {
         let identity = DirIdentity::of(&root)
             .filter(|now| now.record_text().as_deref() == Some(folder.identity()))
             .ok_or_else(|| StateError::Folder(MOVED.to_owned()))?;
+        let gate = Gate::new(root.clone(), folder.id(), options.git, options.lock_wait);
         let writer = Self {
+            gate,
             root,
             identity,
             records: folder.pages_folder()?,
@@ -339,6 +371,7 @@ impl Writer {
             state: Mutex::default(),
         };
         writer.load()?;
+        writer.gate.set_block(writer.named_in_the_block());
         Ok(writer)
     }
 
@@ -383,6 +416,45 @@ impl Writer {
             .iter()
             .map(|page| (page.name.clone(), template_in_last_line(&page.template)))
             .collect();
+        self.gate.set_block(self.named_in_the_block());
+    }
+
+    /// The pages that Git is not to report: each with a record, and each listed one that
+    /// has no file yet. A file of a person is never one.
+    fn named_in_the_block(&self) -> BTreeSet<String> {
+        let (listed, mut named): (Vec<String>, BTreeSet<String>) = {
+            let state = self.state();
+            (
+                state.listed.keys().cloned().collect(),
+                state.records.keys().cloned().collect(),
+            )
+        };
+        named.extend(listed.into_iter().filter(|page| {
+            names_a_page(page)
+                && matches!(
+                    fs::symlink_metadata(self.root.join(format!("{page}.md"))),
+                    Err(e) if e.kind() == ErrorKind::NotFound
+                )
+        }));
+        named
+    }
+
+    /// Whether Git lets the page be written or removed now.
+    fn admitted(&self, page: &str) -> Result<(), Failed> {
+        match self.gate.admit(page) {
+            Admit::Yes => Ok(()),
+            Admit::Later => Err(Failed::later()),
+            Admit::No(why) => Err(why.into()),
+        }
+    }
+
+    /// Bring the block of the exclude file up to date and ask Git, now.
+    ///
+    /// # Errors
+    ///
+    /// The reason why no page can be written.
+    pub fn prepare(&self) -> Result<(), String> {
+        self.gate.ask_at_start()
     }
 
     /// Each page that has a record, with the list page of a page of one answer.
@@ -445,6 +517,7 @@ impl Writer {
             Some(Fault::Stop) => Err(Failed {
                 why: "the program stopped here".to_owned(),
                 stop: true,
+                later: false,
             }),
         }
     }
@@ -518,8 +591,10 @@ impl Writer {
             .map(|bytes| ownership(bytes, hashes.as_ref(), wrote));
         // A file of a person gets no intent: an intent would make a record for it.
         if owner == Some(Ownership::Person) {
+            self.gate.leave(page);
             return Err(NOT_OURS.into());
         }
+        self.admitted(page)?;
         let new = text_hash(text.as_bytes());
         let current = match (&present, owner) {
             (Some(bytes), Some(Ownership::Ours)) => Some(text_hash(bytes)),
@@ -585,6 +660,13 @@ impl Writer {
         };
         // With no record, no file of the page is ours.
         let Some(record) = record else { return Ok(()) };
+        // Git is asked only where there is something to remove.
+        if !matches!(
+            fs::symlink_metadata(&target.path),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        ) {
+            self.admitted(page)?;
+        }
         let hashes = record.hashes();
         let (mut person, mut failed) = (false, None);
         let removed = remove_proven(&target, |file| {
@@ -712,9 +794,13 @@ impl Writer {
 
     /// Keep the reason for status, and give it with the name of the page.
     fn refuse(&self, page: &str, failed: Failed) -> WriteRefused {
+        // A page that waits for Git keeps the reason that it had.
+        if failed.later {
+            return WriteRefused::Later;
+        }
         let line = format!("{}: {}", safe_inline(page), failed.why);
         self.state().refused.insert(page.to_owned(), failed.why);
-        WriteRefused(line)
+        WriteRefused::Failed(line)
     }
 }
 
@@ -812,6 +898,14 @@ impl PageWriter for Writer {
             .filter(|record| record.list.as_deref() == Some(page))
             .map(|record| record.page.clone())
             .collect()
+    }
+
+    fn on_ready(&self, ready: Ready) {
+        self.gate.set_ready(ready);
+    }
+
+    fn await_later(&self, pages: &[String], limit: Duration) {
+        self.gate.wait_for_answers(pages, limit);
     }
 
     fn remove(&self, page: &str) -> Result<(), WriteRefused> {

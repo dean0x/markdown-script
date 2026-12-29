@@ -244,8 +244,12 @@ fn a_live_folder_replaced_by_another_one_takes_no_write() {
 // ── The record and the order of a publish ───────────────────────────────────
 
 mod support;
+use std::time::{Duration, Instant};
 use support::pages::{node, put, why, Pages};
-use support::site::{pass, shown, Site};
+
+use mds_runtime::publisher::Publisher;
+use mds_runtime::snapshot::Waited;
+use support::site::{pass, settle, shown, Site};
 use support::Server;
 
 use mds_runtime::publish::{text_hash, Fault, Point};
@@ -442,4 +446,142 @@ fn a_full_disk_leaves_the_old_page_and_the_old_end_time_and_status_says_it() {
 
     pass(&site, &publisher, 10);
     assert_ne!(pages.file("node.md"), old, "the next try writes it");
+}
+
+// ── A page that the writer takes later ──────────────────────────────────────
+
+/// A site with the page `a` of a plain template, and its publisher.
+fn plain(pages: &Pages) -> Site {
+    let site = Site::of(pages);
+    site.template("a", "one\n");
+    site
+}
+
+/// The template `a` says `body` now.
+fn change(site: &Site, publisher: &Publisher, body: &str) {
+    site.template("a", &format!("{body}\n"));
+    publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    settle(publisher);
+}
+
+#[test]
+fn a_later_page_shows_nothing_and_no_error_until_it_is_let_in() {
+    let pages = Pages::new();
+    let site = plain(&pages);
+    site.writer.later("a");
+    let publisher = site.start(&["a"]);
+    settle(&publisher);
+    let view = publisher.published().snapshot();
+    let page = view.pages().find(|page| page.name == "a").unwrap();
+    assert!(
+        page.shown.is_none() && page.error.is_none(),
+        "{:?}",
+        page.error
+    );
+    site.writer.let_in(&["a"]);
+    assert!(shown(&publisher, "a", "one").text.contains("one"));
+    assert_eq!(site.writer.calls("a").len(), 2);
+}
+
+#[test]
+fn a_later_page_keeps_the_text_that_its_file_has_until_it_is_let_in() {
+    let pages = Pages::new();
+    let site = plain(&pages);
+    let publisher = site.start(&["a"]);
+    let first = shown(&publisher, "a", "one");
+    site.writer.later("a");
+    change(&site, &publisher, "two");
+    let now = shown(&publisher, "a", "one");
+    assert_eq!(now.version, first.version);
+    assert!(site.writer.calls("a").last().unwrap().contains("two"));
+    site.writer.let_in(&["a"]);
+    assert_ne!(shown(&publisher, "a", "two").version, first.version);
+}
+
+#[test]
+fn a_later_page_is_tried_again_by_the_clock_with_no_growing_wait() {
+    let pages = Pages::new();
+    let site = plain(&pages);
+    site.writer.later("a");
+    let publisher = site.start(&["a"]);
+    settle(&publisher);
+    // With no word of the writer, each half minute brings one try.
+    for calls in 2..5 {
+        pass(&site, &publisher, 30);
+        assert_eq!(site.writer.calls("a").len(), calls);
+    }
+    // The next failure waits as the first one does: five seconds.
+    site.writer.refuse("a");
+    site.writer.let_in(&["a"]);
+    settle(&publisher);
+    assert_eq!(site.writer.calls("a").len(), 5);
+    pass(&site, &publisher, 4);
+    assert_eq!(site.writer.calls("a").len(), 5);
+    pass(&site, &publisher, 1);
+    assert_eq!(site.writer.calls("a").len(), 6);
+}
+
+#[test]
+fn a_page_is_written_again_with_the_same_version_and_wakes_no_waiter() {
+    let pages = Pages::new();
+    let site = plain(&pages);
+    let publisher = site.start(&["a"]);
+    let first = shown(&publisher, "a", "one");
+    publisher.write_again(vec!["a".to_owned(), "no such page".to_owned()]);
+    settle(&publisher);
+    assert_eq!(shown(&publisher, "a", "one").revision, first.revision);
+    let calls = site.writer.calls("a");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    let soon = Instant::now() + Duration::from_millis(100);
+    let waited = publisher.published().wait("a", Some(&first.version), soon);
+    assert!(matches!(waited, Waited::Same), "{waited:?}");
+}
+
+#[test]
+fn a_stop_waits_one_time_for_the_later_pages() {
+    for admitted in [true, false] {
+        let pages = Pages::new();
+        let site = plain(&pages);
+        site.template("new", "new\n");
+        site.writer.later("new");
+        let publisher = site.start(&["a", "new"]);
+        shown(&publisher, "a", "one");
+        site.writer.later("a");
+        if admitted {
+            site.writer.let_in_at_stop(&["a"]);
+        }
+        let failed = publisher.stop();
+        // A page that was never admitted has no file, and it is no failure.
+        assert_eq!(site.writer.file("new"), None);
+        assert_eq!(site.writer.waited(), [vec!["a".to_owned()]]);
+        let text = site.writer.file("a").unwrap();
+        assert_eq!(text.contains("stopped"), admitted, "{text}");
+        assert_eq!(failed.is_empty(), admitted, "{failed:?}");
+    }
+}
+
+#[test]
+fn a_list_page_and_its_answer_pages_appear_when_they_are_let_in() {
+    let pages = Pages::new();
+    let site = Site::of(&pages);
+    site.template(
+        "d",
+        "---\nask:\n  service: [billing, search]\n---\n# {{ask.service}}\n",
+    );
+    let names = ["d", "d/service-billing", "d/service-search"];
+    for name in names {
+        site.writer.later(name);
+    }
+    let publisher = site.start(&["d"]);
+    settle(&publisher);
+    for name in names {
+        assert_eq!(site.writer.file(name), None, "{name}");
+    }
+    site.writer.let_in(&names);
+    let list = shown(&publisher, "d", "service-search.md");
+    assert!(list.text.contains("service-billing.md"), "{}", list.text);
+    for name in &names[1..] {
+        assert!(site.writer.file(name).is_some(), "{name}");
+    }
 }

@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use mds::list_sends_virtual_fs;
 use mds_fetch::Fetcher;
-use mds_runtime::publisher::{Guard, Host, PageSpec, PageWriter, Permits, Publisher, WriteRefused};
+use mds_runtime::publisher::{
+    Guard, Host, PageSpec, PageWriter, Permits, Publisher, Ready, WriteRefused,
+};
 use mds_runtime::refresh::Values;
 use mds_runtime::snapshot::{Files, Shown, Waited};
 use mds_runtime::state::LiveFolder;
@@ -33,12 +35,16 @@ struct Written {
     refused: HashSet<String>,
     holds: HashMap<String, Hold>,
     removed: Vec<String>,
+    later: HashSet<String>,
+    at_stop: Vec<String>,
+    waited: Vec<Vec<String>>,
 }
 
 #[derive(Default)]
 pub struct Writer {
     written: Mutex<Written>,
     changed: Condvar,
+    ready: Mutex<Option<Ready>>,
 }
 
 /// The place where a test holds one call, and lets it go.
@@ -86,6 +92,33 @@ impl Held {
 }
 
 impl Writer {
+    /// Answer each write of `page` with "later".
+    pub fn later(&self, page: &str) {
+        self.written.lock().unwrap().later.insert(page.to_owned());
+    }
+
+    /// Take `pages` from now on, and tell the publisher.
+    pub fn let_in(&self, pages: &[&str]) {
+        let names: Vec<String> = pages.iter().map(|page| (*page).to_owned()).collect();
+        let mut written = self.written.lock().unwrap();
+        for name in &names {
+            written.later.remove(name);
+        }
+        drop(written);
+        (self.ready.lock().unwrap().as_ref().expect("a publisher"))(names);
+    }
+
+    /// Take `pages` when the publisher waits for them at its stop.
+    pub fn let_in_at_stop(&self, pages: &[&str]) {
+        let mut written = self.written.lock().unwrap();
+        written.at_stop = pages.iter().map(|page| (*page).to_owned()).collect();
+    }
+
+    /// The pages of each wait of a stop.
+    pub fn waited(&self) -> Vec<Vec<String>> {
+        self.written.lock().unwrap().waited.clone()
+    }
+
     pub fn refuse(&self, page: &str) {
         self.written.lock().unwrap().refused.insert(page.to_owned());
     }
@@ -161,7 +194,10 @@ impl PageWriter for Writer {
         let mut written = self.written.lock().unwrap();
         written.calls.push((page.to_owned(), text.to_owned()));
         if written.refused.contains(page) {
-            return Err(WriteRefused("the test refuses it".to_owned()));
+            return Err(WriteRefused::Failed("the test refuses it".to_owned()));
+        }
+        if written.later.contains(page) {
+            return Err(WriteRefused::Later);
         }
         written.files.insert(page.to_owned(), text.to_owned());
         self.changed.notify_all();
@@ -181,6 +217,18 @@ impl PageWriter for Writer {
             file.is_some_and(|file| !file.contains('/') && file.contains('-'))
         };
         written.files.keys().filter(below).cloned().collect()
+    }
+
+    fn on_ready(&self, ready: Ready) {
+        *self.ready.lock().unwrap() = Some(ready);
+    }
+
+    fn await_later(&self, pages: &[String], _: Duration) {
+        let mut written = self.written.lock().unwrap();
+        written.waited.push(pages.to_vec());
+        for page in std::mem::take(&mut written.at_stop) {
+            written.later.remove(&page);
+        }
     }
 
     fn remove(&self, page: &str) -> Result<(), WriteRefused> {

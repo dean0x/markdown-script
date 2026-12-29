@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use mds_runtime::repo::GitProgram;
 
 /// The settings of the Git of a test: nothing of the computer that runs it.
-fn settings(command: &mut Command, home: &Path) {
+pub fn settings(command: &mut Command, home: &Path) {
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()

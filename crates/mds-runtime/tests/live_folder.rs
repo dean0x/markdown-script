@@ -2,10 +2,11 @@
 //! what differs on disk.
 
 use std::fs;
+use std::sync::Arc;
 
 use mds_runtime::publish::{
-    kept_edits, ownership, text_hash, Fault, Hashes, OnDisk, Ownership, Point, MAX_KEPT,
-    MAX_KEPT_BYTES,
+    kept_edits, ownership, text_hash, Fault, Faults, Hashes, OnDisk, Options, Ownership, Point,
+    Writer, MAX_KEPT, MAX_KEPT_BYTES,
 };
 use mds_runtime::publisher::PageWriter as _;
 
@@ -313,6 +314,20 @@ fn a_record_that_can_not_be_read_loses_no_text() {
         fs::remove_file(pages.path("node.md")).unwrap();
         put(&writer, "node", &node("0"));
     }
+    // A record under the name of another file counts as none.
+    let record = pages.state_files("pages").remove(0);
+    fs::rename(&record, record.with_file_name(format!("{:064}.json", 0))).unwrap();
+    assert!(!pages.writer().holds("node"));
+}
+
+#[test]
+fn a_live_folder_that_was_replaced_has_no_writer() {
+    let pages = Pages::new();
+    let path = pages.folder.path().to_owned();
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    fs::create_dir(&path).unwrap();
+    let opened = Writer::open(Arc::clone(&pages.folder), pages.options());
+    assert!(opened.is_err());
 }
 
 #[test]
@@ -488,7 +503,7 @@ use std::time::Duration;
 
 use mds_runtime::exclude;
 use mds_runtime::repo::{ask, in_repository, Answers, Question};
-use support::git::{git, init, program, status};
+use support::git::{git, init, program, settings, status};
 
 /// A repository with the live folder `below` it.
 struct Repo {
@@ -956,4 +971,394 @@ fn variables_that_point_git_elsewhere_are_not_used() {
     assert!(run.status.success() && said.contains("1 passed"), "{said}");
     assert!(repo.block().contains("/notes/node.md\n"));
     assert!(!other.block().contains("mds live folder"));
+}
+
+// ── The writer in a repository ──────────────────────────────────────────────
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use mds_runtime::publisher::WriteRefused;
+use mds_runtime::repo::GitProgram;
+use support::site::{shown, Site, LIMIT};
+
+/// A live folder that is the top of a repository.
+struct InGit {
+    pages: Pages,
+    home: tempfile::TempDir,
+}
+
+/// A writer, and the pages that it says it can take.
+struct Asking {
+    writer: Writer,
+    ready: Receiver<Vec<String>>,
+}
+
+impl InGit {
+    fn new() -> Self {
+        let pages = Pages::new();
+        let home = tempfile::tempdir().unwrap();
+        init(home.path(), pages.folder.path());
+        Self { pages, home }
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        git(self.home.path(), self.pages.folder.path(), args)
+    }
+
+    fn status(&self) -> Vec<String> {
+        status(self.home.path(), self.pages.folder.path())
+    }
+
+    fn asking(&self) -> Asking {
+        self.asking_with(program(self.home.path()), LIMIT)
+    }
+
+    fn asking_with(&self, git: GitProgram, lock_wait: Duration) -> Asking {
+        asking(&self.pages, git, lock_wait)
+    }
+}
+
+fn asking(pages: &Pages, git: GitProgram, lock_wait: Duration) -> Asking {
+    let options = Options {
+        git,
+        lock_wait,
+        ..pages.options()
+    };
+    let writer = Writer::open(Arc::clone(&pages.folder), options).unwrap();
+    let (send, ready) = channel();
+    writer.on_ready(Box::new(move |names| {
+        // A test that ended hears nothing.
+        let _ = send.send(names);
+    }));
+    Asking { writer, ready }
+}
+
+impl Asking {
+    /// Wait for the writer to say that it asked.
+    #[track_caller]
+    fn answered(&self) -> Vec<String> {
+        self.ready
+            .recv_timeout(LIMIT)
+            .expect("no answer of Git in time")
+    }
+
+    /// Run `step` until the writer does not answer "later".
+    #[track_caller]
+    fn until_asked(&self, step: impl Fn() -> Result<(), WriteRefused>) -> Result<(), String> {
+        for _ in 0..5 {
+            match step() {
+                Ok(()) => return Ok(()),
+                Err(WriteRefused::Failed(why)) => return Err(why),
+                Err(WriteRefused::Later) => drop(self.answered()),
+            }
+        }
+        panic!("the writer answers later each time");
+    }
+
+    #[track_caller]
+    fn put(&self, page: &str, text: &str) -> Result<(), String> {
+        self.until_asked(|| self.writer.write(page, text))
+    }
+}
+
+#[test]
+fn a_page_of_a_repository_waits_for_git_and_is_no_change_of_it() {
+    let live = InGit::new();
+    let asking = live.asking();
+    let text = node("one");
+    assert_eq!(asking.writer.write("node", &text), Err(WriteRefused::Later));
+    assert!(!live.pages.path("node.md").exists());
+    assert_eq!(asking.answered(), ["node"]);
+    asking.writer.write("node", &text).unwrap();
+    assert_eq!(live.pages.file("node.md"), text);
+    assert!(live.status().is_empty(), "{:?}", live.status());
+}
+
+#[test]
+fn the_caller_of_a_write_never_waits_for_git() {
+    let live = InGit::new();
+    let (release, held) = channel::<()>();
+    let held = Mutex::new(held);
+    let home = live.home.path().to_path_buf();
+    let slow = GitProgram::default().set_up(move |command| {
+        settings(command, &home);
+        // Each command of Git waits until the test lets it go.
+        let _ = held.lock().unwrap().recv_timeout(LIMIT);
+    });
+    let asking = live.asking_with(slow, LIMIT);
+    let began = Instant::now();
+    let answer = asking.writer.write("node", &node("one"));
+    assert_eq!(answer, Err(WriteRefused::Later));
+    assert!(began.elapsed() < LIMIT / 2);
+    drop(release);
+    assert!(asking.put("node", &node("one")).is_ok());
+}
+
+#[test]
+fn a_tracked_page_is_refused_also_after_a_branch_switch_and_keeps_its_bytes() {
+    let live = InGit::new();
+    let pages = &live.pages;
+    fs::write(pages.path("seed"), "x").unwrap();
+    live.git(&["add", "seed"]);
+    live.git(&["commit", "-qm", "seed"]);
+    live.git(&["checkout", "-qb", "other"]);
+    let theirs = node("theirs");
+    fs::write(pages.path("node.md"), &theirs).unwrap();
+    live.git(&["add", "-f", "node.md"]);
+    live.git(&["commit", "-qm", "a page"]);
+    live.git(&["checkout", "-q", "main"]);
+
+    let asking = live.asking();
+    asking.put("node", &node("ours")).unwrap();
+    live.git(&["checkout", "-q", "other"]);
+    let why = asking.put("node", &node("newer")).unwrap_err();
+    assert!(why.contains("Git tracks"), "{why}");
+    assert_eq!(pages.file("node.md"), theirs);
+    assert!(pages.kept().is_empty());
+    assert_eq!(asking.writer.report().unwrap().refused.len(), 1);
+    assert!(live.status().is_empty(), "{:?}", live.status());
+}
+
+#[test]
+fn a_negated_rule_stops_the_page_until_it_is_gone() {
+    let live = InGit::new();
+    let pages = &live.pages;
+    fs::write(pages.path(".gitignore"), "!node.md\n").unwrap();
+    live.git(&["add", ".gitignore"]);
+    live.git(&["commit", "-qm", "rules"]);
+    let asking = live.asking();
+    let why = asking.put("node", &node("one")).unwrap_err();
+    assert!(why.contains("does not ignore"), "{why}");
+    assert!(!pages.path("node.md").exists());
+    fs::write(pages.path(".gitignore"), "\n").unwrap();
+    asking.put("node", &node("one")).unwrap();
+    // A rule that comes later stops the next text, and the file keeps the last one.
+    fs::write(pages.path(".gitignore"), "!*.md\n").unwrap();
+    assert!(asking.put("node", &node("two")).is_err());
+    assert_eq!(pages.file("node.md"), node("one"));
+}
+
+#[test]
+fn a_page_that_git_refused_is_asked_about_again_at_the_next_try() {
+    let live = InGit::new();
+    let broken = Arc::new(AtomicBool::new(true));
+    let (home, fails) = (live.home.path().to_path_buf(), Arc::clone(&broken));
+    let git = GitProgram::default().set_up(move |command| {
+        settings(command, &home);
+        if fails.load(Ordering::SeqCst) {
+            command.env("GIT_DIR", home.join("no-repository"));
+        }
+    });
+    let asking = live.asking_with(git, LIMIT);
+    assert!(asking.put("node", &node("one")).is_err());
+    // No file of the repository changes, and the page is still asked about again.
+    broken.store(false, Ordering::SeqCst);
+    asking.put("node", &node("one")).unwrap();
+}
+
+#[test]
+fn a_git_program_that_fails_stops_the_page() {
+    let live = InGit::new();
+    let asking = live.asking_with(GitProgram::new(live.home.path().join("no-git")), LIMIT);
+    let why = asking.put("node", &node("one")).unwrap_err();
+    assert!(why.contains("git executable not found"), "{why}");
+    assert!(!live.pages.path("node.md").exists());
+}
+
+#[test]
+fn a_folder_outside_git_needs_no_git_program() {
+    let pages = Pages::new();
+    let missing = GitProgram::new(pages.path("no-git"));
+    let asking = asking(&pages, missing, LIMIT);
+    asking.writer.prepare().unwrap();
+    asking.writer.write("node", &node("one")).unwrap();
+    // A repository below the folder still refuses the pages inside it.
+    fs::create_dir_all(pages.path("sub/.git")).unwrap();
+    let why = why(asking.writer.write("sub/page", &node("two")));
+    assert!(why.contains("repository is inside"), "{why}");
+    assert!(!pages.path("sub/page.md").exists());
+}
+
+#[test]
+fn a_file_of_a_person_stays_in_what_git_reports() {
+    let live = InGit::new();
+    // One file is there at the start, and one comes after it.
+    fs::write(live.pages.path("more.md"), "my own list\n").unwrap();
+    let asking = live.asking();
+    asking.writer.set_pages(&[
+        spec("more", "more"),
+        spec("node", "node"),
+        spec("other", "other"),
+    ]);
+    fs::write(live.pages.path("node.md"), "my own notes\n").unwrap();
+    let why = why(asking.writer.write("node", &node("one")));
+    assert!(why.contains("did not write"), "{why}");
+    asking.put("other", &node("two")).unwrap();
+    assert_eq!(live.status(), ["?? more.md", "?? node.md"]);
+}
+
+/// A person writes `text` at `path` when a publish reaches the point `at`.
+struct Meddling {
+    at: Point,
+    path: PathBuf,
+    text: Mutex<Option<String>>,
+}
+
+impl Faults for Meddling {
+    fn at(&self, point: Point, _: &str) -> Option<Fault> {
+        if point == self.at {
+            if let Some(text) = self.text.lock().unwrap().take() {
+                fs::remove_file(&self.path).unwrap();
+                fs::write(&self.path, text).unwrap();
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn a_text_that_a_person_writes_during_a_publish_is_not_lost() {
+    for (theirs, ours) in [
+        ("my own notes\n".to_owned(), false),
+        (node("edited by hand"), true),
+    ] {
+        let pages = Pages::new();
+        put(&pages.writer(), "node", &node("one"));
+        let faults = Arc::new(Meddling {
+            at: Point::Intent,
+            path: pages.path("node.md"),
+            text: Mutex::new(Some(theirs.clone())),
+        });
+        let options = Options {
+            faults,
+            ..pages.options()
+        };
+        let writer = Writer::open(Arc::clone(&pages.folder), options).unwrap();
+        let written = writer.write("node", &node("two"));
+        if ours {
+            // An edit of our page is kept, and the page is made again.
+            written.unwrap();
+            assert_eq!(pages.kept(), [theirs]);
+            assert_eq!(pages.file("node.md"), node("two"));
+        } else {
+            assert!(why(written).contains("did not write"));
+            assert_eq!(pages.file("node.md"), theirs);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exclude_file_that_can_not_be_written_stops_the_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let live = InGit::new();
+    let info = live.pages.path(".git/info");
+    let rights = |mode| fs::set_permissions(&info, fs::Permissions::from_mode(mode)).unwrap();
+    rights(0o500);
+    let asking = live.asking();
+    asking.writer.set_pages(&[spec("node", "node")]);
+    let why = asking.writer.prepare().unwrap_err();
+    assert!(why.contains("exclude file"), "{why}");
+    assert!(asking.put("node", &node("one")).is_err());
+    assert!(!live.pages.path("node.md").exists());
+    rights(0o700);
+    asking.writer.prepare().unwrap();
+    // Git was asked at the start, so the first write does not wait.
+    asking.writer.write("node", &node("one")).unwrap();
+}
+
+#[test]
+fn an_index_lock_that_goes_lets_the_write_go_on() {
+    let live = InGit::new();
+    let lock = live.pages.path(".git/index.lock");
+    fs::write(&lock, "").unwrap();
+    let asking = live.asking();
+    assert_eq!(
+        asking.writer.write("node", &node("one")),
+        Err(WriteRefused::Later)
+    );
+    // No answer while the lock is there.
+    let early = asking.ready.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "{early:?}");
+    fs::remove_file(&lock).unwrap();
+    asking.put("node", &node("one")).unwrap();
+}
+
+#[test]
+fn an_index_lock_that_stays_is_waited_for_and_then_git_decides() {
+    let live = InGit::new();
+    let wait = Duration::from_millis(400);
+    let asking = live.asking_with(program(live.home.path()), wait);
+    asking.put("node", &node("one")).unwrap();
+    fs::write(live.pages.path(".git/index.lock"), "").unwrap();
+    let began = Instant::now();
+    assert_eq!(
+        asking.writer.write("node", &node("two")),
+        Err(WriteRefused::Later)
+    );
+    asking.put("node", &node("two")).unwrap();
+    assert!(began.elapsed() >= wait, "{:?}", began.elapsed());
+    // The same lock is not waited for two times.
+    asking.writer.write("node", &node("three")).unwrap();
+}
+
+#[test]
+fn a_stop_can_wait_for_the_answer_of_git_for_a_fixed_time() {
+    let live = InGit::new();
+    let lock = live.pages.path(".git/index.lock");
+    fs::write(&lock, "").unwrap();
+    let asking = live.asking();
+    let text = node("one");
+    assert_eq!(asking.writer.write("node", &text), Err(WriteRefused::Later));
+    let pages = ["node".to_owned()];
+    let began = Instant::now();
+    asking
+        .writer
+        .await_later(&pages, Duration::from_millis(200));
+    assert!(began.elapsed() >= Duration::from_millis(200));
+    assert!(began.elapsed() < LIMIT / 2);
+    fs::remove_file(&lock).unwrap();
+    asking.writer.await_later(&pages, LIMIT);
+    asking.writer.write("node", &text).unwrap();
+}
+
+#[test]
+fn a_tracked_page_is_not_removed() {
+    let live = InGit::new();
+    let asking = live.asking();
+    asking.put("node", &node("one")).unwrap();
+    live.git(&["add", "-f", "node.md"]);
+    live.git(&["commit", "-qm", "a page"]);
+    let why = asking
+        .until_asked(|| asking.writer.remove("node"))
+        .unwrap_err();
+    assert!(why.contains("Git tracks"), "{why}");
+    assert_eq!(live.pages.file("node.md"), node("one"));
+    live.git(&["rm", "-q", "--cached", "node.md"]);
+    asking.writer.retry_removals();
+    asking.answered();
+    asking.writer.retry_removals();
+    assert!(!live.pages.path("node.md").exists());
+}
+
+#[test]
+fn a_publisher_writes_the_page_of_a_repository_when_git_said_yes() {
+    let live = InGit::new();
+    let site = Site::of(&live.pages);
+    site.template("a", "one\n");
+    let options = Options {
+        git: program(live.home.path()),
+        ..live.pages.options()
+    };
+    let writer = Writer::open(Arc::clone(&live.pages.folder), options).unwrap();
+    let publisher = site.start_writing(Arc::new(writer), &["a"]);
+    assert!(shown(&publisher, "a", "one").text.contains("one"));
+    assert!(live.pages.file("a.md").contains("one"));
+    assert_eq!(live.status(), ["?? _templates/a.mds"]);
+    assert!(publisher.stop().is_empty());
+    assert!(live.pages.file("a.md").contains("stopped"));
 }

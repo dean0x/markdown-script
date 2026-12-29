@@ -382,7 +382,7 @@ pub fn in_repository(folder: &Path) -> bool {
 /// Why Git can not be asked about the page `page` of `folder`: a folder on the way is
 /// a link, or it has an entry `.git`. Git stops at a path below a link, and with it the
 /// whole question.
-fn barred(folder: &Path, page: &str) -> Option<&'static str> {
+pub(crate) fn barred(folder: &Path, page: &str) -> Option<&'static str> {
     page.match_indices('/').find_map(|(end, _)| {
         let way = folder.join(&page[..end]);
         if fs::symlink_metadata(&way).is_ok_and(|meta| meta.is_symlink()) {
@@ -446,6 +446,8 @@ pub struct Answers {
     pub pages: HashMap<String, Admission>,
     /// The index of the repository, when Git told where it is.
     pub index: Option<PathBuf>,
+    /// The reason that admitted no page at all.
+    pub failed: Option<String>,
 }
 
 /// What to ask.
@@ -483,7 +485,9 @@ pub fn ask(git: &GitProgram, question: &Question<'_>) -> Answers {
         index = Some(place.index.clone());
         ask_at(&process, &place, question)
     };
+    let mut failed = None;
     let pages = answered().unwrap_or_else(|why| {
+        failed = Some(why.clone());
         let refused = |page: &String| {
             let admission = Admission {
                 answer: Err(why.clone()),
@@ -493,7 +497,11 @@ pub fn ask(git: &GitProgram, question: &Question<'_>) -> Answers {
         };
         question.pages.iter().map(refused).collect()
     });
-    Answers { pages, index }
+    Answers {
+        pages,
+        index,
+        failed,
+    }
 }
 
 fn ask_at(

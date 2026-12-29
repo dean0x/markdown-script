@@ -64,6 +64,7 @@ impl Pages {
     pub fn options(&self) -> Options {
         Options {
             faults: self.faults.clone(),
+            ..Options::default()
         }
     }
 
@@ -117,7 +118,10 @@ impl Pages {
 
 /// The reason of a write that the writer refused.
 pub fn why(result: Result<(), WriteRefused>) -> String {
-    result.expect_err("the writer refuses it").0
+    match result {
+        Err(WriteRefused::Failed(why)) => why,
+        other => panic!("the writer does not refuse it: {other:?}"),
+    }
 }
 
 pub fn put(writer: &dyn PageWriter, page: &str, text: &str) {

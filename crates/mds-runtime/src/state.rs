@@ -300,6 +300,11 @@ impl LiveFolder {
         DirIdentity::of(&self.path)?.record_text()
     }
 
+    /// The name of the folder in places that other live folders share.
+    pub(crate) fn id(&self) -> String {
+        folder_name(&self.path)
+    }
+
     /// The file `name` of the subfolder of this folder.
     pub(crate) fn state_file(&self, name: &str) -> WriteTarget {
         self.state.file(name)
