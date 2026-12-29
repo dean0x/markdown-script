@@ -17,7 +17,7 @@ use crate::answers::{
 };
 use crate::page::{Body, Compiled, Good, Left, PageValue, Refused, Source, State};
 use crate::refresh::{Given, ValueError};
-use crate::snapshot::{Files, Snapshot};
+use crate::snapshot::Files;
 use crate::text::safe_inline;
 
 /// The longest wait of the first text of a list page for its answer pages.
@@ -531,10 +531,11 @@ impl Core {
                 .get(&child)
                 .filter(|_| family.children.contains(&child));
             let Some(page) = page else {
+                let lower = child.to_lowercase();
                 let other = self
                     .pages
                     .keys()
-                    .find(|other| other.eq_ignore_ascii_case(&child));
+                    .find(|other| other.to_lowercase() == lower);
                 let why = other.map_or(NoPage::Full, |other| NoPage::Taken(other.clone()));
                 lines.push(no_page(choice, &why));
                 continue;
@@ -660,9 +661,6 @@ impl Core {
                 }
             }
         }
-        if self.listed {
-            self.published
-                .switch(Snapshot::of(self.revision, self.day, self.views.clone()));
-        }
+        self.switch();
     }
 }

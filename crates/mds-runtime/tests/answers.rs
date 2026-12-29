@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mds_runtime::answers::{
-    answer_page, answer_text, command, line, link, list_text, no_page, parts_of, summary, BadName,
-    NoPage, MAX_PAGES, MAX_SUMMARY,
+    answer_page, answer_text, command, line, link, list_text, no_page, one_line, parts_of, summary,
+    BadName, NoPage, MAX_PAGES, MAX_SUMMARY,
 };
-use mds_runtime::page::State;
+use mds_runtime::page::{Left, State};
 use mds_runtime::publisher::{PageSpec, PageWriter as _, Publisher};
 use mds_runtime::refresh::Clock as _;
 use mds_runtime::snapshot::Shown;
@@ -210,6 +210,22 @@ fn an_answer_that_is_not_there_says_why() {
     assert!(failed.contains("mds status"), "{failed}");
 }
 
+#[test]
+fn a_name_that_left_is_shown_as_it_is() {
+    let since = UNIX_EPOCH + Duration::from_secs(1_798_459_200);
+    let state = State::Left(Left {
+        question: "service".to_owned(),
+        choice: "a_b-_c".to_owned(),
+        since,
+    });
+    assert_eq!(
+        one_line(&state),
+        "No answer now. `a_b-_c` is no longer in the list of `service`, since \
+         2026-12-28T12:00:00Z. Do not use an earlier copy."
+    );
+    assert!(!format!("{state:?}").contains("a_b"), "{state:?}");
+}
+
 // ── The publisher ───────────────────────────────────────────────────────────
 
 /// A source with the list of the services and one gate for each.
@@ -364,7 +380,6 @@ fn wait_removed(site: &Site, publisher: &Publisher, page: &str) {
     panic!("{page} was not removed");
 }
 
-// TP-54
 #[test]
 fn forty_services_give_forty_pages_and_one_failed_service_changes_one() {
     let world = World::new();
@@ -413,7 +428,6 @@ fn forty_services_give_forty_pages_and_one_failed_service_changes_one() {
     assert_eq!(changed.len(), 1, "{changed:?}");
 }
 
-// TP-55
 #[test]
 fn a_bad_name_from_data_gives_one_line_and_no_file() {
     let world = World::new();
@@ -456,7 +470,6 @@ fn a_bad_name_from_data_gives_one_line_and_no_file() {
     }
 }
 
-// TP-55
 #[test]
 fn a_double_in_the_list_is_an_error_and_no_page_goes() {
     let world = World::new();
@@ -486,7 +499,6 @@ fn a_double_in_the_list_is_an_error_and_no_page_goes() {
     site.writer.wait_for("deploy", &present("b", 1));
 }
 
-// TP-56
 #[test]
 fn a_name_that_leaves_says_so_for_one_lifetime_and_then_goes() {
     let world = World::new();
@@ -525,7 +537,6 @@ fn a_name_that_leaves_says_so_for_one_lifetime_and_then_goes() {
     );
 }
 
-// TP-56
 #[test]
 fn a_name_that_comes_back_is_a_page_again() {
     let world = World::new();
@@ -546,7 +557,6 @@ fn a_name_that_comes_back_is_a_page_again() {
     assert_eq!(site.writer.removed(), Vec::<String>::new());
 }
 
-// TP-56
 #[test]
 fn a_list_value_with_a_fault_takes_no_name_away() {
     let world = World::new();
@@ -569,7 +579,6 @@ fn a_list_value_with_a_fault_takes_no_name_away() {
     }
 }
 
-// TP-56
 #[test]
 fn a_page_of_an_earlier_run_that_is_not_listed_leaves() {
     let world = World::new();
@@ -816,6 +825,28 @@ fn another_page_of_the_folder_wins_the_name_of_an_answer_page() {
     settle(&publisher);
     assert_eq!(names(&publisher), ["deploy", "deploy/Service-Billing"]);
     assert!(site.writer.removed().contains(&answer_name("billing")));
+}
+
+#[test]
+fn a_taken_name_is_named_also_with_capitals_outside_ascii() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template(
+        "deploy",
+        "---\nask:\n  service: [billing]\n---\nAn answer.\n",
+    );
+    site.template("mine", "My own page.\n");
+    let publisher = site.start(&[]);
+
+    publisher.set_pages(vec![
+        spec("\u{dc}nit", "deploy"),
+        spec("\u{fc}nit/service-billing", "mine"),
+    ]);
+
+    let list = site
+        .writer
+        .wait_for("\u{dc}nit", "Another page has the name");
+    assert!(!list.contains("too many pages"), "{list}");
 }
 
 #[test]
