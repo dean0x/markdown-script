@@ -239,6 +239,9 @@ struct Page {
     sends: Vec<EntrySends>,
     /// Since when each value was not there.
     missing: HashMap<RequestId, SystemTime>,
+    /// The values that the last compile got when it ended with an error: a new answer
+    /// of one can make the page good again.
+    failed_with: HashSet<RequestId>,
     /// The values that this run checked before the first text.
     checked: HashSet<RequestId>,
 }
@@ -263,6 +266,7 @@ impl Page {
             next: None,
             sends: Vec::new(),
             missing: HashMap::new(),
+            failed_with: HashSet::new(),
             checked: HashSet::new(),
         }
     }
@@ -676,6 +680,7 @@ impl Core {
             .drive
             .as_ref()
             .is_some_and(|drive| drive.revision == revision);
+        let mut failed_with = HashSet::new();
         let (state, error) = match round {
             Round::Missing(requests) => {
                 if let Some(drive) = page.drive.as_mut().filter(|_| current) {
@@ -699,16 +704,26 @@ impl Core {
             }
             Round::NeedsYes(needs) => needs_yes(&needs),
             Round::Refused(refused) => not_sendable(&refused, now),
-            Round::Failed(error) => (
-                State::Broken(Broken::error(&error, &template, now)),
-                safe_inline(&error),
-            ),
+            Round::Failed(error) => {
+                // An answer that came while the compile ran is not in its error.
+                page.dirty |= values.iter().any(|(&id, (_, given))| {
+                    has_changed(&self.values, self.rights.mark, id, given)
+                });
+                failed_with = values.into_keys().collect();
+                (
+                    State::Broken(Broken::error(&error, &template, now)),
+                    safe_inline(&error),
+                )
+            }
             Round::Panicked => (
                 State::Broken(Broken::panicked(now)),
                 "the program could not make this page: an internal error".to_owned(),
             ),
         };
         self.land(name, revision, Basis::Fixed(state), Some(error));
+        if let Some(page) = self.pages.get_mut(name) {
+            page.failed_with = failed_with;
+        }
     }
 
     /// Keep a compile that is complete.
@@ -753,12 +768,7 @@ impl Core {
         };
         let changed: Vec<RequestId> = used
             .iter()
-            .filter(|used| {
-                matches!(
-                    self.values.peek(self.rights.mark, used.id),
-                    Ok(Some(given)) if !same(&given.response, &used.given.response)
-                )
-            })
+            .filter(|used| has_changed(&self.values, self.rights.mark, used.id, &used.given))
             .map(|used| used.id)
             .collect();
         let files = std::iter::once(&done.template).chain(&done.result.dependencies);
@@ -818,6 +828,7 @@ impl Core {
             page.drive = None;
         }
         page.checked.clear();
+        page.failed_with.clear();
         page.landed = revision;
         page.basis = basis;
         page.error = error;
@@ -857,11 +868,8 @@ impl Core {
                 }
                 Basis::Compiled(kept) => match kept.used.iter().find(|used| used.id == id) {
                     Some(used) => {
-                        let other = new
-                            && matches!(
-                                self.values.peek(self.rights.mark, id),
-                                Ok(Some(given)) if !same(&given.response, &used.given.response)
-                            );
+                        let other =
+                            new && has_changed(&self.values, self.rights.mark, id, &used.given);
                         if other {
                             page.dirty = true;
                             page.drive = None;
@@ -880,7 +888,11 @@ impl Core {
                     }
                     None => false,
                 },
-                _ => false,
+                Basis::Fixed(_) => {
+                    page.dirty |= new && page.failed_with.contains(&id);
+                    false
+                }
+                Basis::Nothing => false,
             };
             if waited {
                 self.ask(&name);
@@ -1073,10 +1085,10 @@ impl Core {
         if self.day != Some(today) {
             let first = self.day.replace(today).is_none();
             for page in self.pages.values_mut() {
-                // A text of `today` that decides ends at midnight.
+                // A text of `today` is wrong from midnight on.
                 page.dirty |= matches!(
                     &page.basis,
-                    Basis::Compiled(kept) if !first && kept.result.decides && kept.result.read_today
+                    Basis::Compiled(kept) if !first && kept.result.read_today
                 );
             }
             self.switch();
@@ -1099,25 +1111,19 @@ impl Core {
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
-            self.read_again(&name, now, today);
+            self.read_again(&name, now);
             self.render(&name);
         }
     }
 
-    /// Queue the compile that a page needs by the clock.
-    fn read_again(&mut self, name: &str, now: SystemTime, today: Date) {
+    /// Queue the compile of a page whose local files are read again by the clock.
+    fn read_again(&mut self, name: &str, now: SystemTime) {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
-        let shown_day = page.shown_day();
         let Basis::Compiled(kept) = &mut page.basis else {
             return;
         };
-        let new_day = kept.result.read_today
-            && !kept.result.decides
-            && kept.day < today
-            && shown_day < Some(today)
-            && new_day_at(today, name).is_some_and(|at| at <= now);
         let old_files = kept.ends_with_its_files()
             && !kept.read_again
             && after(kept.local_read, LOCAL_AGAIN).is_some_and(|at| at <= now);
@@ -1126,7 +1132,7 @@ impl Core {
             let read: Vec<PathBuf> = kept.seen.iter().chain(&kept.folders).cloned().collect();
             self.files = self.files.without(&read);
         }
-        page.dirty |= new_day || old_files;
+        page.dirty |= old_files;
     }
 
     /// The first moment after `now` at which the state of the page can change by the
@@ -1262,6 +1268,14 @@ fn work_of(
     }
 }
 
+/// The store has another answer of the value `id` than `given`.
+fn has_changed(values: &Values, mark: Mark, id: RequestId, given: &Given) -> bool {
+    matches!(
+        values.peek(mark, id),
+        Ok(Some(now)) if !same(&now.response, &given.response)
+    )
+}
+
 /// Check again each value of `used`, but those of `changed`, whose check is old.
 fn check_others(
     values: &Values,
@@ -1352,7 +1366,7 @@ fn keep_day(shown: Option<&Shown>, state: State, name: &str, now: SystemTime) ->
     };
     let mut same_day = new.clone();
     same_day.day = old.day;
-    let only_the_day = body == old_body && same_day == *old && old.day < new.day;
+    let only_the_day = !new.today && body == old_body && same_day == *old && old.day < new.day;
     if only_the_day && new_day_at(new.day, name).is_some_and(|at| at > now) {
         return shown.state.clone();
     }

@@ -530,3 +530,33 @@ fn a_stop_takes_the_text_of_an_earlier_run_that_it_can_not_check() {
     assert!(!text.contains("earlier day"), "{text}");
     gate.open();
 }
+
+/// An answer that the template can not use breaks the page only until the next answer.
+#[test]
+fn a_page_that_an_answer_broke_comes_back_with_the_next_answer() {
+    let world = World::new();
+    let count = AtomicUsize::new(0);
+    let server = Server::scripted(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+        1 => reply(
+            "200 OK",
+            &[("content-type", "application/json")],
+            r#"{"other":"1"}"#,
+        ),
+        _ => answer("1"),
+    });
+    let site = Site::new(&world, "docs");
+    site.template("p", &showing(&server.url("/g"), "1m"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "Confirmed on");
+    settle(&publisher);
+    pass(&site, &publisher, 50);
+    site.writer
+        .wait_for("p", "The template of this page has an error");
+    settle(&publisher);
+
+    pass(&site, &publisher, 50);
+
+    let text = site.writer.wait_for("p", "Confirmed on");
+    assert!(text.contains("\n1\n"), "{text}");
+}

@@ -785,3 +785,24 @@ fn a_value_that_a_check_renewed_still_ends() {
     site.writer.wait_for("shows", "OLD:");
     gate.open();
 }
+
+/// The text of a page that shows `today` is wrong from midnight on, so it does not wait
+/// for the moment of its new day.
+#[test]
+fn a_page_that_shows_today_is_compiled_again_at_midnight() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("dated", "on {{today}}\n");
+    let publisher = site.start(&["dated"]);
+    site.writer.wait_for("dated", "on 2030-03-17");
+    settle(&publisher);
+    let midnight = Date::parse("2030-03-18").unwrap();
+    let moment = new_day_at(midnight, "dated").unwrap();
+    assert!(moment > midnight.start().unwrap() + std::time::Duration::from_secs(1));
+
+    // It is 17:46:40 now.
+    pass(&site, &publisher, 6 * 3600 + 13 * 60 + 21);
+
+    let text = site.writer.wait_for("dated", "\non 2030-03-18");
+    assert!(text.contains("Confirmed on 2030-03-18"), "{text}");
+}
