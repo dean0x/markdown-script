@@ -1,6 +1,6 @@
 //! `mds start`, `mds allow`, `mds stop`, `mds read` and `mds status`: the commands of a
-//! live folder, and the hidden command of the program that starts by itself. `mds-runtime` keeps the pages; these ask a person, take the signals and
-//! say what happens.
+//! live folder, and the hidden command of the program that starts by itself. `mds-runtime`
+//! keeps the pages; these ask a person, take the signals and say what happens.
 
 mod ask_person;
 mod background;
