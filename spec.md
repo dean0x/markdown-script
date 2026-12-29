@@ -1829,6 +1829,15 @@ list`). Tests: `the_allow_list_check_refuses_another_host_port_or_scheme` in `po
 connection, and the step fails at the allow list' in `crates/mds-napi/__test__/net.spec.mjs`, and
 'TP-110 (fetch)' and 'TP-110 (node)' in `packages/mds/__test__/net-transport.spec.mjs`.
 
+**Conditional send.** A Rust host that keeps an answer can ask the server if it changed
+(`Fetcher::send_conditional` of `mds-fetch`). The sender adds `If-None-Match` with the `etag` of
+the answer. The header is not part of the request identity. Only GET and HEAD have this send, and
+an effect method is refused before any send. The sender adds the header only for one entity tag of
+RFC 9110, weak or strong, of at most 1024 bytes, and only when the request has no `if-none-match`
+header of its own. All other rules of a send apply. A `304` to that header is "not modified": it
+gives the `cache-control` values and the new `etag`, and no response for a step compile. Tests:
+`crates/mds-fetch/tests/conditional.rs`.
+
 ##### Response cache
 
 **Scope.** The disk cache is off by default. Only native `mds build --cache` uses it to

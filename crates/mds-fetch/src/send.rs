@@ -47,6 +47,73 @@ impl Delivery {
     }
 }
 
+/// The longest `etag` that a conditional send puts into a header.
+const MAX_ETAG_BYTES: usize = 1024;
+
+/// What a conditional send gives.
+///
+/// This enum is `#[non_exhaustive]`: new results may be added in minor releases.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Conditional {
+    /// The answer of the send, as [`Fetcher::send`] gives it.
+    Response(Response),
+    /// The server answered 304 to the condition of the host: the answer that the host
+    /// kept is still good. There is no response to add to a [`mds::FetchState`].
+    NotModified(NotModified),
+}
+
+/// The header values of a 304 that the host needs for its kept answer.
+///
+/// This type is `#[non_exhaustive]`: obtain values from [`Fetcher::send_conditional`].
+/// Its `Debug` shows no header value.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct NotModified {
+    cache_control: Vec<Vec<u8>>,
+    etag: Option<Vec<u8>>,
+}
+
+impl NotModified {
+    /// The values of the `cache-control` headers, in received order.
+    #[must_use]
+    pub fn cache_control(&self) -> &[Vec<u8>] {
+        &self.cache_control
+    }
+
+    /// The new `etag`: the first `etag` header, when it has the form that
+    /// [`Fetcher::send_conditional`] sends. With `None`, keep the `etag` of before.
+    #[must_use]
+    pub fn etag(&self) -> Option<&[u8]> {
+        self.etag.as_deref()
+    }
+
+    fn of(headers: Vec<(String, Vec<u8>)>) -> Self {
+        let mut cache_control = Vec::new();
+        let mut etag = None;
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("cache-control") {
+                cache_control.push(value);
+            } else if name.eq_ignore_ascii_case("etag") && etag.is_none() {
+                etag = Some(value);
+            }
+        }
+        Self {
+            cache_control,
+            etag: etag.filter(|etag| is_entity_tag(etag)),
+        }
+    }
+}
+
+impl fmt::Debug for NotModified {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotModified")
+            .field("cache_control", &self.cache_control.len())
+            .field("etag", &self.etag.is_some())
+            .finish()
+    }
+}
+
 /// The sender of the requests of step compiles.
 ///
 /// It checks the origin of each request with [`NetworkPolicy::check_allow_list`] and its
@@ -149,13 +216,46 @@ impl Fetcher {
         self.send_tracked(request, deadline, None)
     }
 
+    /// Send a GET or a HEAD `request` with `If-None-Match: etag`, for an answer that the
+    /// host kept. The condition is not part of the request or of its identity. All checks
+    /// and limits of [`Self::send`] apply.
+    ///
+    /// A 304 to the condition gives [`Conditional::NotModified`]. Each other answer and
+    /// each failure is a [`Conditional::Response`]. An effect method is refused with
+    /// [`TransportFailure::MethodRefused`] before any send.
+    ///
+    /// The `etag` comes from a server. It is sent only when it is one entity tag of RFC
+    /// 9110, weak or strong, of at most 1024 bytes. With another `etag`, and when the
+    /// request has its own `if-none-match` header, the request goes out as
+    /// [`Self::send`] sends it, and its 304 is a response.
+    #[must_use]
+    pub fn send_conditional(
+        &self,
+        request: &Request,
+        etag: &[u8],
+        deadline: Instant,
+    ) -> Conditional {
+        if request.method().is_effect() {
+            return Conditional::Response(Response::failed(TransportFailure::MethodRefused));
+        }
+        let condition = condition(request, etag);
+        match self.try_send(request, deadline, None, condition) {
+            Ok(Response::Http {
+                status: 304,
+                headers,
+                ..
+            }) if condition.is_some() => Conditional::NotModified(NotModified::of(headers)),
+            answer => Conditional::Response(answer.unwrap_or_else(Response::failed)),
+        }
+    }
+
     pub(crate) fn send_tracked(
         &self,
         request: &Request,
         deadline: Instant,
         delivery: Option<&Delivery>,
     ) -> Response {
-        self.try_send(request, deadline, delivery)
+        self.try_send(request, deadline, delivery, None)
             .unwrap_or_else(Response::failed)
     }
 
@@ -174,6 +274,7 @@ impl Fetcher {
         request: &Request,
         deadline: Instant,
         delivery: Option<&Delivery>,
+        condition: Option<&[u8]>,
     ) -> Result<Response, TransportFailure> {
         let now = Instant::now();
         let deadline = deadline.min(
@@ -221,8 +322,10 @@ impl Fetcher {
         let body = request.body();
         let body_or_empty = body.unwrap_or_default();
         let response = match request.method() {
-            Method::Get => with_headers(agent.get(uri), &headers).call(),
-            Method::Head => with_headers(agent.head(uri), &headers).call(),
+            Method::Get => with_condition(with_headers(agent.get(uri), &headers), condition).call(),
+            Method::Head => {
+                with_condition(with_headers(agent.head(uri), &headers), condition).call()
+            }
             Method::Post => with_headers(agent.post(uri), &headers).send(body_or_empty),
             Method::Put => with_headers(agent.put(uri), &headers).send(body_or_empty),
             Method::Patch => with_headers(agent.patch(uri), &headers).send(body_or_empty),
@@ -354,6 +457,37 @@ fn header_text(
             Ok(format!("{prefix}{}", secret.expose_for_send()))
         }
         _ => Err(TransportFailure::Connect),
+    }
+}
+
+/// The `etag` that the sender puts into `If-None-Match` of `request`, if any. A header of
+/// the author wins, and an `etag` with a bad form is never changed to a good one.
+fn condition<'a>(request: &Request, etag: &'a [u8]) -> Option<&'a [u8]> {
+    let authored = request
+        .headers()
+        .iter()
+        .any(|header| header.name().eq_ignore_ascii_case("if-none-match"));
+    (!authored && is_entity_tag(etag)).then_some(etag)
+}
+
+/// Whether `etag` is one entity tag of RFC 9110 section 8.8.3, weak or strong, of at most
+/// [`MAX_ETAG_BYTES`]. No space, quote or control byte is inside the quotes.
+fn is_entity_tag(etag: &[u8]) -> bool {
+    let tag = etag.strip_prefix(b"W/").unwrap_or(etag);
+    let [b'"', inner @ .., b'"'] = tag else {
+        return false;
+    };
+    etag.len() <= MAX_ETAG_BYTES
+        && inner
+            .iter()
+            .all(|&byte| matches!(byte, 0x21 | 0x23..=0x7e | 0x80..=0xff))
+}
+
+/// `builder` with the condition `etag`, when there is one.
+fn with_condition<B>(builder: RequestBuilder<B>, etag: Option<&[u8]>) -> RequestBuilder<B> {
+    match etag {
+        Some(etag) => builder.header("if-none-match", etag),
+        None => builder,
     }
 }
 

@@ -26,6 +26,8 @@
 //! - It follows no redirect. A redirect answer goes back to the core, which checks
 //!   each hop. An effect request follows none.
 //! - It sends each request once, with no retry.
+//! - [`Fetcher::send_conditional`] adds `If-None-Match` to a GET or a HEAD request from
+//!   an `etag` that the host kept. A 304 to that condition is [`Conditional::NotModified`].
 //! - It uses no proxy. The agent has no proxy setting, and its connector chain has no
 //!   proxy connector, so a proxy environment variable has no effect.
 //! - It looks up a host name once per request, checks every address of the answer with
@@ -56,7 +58,7 @@ mod tls;
 pub use drive::{add_group, body_share, send_round, send_round_tracked, Driver};
 pub use resolve::{Lookup, SystemLookup};
 pub use rustls::pki_types::CertificateDer;
-pub use send::{Delivery, Fetcher};
+pub use send::{Conditional, Delivery, Fetcher, NotModified};
 pub use store::ResponseStore;
 pub use tls::parse_pem_roots;
 
