@@ -190,6 +190,18 @@ impl Dir {
         Self::make(&self.file(name), self.path.join(name))
     }
 
+    /// The names of the entries of this folder that are text, at most `most` of them.
+    pub(crate) fn names(&self, most: usize) -> Result<Vec<String>, StateError> {
+        let failed = |e: std::io::Error| StateError::State(safe_inline(io_cause(&e)));
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.path).map_err(failed)?.take(most) {
+            if let Ok(name) = entry.map_err(failed)?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     /// The entry `below` this folder, used only while the folder is the one that was
     /// checked, and through no symlink below it.
     pub(crate) fn file(&self, below: impl AsRef<Path>) -> WriteTarget {
@@ -287,6 +299,11 @@ impl LiveFolder {
     /// The file `name` of the subfolder of this folder.
     pub(crate) fn state_file(&self, name: &str) -> WriteTarget {
         self.state.file(name)
+    }
+
+    /// The folder of the values of this folder, made when it is missing.
+    pub(crate) fn values_folder(&self) -> Result<Dir, StateError> {
+        self.state.child("values")
     }
 
     /// Become the one owner of the folder, until the lock is dropped or the process

@@ -12,6 +12,8 @@ pub mod policy;
 #[doc(hidden)]
 pub mod state;
 #[doc(hidden)]
+pub mod store;
+#[doc(hidden)]
 pub mod text;
 #[doc(hidden)]
 pub mod trust;

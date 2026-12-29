@@ -3,15 +3,12 @@
 //! in the same test. Each folder is in a temporary folder with a given base.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::Duration;
 
 use mds::{
     compile_step_virtual_fs, list_sends_virtual_fs, AllowItem, CompileOptions, CompileResult,
@@ -20,141 +17,11 @@ use mds::{
 };
 use mds_fetch::{Driven, Driver, Fetcher};
 use mds_runtime::policy::{folder_policy, PolicyRefused};
-use mds_runtime::state::{LiveFolder, Relation, Starter, StateError, StateFolder};
+use mds_runtime::state::{LiveFolder, Relation, Starter, StateError};
 use mds_runtime::trust::{give, remove, Check, Grant, PersonAtTerminal, Refused, TrustError};
 
-// ── A server that counts ────────────────────────────────────────────────────
-
-struct Server {
-    port: u16,
-    connections: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Server {
-    /// Answers each request with `{"id":"1"}`.
-    fn start() -> Self {
-        Self::replying(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 10\r\n\
-             connection: close\r\n\r\n{\"id\":\"1\"}"
-                .to_owned(),
-        )
-    }
-
-    /// Answers each request with a redirect to `location`.
-    fn redirecting(location: &str) -> Self {
-        Self::replying(format!(
-            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\n\
-             connection: close\r\n\r\n"
-        ))
-    }
-
-    fn replying(reply: String) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (count, flag) = (Arc::clone(&connections), Arc::clone(&stop));
-        let thread = thread::spawn(move || {
-            let end = Instant::now() + Duration::from_secs(120);
-            while Instant::now() < end && !flag.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        answer(stream, &reply);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(e) => panic!("accept failed: {e}"),
-                }
-            }
-        });
-        Self {
-            port,
-            connections,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.port)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn answer(mut stream: TcpStream, reply: &str) {
-    stream.set_nonblocking(false).unwrap();
-    let limit = Duration::from_secs(5);
-    stream.set_read_timeout(Some(limit)).unwrap();
-    let mut head = Vec::new();
-    let mut chunk = [0; 4096];
-    while head.len() < 64 * 1024 && !head.windows(4).any(|end| end == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(read) => head.extend_from_slice(&chunk[..read]),
-        }
-    }
-    let _ = stream.write_all(reply.as_bytes());
-}
-
-// ── Folders, pages and compiles ─────────────────────────────────────────────
-
-/// Windows tells two folders apart by their creation time alone, and two folders of one
-/// clock tick have the same. So a test waits before and after it makes a folder.
-fn settle() {
-    if cfg!(windows) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
-struct World {
-    temp: tempfile::TempDir,
-}
-
-impl World {
-    fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir(temp.path().join("base")).unwrap();
-        settle();
-        Self { temp }
-    }
-
-    fn state(&self) -> StateFolder {
-        let base: OsString = self.temp.path().join("base").into();
-        StateFolder::open(|name| {
-            matches!(name, "HOME" | "XDG_STATE_HOME" | "LOCALAPPDATA").then(|| base.clone())
-        })
-        .unwrap()
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        let path = self.temp.path().join(name);
-        settle();
-        fs::create_dir_all(&path).unwrap();
-        settle();
-        path
-    }
-
-    fn folder(&self, name: &str) -> LiveFolder {
-        self.state().live(&self.path(name)).unwrap()
-    }
-}
+mod support;
+use support::{Server, World};
 
 /// The files of one page: `main.mds` and what it reads.
 type Files = [(&'static str, String)];
