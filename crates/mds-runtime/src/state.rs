@@ -244,8 +244,10 @@ impl StateFolder {
         }
         let state = self.live.child(&folder_name(&path))?;
         write_record(&state, &chain)?;
+        let identity = chain.into_iter().next().ok_or_else(unidentified)?;
         Ok(LiveFolder {
             path,
+            identity,
             state,
             all: self.live.clone(),
         })
@@ -255,6 +257,8 @@ impl StateFolder {
 /// A live folder and its private subfolder of the state folder.
 pub struct LiveFolder {
     path: PathBuf,
+    /// The identity of the folder when it was opened here.
+    identity: String,
     state: Dir,
     /// The folder that holds each subfolder.
     all: Dir,
@@ -270,6 +274,20 @@ impl LiveFolder {
     /// The canonical path of the folder.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// The identity of what is at the path now; `None` when it is no folder.
+    pub(crate) fn identity_now(&self) -> Option<String> {
+        DirIdentity::of(&self.path)?.record_text()
+    }
+
+    /// The file `name` of the subfolder of this folder.
+    pub(crate) fn state_file(&self, name: &str) -> WriteTarget {
+        self.state.file(name)
     }
 
     /// Become the one owner of the folder, until the lock is dropped or the process
@@ -432,9 +450,7 @@ fn read_record(target: &WriteTarget) -> Option<Record> {
 /// Write the record of the folder whose identity and parents `chain` holds, unless it is
 /// there already.
 fn write_record(state: &Dir, chain: &[String]) -> Result<(), StateError> {
-    let (identity, parents) = chain
-        .split_first()
-        .ok_or_else(|| StateError::Folder("cannot identify the folder".to_owned()))?;
+    let (identity, parents) = chain.split_first().ok_or_else(unidentified)?;
     let record = Record {
         version: RECORD_VERSION,
         identity: identity.clone(),
@@ -472,6 +488,10 @@ pub(crate) fn read_private(target: &WriteTarget, cap: u64) -> Option<Vec<u8>> {
         })) => Some(bytes),
         _ => None,
     }
+}
+
+fn unidentified() -> StateError {
+    StateError::Folder("cannot identify the folder".to_owned())
 }
 
 /// The canonical form of the folder `path`, and the identity of it and of each folder

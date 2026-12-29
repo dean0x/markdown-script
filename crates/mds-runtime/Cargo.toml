@@ -28,6 +28,8 @@ rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+# The tests of the yes send through the driver. A path alone: publish drops it.
+mds-fetch = { path = "../mds-fetch" }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

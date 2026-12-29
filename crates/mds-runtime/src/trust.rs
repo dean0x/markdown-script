@@ -1,0 +1,512 @@
+//! The yes of a live folder: what a person at a terminal permitted its pages to send.
+//!
+//! A stored yes is the records of `list_sends_*` with the identity of the folder, in a
+//! private file of the subfolder of the folder. A file that can not be trusted or read
+//! whole is no yes, and never an error that a caller could take for one. A change reads,
+//! changes and writes the file under a lock. An origin list of `--allow-net` is a yes
+//! for one run; it is never stored.
+//!
+//! No error and no `Debug` shows a secret value, an answer, a header value or the path
+//! or query of a URL: a record holds names and origins only.
+
+use std::fmt;
+
+use mds::{AllowItem, CheckedUrl, EntrySends, Method, Origin, SentSource};
+use serde::{Deserialize, Serialize};
+
+use crate::policy::is_own_address;
+use crate::state::{read_private, wait_for_lock, write_json, LiveFolder, StateError};
+use crate::text::safe_inline;
+
+/// The format of the yes file.
+const YES_VERSION: u32 = 1;
+/// The largest yes file that is read.
+const MAX_YES_BYTES: u64 = 1024 * 1024;
+/// The most records of a yes, and of one change.
+const MAX_RECORDS: usize = 1024;
+/// The most origins of the list of one run.
+const MAX_RUN_ORIGINS: usize = 64;
+
+/// The statement that a person at a terminal answered. The check of the terminal is the
+/// work of the caller.
+pub struct PersonAtTerminal(());
+
+impl PersonAtTerminal {
+    /// State that a person at a terminal gave the answer. Call it only after a check
+    /// that the input and the output are a terminal.
+    #[must_use]
+    pub fn stated_by_the_caller() -> Self {
+        Self(())
+    }
+}
+
+/// Why a request can not be sent, and no yes changes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The URL or a header takes free text from the question. With a `secret`, also
+    /// through another entry, never; else not in a run with `--allow-net`.
+    FreeAnswer {
+        question: String,
+        origin: Origin,
+        secret: bool,
+    },
+    /// Only GET and HEAD can get a yes.
+    Method { method: Method, origin: Origin },
+    /// The origin is the address of this program.
+    OwnAddress { origin: Origin },
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FreeAnswer {
+                question,
+                origin,
+                secret,
+            } => {
+                write!(
+                    f,
+                    "The address {} takes free text from the question `{}`",
+                    safe_inline(origin),
+                    safe_inline(question)
+                )?;
+                f.write_str(if *secret {
+                    " and a secret. This is not permitted. Give the question a choice list."
+                } else {
+                    ". `--allow-net` does not permit free text. Give the question a choice \
+                     list, or give the yes on a computer with a person."
+                })
+            }
+            Self::Method { method, origin } => write!(
+                f,
+                "The address {} gets the method {}. Only GET and HEAD are permitted.",
+                safe_inline(origin),
+                method.as_str()
+            ),
+            Self::OwnAddress { origin } => write!(
+                f,
+                "The address {} is the address of this program. It can not be a source.",
+                safe_inline(origin)
+            ),
+        }
+    }
+}
+
+/// The answer for the records of one page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Check {
+    Allowed,
+    /// The records that need a yes.
+    Needs(Vec<EntrySends>),
+    /// A request of the page can not be sent.
+    Refused(Refused),
+}
+
+/// Why a yes was not changed.
+#[derive(Debug)]
+pub enum TrustError {
+    State(StateError),
+    /// A record of the list can not get a yes. Nothing was stored.
+    Refused(Refused),
+    /// The folder is not the folder of the question.
+    Changed,
+    /// More than `limit` of `what`.
+    TooMany {
+        limit: usize,
+        what: &'static str,
+    },
+    /// A record holds a kind of source that this version can not store.
+    Unknown,
+}
+
+impl fmt::Display for TrustError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State(error) => error.fmt(f),
+            Self::Refused(refused) => refused.fmt(f),
+            Self::Changed => f.write_str("the folder is not the folder of the question"),
+            Self::TooMany { limit, what } => write!(f, "more than {limit} {what}"),
+            Self::Unknown => f.write_str("this version can not store a source of a request"),
+        }
+    }
+}
+
+impl std::error::Error for TrustError {}
+
+impl From<StateError> for TrustError {
+    fn from(error: StateError) -> Self {
+        Self::State(error)
+    }
+}
+
+/// What the pages of a folder are permitted to send: its stored yes, or the origin list
+/// of one run.
+pub struct Grant {
+    records: Vec<EntrySends>,
+    /// The list of a run with `--allow-net`; `None` for the stored yes.
+    run: Option<Vec<AllowItem>>,
+}
+
+impl fmt::Debug for Grant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Grant")
+            .field("records", &self.records.len())
+            .field("run", &self.run.is_some())
+            .finish()
+    }
+}
+
+impl Grant {
+    /// The stored yes of `folder`. A folder with no file that can be trusted, or with
+    /// another identity, has a yes for nothing.
+    #[must_use]
+    pub fn stored(folder: &LiveFolder) -> Self {
+        Self {
+            records: read_yes(folder).unwrap_or_default(),
+            run: None,
+        }
+    }
+
+    /// The yes of one run with `--allow-net`: the records of the start list `start`
+    /// whose origin is in `items`, with no free answer. The stored yes is not read.
+    ///
+    /// # Errors
+    ///
+    /// [`TrustError::TooMany`].
+    pub fn for_run(items: &[AllowItem], start: &[EntrySends]) -> Result<Self, TrustError> {
+        if items.len() > MAX_RUN_ORIGINS {
+            return Err(TrustError::TooMany {
+                limit: MAX_RUN_ORIGINS,
+                what: "origins",
+            });
+        }
+        let mut records: Vec<EntrySends> = Vec::new();
+        for record in start {
+            let listed = items.iter().any(|item| item.origin() == record.origin);
+            if !listed || free_question(record).is_some() || records.contains(record) {
+                continue;
+            }
+            if records.len() == MAX_RECORDS {
+                return Err(too_many_records());
+            }
+            records.push(record.clone());
+        }
+        Ok(Self {
+            records,
+            run: Some(items.to_vec()),
+        })
+    }
+
+    /// Whether the page whose records are `page` can be sent by a program that listens
+    /// on `own_port`.
+    #[must_use]
+    pub fn check(&self, page: &[EntrySends], own_port: u16) -> Check {
+        for record in page {
+            if is_own_address(&record.origin, own_port) {
+                return Check::Refused(Refused::OwnAddress {
+                    origin: record.origin.clone(),
+                });
+            }
+            if let Some(refused) = never(record, page) {
+                return Check::Refused(refused);
+            }
+            if let (Some(_), Some(question)) = (&self.run, free_question(record)) {
+                return Check::Refused(Refused::FreeAnswer {
+                    question: question.to_owned(),
+                    origin: record.origin.clone(),
+                    secret: false,
+                });
+            }
+        }
+        let needs: Vec<EntrySends> = page
+            .iter()
+            .filter(|record| !self.records.iter().any(|yes| yes.covers(record)))
+            .cloned()
+            .collect();
+        if needs.is_empty() {
+            Check::Allowed
+        } else {
+            Check::Needs(needs)
+        }
+    }
+
+    /// The records that a policy of a program on `own_port` can hold.
+    pub(crate) fn sendable(&self, own_port: u16) -> Vec<EntrySends> {
+        self.records
+            .iter()
+            .filter(|record| !is_own_address(&record.origin, own_port))
+            .filter(|record| never(record, &self.records).is_none())
+            .cloned()
+            .collect()
+    }
+
+    /// The origin list of a run.
+    pub(crate) fn listed(&self) -> Option<&[AllowItem]> {
+        self.run.as_deref()
+    }
+}
+
+/// Add the records `seen`, those that the person saw, to the yes of `folder`. `seen`
+/// names each origin of an entry that it holds: an older origin of that entry is removed.
+///
+/// # Errors
+///
+/// [`TrustError::Refused`] when one record can not get a yes, and then nothing is
+/// stored; [`TrustError::Changed`], [`TrustError::TooMany`], [`TrustError::Unknown`] and
+/// [`TrustError::State`].
+pub fn give(
+    folder: &LiveFolder,
+    _person: PersonAtTerminal,
+    seen: &[EntrySends],
+) -> Result<(), TrustError> {
+    if seen.len() > MAX_RECORDS {
+        return Err(too_many_records());
+    }
+    // A change is a read, a change and a write: a command and the program that keeps the
+    // pages are two processes.
+    let _lock = wait_for_lock(&folder.state_file("yes.lock"))?;
+    if folder.identity_now().as_deref() != Some(folder.identity()) {
+        return Err(TrustError::Changed);
+    }
+    let mut records = read_yes(folder).unwrap_or_default();
+    // A secret of an entry that a record takes a value from can be in either list.
+    let both = [seen, &records].concat();
+    if let Some(refused) = seen.iter().find_map(|record| never(record, &both)) {
+        return Err(TrustError::Refused(refused));
+    }
+    let same_entry = |a: &EntrySends, b: &EntrySends| a.module == b.module && a.entry == b.entry;
+    records.retain(|old| {
+        let mut named = seen.iter().filter(|new| same_entry(old, new)).peekable();
+        named.peek().is_none()
+            || named.any(|new| new.origin == old.origin && new.method == old.method)
+    });
+    for new in seen {
+        if !records.iter().any(|old| old.covers(new)) {
+            records.retain(|old| !new.covers(old));
+            records.push(new.clone());
+        }
+    }
+    if records.len() > MAX_RECORDS {
+        return Err(too_many_records());
+    }
+    write_yes(folder, &records)
+}
+
+/// Remove the yes of `folder`.
+///
+/// # Errors
+///
+/// [`TrustError::State`].
+pub fn remove(folder: &LiveFolder) -> Result<(), TrustError> {
+    let _lock = wait_for_lock(&folder.state_file("yes.lock"))?;
+    write_yes(folder, &[])
+}
+
+fn too_many_records() -> TrustError {
+    TrustError::TooMany {
+        limit: MAX_RECORDS,
+        what: "records",
+    }
+}
+
+/// The question whose free answer `record` takes.
+fn free_question(record: &EntrySends) -> Option<&str> {
+    record.sources.iter().find_map(|source| match source {
+        SentSource::Question { name, free: true } => Some(name.as_str()),
+        _ => None,
+    })
+}
+
+/// `record` sends a secret, or takes a value from an entry that does, by the records
+/// `list`. An entry that the list does not hold counts as one with a secret.
+fn carries_secret(record: &EntrySends, list: &[EntrySends]) -> bool {
+    !record.secrets.is_empty()
+        || record.sources.iter().any(|source| match source {
+            SentSource::UrlEntry { module, entry, .. } => {
+                let mut held = list
+                    .iter()
+                    .filter(|other| other.module == *module && other.entry == *entry)
+                    .peekable();
+                held.peek().is_none() || held.any(|other| !other.secrets.is_empty())
+            }
+            _ => false,
+        })
+}
+
+/// Why `record`, one of `list`, can get no yes and is in no policy.
+fn never(record: &EntrySends, list: &[EntrySends]) -> Option<Refused> {
+    if !matches!(record.method, Method::Get | Method::Head) {
+        return Some(Refused::Method {
+            method: record.method,
+            origin: record.origin.clone(),
+        });
+    }
+    let question = free_question(record)?;
+    carries_secret(record, list).then(|| Refused::FreeAnswer {
+        question: question.to_owned(),
+        origin: record.origin.clone(),
+        secret: true,
+    })
+}
+
+// ── The file ────────────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct YesFile {
+    version: u32,
+    identity: String,
+    records: Vec<StoredRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRecord {
+    module: String,
+    entry: String,
+    origin: String,
+    method: String,
+    secrets: Vec<String>,
+    sources: Vec<StoredSource>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum StoredSource {
+    DataFile {
+        path: String,
+    },
+    Pages {
+        module: String,
+        pages: String,
+    },
+    UrlEntry {
+        module: String,
+        entry: String,
+        origin: String,
+    },
+    Question {
+        name: String,
+        free: bool,
+    },
+    RuntimeValue {
+        name: String,
+    },
+    Frontmatter {
+        module: String,
+        name: String,
+    },
+}
+
+/// The records of the yes file of `folder`. `None` for each file that is no yes.
+fn read_yes(folder: &LiveFolder) -> Option<Vec<EntrySends>> {
+    let identity = folder.identity_now()?;
+    let bytes = read_private(&folder.state_file("yes.json"), MAX_YES_BYTES)?;
+    let file: YesFile = serde_json::from_slice(&bytes).ok()?;
+    if file.version != YES_VERSION || file.identity != identity || file.records.len() > MAX_RECORDS
+    {
+        return None;
+    }
+    file.records.into_iter().map(loaded).collect()
+}
+
+/// Write `records` as the yes of the folder that `folder` opened.
+fn write_yes(folder: &LiveFolder, records: &[EntrySends]) -> Result<(), TrustError> {
+    let file = YesFile {
+        version: YES_VERSION,
+        identity: folder.identity().to_owned(),
+        records: records
+            .iter()
+            .map(stored)
+            .collect::<Option<_>>()
+            .ok_or(TrustError::Unknown)?,
+    };
+    write_json(&folder.state_file("yes.json"), &file, MAX_YES_BYTES)?;
+    Ok(())
+}
+
+/// The origin with its port written, the form of the file.
+fn written(origin: &Origin) -> String {
+    format!(
+        "{}://{}:{}",
+        origin.scheme().as_str(),
+        origin.host(),
+        origin.port()
+    )
+}
+
+/// The origin of the text of the file, only in the form that [`written`] gives.
+fn parsed(text: &str) -> Option<Origin> {
+    let origin = CheckedUrl::parse(&format!("{text}/")).ok()?.origin();
+    (written(&origin) == text).then_some(origin)
+}
+
+fn stored(record: &EntrySends) -> Option<StoredRecord> {
+    let sources = record
+        .sources
+        .iter()
+        .map(|source| {
+            Some(match source.clone() {
+                SentSource::DataFile { path } => StoredSource::DataFile { path },
+                SentSource::Pages { module, pages } => StoredSource::Pages { module, pages },
+                SentSource::UrlEntry {
+                    module,
+                    entry,
+                    origin,
+                } => StoredSource::UrlEntry {
+                    module,
+                    entry,
+                    origin: written(&origin),
+                },
+                SentSource::Question { name, free } => StoredSource::Question { name, free },
+                SentSource::RuntimeValue { name } => StoredSource::RuntimeValue { name },
+                SentSource::Frontmatter { module, name } => {
+                    StoredSource::Frontmatter { module, name }
+                }
+                _ => return None,
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(StoredRecord {
+        module: record.module.clone(),
+        entry: record.entry.clone(),
+        origin: written(&record.origin),
+        method: record.method.as_str().to_owned(),
+        secrets: record.secrets.clone(),
+        sources,
+    })
+}
+
+fn loaded(record: StoredRecord) -> Option<EntrySends> {
+    let method = Method::parse(&record.method)
+        .filter(|method| matches!(method, Method::Get | Method::Head))?;
+    let sources = record
+        .sources
+        .into_iter()
+        .map(|source| {
+            Some(match source {
+                StoredSource::DataFile { path } => SentSource::DataFile { path },
+                StoredSource::Pages { module, pages } => SentSource::Pages { module, pages },
+                StoredSource::UrlEntry {
+                    module,
+                    entry,
+                    origin,
+                } => SentSource::UrlEntry {
+                    module,
+                    entry,
+                    origin: parsed(&origin)?,
+                },
+                StoredSource::Question { name, free } => SentSource::Question { name, free },
+                StoredSource::RuntimeValue { name } => SentSource::RuntimeValue { name },
+                StoredSource::Frontmatter { module, name } => {
+                    SentSource::Frontmatter { module, name }
+                }
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(
+        EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)
+            .with_secrets(record.secrets)
+            .with_sources(sources),
+    )
+}

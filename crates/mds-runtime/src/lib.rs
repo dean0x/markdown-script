@@ -8,8 +8,12 @@
 #[doc(hidden)]
 pub mod base;
 #[doc(hidden)]
+pub mod policy;
+#[doc(hidden)]
 pub mod state;
 #[doc(hidden)]
 pub mod text;
+#[doc(hidden)]
+pub mod trust;
 #[doc(hidden)]
 pub mod write;

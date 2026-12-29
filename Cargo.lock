@@ -758,6 +758,7 @@ version = "0.13.1"
 dependencies = [
  "libc",
  "mds-core",
+ "mds-fetch",
  "ring",
  "rustix",
  "serde",
