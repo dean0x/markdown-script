@@ -272,27 +272,32 @@ fn a_branch_that_tracks_the_page_keeps_its_file_and_the_way_back_makes_it_live()
     live.holds("node.md", "A\n");
 }
 
-/// A folder in a repository whose Git tracks the written page `node`.
-fn tracked_page() -> (Folder, Running) {
+/// A folder in a repository whose Git tracks the written page `node`, and the number of
+/// Git commands of the writer.
+fn tracked_page() -> (Folder, Running, Arc<AtomicUsize>) {
     let live = Folder::in_repository();
     live.template("node", "A\n");
-    let running = live.start_with(still(&live));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut setup = still(&live);
+    let (home, count) = (live.home(), Arc::clone(&asked));
+    setup.writer.git = GitProgram::default().set_up(move |command: &mut Command| {
+        count.fetch_add(1, Ordering::SeqCst);
+        git::settings(command, &home);
+    });
+    let running = live.start_with(setup);
     live.holds("node.md", "A\n");
     let repo = live.folder.path().parent().unwrap().to_owned();
     git::git(&live.home(), &repo, &["add", "-f", "notes/node.md"]);
     git::git(&live.home(), &repo, &["commit", "-qm", "a file"]);
     looked(&running);
-    (live, running)
+    (live, running, asked)
 }
 
 /// Git no longer tracks the page `node`.
 fn untrack(live: &Folder) {
     let repo = live.folder.path().parent().unwrap().to_owned();
-    git::git(
-        &live.home(),
-        &repo,
-        &["rm", "-q", "--cached", "notes/node.md"],
-    );
+    let args = ["rm", "-q", "--cached", "notes/node.md"];
+    git::git(&live.home(), &repo, &args);
 }
 
 #[track_caller]
@@ -305,9 +310,17 @@ fn wait_refused(running: &Running) {
     });
 }
 
+/// Ten looks, with time between them for what a look asks of Git.
+fn looks_apart(running: &Running) {
+    for _ in 0..10 {
+        looked(running);
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
 #[test]
 fn a_page_that_git_stops_to_track_is_written_at_the_next_look() {
-    let (live, running) = tracked_page();
+    let (live, running, _) = tracked_page();
     live.template("node", "B\n");
     looked(&running);
     wait_refused(&running);
@@ -319,23 +332,18 @@ fn a_page_that_git_stops_to_track_is_written_at_the_next_look() {
 
 #[test]
 fn a_removal_that_git_refuses_is_not_tried_at_each_look() {
-    let (live, running) = tracked_page();
+    let (live, running, asked) = tracked_page();
     fs::remove_file(live.path("_templates/node.mds")).unwrap();
     looked(&running);
     live.clock.pass(1);
     looked(&running);
     wait_refused(&running);
-    for _ in 0..3 {
-        looked(&running);
-    }
-    let reads = running.counts().reads;
-    for _ in 0..5 {
-        looked(&running);
-    }
-    assert_eq!(running.counts().reads, reads);
+    looks_apart(&running);
+    let before = asked.load(Ordering::SeqCst);
+    looks_apart(&running);
+    assert_eq!(asked.load(Ordering::SeqCst), before);
     assert!(live.exists("node.md"));
     untrack(&live);
-    looked(&running);
     // One look asks Git, and a later one has the answer.
     until("node.md stays", || {
         looked(&running);

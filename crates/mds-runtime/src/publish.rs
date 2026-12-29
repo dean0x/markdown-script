@@ -760,6 +760,12 @@ impl Writer {
         }
     }
 
+    /// Whether a removal of the page failed, so that [`Writer::retry_removals`] owns
+    /// its next try.
+    pub(crate) fn removal_waits(&self, page: &str) -> bool {
+        self.state().removals.contains_key(page)
+    }
+
     fn stamp_of(&self, page: &str) -> FileStamp {
         FileStamp::of(&self.root.join(format!("{page}.md")))
     }

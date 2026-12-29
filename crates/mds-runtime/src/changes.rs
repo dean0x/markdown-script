@@ -468,8 +468,10 @@ impl Looker {
         let left = left_over(&self.root.path, &self.pages, self.complete, &self.writer);
         let left: BTreeSet<String> = left.into_iter().collect();
         for page in left.intersection(&memory.left) {
-            // One that can not be removed is tried again by the writer.
-            let _ = self.writer.remove(page);
+            // One that could not be removed is tried by the rules of the writer.
+            if !self.writer.removal_waits(page) {
+                let _ = self.writer.remove(page);
+            }
         }
         memory.left = left;
         self.writer.retry_removals();
