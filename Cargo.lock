@@ -748,6 +748,7 @@ dependencies = [
  "libc",
  "mds-core",
  "mds-fetch",
+ "notify",
  "rcgen",
  "rustix",
  "rustls",

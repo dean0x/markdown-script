@@ -16,6 +16,8 @@ categories = ["filesystem", "template-engine"]
 mds = { package = "mds-core", path = "../mds-core", version = "0.13.1" }
 # The one sender: a live folder asks it for a new value.
 mds-fetch = { path = "../mds-fetch", version = "0.13.1" }
+# The events of the file watch, which `mds watch` and a live folder read the same way.
+notify = { workspace = true }
 # The records of the state folder.
 serde = { workspace = true }
 serde_json = { workspace = true }

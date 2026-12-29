@@ -11,6 +11,8 @@ pub mod answers;
 #[doc(hidden)]
 pub mod base;
 #[doc(hidden)]
+pub mod burst;
+#[doc(hidden)]
 pub mod exclude;
 mod jobs;
 mod notes;
