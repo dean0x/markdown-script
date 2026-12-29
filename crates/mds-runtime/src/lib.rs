@@ -13,6 +13,8 @@ pub mod base;
 #[doc(hidden)]
 pub mod burst;
 #[doc(hidden)]
+pub mod changes;
+#[doc(hidden)]
 pub mod exclude;
 #[doc(hidden)]
 pub mod folder;

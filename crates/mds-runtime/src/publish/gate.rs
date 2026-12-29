@@ -311,12 +311,14 @@ impl Gate {
 
     /// The refused pages whose answer of Git no longer holds, in name order.
     pub(super) fn changed_answers(&self) -> Vec<String> {
+        // Each file that decided is looked at one time, also for a thousand pages.
+        let mut now = HashMap::new();
         let inner = self.shared.inner();
         let mut changed: Vec<String> = inner
             .verdicts
             .iter()
             .filter(|(_, old)| old.told && old.admission.answer.is_err())
-            .filter(|(_, old)| !old.admission.holds())
+            .filter(|(_, old)| !old.admission.holds_in(&mut now))
             .map(|(page, _)| page.clone())
             .collect();
         changed.sort();

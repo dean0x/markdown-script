@@ -25,6 +25,7 @@ const MAX_PAGE_BYTES: u64 = 4096;
 const TRIES: u64 = 16;
 
 /// One kept edit.
+#[derive(Debug)]
 pub struct KeptEdit {
     pub page: String,
     /// The private file that holds the text.

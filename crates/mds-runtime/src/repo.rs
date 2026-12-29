@@ -444,6 +444,17 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// [`Admission::holds`], where `now` keeps each look at a file, so that pages with
+    /// the same files share it.
+    pub(crate) fn holds_in(&self, now: &mut HashMap<PathBuf, FileStamp>) -> bool {
+        self.watched.iter().all(|(path, stamp)| {
+            let looked = now
+                .entry(path.clone())
+                .or_insert_with(|| FileStamp::of(path));
+            looked == stamp
+        })
+    }
+
     /// Whether the files that decided the answer are unchanged.
     #[must_use]
     pub fn holds(&self) -> bool {

@@ -49,7 +49,7 @@ use crate::page::{
 };
 use crate::policy::folder_policy;
 use crate::refresh::{same, Change, Clock, Given, Mark, Outcome, StartError, ValueError, Values};
-use crate::snapshot::{Files, PageView, Published, Shown, Snapshot};
+use crate::snapshot::{Files, PageView, Published, Shown, Snapshot, Watched};
 use crate::state::LiveFolder;
 use crate::text::safe_inline;
 use crate::trust::{self, Check, Grant};
@@ -158,6 +158,8 @@ enum Event {
     Grant(Box<Grant>),
     WriteAgain(Vec<String>),
     Wake,
+    Pause(bool),
+    Recheck,
     Landed(RequestId, Result<Outcome, ValueError>),
     Compiled(Box<Finished>),
     Settle(Sender<()>),
@@ -409,6 +411,8 @@ struct Core {
     settles: Vec<Sender<()>>,
     /// The values know of another yes than the publisher.
     stale: bool,
+    /// The folder is not there: no compile, no send and no write.
+    paused: bool,
 }
 
 impl Core {
@@ -441,18 +445,20 @@ impl Core {
                 }
                 self.apply(event);
             }
-            self.timers();
-            if std::mem::take(&mut self.stale) {
-                self.regrant(Grant::stored(&self.folder));
+            if !self.paused {
+                self.timers();
+                if std::mem::take(&mut self.stale) {
+                    self.regrant(Grant::stored(&self.folder));
+                }
+                self.dispatch();
+                self.flush();
             }
-            self.dispatch();
-            self.flush();
             if self.outstanding == 0 {
                 for settle in self.settles.drain(..) {
                     let _ = settle.send(());
                 }
             }
-            nap = self.nap();
+            nap = if self.paused { NAP } else { self.nap() };
         }
     }
 
@@ -467,9 +473,44 @@ impl Core {
                 }
             }
             Event::Wake | Event::Stop(_) => {}
+            Event::Pause(paused) => self.pause(paused),
+            Event::Recheck => self.recheck(),
             Event::Landed(id, result) => self.landed(id, &result),
             Event::Compiled(finished) => self.compiled(*finished),
             Event::Settle(reply) => self.settles.push(reply),
+        }
+    }
+
+    /// Stop all work on the pages, or go on: each page is then made again.
+    fn pause(&mut self, paused: bool) {
+        self.paused = paused;
+        if !paused {
+            self.read_all_again();
+        }
+    }
+
+    /// The clock of the computer jumped, or it slept: each value is checked again.
+    fn recheck(&mut self) {
+        for id in self.values.named_ids() {
+            if matches!(
+                self.values.start_refresh(self.rights.mark, id),
+                Err(ValueError::Stale)
+            ) {
+                self.stale = true;
+            }
+        }
+        self.read_all_again();
+    }
+
+    /// Make each page again, from the files as they are now.
+    fn read_all_again(&mut self) {
+        self.files = self.files.forgotten();
+        for page in self.pages.values_mut() {
+            page.drive = None;
+            page.checks.clear();
+            page.checked.clear();
+            page.dirty = true;
+            page.landed = self.revision;
         }
     }
 
@@ -537,6 +578,11 @@ impl Core {
         };
         match earlier {
             Some(Earlier::Blocked(files)) => {
+                // Noted before the look, so that a later change of one shows.
+                let watched = self.files.watched();
+                for (file, _) in &files {
+                    watched.note_now(&self.folder.path().join(file));
+                }
                 let same = files.iter().any(|(file, _)| *file == page.template);
                 if same && !self.notes.changed(&files) {
                     page.blocked = Some(files);
@@ -1202,6 +1248,10 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
+        if self.paused {
+            page.unwritten = true;
+            return;
+        }
         let Some(state) = page.state.clone() else {
             return;
         };
@@ -1636,6 +1686,7 @@ fn after(time: SystemTime, length: Duration) -> Option<SystemTime> {
 pub struct Publisher {
     events: Sender<Event>,
     published: Arc<Published>,
+    watched: Arc<Watched>,
     thread: Option<JoinHandle<()>>,
     stopped: OnceLock<Vec<String>>,
 }
@@ -1675,8 +1726,10 @@ impl Publisher {
         let earlier = notes.earlier().map_err(StartError::State)?;
         let jobs = Arc::new(Jobs::default());
         let published = Arc::new(Published::new());
+        let files = Files::new(folder.path(), Arc::clone(&host.clock));
+        let watched = files.watched();
         let core = Core {
-            files: Files::new(folder.path(), Arc::clone(&host.clock)),
+            files,
             folder,
             values,
             host,
@@ -1693,6 +1746,7 @@ impl Publisher {
             outstanding: 0,
             settles: Vec::new(),
             stale: false,
+            paused: false,
             relist: BTreeSet::new(),
             unshown: BTreeSet::new(),
             relive: false,
@@ -1720,6 +1774,7 @@ impl Publisher {
             events,
             published,
             thread: Some(thread),
+            watched,
             stopped: OnceLock::new(),
         })
     }
@@ -1749,6 +1804,22 @@ impl Publisher {
     /// wake of a waiter. A page whose newest text is not written yet gets that one.
     pub fn write_again(&self, names: Vec<String>) {
         self.post(Event::WriteAgain(names));
+    }
+
+    /// Stop all work on the pages while the folder is not there, and go on.
+    pub fn pause(&self, paused: bool) {
+        self.post(Event::Pause(paused));
+    }
+
+    /// Check each value and file again: the computer slept, or its clock jumped.
+    pub fn recheck(&self) {
+        self.post(Event::Recheck);
+    }
+
+    /// What the compiles of the pages read or looked for.
+    #[must_use]
+    pub fn watched(&self) -> Arc<Watched> {
+        Arc::clone(&self.watched)
     }
 
     /// The time changed: a new day, or a clock that jumped.

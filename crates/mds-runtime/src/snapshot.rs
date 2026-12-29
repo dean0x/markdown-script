@@ -15,9 +15,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
 
@@ -25,6 +24,7 @@ use mds::{Date, DirEntry, FileSystem, MdsError, NativeFs};
 
 use crate::page::State;
 use crate::refresh::Clock;
+use crate::repo::FileStamp;
 use crate::text::safe_inline;
 
 /// The most bytes that one [`Files`] keeps.
@@ -77,11 +77,82 @@ struct Kept {
     bytes: AtomicU64,
     map: Mutex<Map>,
     live: LivePages,
+    watched: Arc<Watched>,
 }
 
 /// The pages of the folder, each under its name in small letters: no compile reads the file
 /// of one.
 type LivePages = Arc<Mutex<HashMap<String, String>>>;
+
+// ── What a compile read or looked for ───────────────────────────────────────
+
+/// The most files and folders that are watched.
+pub const MAX_WATCHED: usize = 40_000;
+
+/// Each file and folder that a compile read or looked for, as it was before that.
+/// All revisions of the files of one folder share it.
+#[derive(Default)]
+pub struct Watched {
+    /// `None`: two reads found two states, so one compile has old text.
+    files: Mutex<HashMap<PathBuf, Option<FileStamp>>>,
+    reads: AtomicU64,
+    full: AtomicBool,
+}
+
+impl Watched {
+    fn note(&self, path: &Path, stamp: FileStamp) {
+        let mut files = held(&self.files);
+        let room = files.len() < MAX_WATCHED;
+        match files.get_mut(path) {
+            Some(known) => {
+                if known.as_ref() != Some(&stamp) {
+                    *known = None;
+                }
+            }
+            None if room => {
+                files.insert(path.to_owned(), Some(stamp));
+            }
+            None => self.full.store(true, Ordering::SeqCst),
+        }
+    }
+
+    /// Note the file `path` as it is now, for a compile that is not made now.
+    pub(crate) fn note_now(&self, path: &Path) {
+        self.note(path, FileStamp::of(path));
+    }
+
+    /// Each noted path with its state; `None` when it has to be read again anyway.
+    #[must_use]
+    pub fn list(&self) -> Vec<(PathBuf, Option<FileStamp>)> {
+        let files = held(&self.files);
+        files
+            .iter()
+            .map(|(path, stamp)| (path.clone(), stamp.clone()))
+            .collect()
+    }
+
+    /// Forget `paths`, which changed: the compile that reads one notes it again.
+    pub fn forget<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        let mut files = held(&self.files);
+        for path in paths {
+            files.remove(path);
+        }
+    }
+
+    /// How many times the content of a file was read from the disk.
+    #[must_use]
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    /// Whether a file was not noted, because [`MAX_WATCHED`] files are.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.full.load(Ordering::SeqCst)
+    }
+}
+
+// ── The files of one revision ───────────────────────────────────────────────
 
 /// The files of one revision of the live folder `root`. A clone shares what was read.
 #[derive(Clone)]
@@ -117,6 +188,7 @@ impl Files {
             bytes: AtomicU64::new(0),
             map: Mutex::default(),
             live: Arc::default(),
+            watched: Arc::default(),
         }))
     }
 
@@ -171,6 +243,7 @@ impl Files {
             bytes: AtomicU64::new(0),
             map: Mutex::default(),
             live: Arc::clone(&self.0.live),
+            watched: Arc::clone(&self.0.watched),
         }));
         {
             let old = held(&self.0.map);
@@ -239,6 +312,18 @@ impl Files {
             .cloned()
     }
 
+    /// What these files and the next ones noted.
+    #[must_use]
+    pub fn watched(&self) -> Arc<Watched> {
+        Arc::clone(&self.0.watched)
+    }
+
+    /// The next files, with nothing that was read.
+    #[must_use]
+    pub(crate) fn forgotten(&self) -> Self {
+        self.without(std::slice::from_ref(&self.0.root))
+    }
+
     /// When the file `key` was read first; `None` for a file that was not read.
     #[must_use]
     pub fn read_at(&self, key: &str) -> Option<SystemTime> {
@@ -269,7 +354,11 @@ impl Files {
         if let Some(text) = kept.as_ref() {
             return Ok(text.text.to_string());
         }
-        let size = fs::metadata(key).map_or(0, |found| found.len());
+        // Noted before the read: a later change then shows.
+        let stamp = FileStamp::of(Path::new(key));
+        let size = stamp.bytes().unwrap_or(0);
+        self.0.watched.note(Path::new(key), stamp);
+        self.0.watched.reads.fetch_add(1, Ordering::SeqCst);
         let limit = self.0.limit;
         if self.0.bytes.load(Ordering::SeqCst).saturating_add(size) > limit {
             return Err(over_limit(limit));
@@ -306,6 +395,17 @@ impl PageFiles {
         refused(self.files.live_page(path))
     }
 
+    /// Run `look`, and note `path` when it fails: it can be there later.
+    fn looked_for(
+        &self,
+        path: &Path,
+        look: impl FnOnce() -> Result<String, MdsError>,
+    ) -> Result<String, MdsError> {
+        let path = lexical(path);
+        let stamp = FileStamp::of(&path);
+        look().inspect_err(|_| self.files.0.watched.note(&path, stamp))
+    }
+
     fn note(&self, key: &str) {
         if let Some(noted) = &self.noted {
             held(noted).insert(key.to_owned());
@@ -320,7 +420,9 @@ impl FileSystem for PageFiles {
 
     fn normalize_in_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
         self.bar(&Path::new(dir).join(relative))?;
-        self.realm.fs.normalize_in_dir(dir, relative)
+        self.looked_for(&Path::new(dir).join(relative), || {
+            self.realm.fs.normalize_in_dir(dir, relative)
+        })
     }
 
     fn parent_dir(&self, key: &str) -> String {
@@ -344,7 +446,9 @@ impl FileSystem for PageFiles {
     fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
         // A collection reads each page below its folder.
         refused(self.files.live_page_below(&Path::new(dir).join(relative)))?;
-        self.realm.fs.normalize_list_dir(dir, relative)
+        self.looked_for(&Path::new(dir).join(relative), || {
+            self.realm.fs.normalize_list_dir(dir, relative)
+        })
     }
 
     fn normalize_bundle_root(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
@@ -358,6 +462,8 @@ impl FileSystem for PageFiles {
         if let Some(list) = kept.filter(|list| listed_here && list.len() <= max_entries) {
             return Ok(list.to_vec());
         }
+        let stamp = FileStamp::of(Path::new(dir));
+        self.files.0.watched.note(Path::new(dir), stamp);
         // The file system must list a folder itself before it reads a file of it.
         let list = self.realm.fs.list_dir(dir, max_entries)?;
         held(&self.realm.listed).insert(dir.to_owned());
@@ -384,7 +490,9 @@ impl FileSystem for PageFiles {
             })?;
             return Ok((key, text));
         }
+        let stamp = FileStamp::of(&Path::new(dir).join(name));
         let (key, text) = self.realm.fs.read_listed(dir, name)?;
+        self.files.0.watched.note(Path::new(&key), stamp);
         let text = self.files.text(Kind::Module, &key, || Ok(text))?;
         self.note(&key);
         held(&self.files.0.map).listed.insert(file, key.clone());

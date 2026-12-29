@@ -20,7 +20,7 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mds::NetworkPolicy;
@@ -28,6 +28,9 @@ use mds_fetch::{Fetcher, SetupError};
 use serde::{Deserialize, Serialize};
 
 use crate::answers::{is_device, MAX_PAGES};
+use crate::changes::{
+    yes_stamp, Changes, Counts, Looker, SystemWatchers, Watchers, Watching, LOOK_EVERY,
+};
 use crate::publish::{KeptEdit, Options, Writer};
 use crate::publisher::{Guard, Host, PageSpec, PageWriter, Permits, Publisher};
 use crate::refresh::{Clock, StartError, SystemClock, Values};
@@ -80,6 +83,11 @@ const TOO_DEEP: &str = "a folder of templates is too deep, and is not looked at"
 const TOO_FULL: &str = "`_templates` has too many files, and not all are looked at";
 const UNREADABLE: &str = "a folder of templates can not be read";
 const MOVED: &str = "the live folder is another folder now";
+const NOT_ALL_WATCHED: &str = "too many files are read; a change of some is seen late";
+
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Why the page `name` can not be a page.
 fn refusal(name: &str) -> Option<&'static str> {
@@ -295,7 +303,7 @@ pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
 /// The live folder, written and removed only while it is the folder that was checked.
 #[derive(Clone)]
 pub(crate) struct Root {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     identity: DirIdentity,
 }
 
@@ -451,6 +459,10 @@ pub struct Setup {
     pub grant: Option<Grant>,
     pub fetcher: Fetchers,
     pub writer: Options,
+    /// The time between two looks.
+    pub look_every: Duration,
+    /// What makes the watchers; `None` switches the watch off.
+    pub watchers: Option<Box<dyn Watchers>>,
 }
 
 impl Setup {
@@ -470,6 +482,8 @@ impl Setup {
             grant: None,
             fetcher,
             writer: Options::default(),
+            look_every: LOOK_EVERY,
+            watchers: Some(Box::new(SystemWatchers)),
         }
     }
 }
@@ -504,6 +518,7 @@ impl From<StateError> for FolderError {
 
 /// The data of `mds status` about one running folder. The errors of the pages are in the
 /// snapshot.
+#[derive(Debug)]
 pub struct Status {
     /// The pages of the templates, without the pages of answers.
     pub pages: Vec<PageSpec>,
@@ -516,16 +531,34 @@ pub struct Status {
     pub add_to_ignore: Vec<String>,
     /// Faults of the folder itself.
     pub faults: Vec<String>,
+    pub watching: Watching,
+    /// The live folder is not there, or is another folder: no page is made now.
+    pub gone: bool,
 }
 
 /// What a status says besides the writer.
 #[derive(Default)]
-struct Notes {
-    pages: Vec<PageSpec>,
-    refused: Vec<(String, String)>,
-    limit: Option<String>,
+pub(crate) struct Notes {
+    pub(crate) pages: Vec<PageSpec>,
+    pub(crate) refused: Vec<(String, String)>,
+    pub(crate) limit: Option<String>,
     add_to_ignore: Vec<String>,
-    faults: Vec<String>,
+    /// Why `.ignore` could not be written, and then `LIVE.md`.
+    ignore_fault: Option<String>,
+    guide_fault: Option<String>,
+    pub(crate) gone: bool,
+    /// Not each file that a page read is watched.
+    pub(crate) full: bool,
+}
+
+impl Notes {
+    /// Keep what a write of `.ignore` gave.
+    pub(crate) fn ignore(&mut self, written: Result<Vec<String>, String>) {
+        (self.add_to_ignore, self.ignore_fault) = match written {
+            Ok(missing) => (missing, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+    }
 }
 
 /// One live folder that is made current, until [`Running::stop`].
@@ -533,8 +566,9 @@ pub struct Running {
     folder: Arc<LiveFolder>,
     root: Root,
     writer: Arc<Writer>,
-    publisher: Publisher,
-    notes: Notes,
+    publisher: Arc<Publisher>,
+    notes: Arc<Mutex<Notes>>,
+    changes: Changes,
     stopped: OnceLock<Vec<String>>,
     /// Freed last: no other program owns the folder while this one can write.
     _lock: FolderLock,
@@ -546,9 +580,9 @@ impl fmt::Debug for Running {
     }
 }
 
-/// The pages of `scan` and of the records, by name.
-fn named_pages(scan: &Scan, writer: &Writer) -> BTreeSet<String> {
-    let listed = scan.pages.iter().map(|page| page.name.clone());
+/// The pages of `pages` and of the records, by name.
+pub(crate) fn named_pages(pages: &[PageSpec], writer: &Writer) -> BTreeSet<String> {
+    let listed = pages.iter().map(|page| page.name.clone());
     listed
         .chain(writer.recorded().into_iter().map(|(page, _)| page))
         .collect()
@@ -556,11 +590,15 @@ fn named_pages(scan: &Scan, writer: &Writer) -> BTreeSet<String> {
 
 /// The recorded pages that no template gives, and that are no answer page of one that a
 /// template gives.
-fn left_over(root: &Path, scan: &Scan, writer: &Writer) -> Vec<String> {
-    let listed: BTreeSet<&str> = scan.pages.iter().map(|page| page.name.as_str()).collect();
-    let stays = |name: &str| {
-        listed.contains(name) || (!scan.complete && root.join(template_of(name)).is_file())
-    };
+pub(crate) fn left_over(
+    root: &Path,
+    pages: &[PageSpec],
+    complete: bool,
+    writer: &Writer,
+) -> Vec<String> {
+    let listed: BTreeSet<&str> = pages.iter().map(|page| page.name.as_str()).collect();
+    let stays =
+        |name: &str| listed.contains(name) || (!complete && root.join(template_of(name)).is_file());
     writer
         .recorded()
         .into_iter()
@@ -588,14 +626,14 @@ impl Running {
         writer.set_pages(&scan.pages);
         writer.prepare().map_err(FolderError::Git)?;
 
+        // Taken before the yes is read: a later change then shows.
+        let yes = setup.grant.is_none().then(|| yes_stamp(&folder));
         let mut notes = Notes::default();
-        match write_ignore(&root, &folder, &named_pages(&scan, &writer)) {
-            Ok(missing) => notes.add_to_ignore = missing,
-            Err(why) => notes.faults.push(why),
-        }
-        notes.faults.extend(write_live_md(&root, &folder).err());
+        let ignored = named_pages(&scan.pages, &writer);
+        notes.ignore(write_ignore(&root, &folder, &ignored));
+        notes.guide_fault = write_live_md(&root, &folder).err();
         // A template that was deleted while nothing ran leaves a record.
-        for page in left_over(&root.path, &scan, &writer) {
+        for page in left_over(&root.path, &scan.pages, scan.complete, &writer) {
             // One that can not be removed is tried again by the writer.
             let _ = writer.remove(&page);
         }
@@ -603,7 +641,7 @@ impl Running {
         let values = Values::open(Arc::clone(&folder), Arc::clone(&setup.clock), setup.fetcher)
             .map_err(FolderError::Values)?;
         let host = Host {
-            clock: setup.clock,
+            clock: Arc::clone(&setup.clock),
             writer: writer.clone(),
             guard: setup.guard,
             permits: setup.permits,
@@ -613,15 +651,33 @@ impl Running {
         let publisher = Publisher::launch(Arc::clone(&folder), values, grant, host)
             .map_err(FolderError::Values)?;
         publisher.set_pages(scan.pages.clone());
-        notes.pages = scan.pages;
+        let publisher = Arc::new(publisher);
+        notes.pages.clone_from(&scan.pages);
         notes.refused = scan.refused;
         notes.limit = scan.limit;
+        let notes = Arc::new(Mutex::new(notes));
+        let looker = Looker {
+            folder: Arc::clone(&folder),
+            root: root.clone(),
+            writer: Arc::clone(&writer),
+            publisher: Arc::clone(&publisher),
+            clock: setup.clock,
+            notes: Arc::clone(&notes),
+            pages: scan.pages,
+            complete: scan.complete,
+            files: scan.files,
+            yes,
+            ignored,
+        };
+        let changes = Changes::start(looker, setup.look_every, setup.watchers)
+            .map_err(|error| FolderError::Values(StartError::Thread(error)))?;
         Ok(Self {
             folder,
             root,
             writer,
             publisher,
             notes,
+            changes,
             stopped: OnceLock::new(),
             _lock: lock,
         })
@@ -641,7 +697,7 @@ impl Running {
 
     #[must_use]
     pub fn status(&self) -> Status {
-        let notes = &self.notes;
+        let notes = held(&self.notes);
         let (kept, not_written) = match self.writer.report() {
             Ok(report) => (report.kept, report.refused),
             Err(_) => (Vec::new(), Vec::new()),
@@ -659,8 +715,37 @@ impl Running {
             limit: notes.limit.clone(),
             kept,
             add_to_ignore: notes.add_to_ignore.clone(),
-            faults: notes.faults.clone(),
+            faults: self.faults(&notes),
+            watching: self.changes.watching(),
+            gone: notes.gone,
         }
+    }
+
+    fn faults(&self, notes: &Notes) -> Vec<String> {
+        let mut faults: Vec<String> = [&notes.ignore_fault, &notes.guide_fault]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        if notes.gone {
+            faults.push(MOVED.to_owned());
+        }
+        if notes.full {
+            faults.push(NOT_ALL_WATCHED.to_owned());
+        }
+        faults
+    }
+
+    /// What the looks of the folder did so far.
+    #[must_use]
+    pub fn counts(&self) -> Counts {
+        self.changes.counts()
+    }
+
+    /// Look at the folder now, and wait at most `limit` for the end of the look.
+    #[must_use]
+    pub fn look_now(&self, limit: Duration) -> bool {
+        self.changes.look_now(limit)
     }
 
     /// Write the stop texts, and remove `.ignore` if it is ours. Returns the pages that
@@ -669,6 +754,7 @@ impl Running {
     pub fn stop(&self) -> Vec<String> {
         self.stopped
             .get_or_init(|| {
+                self.changes.stop();
                 let failed = self.publisher.stop();
                 remove_ignore(&self.root, &self.folder);
                 failed

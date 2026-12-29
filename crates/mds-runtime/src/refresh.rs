@@ -554,6 +554,11 @@ impl Values {
         self.shared.held().store.drop_user(user);
     }
 
+    /// Each value that a page of the folder named.
+    pub(crate) fn named_ids(&self) -> Vec<RequestId> {
+        self.shared.held().named.keys().copied().collect()
+    }
+
     /// The values that are due now, and when the next one is.
     #[must_use]
     pub fn due(&self) -> Due {

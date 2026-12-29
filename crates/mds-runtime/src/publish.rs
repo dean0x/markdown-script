@@ -23,15 +23,16 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::answers::parts_of;
 use crate::notice::{last_line_template, template_in_last_line};
 use crate::publisher::{PageSpec, PageWriter, Ready, WriteRefused};
-use crate::repo::GitProgram;
+use crate::repo::{FileStamp, GitProgram};
 use crate::state::{read_private, Dir, LiveFolder, StateError};
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
@@ -264,7 +265,25 @@ impl Stamp {
 #[derive(Clone)]
 struct Seen {
     stamp: Option<Stamp>,
+    /// How many times this run wrote it.
+    times: u64,
+    /// What a changed file was at the last look, so that it is read one time.
+    differs: Option<(Stamp, OnDisk)>,
     hash: String,
+}
+
+/// How long a removal that keeps failing waits for its next try.
+const REMOVAL_AGAIN: Duration = Duration::from_secs(60);
+
+/// A removal that did not happen.
+#[derive(Clone, Default)]
+struct Pending {
+    /// Git is asked: the removal is tried at each look.
+    later: bool,
+    /// The tries that failed.
+    failed: u32,
+    /// The file and the time at the last of them.
+    at: Option<(FileStamp, Instant)>,
 }
 
 #[derive(Default)]
@@ -276,7 +295,7 @@ struct State {
     /// The pages that are written or removed now.
     busy: HashSet<String>,
     /// The removals that failed.
-    removals: BTreeSet<String>,
+    removals: BTreeMap<String, Pending>,
     refused: BTreeMap<String, String>,
 }
 
@@ -340,6 +359,8 @@ pub struct Writer {
     faults: Arc<dyn Faults>,
     state: Mutex<State>,
     gate: Gate,
+    /// How many times the file of a page was read.
+    reads: AtomicU64,
 }
 
 impl fmt::Debug for Writer {
@@ -369,6 +390,7 @@ impl Writer {
             kept: Kept::in_state(&folder)?,
             faults: options.faults,
             state: Mutex::default(),
+            reads: AtomicU64::new(0),
         };
         writer.load()?;
         writer.gate.set_block(writer.named_in_the_block());
@@ -507,6 +529,7 @@ impl Writer {
 
     /// The bytes of the file of the page; `None` when there is none.
     fn present(&self, page: &str) -> Result<Option<Vec<u8>>, Failed> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         match read_capped(&self.target(page)?, MAX_LOOK_BYTES) {
             Ok(None) => Ok(None),
             Ok(Some(CappedRead::Bytes { bytes, .. })) => Ok(Some(bytes)),
@@ -640,13 +663,17 @@ impl Writer {
             .ok()
             .filter(|meta| meta.len() == text.len() as u64)
             .map(|meta| Stamp::of(&meta));
-        self.state().seen.insert(
-            page.to_owned(),
-            Seen {
+        {
+            let mut state = self.state();
+            let times = state.seen.get(page).map_or(0, |seen| seen.times);
+            let seen = Seen {
                 stamp,
                 hash: new.clone(),
-            },
-        );
+                times: times + 1,
+                differs: None,
+            };
+            state.seen.insert(page.to_owned(), seen);
+        }
         self.fault(Point::Renamed, page)?;
         self.save(&Record {
             text: Some(new),
@@ -707,13 +734,46 @@ impl Writer {
         }
     }
 
-    /// Try each removal that failed one more time.
+    /// Try each removal that failed: one more time at once, then only when the file
+    /// changed, Git says another thing or some time passed.
     pub fn retry_removals(&self) {
-        let pending: Vec<String> = self.state().removals.iter().cloned().collect();
-        for page in pending {
+        let pending: Vec<(String, Pending)> = {
+            let state = self.state();
+            if state.removals.is_empty() {
+                return;
+            }
+            let one = |(page, pending): (&String, &Pending)| (page.clone(), pending.clone());
+            state.removals.iter().map(one).collect()
+        };
+        let changed = self.gate.changed_answers();
+        for (page, pending) in pending {
+            let due = pending.later
+                || pending.failed <= 1
+                || changed.contains(&page)
+                || pending.at.is_none_or(|(stamp, at)| {
+                    at.elapsed() >= REMOVAL_AGAIN || stamp != self.stamp_of(&page)
+                });
             // One that fails again stays in the list.
-            let _ = self.remove(&page);
+            if due {
+                let _ = self.remove(&page);
+            }
         }
+    }
+
+    fn stamp_of(&self, page: &str) -> FileStamp {
+        FileStamp::of(&self.root.join(format!("{page}.md")))
+    }
+
+    /// How many times this run wrote the page.
+    #[must_use]
+    pub fn times_written(&self, page: &str) -> u64 {
+        self.state().seen.get(page).map_or(0, |seen| seen.times)
+    }
+
+    /// How many times the writer read the file of a page.
+    #[must_use]
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
     }
 
     /// The pages that Git refused, and whose answer of Git no longer holds: the host lets
@@ -779,17 +839,26 @@ impl Writer {
         if seen.stamp.as_ref() == Some(&stamp) {
             return None;
         }
-        match self.present(page) {
+        if let Some((then, differs)) = &seen.differs {
+            if *then == stamp {
+                return Some(*differs);
+            }
+        }
+        let differs = match self.present(page) {
             Ok(Some(bytes)) if text_hash(&bytes) == seen.hash => {
                 if let Some(seen) = self.state().seen.get_mut(page) {
                     seen.stamp = Some(stamp);
                 }
-                None
+                return None;
             }
-            Ok(Some(_)) => Some(OnDisk::Edited),
-            Ok(None) => Some(OnDisk::Gone),
-            Err(_) => Some(OnDisk::Other),
+            Ok(Some(_)) => OnDisk::Edited,
+            Ok(None) => OnDisk::Gone,
+            Err(_) => OnDisk::Other,
+        };
+        if let Some(seen) = self.state().seen.get_mut(page) {
+            seen.differs = Some((stamp, differs));
         }
+        Some(differs)
     }
 
     /// The kept edits and the refused pages.
@@ -929,6 +998,7 @@ impl PageWriter for Writer {
         if removed.is_ok() {
             self.gate.leave(page);
         }
+        let stamp = self.stamp_of(page);
         let mut state = self.state();
         match removed {
             Ok(()) => {
@@ -937,7 +1007,12 @@ impl PageWriter for Writer {
                 Ok(())
             }
             Err(failed) => {
-                state.removals.insert(page.to_owned());
+                let pending = state.removals.entry(page.to_owned()).or_default();
+                pending.later = failed.later;
+                if !failed.later {
+                    pending.failed = pending.failed.saturating_add(1);
+                    pending.at = Some((stamp, Instant::now()));
+                }
                 drop(state);
                 Err(self.refuse(page, failed))
             }

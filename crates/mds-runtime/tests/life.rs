@@ -1,0 +1,682 @@
+//! The life of a page: each event in a live folder that runs, and the page after it.
+//!
+//! Most tests switch the watch off and look on demand, so that nothing depends on the
+//! speed of the system.
+
+mod support;
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mds::list_sends_virtual_fs;
+use mds_runtime::changes::{Heard, Watch, Watchers, Watching};
+use mds_runtime::folder::{Running, Setup};
+use mds_runtime::publish::{Fault, Point};
+use mds_runtime::repo::GitProgram;
+use mds_runtime::snapshot::Files;
+use mds_runtime::trust::{give, PersonAtTerminal};
+
+use support::live::page;
+use support::running::{until, Folder};
+use support::site::LIMIT;
+use support::{git, Gate, Server};
+
+// ── What the tests share ────────────────────────────────────────────────────
+
+/// A setup with the watch off, whose looks come only when a test asks.
+fn still(folder: &Folder) -> Setup {
+    let mut setup = folder.setup();
+    setup.watchers = None;
+    setup.look_every = Duration::from_secs(3600);
+    setup
+}
+
+/// Look, and wait until what the look told is done.
+#[track_caller]
+fn looked(running: &Running) {
+    assert!(running.look_now(LIMIT), "the look did not end");
+    assert!(running.settle(LIMIT), "the publisher did not end");
+}
+
+/// A running folder with one page `node` that says `A`, at rest.
+fn one_page() -> (Folder, Running) {
+    let live = Folder::new();
+    live.template("node", "A\n");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "A\n");
+    looked(&running);
+    (live, running)
+}
+
+fn whole(live: &Folder, file: &str) -> String {
+    live.read(file).unwrap_or_default()
+}
+
+/// Write `text` over a page as a person does, whose editor replaces the file.
+fn edit(live: &Folder, file: &str, text: &str) {
+    fs::remove_file(live.path(file)).unwrap();
+    live.put(file, text);
+}
+
+/// Give the yes to what `page` sends.
+fn allow(live: &Folder, page: &str) {
+    let files = Files::new(live.folder.path(), live.clock.clone());
+    let entry = live.path(&format!("_templates/{page}.mds"));
+    let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
+    let person = PersonAtTerminal::stated_by_the_caller();
+    give(&live.folder, person, &seen.unwrap()).unwrap();
+}
+
+/// A template with the value of `server`, which stays good for one hour.
+fn remote(server: &Server) -> String {
+    let entry = format!("g: {{url: '{}', cache: 1h}}", server.url("/g"));
+    page(&[entry], "id {{g.id}}")
+}
+
+// ── The sources ─────────────────────────────────────────────────────────────
+
+#[test]
+fn a_new_template_gets_its_page() {
+    let (live, running) = one_page();
+    live.template("ops/deploy", "deploy\n");
+    looked(&running);
+    live.holds("ops/deploy.md", "deploy");
+    let names: Vec<String> = running
+        .status()
+        .pages
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    assert_eq!(names, ["node", "ops/deploy"]);
+    let ignore = live.read(".ignore").unwrap();
+    assert!(ignore.contains("!/ops/deploy.md"), "{ignore}");
+}
+
+#[test]
+fn a_changed_template_gives_the_new_text() {
+    let (live, running) = one_page();
+    live.template("node", "B\n");
+    looked(&running);
+    live.holds("node.md", "B\n");
+}
+
+#[test]
+fn a_half_saved_template_is_held_for_one_second() {
+    let (live, running) = one_page();
+    let before = whole(&live, "node.md");
+    live.template("node", "");
+    looked(&running);
+    looked(&running);
+    assert_eq!(whole(&live, "node.md"), before);
+    live.template("node", "B\n");
+    looked(&running);
+    live.holds("node.md", "B\n");
+}
+
+#[test]
+fn a_template_that_stays_empty_is_used_after_one_second() {
+    let (live, running) = one_page();
+    let before = whole(&live, "node.md");
+    live.template("node", "");
+    looked(&running);
+    assert_eq!(whole(&live, "node.md"), before);
+    live.clock.pass(1);
+    looked(&running);
+    until("the page keeps its old text", || {
+        (whole(&live, "node.md") != before).then_some(())
+    });
+}
+
+#[test]
+fn a_template_with_an_error_gives_a_page_that_says_so() {
+    let (live, running) = one_page();
+    live.template("node", "@if nothing:\nB\n");
+    looked(&running);
+    live.holds("node.md", "has an error");
+    live.template("node", "C\n");
+    looked(&running);
+    live.holds("node.md", "C\n");
+}
+
+#[test]
+fn a_renamed_template_moves_its_page() {
+    let (live, running) = one_page();
+    let templates = live.path("_templates");
+    fs::rename(templates.join("node.mds"), templates.join("other.mds")).unwrap();
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    live.holds("other.md", "A\n");
+    live.gone("node.md");
+}
+
+#[test]
+fn a_deleted_template_takes_its_page_after_one_second() {
+    let (live, running) = one_page();
+    let before = whole(&live, "node.md");
+    fs::remove_file(live.path("_templates/node.mds")).unwrap();
+    looked(&running);
+    assert_eq!(whole(&live, "node.md"), before);
+    live.clock.pass(1);
+    looked(&running);
+    live.gone("node.md");
+    assert!(running.status().pages.is_empty());
+}
+
+#[test]
+fn the_folder_of_templates_can_go_and_come_back() {
+    let (live, running) = one_page();
+    fs::remove_dir_all(live.path("_templates")).unwrap();
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    live.gone("node.md");
+    live.template("node", "B\n");
+    looked(&running);
+    live.holds("node.md", "B\n");
+}
+
+#[test]
+fn an_import_and_a_data_file_outside_the_templates_change_the_page() {
+    let live = Folder::new();
+    live.put("shared.mds", "@define word():\none\n@end\n\n@export word\n");
+    live.put("data.json", r#"{"n": "two"}"#);
+    let template = "---\ndata:\n  d: ../data.json\n---\n@import \"../shared.mds\"\n\n\
+                    {{word()}} {{d.n}}\n";
+    live.template("node", template);
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "one two");
+    looked(&running);
+    live.put(
+        "shared.mds",
+        "@define word():\nthree\n@end\n\n@export word\n",
+    );
+    looked(&running);
+    live.holds("node.md", "three two");
+    live.put("data.json", r#"{"n": "four"}"#);
+    looked(&running);
+    live.holds("node.md", "three four");
+}
+
+#[test]
+fn a_file_that_a_template_asks_for_and_that_comes_later_makes_the_page() {
+    let live = Folder::new();
+    live.template("node", "@import \"../late.mds\"\n\n{{word()}}\n");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "has an error");
+    looked(&running);
+    live.put("late.mds", "@define word():\nlate\n@end\n\n@export word\n");
+    looked(&running);
+    live.holds("node.md", "late");
+}
+
+// ── The pages ───────────────────────────────────────────────────────────────
+
+#[test]
+fn a_deleted_page_is_back_at_the_next_look() {
+    let (live, running) = one_page();
+    fs::remove_file(live.path("node.md")).unwrap();
+    looked(&running);
+    live.holds("node.md", "A\n");
+}
+
+#[test]
+fn an_edited_page_is_kept_and_written_again() {
+    let (live, running) = one_page();
+    edit(&live, "node.md", "mine\n");
+    looked(&running);
+    live.holds("node.md", "A\n");
+    assert_eq!(running.status().kept.len(), 1);
+}
+
+#[test]
+fn a_branch_that_tracks_the_page_keeps_its_file_and_the_way_back_makes_it_live() {
+    let live = Folder::in_repository();
+    let home = live.home();
+    let repo = live.folder.path().parent().unwrap().to_owned();
+    live.template("node", "A\n");
+    let commit = |file: &str| {
+        git::git(&home, &repo, &["add", "-f", file]);
+        git::git(&home, &repo, &["commit", "-qm", "a file"]);
+    };
+    commit("notes/_templates/node.mds");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "A\n");
+    git::git(&home, &repo, &["checkout", "-qb", "tracked"]);
+    edit(&live, "node.md", "of the branch\n");
+    commit("notes/node.md");
+    looked(&running);
+    looked(&running);
+    assert_eq!(live.read("node.md").unwrap(), "of the branch\n");
+    until("status does not name the page", || {
+        let refused = running.status().refused;
+        refused.iter().any(|(name, _)| name == "node").then_some(())
+    });
+
+    git::git(&home, &repo, &["checkout", "-q", "main"]);
+    looked(&running);
+    live.holds("node.md", "A\n");
+}
+
+#[test]
+fn a_full_disk_keeps_the_old_page_until_a_write_works() {
+    let (live, running) = one_page();
+    let before = whole(&live, "node.md");
+    live.faults
+        .plant(Point::Beside, "node", Fault::Io(ErrorKind::StorageFull));
+    live.template("node", "B\n");
+    looked(&running);
+    assert_eq!(live.faults.left(), 0);
+    assert_eq!(whole(&live, "node.md"), before);
+    let refused = running.status().refused;
+    assert!(
+        refused.iter().any(|(name, _)| name == "node"),
+        "{refused:?}"
+    );
+    live.clock.pass(60);
+    live.holds("node.md", "B\n");
+}
+
+// ── Time and the live folder ────────────────────────────────────────────────
+
+#[test]
+fn after_a_clock_that_jumped_each_value_is_checked_again() {
+    let server = Server::start();
+    let live = Folder::new();
+    live.template("node", &remote(&server));
+    allow(&live, "node");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "id 1");
+    looked(&running);
+    assert_eq!(server.count(), 1);
+    // Back in time: by the clock the value is then good for longer.
+    let wall = mds_runtime::refresh::Clock::wall(&*live.clock);
+    live.clock.set_wall(wall - Duration::from_secs(2 * 3600));
+    looked(&running);
+    server.wait_for(2);
+}
+
+#[test]
+fn a_yes_that_is_taken_away_stops_the_value() {
+    let server = Server::start();
+    let live = Folder::new();
+    live.template("node", &remote(&server));
+    allow(&live, "node");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "id 1");
+    looked(&running);
+    mds_runtime::trust::remove(&live.folder).unwrap();
+    looked(&running);
+    live.holds("node.md", "waits for a yes");
+}
+
+#[test]
+fn a_live_folder_that_is_another_one_gets_no_write_and_goes_on_when_it_is_back() {
+    let (live, running) = one_page();
+    let notes = live.folder.path().to_owned();
+    let away = notes.with_extension("away");
+    fs::rename(&notes, &away).unwrap();
+    fs::create_dir_all(notes.join("_templates")).unwrap();
+    fs::write(notes.join("_templates/node.mds"), "of another folder\n").unwrap();
+    looked(&running);
+    looked(&running);
+    let status = running.status();
+    assert!(status.gone, "{status:?}");
+    assert!(!status.faults.is_empty());
+    assert!(!live.exists("node.md"));
+    assert!(!live.exists(".ignore"));
+
+    fs::remove_dir_all(&notes).unwrap();
+    fs::write(away.join("_templates/node.mds"), "B\n").unwrap();
+    fs::rename(&away, &notes).unwrap();
+    looked(&running);
+    live.holds("node.md", "B\n");
+    assert!(!running.status().gone);
+}
+
+// ── An idle folder ──────────────────────────────────────────────────────────
+
+/// The size and time of each file below `folder`, of a folder of a test.
+fn files_below(folder: &Path, found: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            files_below(&path, found);
+        } else {
+            found.push((path, meta.len(), meta.modified().unwrap()));
+        }
+    }
+    found.sort();
+}
+
+#[test]
+fn an_idle_look_reads_no_file_asks_git_nothing_and_tells_the_publisher_nothing() {
+    let live = Folder::in_repository();
+    live.put("data.json", r#"{"n": "two"}"#);
+    for name in ["a", "b", "c"] {
+        live.template(name, "---\ndata:\n  d: ../data.json\n---\n{{d.n}}\n");
+    }
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut setup = still(&live);
+    let (home, count) = (live.home(), Arc::clone(&asked));
+    setup.writer.git = GitProgram::default().set_up(move |command: &mut Command| {
+        count.fetch_add(1, Ordering::SeqCst);
+        git::settings(command, &home);
+    });
+    let running = live.start_with(setup);
+    for name in ["a", "b", "c"] {
+        live.holds(&format!("{name}.md"), "two");
+    }
+    looked(&running);
+    looked(&running);
+
+    let now = || {
+        let mut files = Vec::new();
+        files_below(&live.home(), &mut files);
+        let counts = running.counts();
+        (
+            counts.told,
+            counts.reads,
+            asked.load(Ordering::SeqCst),
+            live.checks.began().len(),
+            files,
+        )
+    };
+    let before = now();
+    for _ in 0..10 {
+        looked(&running);
+    }
+    assert_eq!(now(), before);
+
+    // The control: one change makes each of these.
+    let repo = live.folder.path().parent().unwrap().to_owned();
+    fs::write(repo.join("seen"), "").unwrap();
+    git::git(&live.home(), &repo, &["add", "seen"]);
+    live.put("data.json", r#"{"n": "three"}"#);
+    looked(&running);
+    live.holds("c.md", "three");
+    let after = now();
+    assert!(after.0 > before.0, "told");
+    assert!(after.1 > before.1, "reads");
+    assert!(after.2 > before.2, "Git");
+    assert!(after.3 > before.3, "compiles");
+    assert!(after.4 != before.4, "writes");
+}
+
+#[test]
+fn a_page_that_can_not_be_written_is_not_tried_at_each_look() {
+    let (live, running) = one_page();
+    fs::remove_file(live.path("node.md")).unwrap();
+    fs::create_dir(live.path("node.md")).unwrap();
+    looked(&running);
+    let told = running.counts().told;
+    for _ in 0..5 {
+        looked(&running);
+    }
+    assert_eq!(running.counts().told, told);
+    fs::remove_dir(live.path("node.md")).unwrap();
+    looked(&running);
+    live.holds("node.md", "A\n");
+}
+
+// ── The look and the watch ──────────────────────────────────────────────────
+
+/// What the watcher of a test does when it is made.
+enum Act {
+    Listen,
+    Fail,
+    Hang(Gate),
+}
+
+#[derive(Default)]
+struct Told {
+    /// Where the newest watcher tells of changes.
+    heard: Mutex<Option<Heard>>,
+    made: AtomicUsize,
+    alive: AtomicUsize,
+    /// The most watchers that were there at one time.
+    most: AtomicUsize,
+}
+
+struct Fake {
+    act: Act,
+    told: Arc<Told>,
+}
+
+struct Alive(Arc<Told>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Watchers for Fake {
+    fn watch(&mut self, _: &[Watch], heard: Heard) -> Result<Box<dyn Send>, String> {
+        self.told.made.fetch_add(1, Ordering::SeqCst);
+        match &self.act {
+            Act::Fail => return Err("planted".to_owned()),
+            Act::Hang(gate) => gate.pass(),
+            Act::Listen => {}
+        }
+        *self.told.heard.lock().unwrap() = Some(heard);
+        let alive = self.told.alive.fetch_add(1, Ordering::SeqCst) + 1;
+        self.told.most.fetch_max(alive, Ordering::SeqCst);
+        Ok(Box::new(Alive(Arc::clone(&self.told))))
+    }
+}
+
+/// A running folder with one page and the watcher `act`, with looks on demand.
+fn watched(act: Act) -> (Folder, Running, Arc<Told>) {
+    let live = Folder::new();
+    live.template("node", "A\n");
+    let told = Arc::new(Told::default());
+    let mut setup = still(&live);
+    setup.watchers = Some(Box::new(Fake {
+        act,
+        told: Arc::clone(&told),
+    }));
+    let running = live.start_with(setup);
+    live.holds("node.md", "A\n");
+    (live, running, told)
+}
+
+#[track_caller]
+fn wait_watching(running: &Running, on: bool) {
+    until("the watch is not made", || {
+        let state = running.status().watching;
+        let made = match state {
+            Watching::On => on,
+            Watching::Off(why) => !on && why == "planted",
+        };
+        made.then_some(())
+    });
+}
+
+#[test]
+fn a_change_with_no_word_of_the_watch_is_found_by_the_regular_look() {
+    let live = Folder::new();
+    live.template("node", "A\n");
+    let mut setup = still(&live);
+    setup.look_every = Duration::from_millis(20);
+    let _running = live.start_with(setup);
+    live.holds("node.md", "A\n");
+    live.template("node", "B\n");
+    live.holds("node.md", "B\n");
+}
+
+#[test]
+fn a_watcher_that_fails_leaves_the_look_and_the_status_says_why() {
+    let (live, running, _) = watched(Act::Fail);
+    wait_watching(&running, false);
+    live.template("node", "B\n");
+    looked(&running);
+    live.holds("node.md", "B\n");
+}
+
+#[test]
+fn the_waits_between_new_watchers_grow_to_five_minutes() {
+    let (live, running, told) = watched(Act::Fail);
+    let waits = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300];
+    for (tries, wait) in (1..).zip(waits) {
+        until("no new watcher", || {
+            (told.made.load(Ordering::SeqCst) == tries).then_some(())
+        });
+        wait_watching(&running, false);
+        live.clock.pass(wait - 1);
+        looked(&running);
+        assert_eq!(running.counts().watchers, tries as u64, "before {wait} s");
+        live.clock.pass(1);
+        looked(&running);
+        assert_eq!(
+            running.counts().watchers,
+            tries as u64 + 1,
+            "after {wait} s"
+        );
+    }
+}
+
+#[test]
+fn a_watcher_that_hangs_stops_neither_the_look_nor_the_stop() {
+    let gate = Gate::default();
+    let (live, running, told) = watched(Act::Hang(gate.clone()));
+    until("no watcher", || {
+        (told.made.load(Ordering::SeqCst) == 1).then_some(())
+    });
+    live.template("node", "B\n");
+    looked(&running);
+    live.holds("node.md", "B\n");
+    live.clock.pass(3600);
+    looked(&running);
+    assert_eq!(
+        running.counts().watchers,
+        1,
+        "a second call while one hangs"
+    );
+    let began = Instant::now();
+    assert!(running.stop().is_empty());
+    assert!(began.elapsed() < LIMIT);
+    gate.open();
+}
+
+#[test]
+fn a_watcher_that_lost_events_is_replaced_by_a_new_one() {
+    let (live, running, told) = watched(Act::Listen);
+    wait_watching(&running, true);
+    let heard = told.heard.lock().unwrap().clone().unwrap();
+    live.clock.pass(1);
+    heard.rescan();
+    until("no new watcher", || {
+        (told.made.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    assert_eq!(told.most.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_watcher_that_said_nothing_of_a_changed_template_is_replaced() {
+    let (live, running, told) = watched(Act::Listen);
+    wait_watching(&running, true);
+    looked(&running);
+    live.template("node", "B\n");
+    looked(&running);
+    looked(&running);
+    live.clock.pass(1);
+    looked(&running);
+    assert_eq!(running.counts().watchers, 2);
+    drop(told);
+}
+
+#[test]
+fn a_new_folder_of_templates_gets_a_new_watcher() {
+    let (live, running, _) = watched(Act::Listen);
+    wait_watching(&running, true);
+    live.clock.pass(1);
+    looked(&running);
+    assert_eq!(running.counts().watchers, 1);
+    let templates = live.path("_templates");
+    fs::rename(&templates, live.path("_old")).unwrap();
+    live.template("node", "A\n");
+    looked(&running);
+    assert_eq!(running.counts().watchers, 2);
+}
+
+/// The watch of this system. The look comes once an hour, so only a word of the watch
+/// can bring the new text in time.
+#[test]
+fn the_watch_of_the_system_brings_a_change_before_the_look() {
+    let live = Folder::new();
+    live.template("node", "A\n");
+    let mut setup = still(&live);
+    setup.watchers = Folder::new().setup().watchers;
+    let running = live.start_with(setup);
+    live.holds("node.md", "A\n");
+    wait_watching(&running, true);
+    live.template("node", "B\n");
+    live.holds("node.md", "B\n");
+}
+
+// ── A stop ──────────────────────────────────────────────────────────────────
+
+#[track_caller]
+fn stops_in_time(running: &Running) {
+    let began = Instant::now();
+    running.stop();
+    assert!(
+        began.elapsed() < LIMIT,
+        "the stop took {:?}",
+        began.elapsed()
+    );
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_compile_that_hangs() {
+    let (live, running) = one_page();
+    let held = live.checks.hold("node");
+    live.template("node", "B\n");
+    assert!(running.look_now(LIMIT));
+    held.entered();
+    stops_in_time(&running);
+    held.open();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_does_not_wait_for_a_question_to_git_that_hangs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let live = Folder::in_repository();
+    live.template("node", "A\n");
+    let (home, hang) = (live.home(), live.home().join("hang"));
+    let script = home.join("slow-git");
+    let lines = format!(
+        "#!/bin/sh\nif [ -e '{}' ]; then : > '{0}.asked'; exec sleep 20; fi\nexec git \"$@\"\n",
+        hang.display()
+    );
+    fs::write(&script, lines).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut setup = still(&live);
+    setup.writer.git =
+        GitProgram::new(&script).set_up(move |command| git::settings(command, &home));
+    let running = live.start_with(setup);
+    live.holds("node.md", "A\n");
+    looked(&running);
+
+    fs::write(&hang, "").unwrap();
+    let repo = live.folder.path().parent().unwrap().to_owned();
+    fs::write(repo.join("seen"), "").unwrap();
+    git::git(&live.home(), &repo, &["add", "seen"]);
+    live.template("node", "B\n");
+    assert!(running.look_now(LIMIT));
+    let asked = live.home().join("hang.asked");
+    until("no question to Git", || asked.exists().then_some(()));
+    let looking = thread::scope(|scope| scope.spawn(|| running.look_now(LIMIT)).join());
+    assert!(looking.unwrap(), "the look waits for Git");
+    stops_in_time(&running);
+}
