@@ -4,6 +4,9 @@
 //! - [`NativeFs`] — OS filesystem with symlink rejection and traversal prevention
 //! - [`VirtualFs`] — in-memory HashMap-backed filesystem for testing and WASM
 
+// The file ID is `()` on a target with no file identity, such as WASM.
+#![cfg_attr(not(any(unix, windows)), allow(clippy::let_unit_value))]
+
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
