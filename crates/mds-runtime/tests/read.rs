@@ -454,7 +454,7 @@ fn the_first_text_has_30_seconds() {
 fn the_live_folder_that_holds_a_path_is_known_also_with_no_program() {
     let world = World::new();
     let notes = world.path("notes");
-    let folder = world.folder("notes");
+    world.folder("notes");
     let held =
         |path: &Path| holding_folder(variables(&world), path).map(|live| live.path().to_owned());
 
@@ -462,5 +462,4 @@ fn the_live_folder_that_holds_a_path_is_known_also_with_no_program() {
     assert_eq!(held(&notes.join("ops/deploy.md")), Some(top.clone()));
     assert_eq!(held(&notes.join("_templates/ops/deploy.mds")), Some(top));
     assert_eq!(held(&world.path("elsewhere.md")), None);
-    drop(folder);
 }

@@ -7,6 +7,7 @@ mod live_support;
 mod net_listener;
 
 use std::fs;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -339,8 +340,10 @@ fn an_answer_that_left_its_list_names_the_page_of_the_list() {
     });
 
     let errors = refused(&home, &["notes/deploy/service-search.md"], 8);
+    // The page of the list is named below the folder as typed, as Windows joins it too.
+    let list = Path::new("notes").join("deploy.md").display().to_string();
     assert!(
-        errors.ends_with("\n  mds read notes/deploy.md --ask service=VALUE\n"),
+        errors.ends_with(&format!("\n  mds read {list} --ask service=VALUE\n")),
         "{errors}"
     );
     let page = answered(&home, &errors, &["billing"]);
@@ -472,6 +475,20 @@ fn a_false_program_gets_no_line_of_its_own_and_no_old_values() {
     // The first line, one line for each question, the line before the command, and it.
     assert_eq!(errors.lines().count(), 5, "{errors:?}");
     assert!(errors.contains("--ask \"a; echo b=VALUE\""), "{errors:?}");
+
+    // A page that says it is good until a time that is over is not given.
+    let over = page_answer("now", "old-value", &[], None)
+        .replace(r#""end":null"#, r#""end":"2000-01-01T00:00:00Z""#);
+    assert_eq!(
+        ask(over, 6),
+        "notes/plain.md: no answer now. Read it again in a short time, or run `mds status \
+         notes`.\n"
+    );
+    assert_eq!(
+        ask("{}".to_owned(), 6),
+        "notes/plain.md: no answer now: the program of this folder does not answer: its \
+         answer has another form. `mds status notes` shows more.\n"
+    );
 
     let errors = ask(r#"{"program":"0.0.1"}"#.to_owned(), 6);
     assert_eq!(

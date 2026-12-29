@@ -352,7 +352,7 @@ fn with_no_folder_each_known_folder_has_one_line_by_path() {
     };
     // A folder of the state folder is named below the state folder as it was given.
     let damaged = damaged.parent().unwrap();
-    let damaged = mds::display_native_path(&damaged).display().to_string();
+    let damaged = mds::display_native_path(damaged).display().to_string();
     let list = |notes: &str| {
         format!(
             "{}: the folder is gone.\n{}: kept by a window (process {pid}){notes}\n\
