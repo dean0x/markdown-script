@@ -42,7 +42,8 @@ data:
 ## Parts of a template
 
 - `cache: 1h` in a `data:` entry: a value is good for one hour, and `mds` gets it again in time.
-- `ask:` in the header: the page needs an answer. With a list of choices, each choice has a page.
+- `ask:` in the header: the page needs an answer. With one question and a list of choices, each
+  choice has a page if it has only `a-z`, `0-9`, `_` and `-`, and starts with a letter or a digit.
 - `@if condition:` to `@end`: the text shows only when the condition is true.
 
 ## Make an ordinary page live
