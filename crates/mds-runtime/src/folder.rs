@@ -1,0 +1,684 @@
+//! A running live folder: its start, the scan of its templates, and its stop.
+//!
+//! The order of a start: own the folder, look at it, write the block of the exclude file
+//! and ask Git, write `.ignore`, write `LIVE.md`, and only then make the pages. So no page
+//! exists where Git could report it.
+//!
+//! A template is a `.mds` file below `_templates`; `ops/deploy.mds` gives the page
+//! `ops/deploy`. A file whose name begins with `_` is a part for imports, as in
+//! `mds build`. No link is followed. Each name that can not be a page is named with its
+//! reason: no template is left out in silence.
+//!
+//! `.ignore` names the pages and hides the templates, so that a search finds the first
+//! and not the second. It is ours only while its hash is in the state folder. `LIVE.md`
+//! is written one time.
+//!
+//! No error and no `Debug` shows the text of a page or a value.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use mds::NetworkPolicy;
+use mds_fetch::{Fetcher, SetupError};
+use serde::{Deserialize, Serialize};
+
+use crate::answers::{is_device, MAX_PAGES};
+use crate::publish::{KeptEdit, Options, Writer};
+use crate::publisher::{Guard, Host, PageSpec, PageWriter, Permits, Publisher};
+use crate::refresh::{Clock, StartError, SystemClock, Values};
+use crate::repo::FileStamp;
+use crate::snapshot::Published;
+use crate::state::{read_private, write_json, FolderLock, LiveFolder, Starter, StateError};
+use crate::text::safe_inline;
+use crate::trust::Grant;
+use crate::write::{
+    read_capped, remove_proven, replace_shared, CappedRead, DirIdentity, WriteTarget,
+};
+
+/// The folder of the templates, below the live folder.
+pub const TEMPLATES: &str = "_templates";
+/// The file that keeps a search away from the templates, and lets it find the pages.
+const IGNORE: &str = ".ignore";
+/// The page about the folder.
+const LIVE: &str = "LIVE.md";
+const LIVE_TEXT: &str = include_str!("folder/live.md");
+
+/// The most folders below `_templates`, one in the other.
+pub const MAX_DEPTH: usize = 16;
+/// The most files and folders that one scan looks at.
+pub const MAX_ENTRIES: usize = 20_000;
+/// The most names that a status gives with their reason.
+pub const MAX_REFUSED: usize = 100;
+/// The most bytes of the name of a page.
+const MAX_NAME_BYTES: usize = 1024;
+/// The largest `.ignore` or `LIVE.md` that is looked at.
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// The private record of `.ignore`, and of `LIVE.md`.
+const IGNORE_RECORD: &str = "ignore.json";
+const LIVE_RECORD: &str = "live-md.json";
+const MAX_RECORD_BYTES: u64 = 1024;
+const RECORD_VERSION: u32 = 1;
+const IGNORE_DOMAIN: &[u8] = b"mds-live-ignore-1\0";
+
+const BAD_SIGN: &str = "a page name has letters, digits, space, `.`, `_` and `-` only";
+const HIDDEN: &str = "a part of the name begins with `.`";
+const BAD_END: &str = "a part of the name ends with a space or `.`";
+const DEVICE: &str = "a part of the name is the name of a device of Windows";
+const ITS_OWN: &str = "the name `LIVE` is for the page `LIVE.md`";
+const IN_TEMPLATES: &str = "a page can not be in the folder of the templates";
+const TOO_LONG: &str = "the name is too long";
+const CAPITALS: &str = "another template differs from it only in capitals";
+const TOO_MANY: &str = "the folder has more templates than a live folder has pages";
+const A_LINK: &str = "it is a link, and no link is followed";
+const NOT_TEXT: &str = "the name is not text";
+const TOO_DEEP: &str = "a folder of templates is too deep, and is not looked at";
+const TOO_FULL: &str = "`_templates` has too many files, and not all are looked at";
+const UNREADABLE: &str = "a folder of templates can not be read";
+const MOVED: &str = "the live folder is another folder now";
+
+/// Why the page `name` can not be a page.
+fn refusal(name: &str) -> Option<&'static str> {
+    if name.len() > MAX_NAME_BYTES {
+        return Some(TOO_LONG);
+    }
+    for (at, part) in name.split('/').enumerate() {
+        if part.starts_with('.') {
+            return Some(HIDDEN);
+        }
+        if part.is_empty() || part.ends_with([' ', '.']) {
+            return Some(BAD_END);
+        }
+        if !part
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+        {
+            return Some(BAD_SIGN);
+        }
+        let stem = part.split('.').next().unwrap_or_default().trim_end();
+        if is_device(&stem.to_ascii_lowercase()) {
+            return Some(DEVICE);
+        }
+        if at == 0 && part.eq_ignore_ascii_case(TEMPLATES) {
+            return Some(IN_TEMPLATES);
+        }
+    }
+    name.eq_ignore_ascii_case("live").then_some(ITS_OWN)
+}
+
+/// Of the page names `names`: the pages, in name order, and the refused ones with their
+/// reason. Over the limit of pages, those of `known` stay before new ones.
+#[must_use]
+pub fn select(
+    names: Vec<String>,
+    known: &BTreeSet<String>,
+) -> (Vec<String>, Vec<(String, &'static str)>) {
+    let mut refused = Vec::new();
+    let mut alike: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in names {
+        match refusal(&name) {
+            Some(why) => refused.push((name, why)),
+            None => alike.entry(name.to_lowercase()).or_default().push(name),
+        }
+    }
+    let mut pages = Vec::new();
+    for mut same in alike.into_values() {
+        match (same.pop(), same.is_empty()) {
+            (Some(name), true) => pages.push(name),
+            (last, _) => refused.extend(same.into_iter().chain(last).map(|name| (name, CAPITALS))),
+        }
+    }
+    if pages.len() > MAX_PAGES {
+        pages.sort_by(|a, b| (!known.contains(a), a).cmp(&(!known.contains(b), b)));
+        let over = pages.split_off(MAX_PAGES);
+        refused.extend(over.into_iter().map(|name| (name, TOO_MANY)));
+    }
+    pages.sort();
+    refused.sort();
+    (pages, refused)
+}
+
+/// What is below `_templates` now.
+#[derive(Default)]
+pub struct Scan {
+    /// In name order.
+    pub pages: Vec<PageSpec>,
+    /// The templates that are no page, with the reason.
+    pub refused: Vec<(String, String)>,
+    /// Why not all was looked at, or not each template is a page.
+    pub limit: Option<String>,
+    /// Each folder below `_templates` was looked at to its end.
+    pub complete: bool,
+    /// Each file and link below `_templates`, as it was.
+    pub files: HashMap<PathBuf, FileStamp>,
+}
+
+impl fmt::Debug for Scan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scan")
+            .field("pages", &self.pages.len())
+            .field("refused", &self.refused.len())
+            .field("complete", &self.complete)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What one walk below `_templates` found.
+struct Walk {
+    names: Vec<String>,
+    refused: Vec<(String, &'static str)>,
+    files: HashMap<PathBuf, FileStamp>,
+    limit: Option<&'static str>,
+}
+
+fn walk(templates: &Path) -> Walk {
+    let mut found = Walk {
+        names: Vec::new(),
+        refused: Vec::new(),
+        files: HashMap::new(),
+        limit: None,
+    };
+    let mut pending = vec![(templates.to_owned(), String::new(), 0)];
+    let mut entries = 0;
+    while let Some((folder, prefix, depth)) = pending.pop() {
+        let Ok(listed) = fs::read_dir(&folder) else {
+            found.limit = Some(UNREADABLE);
+            continue;
+        };
+        for entry in listed {
+            entries += 1;
+            if entries > MAX_ENTRIES {
+                found.limit = Some(TOO_FULL);
+                return found;
+            }
+            // The metadata of the entry itself: a link is not followed.
+            let Ok((entry, meta)) = entry.and_then(|e| e.metadata().map(|meta| (e, meta))) else {
+                found.limit = Some(UNREADABLE);
+                continue;
+            };
+            let name = entry.file_name();
+            let path = entry.path();
+            let shown = format!("{prefix}{}", name.to_string_lossy());
+            let template = Path::new(&name).extension().is_some_and(|ext| ext == "mds");
+            if meta.is_symlink() {
+                if template || path.is_dir() {
+                    found.refused.push((shown, A_LINK));
+                }
+                found.files.insert(path, FileStamp::of_meta(&meta));
+            } else if meta.is_dir() {
+                match name.to_str() {
+                    Some(_) if depth == MAX_DEPTH => found.limit = Some(TOO_DEEP),
+                    Some(_) => pending.push((path, format!("{shown}/"), depth + 1)),
+                    None => found.refused.push((shown, NOT_TEXT)),
+                }
+            } else {
+                found.files.insert(path, FileStamp::of_meta(&meta));
+                match name.to_str() {
+                    _ if !template => {}
+                    Some(name) if name.starts_with('_') => {}
+                    Some(_) => {
+                        found.names.push(shown.trim_end_matches(".mds").to_owned());
+                    }
+                    None => found.refused.push((shown, NOT_TEXT)),
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The path of the template of the page `name`, below the live folder.
+fn template_of(name: &str) -> String {
+    format!("{TEMPLATES}/{name}.mds")
+}
+
+/// Look at the templates of the live folder `root`. `known` are the pages that it has.
+#[must_use]
+pub fn scan(root: &Path, known: &BTreeSet<String>) -> Scan {
+    let templates = root.join(TEMPLATES);
+    let walk = match fs::symlink_metadata(&templates) {
+        Ok(meta) if meta.is_dir() => walk(&templates),
+        other => Walk {
+            names: Vec::new(),
+            refused: match &other {
+                Ok(meta) if meta.is_symlink() => vec![(TEMPLATES.to_owned(), A_LINK)],
+                _ => Vec::new(),
+            },
+            files: HashMap::new(),
+            limit: match other {
+                Err(e) if e.kind() != ErrorKind::NotFound => Some(UNREADABLE),
+                _ => None,
+            },
+        },
+    };
+    let (mut pages, mut refused) = select(walk.names, known);
+    refused.extend(walk.refused);
+    refused.sort();
+    let complete = walk.limit.is_none();
+    // What was not looked at is not gone.
+    if !complete {
+        let there =
+            |name: &&String| !pages.contains(name) && root.join(template_of(name)).is_file();
+        let kept: Vec<String> = known.iter().filter(there).cloned().collect();
+        pages.extend(kept);
+        pages.sort();
+    }
+    let too_many = refused.iter().any(|(_, why)| *why == TOO_MANY);
+    let limit = walk
+        .limit
+        .or(too_many.then_some(TOO_MANY))
+        .map(str::to_owned);
+    Scan {
+        pages: pages
+            .into_iter()
+            .map(|name| PageSpec {
+                template: template_of(&name),
+                name,
+            })
+            .collect(),
+        refused: refused
+            .into_iter()
+            .map(|(name, why)| (safe_inline(&name), why.to_owned()))
+            .collect(),
+        limit,
+        complete,
+        files: walk.files,
+    }
+}
+
+// ── The two files beside the pages ──────────────────────────────────────────
+
+/// The live folder, written and removed only while it is the folder that was checked.
+#[derive(Clone)]
+pub(crate) struct Root {
+    path: PathBuf,
+    identity: DirIdentity,
+}
+
+impl Root {
+    fn of(folder: &LiveFolder) -> Result<Self, StateError> {
+        let path = folder.path().to_owned();
+        let identity = DirIdentity::of(&path)
+            .filter(|now| now.record_text().as_deref() == Some(folder.identity()))
+            .ok_or_else(|| StateError::Folder(MOVED.to_owned()))?;
+        Ok(Self { path, identity })
+    }
+
+    fn file(&self, name: &str) -> WriteTarget {
+        WriteTarget::below(&self.path, Path::new(""), Path::new(name)).below_checked_anchor(
+            &self.path,
+            0,
+            self.identity,
+        )
+    }
+}
+
+/// The bytes of a file of the folder: `Ok(None)` when there is none, and `Err` when
+/// something is there that is not looked at.
+fn present(target: &WriteTarget) -> Result<Option<Vec<u8>>, ()> {
+    match read_capped(target, MAX_FILE_BYTES) {
+        Ok(None) => Ok(None),
+        Ok(Some(CappedRead::Bytes { bytes, .. })) => Ok(Some(bytes)),
+        _ => Err(()),
+    }
+}
+
+/// The hashes of the `.ignore` that this program wrote: the last one, and the one before
+/// it, in case the program stopped between the two writes.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IgnoreRecord {
+    version: u32,
+    hashes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveRecord {
+    version: u32,
+}
+
+fn ignore_hash(text: &[u8]) -> String {
+    mds::sha256_hex(&[IGNORE_DOMAIN, text])
+}
+
+fn ignore_record(folder: &LiveFolder) -> IgnoreRecord {
+    read_private(&folder.state_file(IGNORE_RECORD), MAX_RECORD_BYTES)
+        .and_then(|bytes| serde_json::from_slice::<IgnoreRecord>(&bytes).ok())
+        .filter(|record| record.version == RECORD_VERSION)
+        .unwrap_or_default()
+}
+
+/// The lines of `.ignore` for the pages `pages`.
+fn ignore_lines(pages: &BTreeSet<String>) -> Vec<String> {
+    let pages = pages.iter().map(|page| format!("!/{page}.md"));
+    pages.chain([format!("/{TEMPLATES}/")]).collect()
+}
+
+/// Make `.ignore` name the pages `pages`. A file of a person stays: then the lines that
+/// it does not have are given.
+pub(crate) fn write_ignore(
+    root: &Root,
+    folder: &LiveFolder,
+    pages: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let lines = ignore_lines(pages);
+    let new: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let target = root.file(IGNORE);
+    let failed = || "`.ignore` can not be written".to_owned();
+    let Ok(old) = present(&target) else {
+        return Ok(lines);
+    };
+    let ours = ignore_record(folder).hashes;
+    if let Some(old) = &old {
+        let written = ours.contains(&ignore_hash(old));
+        if old.as_slice() == new.as_bytes() && written {
+            return Ok(Vec::new());
+        }
+        if !written {
+            let has: BTreeSet<&[u8]> = old.split(|byte| *byte == b'\n').collect();
+            let missing = lines
+                .into_iter()
+                .filter(|line| !has.contains(line.as_bytes()));
+            return Ok(missing.collect());
+        }
+    }
+    let record = IgnoreRecord {
+        version: RECORD_VERSION,
+        hashes: std::iter::once(ignore_hash(new.as_bytes()))
+            .chain(old.as_deref().map(ignore_hash))
+            .collect(),
+    };
+    write_json(&folder.state_file(IGNORE_RECORD), &record, MAX_RECORD_BYTES)
+        .map_err(|_| failed())?;
+    match replace_shared(&target, old.as_deref(), new.as_bytes()) {
+        Ok(true) => Ok(Vec::new()),
+        _ => Err(failed()),
+    }
+}
+
+/// Remove `.ignore` while it is the one that this program wrote.
+fn remove_ignore(root: &Root, folder: &LiveFolder) {
+    let ours = ignore_record(folder).hashes;
+    // One that stays does no harm: the next start takes it over.
+    let _ = remove_proven(&root.file(IGNORE), |file| {
+        let size = file.metadata()?.len();
+        let bytes = mds::read_at_most(file, MAX_FILE_BYTES, size)?;
+        Ok(ours.contains(&ignore_hash(&bytes)))
+    });
+}
+
+/// Write `LIVE.md`, if this program never did and no file has the name.
+fn write_live_md(root: &Root, folder: &LiveFolder) -> Result<(), String> {
+    let record = folder.state_file(LIVE_RECORD);
+    if read_private(&record, MAX_RECORD_BYTES).is_some() {
+        return Ok(());
+    }
+    let target = root.file(LIVE);
+    let failed = || "`LIVE.md` can not be written".to_owned();
+    match present(&target) {
+        Ok(None) => {
+            replace_shared(&target, None, LIVE_TEXT.as_bytes()).map_err(|_| failed())?;
+        }
+        // Written, and the program stopped before it noted it.
+        Ok(Some(text)) if text == LIVE_TEXT.as_bytes() => {}
+        _ => return Ok(()),
+    }
+    let version = LiveRecord {
+        version: RECORD_VERSION,
+    };
+    write_json(&record, &version, MAX_RECORD_BYTES).map_err(|_| failed())
+}
+
+// ── The running folder ──────────────────────────────────────────────────────
+
+/// What makes the sender of a policy.
+pub type Fetchers = Box<dyn Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync>;
+
+/// What a host gives a live folder that it starts.
+pub struct Setup {
+    pub starter: Starter,
+    pub clock: Arc<dyn Clock>,
+    pub guard: Arc<dyn Guard>,
+    pub permits: Arc<Permits>,
+    /// The port of this program, which is never a source.
+    pub own_port: u16,
+    /// The yes of a run with a list of addresses; `None` for the stored yes.
+    pub grant: Option<Grant>,
+    pub fetcher: Fetchers,
+    pub writer: Options,
+}
+
+impl Setup {
+    /// The setup of a program with the clocks of the computer and the stored yes.
+    pub fn new(
+        starter: Starter,
+        guard: Arc<dyn Guard>,
+        permits: Arc<Permits>,
+        fetcher: Fetchers,
+    ) -> Self {
+        Self {
+            starter,
+            clock: Arc::new(SystemClock),
+            guard,
+            permits,
+            own_port: 0,
+            grant: None,
+            fetcher,
+            writer: Options::default(),
+        }
+    }
+}
+
+/// Why a live folder does not start. No page was made.
+#[derive(Debug)]
+pub enum FolderError {
+    /// The folder or its state can not be used; another program may own it.
+    State(StateError),
+    Values(StartError),
+    /// The exclude file of Git can not be written, or Git can not answer.
+    Git(String),
+}
+
+impl fmt::Display for FolderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State(error) => error.fmt(f),
+            Self::Values(error) => error.fmt(f),
+            Self::Git(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for FolderError {}
+
+impl From<StateError> for FolderError {
+    fn from(error: StateError) -> Self {
+        Self::State(error)
+    }
+}
+
+/// The data of `mds status` about one running folder. The errors of the pages are in the
+/// snapshot.
+pub struct Status {
+    /// The pages of the templates, without the pages of answers.
+    pub pages: Vec<PageSpec>,
+    /// Templates that are no page, and pages that were not written, with the reason.
+    pub refused: Vec<(String, String)>,
+    /// Why not each template was looked at, or is a page.
+    pub limit: Option<String>,
+    pub kept: Vec<KeptEdit>,
+    /// The lines that `.ignore` of a person does not have.
+    pub add_to_ignore: Vec<String>,
+    /// Faults of the folder itself.
+    pub faults: Vec<String>,
+}
+
+/// What a status says besides the writer.
+#[derive(Default)]
+struct Notes {
+    pages: Vec<PageSpec>,
+    refused: Vec<(String, String)>,
+    limit: Option<String>,
+    add_to_ignore: Vec<String>,
+    faults: Vec<String>,
+}
+
+/// One live folder that is made current, until [`Running::stop`].
+pub struct Running {
+    folder: Arc<LiveFolder>,
+    root: Root,
+    writer: Arc<Writer>,
+    publisher: Publisher,
+    notes: Notes,
+    stopped: OnceLock<Vec<String>>,
+    /// Freed last: no other program owns the folder while this one can write.
+    _lock: FolderLock,
+}
+
+impl fmt::Debug for Running {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Running").finish_non_exhaustive()
+    }
+}
+
+/// The pages of `scan` and of the records, by name.
+fn named_pages(scan: &Scan, writer: &Writer) -> BTreeSet<String> {
+    let listed = scan.pages.iter().map(|page| page.name.clone());
+    listed
+        .chain(writer.recorded().into_iter().map(|(page, _)| page))
+        .collect()
+}
+
+/// The recorded pages that no template gives, and that are no answer page of one that a
+/// template gives.
+fn left_over(root: &Path, scan: &Scan, writer: &Writer) -> Vec<String> {
+    let listed: BTreeSet<&str> = scan.pages.iter().map(|page| page.name.as_str()).collect();
+    let stays = |name: &str| {
+        listed.contains(name) || (!scan.complete && root.join(template_of(name)).is_file())
+    };
+    writer
+        .recorded()
+        .into_iter()
+        .filter(|(page, list)| !stays(page) && !list.as_deref().is_some_and(stays))
+        .map(|(page, _)| page)
+        .collect()
+}
+
+impl Running {
+    /// Start the live folder `folder`: own it, then make its pages.
+    ///
+    /// # Errors
+    ///
+    /// [`FolderError`]; then no page was made.
+    pub fn start(folder: Arc<LiveFolder>, setup: Setup) -> Result<Self, FolderError> {
+        let lock = folder.claim(setup.starter)?;
+        let root = Root::of(&folder)?;
+        let writer = Arc::new(Writer::open(Arc::clone(&folder), setup.writer)?);
+        let known = writer
+            .recorded()
+            .into_iter()
+            .map(|(page, _)| page)
+            .collect();
+        let scan = scan(&root.path, &known);
+        writer.set_pages(&scan.pages);
+        writer.prepare().map_err(FolderError::Git)?;
+
+        let mut notes = Notes::default();
+        match write_ignore(&root, &folder, &named_pages(&scan, &writer)) {
+            Ok(missing) => notes.add_to_ignore = missing,
+            Err(why) => notes.faults.push(why),
+        }
+        notes.faults.extend(write_live_md(&root, &folder).err());
+        // A template that was deleted while nothing ran leaves a record.
+        for page in left_over(&root.path, &scan, &writer) {
+            // One that can not be removed is tried again by the writer.
+            let _ = writer.remove(&page);
+        }
+
+        let values = Values::open(Arc::clone(&folder), Arc::clone(&setup.clock), setup.fetcher)
+            .map_err(FolderError::Values)?;
+        let host = Host {
+            clock: setup.clock,
+            writer: writer.clone(),
+            guard: setup.guard,
+            permits: setup.permits,
+            own_port: setup.own_port,
+        };
+        let grant = setup.grant.unwrap_or_else(|| Grant::stored(&folder));
+        let publisher = Publisher::launch(Arc::clone(&folder), values, grant, host)
+            .map_err(FolderError::Values)?;
+        publisher.set_pages(scan.pages.clone());
+        notes.pages = scan.pages;
+        notes.refused = scan.refused;
+        notes.limit = scan.limit;
+        Ok(Self {
+            folder,
+            root,
+            writer,
+            publisher,
+            notes,
+            stopped: OnceLock::new(),
+            _lock: lock,
+        })
+    }
+
+    /// Where the readers get the pages of the folder.
+    #[must_use]
+    pub fn published(&self) -> Arc<Published> {
+        self.publisher.published()
+    }
+
+    /// Wait until no compile is queued or runs. `false`: not within `limit`.
+    #[must_use]
+    pub fn settle(&self, limit: Duration) -> bool {
+        self.publisher.settle(limit)
+    }
+
+    #[must_use]
+    pub fn status(&self) -> Status {
+        let notes = &self.notes;
+        let (kept, not_written) = match self.writer.report() {
+            Ok(report) => (report.kept, report.refused),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        let mut refused: Vec<(String, String)> =
+            notes.refused.iter().cloned().chain(not_written).collect();
+        let over = refused.len().saturating_sub(MAX_REFUSED);
+        refused.truncate(MAX_REFUSED);
+        if over > 0 {
+            refused.push((String::new(), format!("and {over} more")));
+        }
+        Status {
+            pages: notes.pages.clone(),
+            refused,
+            limit: notes.limit.clone(),
+            kept,
+            add_to_ignore: notes.add_to_ignore.clone(),
+            faults: notes.faults.clone(),
+        }
+    }
+
+    /// Write the stop texts, and remove `.ignore` if it is ours. Returns the pages that
+    /// got no stop text. No compile and no question of Git is waited for without end. A
+    /// second call changes nothing.
+    pub fn stop(&self) -> Vec<String> {
+        self.stopped
+            .get_or_init(|| {
+                let failed = self.publisher.stop();
+                remove_ignore(&self.root, &self.folder);
+                failed
+            })
+            .clone()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}

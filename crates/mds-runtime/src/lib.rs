@@ -14,6 +14,8 @@ pub mod base;
 pub mod burst;
 #[doc(hidden)]
 pub mod exclude;
+#[doc(hidden)]
+pub mod folder;
 mod jobs;
 mod notes;
 #[doc(hidden)]

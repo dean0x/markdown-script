@@ -402,6 +402,8 @@ struct Core {
     relist: BTreeSet<String>,
     /// The pages whose show waits for the end of the round.
     unshown: BTreeSet<String>,
+    /// The pages changed since the files last learned them.
+    relive: bool,
     /// The rounds that are queued or run.
     outstanding: usize,
     settles: Vec<Sender<()>>,
@@ -473,6 +475,7 @@ impl Core {
 
     fn list(&mut self, specs: Vec<PageSpec>) {
         self.listed = true;
+        self.relive = true;
         let names: HashSet<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
         for name in self.gone(&names) {
             self.remove_page(&name);
@@ -618,6 +621,10 @@ impl Core {
 
     /// Queue the next compile of each page that is due for one.
     fn dispatch(&mut self) {
+        // Before the first compile that could read the file of a new page.
+        if std::mem::take(&mut self.relive) {
+            self.files.set_live(self.pages.keys());
+        }
         let Some(day) = self.today() else { return };
         let mut due: Vec<(&String, &mut Page)> = self
             .pages
@@ -1688,6 +1695,7 @@ impl Publisher {
             stale: false,
             relist: BTreeSet::new(),
             unshown: BTreeSet::new(),
+            relive: false,
         };
         for _ in 0..MAX_COMPILES_OF_FOLDER {
             let (jobs, done) = (Arc::clone(&jobs), events.clone());

@@ -5,6 +5,7 @@
 pub mod git;
 pub mod live;
 pub mod pages;
+pub mod running;
 pub mod site;
 
 use std::ffi::OsString;

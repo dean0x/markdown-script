@@ -61,7 +61,7 @@ fn is_question(question: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn is_device(choice: &str) -> bool {
+pub(crate) fn is_device(choice: &str) -> bool {
     DEVICES.contains(&choice)
         || choice
             .strip_prefix("com")

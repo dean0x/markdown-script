@@ -405,9 +405,12 @@ pub struct FileStamp(Option<(u64, Option<SystemTime>, [u64; 4])>);
 impl FileStamp {
     #[must_use]
     pub fn of(path: &Path) -> Self {
-        let Ok(meta) = fs::metadata(path) else {
-            return Self(None);
-        };
+        fs::metadata(path).map_or(Self(None), |meta| Self::of_meta(&meta))
+    }
+
+    /// The stamp of a file whose metadata is `meta`.
+    #[must_use]
+    pub(crate) fn of_meta(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt as _;
@@ -421,6 +424,12 @@ impl FileStamp {
         #[cfg(not(unix))]
         let identity = [0; 4];
         Self(Some((meta.len(), meta.modified().ok(), identity)))
+    }
+
+    /// The size of the file; `None` for a file that is not there.
+    #[must_use]
+    pub fn bytes(&self) -> Option<u64> {
+        self.0.map(|(bytes, ..)| bytes)
     }
 }
 

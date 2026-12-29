@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
@@ -25,6 +25,7 @@ use mds::{Date, DirEntry, FileSystem, MdsError, NativeFs};
 
 use crate::page::State;
 use crate::refresh::Clock;
+use crate::text::safe_inline;
 
 /// The most bytes that one [`Files`] keeps.
 pub const MAX_KEPT_BYTES: u64 = 256 * 1024 * 1024;
@@ -75,7 +76,12 @@ struct Kept {
     limit: u64,
     bytes: AtomicU64,
     map: Mutex<Map>,
+    live: LivePages,
 }
+
+/// The pages of the folder, each under its name in small letters: no compile reads the file
+/// of one.
+type LivePages = Arc<Mutex<HashMap<String, String>>>;
 
 /// The files of one revision of the live folder `root`. A clone shares what was read.
 #[derive(Clone)]
@@ -110,6 +116,7 @@ impl Files {
             limit,
             bytes: AtomicU64::new(0),
             map: Mutex::default(),
+            live: Arc::default(),
         }))
     }
 
@@ -157,7 +164,14 @@ impl Files {
                     .iter()
                     .any(|path| path.parent() == Some(Path::new(folder)))
         };
-        let next = Self::with_limit(&self.0.root, Arc::clone(&self.0.clock), self.0.limit);
+        let next = Self(Arc::new(Kept {
+            root: self.0.root.clone(),
+            clock: Arc::clone(&self.0.clock),
+            limit: self.0.limit,
+            bytes: AtomicU64::new(0),
+            map: Mutex::default(),
+            live: Arc::clone(&self.0.live),
+        }));
         {
             let old = held(&self.0.map);
             let mut map = held(&next.0.map);
@@ -188,6 +202,41 @@ impl Files {
                 .collect();
         }
         next
+    }
+
+    /// The pages of the folder are `pages` from now on. No compile of these files or of
+    /// the next ones reads the file of one of them.
+    pub(crate) fn set_live<'a>(&self, pages: impl Iterator<Item = &'a String>) {
+        *held(&self.0.live) = pages
+            .map(|page| (page.to_lowercase(), page.clone()))
+            .collect();
+    }
+
+    /// The name of the live page whose file is `path`.
+    fn live_page(&self, path: &Path) -> Option<String> {
+        let below = lexical(path);
+        let below = below.strip_prefix(&self.0.root).ok()?;
+        if !below.extension()?.eq_ignore_ascii_case("md") {
+            return None;
+        }
+        let name = below.with_extension("");
+        let parts: Vec<_> = name.iter().map(|part| part.to_string_lossy()).collect();
+        let name = parts.join("/");
+        held(&self.0.live)
+            .contains_key(&name.to_lowercase())
+            .then_some(name)
+    }
+
+    /// The first live page whose file is below the folder `folder`.
+    fn live_page_below(&self, folder: &Path) -> Option<String> {
+        let small = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        let (folder, root) = (small(&lexical(folder)), small(&self.0.root));
+        held(&self.0.live)
+            .iter()
+            .filter(|(name, _)| root.join(format!("{name}.md")).starts_with(&folder))
+            .map(|(_, name)| name)
+            .min()
+            .cloned()
     }
 
     /// When the file `key` was read first; `None` for a file that was not read.
@@ -252,6 +301,11 @@ pub struct PageFiles {
 }
 
 impl PageFiles {
+    /// Refuse the file `path` of a live page: its text is made, and never a source.
+    fn bar(&self, path: &Path) -> Result<(), MdsError> {
+        refused(self.files.live_page(path))
+    }
+
     fn note(&self, key: &str) {
         if let Some(noted) = &self.noted {
             held(noted).insert(key.to_owned());
@@ -265,6 +319,7 @@ impl FileSystem for PageFiles {
     }
 
     fn normalize_in_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        self.bar(&Path::new(dir).join(relative))?;
         self.realm.fs.normalize_in_dir(dir, relative)
     }
 
@@ -273,18 +328,22 @@ impl FileSystem for PageFiles {
     }
 
     fn read(&self, key: &str) -> Result<String, MdsError> {
+        self.bar(Path::new(key))?;
         self.note(key);
         self.files
             .text(Kind::Module, key, || self.realm.fs.read(key))
     }
 
     fn read_data(&self, key: &str) -> Result<String, MdsError> {
+        self.bar(Path::new(key))?;
         self.note(key);
         self.files
             .text(Kind::Data, key, || self.realm.fs.read_data(key))
     }
 
     fn normalize_list_dir(&self, dir: &str, relative: &str) -> Result<String, MdsError> {
+        // A collection reads each page below its folder.
+        refused(self.files.live_page_below(&Path::new(dir).join(relative)))?;
         self.realm.fs.normalize_list_dir(dir, relative)
     }
 
@@ -315,6 +374,7 @@ impl FileSystem for PageFiles {
     }
 
     fn read_listed(&self, dir: &str, name: &str) -> Result<(String, String), MdsError> {
+        self.bar(&Path::new(dir).join(name))?;
         let file = (dir.to_owned(), name.to_owned());
         let known = held(&self.files.0.map).listed.get(&file).cloned();
         if let Some(key) = known {
@@ -346,6 +406,34 @@ impl FileSystem for PageFiles {
     fn source_root(&self) -> Option<String> {
         self.realm.fs.source_root()
     }
+}
+
+/// The error of a compile that would read the live page `live`.
+fn refused(live: Option<String>) -> Result<(), MdsError> {
+    let Some(name) = live else {
+        return Ok(());
+    };
+    let name = safe_inline(&name);
+    Err(MdsError::Io {
+        message: format!(
+            "`{name}.md` is a live page of this folder, and a template can not use a live page"
+        ),
+    })
+}
+
+/// `path` with no `.` and no `..`, by its text alone.
+fn lexical(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    clean
 }
 
 // ── What a reader sees ──────────────────────────────────────────────────────

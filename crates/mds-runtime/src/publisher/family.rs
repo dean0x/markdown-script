@@ -126,6 +126,7 @@ impl Core {
 
     /// The folder has the page `name` no more.
     pub(super) fn remove_page(&mut self, name: &str) {
+        self.relive = true;
         let Some(page) = self.pages.remove(name) else {
             return;
         };
@@ -214,6 +215,7 @@ impl Core {
             asked_again: false,
         });
         self.pages.insert(name.to_owned(), page);
+        self.relive = true;
         self.unshown.insert(name.to_owned());
         if self.adopt_note(name) {
             self.render(name);

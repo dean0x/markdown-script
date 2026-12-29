@@ -11,7 +11,15 @@ use mds_runtime::publish::{
 use mds_runtime::publisher::PageWriter as _;
 
 mod support;
+use std::collections::BTreeSet;
 use support::pages::{node, put, spec, text, why, Pages};
+
+use mds_runtime::folder::{scan, select, FolderError, Running, MAX_DEPTH};
+use mds_runtime::state::StateError;
+
+use support::live::{Hands, Live};
+use support::running::{until, Folder};
+use support::{reply, Server, World};
 
 // ── Whose file it is ────────────────────────────────────────────────────────
 
@@ -497,7 +505,6 @@ fn a_page_that_is_gone_edited_or_of_another_kind_is_named() {
 
 // ── What Git says ───────────────────────────────────────────────────────────
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1440,4 +1447,358 @@ fn a_page_whose_file_a_person_deleted_leaves_no_record_when_its_template_goes() 
         std::thread::sleep(Duration::from_millis(10));
     }
     publisher.stop();
+}
+
+// ── A folder that runs: its start, the scan and its stop ────────────────────
+
+/// The names of a list, as `select` takes them.
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// The error of the page `page` of a folder that runs.
+#[track_caller]
+fn error_of(running: &Running, page: &str, part: &str) -> String {
+    until(&format!("{page} never had the error {part:?}"), || {
+        let snapshot = running.published().snapshot();
+        let error = snapshot.page(page)?.error.clone()?;
+        error.contains(part).then_some(error)
+    })
+}
+
+#[test]
+fn a_start_writes_each_page_and_the_two_files_beside_them() {
+    let live = Folder::new();
+    live.template("node", "@import \"./_part.mds\"\n\n{{word()}}\n");
+    live.template(
+        "_part",
+        "@define word():\nfrom a part\n@end\n\n@export word\n",
+    );
+    live.template("ops/deploy", "deploy\n");
+    let running = live.start();
+    let node = live.holds("node.md", "from a part");
+    assert!(node.ends_with("from _templates/node.mds -->\n"), "{node}");
+    live.holds("ops/deploy.md", "deploy");
+    assert!(!live.exists("_part.md"), "a part has no page");
+    assert_eq!(
+        live.read(".ignore").unwrap(),
+        "!/node.md\n!/ops/deploy.md\n/_templates/\n"
+    );
+    let guide = live.read("LIVE.md").unwrap();
+    assert!(guide.lines().count() <= 60, "{}", guide.lines().count());
+    for part in [
+        "npx @mdscript/mds start",
+        "cargo install mds-cli",
+        "_templates/node.mds",
+        "cache:",
+        "ask:",
+        "@if",
+        "mv node.md _templates/node.mds",
+        "git rm --cached node.md",
+        "A person gives the yes, not you.",
+    ] {
+        assert!(guide.contains(part), "{part}");
+    }
+    let listed: Vec<String> = running.status().pages.into_iter().map(|p| p.name).collect();
+    assert_eq!(listed, ["node", "ops/deploy"]);
+
+    assert!(running.stop().is_empty());
+    assert!(!live.exists(".ignore"), "our file goes at a stop");
+    assert_eq!(live.read("LIVE.md").unwrap(), guide);
+    let stopped = live.read("node.md").unwrap();
+    assert!(stopped.contains("NOT LIVE since"), "{stopped}");
+}
+
+#[test]
+fn a_stop_names_each_page_that_got_no_stop_text() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    live.template("b", "two\n");
+    let running = live.start();
+    live.holds("a.md", "one");
+    live.holds("b.md", "two");
+    live.faults.plant(
+        Point::Beside,
+        "b",
+        Fault::Io(std::io::ErrorKind::StorageFull),
+    );
+    assert_eq!(running.stop(), ["b"]);
+    assert!(live.read("a.md").unwrap().contains("NOT LIVE since"));
+    assert_eq!(running.stop(), ["b"], "a second stop changes nothing");
+}
+
+#[test]
+fn a_name_that_can_not_be_a_page_is_refused_with_its_reason() {
+    let good = ["a b", "ops/LIVE", "x.y_z-1", "ünï", "console", "lpt"];
+    let bad = [
+        ("a:b", "letters, digits"),
+        ("a\tb", "letters, digits"),
+        (".hidden", "begins with `.`"),
+        ("ops/.hidden", "begins with `.`"),
+        ("trail ", "ends with a space"),
+        ("dot./x", "ends with a space"),
+        ("CON", "device"),
+        ("com1.old", "device"),
+        ("ops/nul /x", "ends with a space"),
+        ("aux .x", "device"),
+        ("LIVE", "for the page `LIVE.md`"),
+        ("live", "for the page `LIVE.md`"),
+        ("_templates/x", "folder of the templates"),
+        ("Node", "only in capitals"),
+        ("node", "only in capitals"),
+    ];
+    let all: Vec<&str> = good
+        .iter()
+        .copied()
+        .chain(bad.map(|(name, _)| name))
+        .collect();
+    let (pages, refused) = select(names(&all), &BTreeSet::new());
+    let mut want = names(&good);
+    want.sort();
+    assert_eq!(pages, want);
+    for (name, why) in bad {
+        let found = refused.iter().find(|(refused, _)| refused == name);
+        assert!(
+            found.is_some_and(|(_, said)| said.contains(why)),
+            "{name}: {found:?}"
+        );
+    }
+    assert_eq!(refused.len(), bad.len());
+}
+
+#[test]
+fn over_the_limit_of_pages_the_known_pages_stay_and_each_other_one_is_named() {
+    let all: Vec<String> = (0..2001).map(|n| format!("p{n:05}")).collect();
+    let known = BTreeSet::from(["p02000".to_owned()]);
+    let (pages, refused) = select(all, &known);
+    assert_eq!(pages.len(), 2000);
+    assert!(pages.contains(&"p02000".to_owned()));
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].0, "p01999");
+    assert!(refused[0].1.contains("more templates"), "{}", refused[0].1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_below_the_templates_is_named_and_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let live = Folder::new();
+    live.template("a", "one\n");
+    let outside = live.world.path("outside");
+    fs::write(outside.join("secret.mds"), "secret\n").unwrap();
+    symlink(&outside, live.path("_templates/linked")).unwrap();
+    symlink(outside.join("secret.mds"), live.path("_templates/s.mds")).unwrap();
+    let running = live.start();
+    live.holds("a.md", "one");
+    assert!(running.settle(LIMIT));
+    let status = running.status();
+    assert_eq!(status.pages.len(), 1);
+    let refused: Vec<&str> = status
+        .refused
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(refused, ["linked", "s.mds"]);
+    assert!(status.refused.iter().all(|(_, why)| why.contains("link")));
+    assert!(!live.exists("s.md") && !live.exists("linked"));
+}
+
+#[test]
+fn a_folder_of_templates_that_is_too_deep_is_named_and_no_known_page_goes() {
+    let live = Folder::new();
+    let folders = |count: usize| "d/".repeat(count);
+    let (inside, over) = (folders(MAX_DEPTH), folders(MAX_DEPTH + 1));
+    live.template(&format!("{inside}a"), "inside\n");
+    live.template(&format!("{over}b"), "over\n");
+    let known = BTreeSet::from([format!("{over}b"), "gone".to_owned()]);
+    let found = scan(live.folder.path(), &known);
+    let pages: Vec<&str> = found.pages.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(pages, [format!("{inside}a"), format!("{over}b")]);
+    assert!(!found.complete);
+    assert!(found.limit.unwrap().contains("too deep"));
+}
+
+#[test]
+fn an_ignore_file_of_a_person_stays_and_status_names_the_lines_to_add() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    live.put(".ignore", "!/a.md\n*.log\n");
+    let running = live.start();
+    live.holds("a.md", "one");
+    assert_eq!(running.status().add_to_ignore, ["/_templates/"]);
+    running.stop();
+    assert_eq!(live.read(".ignore").unwrap(), "!/a.md\n*.log\n");
+}
+
+#[test]
+fn an_ignore_file_that_we_wrote_and_a_person_changed_is_theirs() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    let running = live.start();
+    live.holds("a.md", "one");
+    live.put(".ignore", "mine\n");
+    running.stop();
+    assert_eq!(live.read(".ignore").unwrap(), "mine\n");
+}
+
+#[test]
+fn live_md_is_written_one_time() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    live.start().stop();
+    assert!(live.exists("LIVE.md"));
+    live.put("LIVE.md", "my own words\n");
+    live.start().stop();
+    assert_eq!(live.read("LIVE.md").unwrap(), "my own words\n");
+    fs::remove_file(live.path("LIVE.md")).unwrap();
+    live.start().stop();
+    assert!(
+        !live.exists("LIVE.md"),
+        "a deleted LIVE.md is not made again"
+    );
+
+    let other = Folder::new();
+    other.put("LIVE.md", "there before\n");
+    other.start().stop();
+    assert_eq!(other.read("LIVE.md").unwrap(), "there before\n");
+}
+
+#[test]
+fn a_second_start_of_a_folder_is_refused_and_changes_nothing() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    let running = live.start();
+    let page = live.holds("a.md", "one");
+    let second = live.try_start(live.setup());
+    assert!(
+        matches!(second, Err(FolderError::State(StateError::Held { .. }))),
+        "{second:?}"
+    );
+    drop(second);
+    assert_eq!(live.read("a.md").unwrap(), page);
+    assert!(live.exists(".ignore"), "the refused start removes nothing");
+    running.stop();
+    drop(running);
+    live.start().stop();
+}
+
+#[test]
+fn an_exclude_file_that_can_not_be_written_stops_the_start_and_no_page_exists() {
+    let live = Folder::in_repository();
+    live.template("a", "one\n");
+    let exclude = live.world.temp.path().join("repo/.git/info/exclude");
+    fs::remove_file(&exclude).unwrap();
+    fs::create_dir(&exclude).unwrap();
+    let refused = live.try_start(live.setup());
+    assert!(matches!(refused, Err(FolderError::Git(_))), "{refused:?}");
+    for file in ["a.md", ".ignore", "LIVE.md"] {
+        assert!(!live.exists(file), "{file}");
+    }
+    fs::remove_dir(&exclude).unwrap();
+    let running = live.start();
+    live.holds("a.md", "one");
+    running.stop();
+}
+
+#[test]
+fn git_reports_only_live_md_and_the_templates_during_a_run_and_after_the_stop() {
+    let live = Folder::in_repository();
+    live.template("a", "one\n");
+    live.template("ops/b", "two\n");
+    let repo = live.world.temp.path().join("repo");
+    let new = [
+        "?? notes/LIVE.md",
+        "?? notes/_templates/a.mds",
+        "?? notes/_templates/ops/b.mds",
+    ];
+    let running = live.start();
+    live.holds("a.md", "one");
+    live.holds("ops/b.md", "two");
+    assert_eq!(status(&live.home(), &repo), new);
+    running.stop();
+    live.holds("a.md", "NOT LIVE");
+    assert_eq!(status(&live.home(), &repo), new);
+}
+
+#[test]
+fn a_template_that_was_deleted_while_nothing_ran_loses_its_page_at_the_start() {
+    let live = Folder::new();
+    live.template("a", "one\n");
+    live.template("b", "two\n");
+    live.template("list", "---\nask:\n  n: [x, y]\n---\nanswer {{ask.n}}\n");
+    let running = live.start();
+    live.holds("b.md", "two");
+    live.holds("list/n-x.md", "answer x");
+    running.stop();
+    drop(running);
+    fs::remove_file(live.path("_templates/b.mds")).unwrap();
+    let running = live.start();
+    live.gone("b.md");
+    assert!(running.settle(LIMIT));
+    assert!(live.exists("a.md") && live.exists("list/n-x.md") && live.exists("list/n-y.md"));
+    running.stop();
+}
+
+/// The first `mds` block of the text `guide`.
+fn example(guide: &str) -> &str {
+    let (_, rest) = guide.split_once("```mds\n").unwrap();
+    rest.split_once("\n```").unwrap().0
+}
+
+#[test]
+fn the_example_of_live_md_compiles_and_shows_the_supported_versions() {
+    let live = Folder::new();
+    live.start().stop();
+    let template = example(&live.read("LIVE.md").unwrap()).to_owned();
+    let release = |name: &str, lts: bool, eol: bool| {
+        serde_json::json!({"name": name, "isLts": lts, "isEol": eol,
+            "eolFrom": "2030-01-01", "latest": {"name": format!("{name}.1.0")}})
+    };
+    let body = serde_json::json!({"result": {"releases": [
+        release("90", true, false), release("91", false, false), release("80", true, true),
+    ]}});
+    let server = Server::replying(reply(
+        "200 OK",
+        &[("Content-Type", "application/json")],
+        &body.to_string(),
+    ));
+    let url = "https://endoflife.date/api/v1/products/nodejs";
+    assert!(template.contains(url));
+    let template = template.replace(url, &server.url("/nodejs"));
+    let world = World::new();
+    let mut values = Live::open(&world, "example", &Hands::new());
+    values.allow(&template);
+    let text = values.compile("node", &template).unwrap();
+    assert_eq!(
+        text,
+        "# Node.js\n\n- Node 90: newest version 90.1.0, security fixes until 2030-01-01"
+    );
+}
+
+#[test]
+fn a_template_that_uses_a_live_page_is_refused_and_names_it() {
+    let live = Folder::new();
+    let page = "---\ntype: rule\n---\nan ordinary rule\n";
+    live.put("rules/r.md", page);
+    live.template("data", "made\n");
+    live.template("ops/deploy", "deploy\n");
+    live.template("plain", "@import \"../rules/r.md\" as r\n\n{{r.body}}\n");
+    let collection = |folder: &str| {
+        format!("---\ndata: {{rules: {{pages: {folder}}}}}\n---\n@for rule in rules:\n{{{{rule.body}}}}\n@end\n")
+    };
+    live.template("listed", &collection("../rules"));
+    live.template("imports", "@import \"../data.md\" as d\n\n{{d.body}}\n");
+    live.template("holds", &collection("../ops"));
+    let running = live.start();
+    live.holds("plain.md", "an ordinary rule");
+    live.holds("listed.md", "an ordinary rule");
+    let one = error_of(&running, "imports", "is a live page");
+    assert!(one.contains("`data.md`"), "{one}");
+    let two = error_of(&running, "holds", "is a live page");
+    assert!(two.contains("`ops/deploy.md`"), "{two}");
+    live.holds("imports.md", "No answer now");
+    let imports = live.read("imports.md").unwrap();
+    assert!(imports.lines().all(|line| line != "made"), "{imports}");
+    running.stop();
 }
