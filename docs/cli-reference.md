@@ -20,7 +20,7 @@ Other pages: [data files, URLs and the response cache](data.md), [manifests, bud
 
 ### With npm
 
-You need Node.js 22.12 or later. You do not need Rust.
+The npm package gives the `mds` command from version 0.14.0. You need Node.js 22.12 or later. You do not need Rust.
 
 ```bash
 npm install -g @mdscript/mds
@@ -48,7 +48,7 @@ exit code 2 and tells you how to repair the install.
 
 ### With pip
 
-You need Python 3.11 or later. You do not need Rust or Node.js.
+The Python package gives the `mds` command from version 0.14.0. You need Python 3.11 or later. You do not need Rust or Node.js.
 
 ```bash
 pip install markdown-script
