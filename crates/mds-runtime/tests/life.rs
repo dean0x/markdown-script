@@ -86,7 +86,7 @@ fn a_new_template_gets_its_page() {
     let (live, running) = one_page();
     live.template("ops/deploy", "deploy\n");
     looked(&running);
-    live.holds("ops/deploy.md", "deploy");
+    live.holds("ops/deploy.md", "deploy\n");
     let names: Vec<String> = running
         .status()
         .pages
@@ -211,9 +211,9 @@ fn a_file_that_a_template_asks_for_and_that_comes_later_makes_the_page() {
     let running = live.start_with(still(&live));
     live.holds("node.md", "has an error");
     looked(&running);
-    live.put("late.mds", "@define word():\nlate\n@end\n\n@export word\n");
+    live.put("late.mds", "@define word():\nripe\n@end\n\n@export word\n");
     looked(&running);
-    live.holds("node.md", "late");
+    live.holds("node.md", "ripe\n");
 }
 
 // ── The pages ───────────────────────────────────────────────────────────────
@@ -374,9 +374,9 @@ fn after_a_clock_that_jumped_each_value_is_checked_again() {
     live.holds("node.md", "id 1");
     looked(&running);
     assert_eq!(server.count(), 1);
-    // Back in time: by the clock the value is then good for longer.
+    // Ten minutes, as after a sleep: the value is still good by the clock.
     let wall = mds_runtime::refresh::Clock::wall(&*live.clock);
-    live.clock.set_wall(wall - Duration::from_secs(2 * 3600));
+    live.clock.set_wall(wall + Duration::from_secs(600));
     looked(&running);
     server.wait_for(2);
 }
