@@ -1014,6 +1014,22 @@ pub fn replace_private(target: &WriteTarget, content: &[u8]) -> Result<(), Priva
     }
 }
 
+/// Replace an entry in a folder that is there, with no sync of the file or of its folder.
+/// Request owner-only access. For what the program asks for again when it is lost, such
+/// as a value: a crash can leave the old file, or a new one that is empty, cut or holds
+/// zeros, and its reader must take such a file as no entry.
+pub fn replace_private_unsynced(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    write_bytes(
+        target,
+        content,
+        Durability::RenameOnly,
+        Parents::Existing,
+        Commit::Replace(None),
+        Access::Private,
+    )?;
+    Ok(())
+}
+
 /// Replace the program `target` in a folder that is there, for its owner alone, and sync
 /// it and its folder.
 pub fn replace_program(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
@@ -3907,6 +3923,8 @@ mod tests {
         let target = private_target(dir.path(), "record");
         let before = directory_syncs();
         write_private(&target, b"old").unwrap();
+        assert_eq!(directory_syncs() - before, 0);
+        replace_private_unsynced(&target, b"lost").unwrap();
         assert_eq!(directory_syncs() - before, 0);
         replace_private(&target, b"new").unwrap();
         assert_eq!(directory_syncs() - before, 1);

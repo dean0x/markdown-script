@@ -26,8 +26,10 @@
 //!
 //! Locks: those of the job queue, of the permits, of the notes, of the snapshot switch,
 //! of the files ([`crate::snapshot`]) and of the values. No thread holds two of them at
-//! one time, and none is held during a compile, a send or a write. The pages belong to
-//! the publisher thread alone and have no lock.
+//! one time, and none is held during a compile or a send. The lock of the values is held
+//! while a value file is written or removed, with no sync, and while the yes is read; no
+//! other one is held during a write. The pages belong to the publisher thread alone and
+//! have no lock.
 //!
 //! No error and no `Debug` shows the text of a page or a value.
 

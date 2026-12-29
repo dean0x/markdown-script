@@ -233,6 +233,33 @@ fn write_sites_are_funnelled() {
     );
 }
 
+/// The files that may call the write with no sync, and how often. What they write is
+/// asked for again when a crash takes it, and their reader takes a damaged file as no
+/// entry. Records, a yes and pages are synced.
+const UNSYNCED_CALLERS: &[(&str, usize)] = &[("store.rs", 1)];
+
+#[test]
+fn only_what_is_asked_for_again_is_written_with_no_sync() {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let callers: Vec<(String, usize)> = rust_files(&src_dir)
+        .iter()
+        // The function is in the writer.
+        .filter(|file| !file.ends_with("write.rs"))
+        .filter_map(|file| {
+            let raw = std::fs::read_to_string(file).expect("source must be readable");
+            let code = blank_cfg_test_items(&mask_comments_and_strings(&raw));
+            let calls = needle_lines(&code, "replace_private_unsynced(").len();
+            let name = file.file_name()?.to_str()?.to_owned();
+            (calls > 0).then_some((name, calls))
+        })
+        .collect();
+    let allowed: Vec<(String, usize)> = UNSYNCED_CALLERS
+        .iter()
+        .map(|&(name, calls)| (name.to_owned(), calls))
+        .collect();
+    assert_eq!(callers, allowed);
+}
+
 /// The raw writes in the file `name`, whose masked and test-blanked text is `code`, that
 /// no licence covers. Each hit a licence covers is counted in `allowed_seen`, indexed in
 /// step with [`ALLOWED_RAW_WRITES`].

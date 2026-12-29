@@ -2,10 +2,11 @@
 //! times and the pages that use it.
 //!
 //! A value on disk is one private file of the subfolder of the folder, named by its
-//! request identity, replaced and synced through [`crate::write`]. It is one line of JSON
-//! and then the body. A file that is damaged, of another name or format, too large or not
-//! private is no value, and never an error that stops the folder. A value in memory only
-//! is in no file and no file name: the caller says which answers are such ([`Keep`]).
+//! request identity, replaced through [`crate::write`] with no sync. It is one line of
+//! JSON and then the body. A file that is damaged, cut, of another name or format, too
+//! large or not private is no value, and never an error that stops the folder. A value in
+//! memory only is in no file and no file name: the caller says which answers are such
+//! ([`Keep`]).
 //!
 //! A folder holds at most [`MAX_VALUES`] values and [`MAX_VALUE_BYTES`] of answers, those
 //! in memory included. A value that no page uses goes first. A value in use never goes
@@ -22,7 +23,7 @@ use mds::{BadAnswer, CacheRule, DeclaredCache, RequestId, Response, MAX_RESPONSE
 use serde::{Deserialize, Serialize};
 
 use crate::state::{read_private, Dir, LiveFolder, StateError};
-use crate::write::{remove_proven, replace_private};
+use crate::write::{remove_proven, replace_private_unsynced};
 
 /// The most values of a folder.
 pub const MAX_VALUES: usize = 500;
@@ -643,6 +644,8 @@ struct Line {
     status: u16,
     headers: Vec<(String, Vec<u8>)>,
     body_bytes: u64,
+    /// A file with no sync can hold zeros where its body was, at the full length.
+    body_sha256: String,
 }
 
 /// How the file of the value `name` starts: the order of the fields of [`Line`].
@@ -660,7 +663,8 @@ fn time(millis: u64) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_millis(millis))
 }
 
-/// Replace the file of the value `id` and sync it. `false` when it is not there now.
+/// Replace the file of the value `id`; `false` when it is not there now. It is not
+/// synced: a value that a crash takes is asked for again.
 fn write(folder: &Dir, id: RequestId, answer: &Answer, end: Option<SystemTime>) -> bool {
     let Response::Http {
         status,
@@ -684,6 +688,7 @@ fn write(folder: &Dir, id: RequestId, answer: &Answer, end: Option<SystemTime>) 
         status: *status,
         headers: headers.clone(),
         body_bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
+        body_sha256: mds::sha256_hex(&[body]),
     };
     let Ok(mut file) = serde_json::to_vec(&line) else {
         return false;
@@ -694,7 +699,7 @@ fn write(folder: &Dir, id: RequestId, answer: &Answer, end: Option<SystemTime>) 
     }
     file.push(b'\n');
     file.extend_from_slice(body);
-    replace_private(&folder.file(&name), &file).is_ok()
+    replace_private_unsynced(&folder.file(&name), &file).is_ok()
 }
 
 /// The answer and the lifetime of the file `bytes` of the value `name`.
@@ -707,6 +712,7 @@ fn decode(name: &str, bytes: &[u8]) -> Option<(Answer, Option<Duration>)> {
         || line.id != name
         || line.body_bytes != u64::try_from(body.len()).ok()?
         || body.len() as u64 > MAX_RESPONSE_BYTES
+        || line.body_sha256 != mds::sha256_hex(&[body])
     {
         return None;
     }

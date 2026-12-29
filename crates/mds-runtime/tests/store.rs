@@ -954,3 +954,63 @@ fn a_redirect_that_turns_to_a_value_of_another_page_makes_its_answer_old() {
     live.values.drop_user("a.mds");
     assert!(shown(), "no redirect leads to it now");
 }
+
+/// A value is written with no sync, so a crash can leave a file empty, cut or with zeros
+/// in it. No such file is a value. Control: the whole file is one.
+#[test]
+fn a_cut_value_file_or_one_with_zeros_in_it_is_no_value() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let mut store = reopen(&folder);
+    put(
+        &mut store,
+        1,
+        Some(HOUR),
+        Keep::Disk,
+        "a value of some bytes",
+    );
+    drop(store);
+    let path = entry_file(&world, 1);
+    let good = fs::read(&path).unwrap();
+    let loads = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        reopen(&folder).answer(id(1)).is_some()
+    };
+
+    for length in 0..good.len() {
+        assert!(!loads(&good[..length]), "the first {length} bytes");
+    }
+    // A run of one zero, and of a whole block, from each place.
+    for (start, run) in (0..good.len()).flat_map(|start| [(start, 1), (start, 64)]) {
+        let mut damaged = good.clone();
+        let end = good.len().min(start + run);
+        damaged[start..end].fill(0);
+        assert!(!loads(&damaged), "zeros from {start} to {end}");
+    }
+    assert!(loads(&good));
+}
+
+/// A damaged value file is no value at the next start, and the next compile gets the
+/// value again.
+#[test]
+fn a_damaged_value_is_asked_for_again_after_a_restart() {
+    let (world, clock) = (World::new(), Hands::new());
+    let server = Server::replying(json("1", &[]));
+    let text = one(&server.url("/a"));
+    let (live, id) = compiled(&world, &clock, &text);
+    drop(live);
+    let name = id.as_hex();
+    let path = world
+        .state_files()
+        .into_iter()
+        .find(|path| path.file_name().is_some_and(|file| file == name.as_str()))
+        .unwrap();
+    let mut damaged = fs::read(&path).unwrap();
+    let body = damaged.len() - 2;
+    damaged[body..].fill(0);
+    fs::write(&path, damaged).unwrap();
+
+    let live = Live::open(&world, "folder", &clock);
+    assert_eq!(live.compile("p.mds", &text).unwrap(), "1");
+    assert_eq!(server.count(), 2);
+}
