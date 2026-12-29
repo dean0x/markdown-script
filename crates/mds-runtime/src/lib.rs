@@ -8,6 +8,7 @@
 
 #[doc(hidden)]
 pub mod base;
+mod jobs;
 #[doc(hidden)]
 pub mod notice;
 #[doc(hidden)]
@@ -16,6 +17,8 @@ pub mod origin_queue;
 pub mod page;
 #[doc(hidden)]
 pub mod policy;
+#[doc(hidden)]
+pub mod publisher;
 #[doc(hidden)]
 pub mod refresh;
 #[doc(hidden)]

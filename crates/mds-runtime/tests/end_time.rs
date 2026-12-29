@@ -1,13 +1,20 @@
 //! What a live page is at a given time: its state, its end time, its day and its version.
 //! All functions are pure: the tests give each time.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mds::{BadAnswer, CheckedUrl, CompiledOutput, Date, OnFault, TransportFailure};
 use mds_runtime::page::{
     new_day_at, Broken, Compiled, Good, Held, PageValue, Refused, Source, State,
 };
-use mds_runtime::refresh::{Fault, ValueError};
+use mds_runtime::refresh::{Clock as _, Fault, ValueError};
+
+mod support;
+use support::live::page;
+use support::site::{pass, settle, Site};
+use support::{reply, Gate, Server, World};
 
 /// 2026-12-28T12:00:00Z.
 const NOON: u64 = 1_798_459_200;
@@ -520,4 +527,237 @@ fn a_broken_page_has_the_code_and_the_line_of_its_template() {
     let broken = Broken::error(&error("main.mds"), "main.mds", at(0));
     assert_eq!(broken.code, "mds::undefined_var");
     assert_eq!(broken.line, None);
+}
+
+// ── The publisher and the ends ──────────────────────────────────────────────
+
+fn network(data: &[(&str, String, &str)], body: &str) -> String {
+    let lines: Vec<String> = data
+        .iter()
+        .map(|(name, url, cache)| format!("{name}: {{url: '{url}', cache: {cache}}}"))
+        .collect();
+    page(&lines, body)
+}
+
+/// A server whose answer a test can change.
+fn telling(value: &Arc<Mutex<String>>) -> Server {
+    let value = Arc::clone(value);
+    Server::scripted(move |_| json(&value.lock().unwrap()))
+}
+
+fn json(id: &str) -> String {
+    reply(
+        "200 OK",
+        &[("content-type", "application/json")],
+        &format!(r#"{{"id":"{id}"}}"#),
+    )
+}
+
+/// A server that answers once, and then not before the gate opens.
+fn once_then(gate: &Gate) -> Server {
+    let (gate, count) = (gate.clone(), AtomicUsize::new(0));
+    Server::scripted(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) > 0 {
+            gate.pass();
+        }
+        json("1")
+    })
+}
+
+const BOTH: &str = "@if a.id == \"1\" && b.id == \"1\":\nopen\n@end\n{{a.id}} {{b.id}}";
+
+#[test]
+fn a_page_of_two_values_shows_the_earlier_end_and_a_new_render_keeps_it() {
+    let world = World::new();
+    let (slow, fast) = (Server::start(), Server::start());
+    let site = Site::new(&world, "docs");
+    let data = [("a", slow.url("/a"), "1h"), ("b", fast.url("/b"), "5m")];
+    let template =
+        network(&data, &format!("{BOTH} {{{{d.n}}}}")).replace("data:\n", "data:\n  d: ./d.json\n");
+    site.template("p", &template);
+    site.put("_templates/d.json", r#"{"n": "one"}"#);
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer
+        .wait_for("p", "Valid until 2030-03-17T17:51:40Z");
+    settle(&publisher);
+
+    site.clock.pass(100);
+    site.put("_templates/d.json", r#"{"n": "two"}"#);
+    publisher.files_changed(vec![site.path("_templates/d.json")]);
+    let text = site.writer.wait_for("p", "two");
+
+    assert!(text.contains("Valid until 2030-03-17T17:51:40Z"), "{text}");
+    assert_eq!((slow.count(), fast.count()), (1, 1));
+}
+
+#[test]
+fn a_clock_jump_past_the_end_makes_each_value_due_and_changes_the_page() {
+    let world = World::new();
+    let gate = Gate::default();
+    let (a, b) = (once_then(&gate), once_then(&gate));
+    let site = Site::new(&world, "docs");
+    let data = [("a", a.url("/a"), "1h"), ("b", b.url("/b"), "1h")];
+    site.template("p", &network(&data, BOTH));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "open");
+    settle(&publisher);
+
+    pass(&site, &publisher, 2 * 24 * 3600);
+    let text = site.writer.wait_for("p", "No answer now.");
+
+    assert!(!text.contains("open"), "{text}");
+    a.wait_for(2);
+    b.wait_for(2);
+    gate.open();
+}
+
+#[test]
+fn an_older_second_value_is_checked_before_the_publish() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let fast = telling(&value);
+    let gate = Gate::default();
+    let slow = once_then(&gate);
+    let site = Site::new(&world, "docs");
+    let data = [("a", fast.url("/a"), "1m"), ("b", slow.url("/b"), "1h")];
+    site.template("p", &network(&data, BOTH));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    let first = site.writer.wait_for("p", "open");
+    settle(&publisher);
+    *value.lock().unwrap() = "2".to_owned();
+
+    // The fast value changes; the slow one is 50 seconds old.
+    pass(&site, &publisher, 50);
+    slow.wait_for(2);
+    settle(&publisher);
+
+    assert_eq!(site.writer.file("p").unwrap(), first);
+    gate.open();
+    site.writer.wait_for("p", "2 1");
+}
+
+#[test]
+fn an_unchanged_answer_gives_a_new_end_with_no_compile() {
+    let world = World::new();
+    let server = Server::scripted(|head| {
+        if head.contains("if-none-match") {
+            reply("304 Not Modified", &[], "")
+        } else {
+            reply(
+                "200 OK",
+                &[("content-type", "application/json"), ("etag", "\"v1\"")],
+                r#"{"id":"1"}"#,
+            )
+        }
+    });
+    let site = Site::new(&world, "docs");
+    let data = [("a", server.url("/a"), "1m")];
+    site.template("p", &network(&data, "@if a.id == \"1\":\nopen\n@end"));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer
+        .wait_for("p", "Valid until 2030-03-17T17:47:40Z");
+    settle(&publisher);
+    let compiles = site.checks.of("p");
+
+    pass(&site, &publisher, 50);
+    site.writer
+        .wait_for("p", "Valid until 2030-03-17T17:48:30Z");
+    settle(&publisher);
+
+    assert_eq!(site.checks.of("p"), compiles);
+}
+
+#[test]
+fn a_new_day_needs_a_compile_only_for_a_page_that_read_today() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("plain", "text\n");
+    site.template("dated", "on {{today}}\n");
+    let publisher = site.start(&["plain", "dated"]);
+    site.writer.wait_for("plain", "Confirmed on 2030-03-17");
+    site.writer.wait_for("dated", "on 2030-03-17");
+    settle(&publisher);
+    let (plain, dated) = (site.checks.of("plain"), site.checks.of("dated"));
+    let next = Date::parse("2030-03-18").unwrap();
+    let to = |page: &str| {
+        let moment = new_day_at(next, page).unwrap();
+        moment.duration_since(site.clock.wall()).unwrap().as_secs()
+    };
+
+    // One second before its moment a page keeps its day.
+    pass(&site, &publisher, to("plain") - 1);
+    assert!(site.writer.file("plain").unwrap().contains("on 2030-03-17"));
+    pass(&site, &publisher, 1);
+    site.writer.wait_for("plain", "Confirmed on 2030-03-18");
+    pass(&site, &publisher, 3600);
+    site.writer.wait_for("dated", "on 2030-03-18");
+    settle(&publisher);
+
+    assert_eq!(site.checks.of("plain"), plain);
+    assert!(site.checks.of("dated") > dated);
+}
+
+#[test]
+fn a_page_of_local_data_that_decides_reads_it_again_before_its_end() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template(
+        "p",
+        "---\ndata:\n  d: ./d.json\n---\n@if d.n:\n{{d.n}}\n@end\n",
+    );
+    site.put("_templates/d.json", r#"{"n": "one"}"#);
+    let publisher = site.start(&["p"]);
+    site.writer
+        .wait_for("p", "Valid until 2030-03-17T17:56:40Z");
+    settle(&publisher);
+
+    // The publisher is not told of this change.
+    site.put("_templates/d.json", r#"{"n": "two"}"#);
+    pass(&site, &publisher, 8 * 60);
+
+    let text = site.writer.wait_for("p", "two");
+    assert!(text.contains("Valid until 2030-03-17T18:04:40Z"), "{text}");
+}
+
+#[test]
+fn a_value_that_a_check_renewed_still_ends() {
+    let world = World::new();
+    let gate = Gate::default();
+    let (held, count) = (gate.clone(), AtomicUsize::new(0));
+    let server = Server::scripted(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+        0 => reply(
+            "200 OK",
+            &[("content-type", "application/json"), ("etag", "\"v1\"")],
+            r#"{"id":"1"}"#,
+        ),
+        1 => reply("304 Not Modified", &[], ""),
+        _ => {
+            held.pass();
+            json("1")
+        }
+    });
+    let site = Site::new(&world, "docs");
+    let data = [("a", server.url("/a"), "1m")];
+    site.template("decides", &network(&data, "@if a.id == \"1\":\nopen\n@end"));
+    site.template("shows", &network(&data, "{{a.id}}"));
+    site.allow(&["decides", "shows"]);
+    let publisher = site.start(&["decides", "shows"]);
+    let shows = site.writer.wait_for("shows", "Confirmed on");
+    site.writer.wait_for("decides", "Valid until");
+    settle(&publisher);
+    pass(&site, &publisher, 50);
+    site.writer
+        .wait_for("decides", "Valid until 2030-03-17T17:48:30Z");
+
+    pass(&site, &publisher, 50);
+    server.wait_for(3);
+    assert_eq!(site.writer.file("shows").unwrap(), shows);
+    pass(&site, &publisher, 11);
+
+    site.writer.wait_for("shows", "OLD:");
+    gate.open();
 }

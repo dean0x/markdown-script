@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -270,6 +270,8 @@ struct Shared {
     budget: Driver,
     state: Mutex<State>,
     changed: Condvar,
+    /// Who hears of the end of each send.
+    landed: OnceLock<Box<Landed>>,
 }
 
 /// What a send brought back.
@@ -280,6 +282,8 @@ enum Got {
         cache_control: Vec<Vec<u8>>,
     },
 }
+
+type Landed = dyn Fn(RequestId, &Result<Outcome, ValueError>) + Send + Sync;
 
 type MakeFetcher = dyn Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync;
 
@@ -331,6 +335,7 @@ impl Values {
                 stopping: false,
             }),
             changed: Condvar::new(),
+            landed: OnceLock::new(),
         });
         let mut values = Self {
             shared,
@@ -437,6 +442,54 @@ impl Values {
             Some(given) => Ok(Ok(given)),
             None => self.shared.send(&mut state, mark, id).map(Err),
         }
+    }
+
+    /// [`Values::give`] for one request that waits for nothing: the stored answer, or
+    /// the send that gets one, whose end [`Values::on_landed`] tells.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError`]; nothing is sent then. A value with no answer that waits after its
+    /// own fault gives that fault.
+    pub fn ask(
+        &self,
+        mark: Mark,
+        user: &str,
+        request: &Request,
+    ) -> Result<Result<Given, Pending>, ValueError> {
+        self.name_request(mark, user, request).map_err(|error| {
+            let ValueError::Wait { origin, .. } = &error else {
+                return error;
+            };
+            match self.shared.held().store.trouble(request.id()) {
+                Some(trouble) => ValueError::Fault {
+                    origin: origin.clone(),
+                    fault: trouble.fault,
+                },
+                None => error,
+            }
+        })
+    }
+
+    /// The stored answer of `id`, with no send.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::Stale`].
+    pub fn peek(&self, mark: Mark, id: RequestId) -> Result<Option<Given>, ValueError> {
+        let mut state = self.shared.held();
+        self.shared.current(&mut state, mark)?;
+        Ok(state.given(id, self.shared.clock.wall()))
+    }
+
+    /// Call `hook` at the end of each send, with its value. It runs on a thread of the
+    /// values and under no lock of them. Only the first hook counts.
+    pub fn on_landed(
+        &self,
+        hook: impl Fn(RequestId, &Result<Outcome, ValueError>) + Send + Sync + 'static,
+    ) {
+        // A second hook is not taken.
+        let _ = self.shared.landed.set(Box::new(hook));
     }
 
     /// Make the value `id` fresh now, or join the send that does.
@@ -630,6 +683,13 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Tell the hook how the send of `id` ended. The caller holds no lock.
+    fn tell(&self, id: RequestId, result: &Result<Outcome, ValueError>) {
+        if let Some(hook) = self.landed.get() {
+            hook(id, result);
+        }
+    }
+
     /// The policy of `mark`, when it is the one of now and the yes is still the same.
     fn current(&self, state: &mut State, mark: Mark) -> Result<Arc<Current>, ValueError> {
         let current = state
@@ -690,8 +750,12 @@ impl Shared {
                     state = self.held();
                 }
                 Some(Taken::Wait(job, free_in)) => {
-                    let origin = job.request.url().origin();
-                    state.finish_job(job, Err(ValueError::Wait { origin, free_in }));
+                    let (id, origin) = (job.id, job.request.url().origin());
+                    let result = Err(ValueError::Wait { origin, free_in });
+                    state.finish_job(job, result.clone());
+                    drop(state);
+                    self.tell(id, &result);
+                    state = self.held();
                 }
                 None => {
                     state = self
@@ -722,8 +786,11 @@ impl Shared {
                 state
                     .queue
                     .job_done(origin, Health::Neutral, self.clock.mono());
-                state.finish_job(job, Err(refused));
+                let (id, result) = (job.id, Err(refused));
+                state.finish_job(job, result.clone());
                 self.changed.notify_all();
+                drop(state);
+                self.tell(id, &result);
                 return;
             }
         };
@@ -765,8 +832,11 @@ impl Shared {
             Err(stale) => (Health::Neutral, Err(stale)),
         };
         state.queue.job_done(origin, health, self.clock.mono());
-        state.finish_job(job, result);
+        let id = job.id;
+        state.finish_job(job, result.clone());
         self.changed.notify_all();
+        drop(state);
+        self.tell(id, &result);
     }
 
     /// Keep what the send brought, or record why the old answer stays; `None` for a send
@@ -918,7 +988,7 @@ fn kept(response: Response) -> (Response, Option<Vec<u8>>) {
 }
 
 /// Whether `new` shows what `old` shows. The time of the server is no change.
-fn same(old: &Response, new: &Response) -> bool {
+pub(crate) fn same(old: &Response, new: &Response) -> bool {
     let parts = |response: &Response| match response {
         Response::Http {
             status,

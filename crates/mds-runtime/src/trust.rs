@@ -142,6 +142,7 @@ impl From<StateError> for TrustError {
 
 /// What the pages of a folder are permitted to send: its stored yes, or the origin list
 /// of one run.
+#[derive(Clone)]
 pub struct Grant {
     records: Vec<EntrySends>,
     /// The list of a run with `--allow-net`; `None` for the stored yes.

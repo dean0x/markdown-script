@@ -1,0 +1,1440 @@
+//! The one thread of a live folder that makes its pages current.
+//!
+//! All changes go through its queue: a value, files, the time, the yes, the list of
+//! pages, the end of a compile and the stop. It takes all changes that wait as one new
+//! revision, and it never waits for a source or for a compile. A page is the unit: a
+//! page that waits for a value keeps its text and its end, and the others go on.
+//!
+//! Compiles run in [`MAX_COMPILES_OF_FOLDER`] threads of the folder, at most
+//! [`MAX_COMPILES`] at one time in the program ([`Permits`]), so one folder can not
+//! take all of them.
+//!
+//! The order of a publish: make the text, drop a result that is older than the newest
+//! one of its page, give the text to the writer, switch the snapshot, wake the waiters.
+//!
+//! Locks: those of the job queue, of the permits, of the snapshot switch, of the files
+//! ([`crate::snapshot`]) and of the values. No thread holds two of them at one time, and
+//! none is held during a compile, a send or a write. The pages belong to the publisher
+//! thread alone and have no lock.
+//!
+//! No error and no `Debug` shows the text of a page or a value.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
+
+use mds::{CompileResult, CompiledOutput, Date, EntrySends, Request, RequestId, RuntimeHeader};
+use mds_fetch::Driver;
+
+use crate::jobs::{Finished, Jobs, Round, Work};
+use crate::notice::page_text;
+use crate::page::{new_day_at, Broken, Compiled, Good, Held, PageValue, Refused, Source, State};
+use crate::policy::folder_policy;
+use crate::refresh::{same, Change, Clock, Given, Mark, Outcome, StartError, ValueError, Values};
+use crate::snapshot::{Files, PageView, Published, Shown, Snapshot};
+use crate::state::LiveFolder;
+use crate::text::safe_inline;
+use crate::trust::{self, Check, Grant};
+
+pub use crate::jobs::{Guard, Permits, MAX_COMPILES, MAX_COMPILES_OF_FOLDER};
+
+/// The most values that one page asks for in its rounds.
+const MAX_ANSWERS: usize = 128;
+/// The most changes that one revision takes from the queue.
+const MAX_BATCH: usize = 4096;
+/// The longest sleep of the publisher: a computer that slept shows it at its next wake.
+const NAP: Duration = Duration::from_secs(1);
+const SHORTEST_NAP: Duration = Duration::from_millis(10);
+/// A check older than this is made again when another value of a page that decides
+/// changes.
+const CHECK_AGE: Duration = Duration::from_secs(10);
+/// The end that the local files give a page, and when they are read again: 80 percent
+/// of it.
+const LOCAL_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const LOCAL_AGAIN: Duration = Duration::from_secs(8 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// The first try after a write that the writer refused, and the longest wait.
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// Why the writer did not take a page. The text is one line for status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteRefused(pub String);
+
+/// Who writes the files of the live folder. Each call comes from the publisher thread.
+pub trait PageWriter: Send + Sync + 'static {
+    /// Make `text` the file of the page `page`.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteRefused`]; the file then stays, and the publisher tries again later.
+    fn write(&self, page: &str, text: &str) -> Result<(), WriteRefused>;
+
+    /// Whether the folder holds a file of the page that this program wrote, also in an
+    /// earlier run.
+    fn holds(&self, page: &str) -> bool;
+
+    /// The folder has the page no more.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteRefused`].
+    fn remove(&self, page: &str) -> Result<(), WriteRefused>;
+}
+
+/// One page of the folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageSpec {
+    pub name: String,
+    /// The path of the template below the live folder, with `/`.
+    pub template: String,
+}
+
+/// What the publisher takes from its host.
+pub struct Host {
+    pub clock: Arc<dyn Clock>,
+    pub writer: Arc<dyn PageWriter>,
+    pub guard: Arc<dyn Guard>,
+    pub permits: Arc<Permits>,
+    /// The port of this program, which is never a source.
+    pub own_port: u16,
+}
+
+// ── The pages ───────────────────────────────────────────────────────────────
+
+enum Event {
+    Pages(Vec<PageSpec>),
+    Files(Vec<PathBuf>),
+    Grant(Box<Grant>),
+    Wake,
+    Landed(RequestId, Result<Outcome, ValueError>),
+    Compiled(Box<Finished>),
+    Settle(Sender<()>),
+    Stop(Sender<Vec<String>>),
+}
+
+impl From<Finished> for Event {
+    fn from(finished: Finished) -> Self {
+        Self::Compiled(Box::new(finished))
+    }
+}
+
+/// A value of the last compile, as the compile got it.
+struct Used {
+    id: RequestId,
+    source: Source,
+    given: Given,
+}
+
+/// The last good compile of a page.
+struct Kept {
+    result: Box<CompileResult>,
+    header: RuntimeHeader,
+    day: Date,
+    local_read: SystemTime,
+    used: Vec<Used>,
+    /// The files that the compile read or looked for.
+    seen: Vec<PathBuf>,
+    /// The folders that it listed.
+    folders: Vec<PathBuf>,
+    /// The local files are read again for a new compile.
+    read_again: bool,
+}
+
+impl Kept {
+    fn sees(&self, changed: &[PathBuf]) -> bool {
+        changed.iter().any(|path| {
+            self.seen.iter().any(|seen| seen.starts_with(path))
+                || self.folders.iter().any(|folder| {
+                    path.parent() == Some(folder.as_path()) || folder.starts_with(path)
+                })
+        })
+    }
+
+    /// Only the local files and the day end this page.
+    fn ends_with_its_files(&self) -> bool {
+        self.result.decides
+            && self.used.is_empty()
+            && (read_local(&self.result) || !self.result.read_today)
+    }
+}
+
+fn read_local(result: &CompileResult) -> bool {
+    !result.dependencies.is_empty() || !result.pages.is_empty()
+}
+
+/// A value that the page needs and that is not there.
+struct Absent {
+    id: RequestId,
+    source: Source,
+    error: ValueError,
+    since: SystemTime,
+}
+
+/// What the state of a page is made from.
+enum Basis {
+    Nothing,
+    Compiled(Box<Kept>),
+    Missing(Vec<Absent>, RuntimeHeader),
+    /// A page that needs a yes, or has an error.
+    Fixed(State),
+}
+
+/// The rounds of one compile.
+struct Drive {
+    revision: u64,
+    files: Files,
+    day: Date,
+    header: RuntimeHeader,
+    /// The requests of the last round.
+    requests: Vec<Request>,
+    values: HashMap<RequestId, (Source, Given)>,
+    /// The values whose send this page waits for.
+    waiting: HashSet<RequestId>,
+}
+
+struct Retry {
+    at: SystemTime,
+    delay: Duration,
+}
+
+struct Page {
+    template: String,
+    /// A new compile is due.
+    dirty: bool,
+    /// The revision of the newest result.
+    landed: u64,
+    drive: Option<Drive>,
+    /// The checks that the next compile waits for.
+    checks: HashSet<RequestId>,
+    basis: Basis,
+    /// What the page says now, written or not.
+    state: Option<State>,
+    shown: Option<Shown>,
+    error: Option<String>,
+    refused: Option<String>,
+    retry: Option<Retry>,
+    /// When the state can change with no word from anywhere.
+    next: Option<SystemTime>,
+    sends: Vec<EntrySends>,
+    /// Since when each value was not there.
+    missing: HashMap<RequestId, SystemTime>,
+    /// The values that this run checked before the first text.
+    checked: HashSet<RequestId>,
+}
+
+impl Page {
+    fn new(template: String) -> Self {
+        Self {
+            template,
+            dirty: true,
+            landed: 0,
+            drive: None,
+            checks: HashSet::new(),
+            basis: Basis::Nothing,
+            state: None,
+            shown: None,
+            error: None,
+            refused: None,
+            retry: None,
+            next: None,
+            sends: Vec::new(),
+            missing: HashMap::new(),
+            checked: HashSet::new(),
+        }
+    }
+
+    fn view(&self, name: &str) -> PageView {
+        PageView {
+            name: name.to_owned(),
+            shown: self.shown.clone(),
+            error: self.refused.clone().or_else(|| self.error.clone()),
+        }
+    }
+
+    fn decides(&self) -> bool {
+        matches!(&self.basis, Basis::Compiled(kept) if kept.result.decides)
+            || self.shown.as_ref().is_some_and(|shown| shown.end.is_some())
+    }
+
+    /// The day that the written text shows.
+    fn shown_day(&self) -> Option<Date> {
+        match &self.shown.as_ref()?.state {
+            State::Now {
+                good: Good::Confirmed(confirmed),
+                ..
+            } => Some(confirmed.day),
+            _ => None,
+        }
+    }
+}
+
+/// The policy and the yes that compiles work under now.
+struct Rights {
+    mark: Mark,
+    driver: Arc<Driver>,
+    grant: Arc<Grant>,
+}
+
+fn permit(values: &Values, grant: Grant, own_port: u16) -> Result<Rights, StartError> {
+    let policy =
+        folder_policy(&grant, own_port).map_err(|refused| StartError::Policy(refused.0))?;
+    let rights = values
+        .permit(grant.clone(), policy)
+        .map_err(StartError::Sender)?;
+    Ok(Rights {
+        mark: rights.mark,
+        driver: Arc::new(rights.driver),
+        grant: Arc::new(grant),
+    })
+}
+
+/// A grant of one run with no origin: it permits nothing, and it does not change.
+fn no_grant() -> Option<Grant> {
+    Grant::for_run(&[], &[]).ok()
+}
+
+struct Core {
+    folder: Arc<LiveFolder>,
+    values: Values,
+    host: Host,
+    rights: Rights,
+    files: Files,
+    revision: u64,
+    day: Option<Date>,
+    /// The first list of pages came.
+    listed: bool,
+    pages: BTreeMap<String, Page>,
+    views: BTreeMap<String, Arc<PageView>>,
+    published: Arc<Published>,
+    jobs: Arc<Jobs>,
+    /// The rounds that are queued or run.
+    outstanding: usize,
+    settles: Vec<Sender<()>>,
+    /// The values know of another yes than the publisher.
+    stale: bool,
+}
+
+impl Core {
+    fn now(&self) -> SystemTime {
+        self.host.clock.wall()
+    }
+
+    /// `None`: a clock before 1970 or after 9999, and then no page is compiled.
+    fn today(&self) -> Option<Date> {
+        Date::of_time(self.now())
+    }
+
+    /// Take changes until the stop.
+    fn work(mut self, events: &Receiver<Event>) {
+        let mut nap = NAP;
+        loop {
+            let first = match events.recv_timeout(nap) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            self.revision += 1;
+            let more = events.try_iter().take(MAX_BATCH);
+            for event in first.into_iter().chain(more) {
+                if let Event::Stop(reply) = event {
+                    let failed = self.stop();
+                    // The caller of the stop waits for no drop of the values.
+                    let _ = reply.send(failed);
+                    return;
+                }
+                self.apply(event);
+            }
+            self.timers();
+            if std::mem::take(&mut self.stale) {
+                self.regrant(Grant::stored(&self.folder));
+            }
+            self.dispatch();
+            if self.outstanding == 0 {
+                for settle in self.settles.drain(..) {
+                    let _ = settle.send(());
+                }
+            }
+            nap = self.nap();
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Pages(pages) => self.list(pages),
+            Event::Files(changed) => self.changed_files(&changed),
+            Event::Grant(grant) => self.regrant(*grant),
+            Event::Wake | Event::Stop(_) => {}
+            Event::Landed(id, result) => self.landed(id, &result),
+            Event::Compiled(finished) => self.compiled(*finished),
+            Event::Settle(reply) => self.settles.push(reply),
+        }
+    }
+
+    fn list(&mut self, specs: Vec<PageSpec>) {
+        self.listed = true;
+        let names: HashSet<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        let gone: Vec<String> = self
+            .pages
+            .keys()
+            .filter(|name| !names.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for name in gone {
+            self.pages.remove(&name);
+            self.views.remove(&name);
+            self.values.drop_user(&name);
+            if self.jobs.remove(&name) {
+                self.outstanding -= 1;
+            }
+            // A file that can not be removed is the work of the writer.
+            if self.host.writer.holds(&name) {
+                let _ = self.host.writer.remove(&name);
+            }
+        }
+        for spec in specs {
+            let page = self
+                .pages
+                .entry(spec.name.clone())
+                // A page that comes back takes no result of the one that left.
+                .or_insert_with(|| Page {
+                    landed: self.revision,
+                    ..Page::new(spec.template.clone())
+                });
+            if page.template != spec.template {
+                page.template = spec.template;
+                // No result of the old template comes back.
+                (page.drive, page.dirty, page.landed) = (None, true, self.revision);
+            }
+            self.views
+                .insert(spec.name.clone(), Arc::new(page.view(&spec.name)));
+        }
+        self.switch();
+    }
+
+    fn changed_files(&mut self, changed: &[PathBuf]) {
+        self.files = self.files.without(changed);
+        for page in self.pages.values_mut() {
+            // A page with no good compile can see any change.
+            page.dirty |= match &page.basis {
+                Basis::Compiled(kept) => page.drive.is_some() || kept.sees(changed),
+                _ => true,
+            };
+        }
+    }
+
+    /// Work under `grant` from now on. A page that it does not cover says so at once.
+    fn regrant(&mut self, grant: Grant) {
+        let port = self.host.own_port;
+        let rights = permit(&self.values, grant, port).or_else(|refused| {
+            // Such a yes permits nothing.
+            permit(&self.values, no_grant().ok_or(refused)?, port)
+        });
+        // With no new rights the old mark stays, and each value is stale.
+        let Ok(rights) = rights else { return };
+        self.rights = rights;
+        let now = self.now();
+        let names: Vec<String> = self.pages.keys().cloned().collect();
+        for name in names {
+            let Some(page) = self.pages.get_mut(&name) else {
+                continue;
+            };
+            page.drive = None;
+            page.checks.clear();
+            page.checked.clear();
+            page.dirty = true;
+            page.landed = self.revision;
+            let verdict = match self.rights.grant.check(&page.sends, port) {
+                Check::Allowed => continue,
+                Check::Needs(needs) => needs_yes(&needs),
+                Check::Refused(refused) => not_sendable(&refused, now),
+            };
+            (page.basis, page.error) = (Basis::Fixed(verdict.0), Some(verdict.1));
+            self.render(&name);
+        }
+    }
+
+    /// Queue the next compile of each page that is due for one.
+    fn dispatch(&mut self) {
+        let Some(day) = self.today() else { return };
+        for (name, page) in &mut self.pages {
+            if !page.dirty || !page.checks.is_empty() {
+                continue;
+            }
+            page.dirty = false;
+            let drive = Drive {
+                revision: self.revision,
+                files: self.files.clone(),
+                day,
+                header: RuntimeHeader::default(),
+                requests: Vec::new(),
+                values: HashMap::new(),
+                waiting: HashSet::new(),
+            };
+            let work = work_of(
+                name,
+                &page.template,
+                &drive,
+                &self.rights,
+                &self.folder,
+                self.host.own_port,
+            );
+            page.drive = Some(drive);
+            if self.jobs.push(work) {
+                self.outstanding += 1;
+            }
+        }
+    }
+
+    /// Ask for the values of the last round of `name`, and go on when all are there.
+    fn ask(&mut self, name: &str) {
+        let now = self.now();
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        let Some(drive) = page.drive.as_mut() else {
+            return;
+        };
+        drive.waiting.clear();
+        let mut absent = Vec::new();
+        for request in &drive.requests {
+            let id = request.id();
+            if drive.values.contains_key(&id) {
+                continue;
+            }
+            let source = Source {
+                name: request
+                    .sends()
+                    .first()
+                    .map_or_else(String::new, |sends| sends.entry.clone()),
+                origin: request.url().origin(),
+            };
+            match self.values.ask(self.rights.mark, name, request) {
+                Ok(Ok(given)) => {
+                    // The first text waits for a check of a value past its end.
+                    let unchecked = !matches!(page.basis, Basis::Compiled(_))
+                        && given.past_end
+                        && given.fault.is_none()
+                        && page.checked.insert(id);
+                    if unchecked && self.values.start_refresh(self.rights.mark, id).is_ok() {
+                        drive.waiting.insert(id);
+                        continue;
+                    }
+                    page.missing.remove(&id);
+                    drive.values.insert(id, (source, given));
+                }
+                Ok(Err(_pending)) => {
+                    drive.waiting.insert(id);
+                }
+                Err(ValueError::Stale) => {
+                    self.stale = true;
+                    return;
+                }
+                Err(error) => absent.push(Absent {
+                    id,
+                    source,
+                    error,
+                    since: *page.missing.entry(id).or_insert(now),
+                }),
+            }
+        }
+        if !drive.waiting.is_empty() {
+            return;
+        }
+        let (revision, header) = (drive.revision, drive.header);
+        if !absent.is_empty() {
+            let error = absent
+                .iter()
+                .map(|value| {
+                    let source = safe_inline(&value.source.name);
+                    format!("{source}: {}", value.error)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.land(name, revision, Basis::Missing(absent, header), Some(error));
+        } else if drive.values.len() > MAX_ANSWERS {
+            let broken = fixed("mds::resource_limit", now);
+            let error = "the page asks for too many values".to_owned();
+            self.land(name, revision, Basis::Fixed(broken), Some(error));
+        } else {
+            let work = work_of(
+                name,
+                &page.template,
+                drive,
+                &self.rights,
+                &self.folder,
+                self.host.own_port,
+            );
+            if self.jobs.push(work) {
+                self.outstanding += 1;
+            }
+        }
+    }
+
+    fn compiled(&mut self, finished: Finished) {
+        self.outstanding = self.outstanding.saturating_sub(1);
+        let now = self.now();
+        let Finished {
+            page: name,
+            revision,
+            mark,
+            files,
+            day,
+            values,
+            template,
+            header,
+            sends,
+            round,
+        } = finished;
+        let name = name.as_str();
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        // A result of an old yes, or older than the newest result of the page.
+        if mark != self.rights.mark || revision < page.landed {
+            return;
+        }
+        if let Some(sends) = sends {
+            page.sends = sends;
+        }
+        let current = page
+            .drive
+            .as_ref()
+            .is_some_and(|drive| drive.revision == revision);
+        let (state, error) = match round {
+            Round::Missing(requests) => {
+                if let Some(drive) = page.drive.as_mut().filter(|_| current) {
+                    drive.header = header;
+                    drive.requests = requests;
+                    self.ask(name);
+                }
+                return;
+            }
+            Round::Done(result) => {
+                return self.done(Done {
+                    page: name.to_owned(),
+                    revision,
+                    files,
+                    day,
+                    values,
+                    template,
+                    header,
+                    result,
+                })
+            }
+            Round::NeedsYes(needs) => needs_yes(&needs),
+            Round::Refused(refused) => not_sendable(&refused, now),
+            Round::Failed(error) => (
+                State::Broken(Broken::error(&error, &template, now)),
+                safe_inline(&error),
+            ),
+            Round::Panicked => (
+                State::Broken(Broken::panicked(now)),
+                "the program could not make this page: an internal error".to_owned(),
+            ),
+        };
+        self.land(name, revision, Basis::Fixed(state), Some(error));
+    }
+
+    /// Keep a compile that is complete.
+    fn done(&mut self, done: Done) {
+        let now = self.now();
+        let name = done.page.as_str();
+        match self
+            .values
+            .set_uses(self.rights.mark, name, &done.result.used_requests)
+        {
+            Ok(()) => {}
+            Err(ValueError::Stale) => {
+                self.stale = true;
+                return;
+            }
+            Err(error) => {
+                let broken = Basis::Fixed(fixed("mds::resource_limit", now));
+                return self.land(name, done.revision, broken, Some(safe_inline(&error)));
+            }
+        }
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        let used: Option<Vec<Used>> = done
+            .result
+            .used_requests
+            .iter()
+            .map(|used| {
+                let (source, given) = done.values.get(&used.id)?;
+                Some(Used {
+                    id: used.id,
+                    source: source.clone(),
+                    given: given.clone(),
+                })
+            })
+            .collect();
+        // A compile that read a value it did not get is made again.
+        let Some(used) = used else {
+            page.dirty = true;
+            return;
+        };
+        let changed: Vec<RequestId> = used
+            .iter()
+            .filter(|used| {
+                matches!(
+                    self.values.peek(self.rights.mark, used.id),
+                    Ok(Some(given)) if !same(&given.response, &used.given.response)
+                )
+            })
+            .map(|used| used.id)
+            .collect();
+        let files = std::iter::once(&done.template).chain(&done.result.dependencies);
+        let local_read = files
+            .clone()
+            .filter_map(|key| done.files.read_at(key))
+            .min()
+            .unwrap_or(now);
+        let mut seen: Vec<PathBuf> = files.map(PathBuf::from).collect();
+        seen.extend(done.result.watch_paths.iter().map(PathBuf::from));
+        let folders = done
+            .result
+            .dependency_dirs
+            .iter()
+            .map(|folder| PathBuf::from(folder.path()))
+            .collect();
+        let kept = Kept {
+            header: done.header,
+            day: done.day,
+            local_read,
+            used,
+            seen,
+            folders,
+            read_again: false,
+            result: done.result,
+        };
+        // A page that decides never shows one new value beside older ones.
+        if kept.result.decides && !changed.is_empty() {
+            page.drive = None;
+            page.dirty = true;
+            check_others(
+                &self.values,
+                self.rights.mark,
+                page,
+                &kept.used,
+                &changed,
+                now,
+            );
+            return;
+        }
+        // A value or the day of `today` changed while the compile ran.
+        page.dirty |=
+            !changed.is_empty() || kept.result.read_today && Date::of_time(now) != Some(kept.day);
+        self.land(name, done.revision, Basis::Compiled(Box::new(kept)), None);
+    }
+
+    /// Make `basis` the newest result of the page, and publish it.
+    fn land(&mut self, name: &str, revision: u64, basis: Basis, error: Option<String>) {
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        if page
+            .drive
+            .as_ref()
+            .is_some_and(|drive| drive.revision == revision)
+        {
+            page.drive = None;
+        }
+        page.checked.clear();
+        page.landed = revision;
+        page.basis = basis;
+        page.error = error;
+        self.render(name);
+    }
+
+    fn landed(&mut self, id: RequestId, result: &Result<Outcome, ValueError>) {
+        // A send of an old yes says nothing about the values of now. But the yes can be
+        // gone with no word, and then this is the only sign.
+        if matches!(result, Err(ValueError::Stale | ValueError::Stopped)) {
+            self.stale |= !self.rights.grant.is_current(&self.folder);
+            return;
+        }
+        let new = matches!(
+            result,
+            Ok(Outcome {
+                change: Change::Changed,
+                ..
+            })
+        );
+        let now = self.now();
+        let names: Vec<String> = self.pages.keys().cloned().collect();
+        for name in names {
+            let Some(page) = self.pages.get_mut(&name) else {
+                continue;
+            };
+            page.checks.remove(&id);
+            let waited = page
+                .drive
+                .as_mut()
+                .is_some_and(|drive| drive.waiting.remove(&id) && drive.waiting.is_empty());
+            let uses = match &page.basis {
+                Basis::Missing(absent, _) => {
+                    let missing = absent.iter().any(|value| value.id == id);
+                    page.dirty |= missing;
+                    false
+                }
+                Basis::Compiled(kept) => match kept.used.iter().find(|used| used.id == id) {
+                    Some(used) => {
+                        let other = new
+                            && matches!(
+                                self.values.peek(self.rights.mark, id),
+                                Ok(Some(given)) if !same(&given.response, &used.given.response)
+                            );
+                        if other {
+                            page.dirty = true;
+                            page.drive = None;
+                            if kept.result.decides {
+                                let Basis::Compiled(kept) =
+                                    std::mem::replace(&mut page.basis, Basis::Nothing)
+                                else {
+                                    continue;
+                                };
+                                let mark = self.rights.mark;
+                                check_others(&self.values, mark, page, &kept.used, &[id], now);
+                                page.basis = Basis::Compiled(kept);
+                            }
+                        }
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            if waited {
+                self.ask(&name);
+            }
+            if uses {
+                self.render(&name);
+            }
+        }
+    }
+
+    /// The value that the text of a page shows, with the end that its newest check
+    /// gives it.
+    fn shows(&self, used: &Used) -> Given {
+        match self.values.peek(self.rights.mark, used.id) {
+            Ok(Some(given)) if same(&given.response, &used.given.response) => given,
+            // Another value is not on the page yet, so the old end stays.
+            _ => used.given.clone(),
+        }
+    }
+
+    /// What the page says at `now`, from what it is made of.
+    fn state_of(&self, name: &str, now: SystemTime) -> Option<Result<State, Refused>> {
+        let today = self.today()?;
+        let page = self.pages.get(name)?;
+        let shown_day = page.shown_day();
+        Some(match &page.basis {
+            Basis::Nothing => return None,
+            Basis::Fixed(state) => Ok(state.clone()),
+            Basis::Missing(absent, header) => {
+                let values: Vec<PageValue> = absent
+                    .iter()
+                    .map(|value| PageValue {
+                        source: value.source.clone(),
+                        held: Held::Missing {
+                            error: value.error.clone(),
+                            since: value.since,
+                        },
+                    })
+                    .collect();
+                // A value that was never there gives no answer, whatever the text is.
+                Compiled {
+                    output: &CompiledOutput::Markdown(String::new()),
+                    decides: true,
+                    read_today: false,
+                    day: today,
+                    on_fault: header.on_fault,
+                    has_ask: header.has_ask,
+                    read_local: false,
+                    local_read: now,
+                    values: &values,
+                    shown_day,
+                }
+                .state(now)
+            }
+            Basis::Compiled(kept) => {
+                let values: Vec<PageValue> = kept
+                    .used
+                    .iter()
+                    .map(|used| page_value(used.source.clone(), &self.shows(used)))
+                    .collect();
+                Compiled {
+                    output: &kept.result.output,
+                    decides: kept.result.decides,
+                    read_today: kept.result.read_today,
+                    day: kept.day,
+                    on_fault: kept.header.on_fault,
+                    has_ask: kept.header.has_ask,
+                    read_local: read_local(&kept.result),
+                    local_read: kept.local_read,
+                    values: &values,
+                    shown_day,
+                }
+                .state(now)
+            }
+        })
+    }
+
+    /// Say what the page says now, and write it.
+    fn render(&mut self, name: &str) {
+        let now = self.now();
+        let state = self.state_of(name, now);
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        let Some(state) = state else { return };
+        let state = match state {
+            Ok(state) => state,
+            Err(refused) => {
+                page.error = Some(safe_inline(&refused));
+                // A page that was never written gets no file.
+                if page.shown.is_none() && !self.host.writer.holds(name) {
+                    (page.state, page.next, page.retry) = (None, None, None);
+                    return self.show(name);
+                }
+                fixed(
+                    match refused {
+                        Refused::Messages => "mds::live_messages",
+                        Refused::Forever { .. } => "mds::live_forever",
+                    },
+                    now,
+                )
+            }
+        };
+        let state = keep_since(page.state.as_ref(), state);
+        let state = keep_day(page.shown.as_ref(), state, name, now);
+        page.state = Some(state);
+        let next = self
+            .pages
+            .get(name)
+            .and_then(|page| self.next_change(name, page, now));
+        if let Some(page) = self.pages.get_mut(name) {
+            page.next = next;
+        }
+        self.write(name);
+    }
+
+    /// Give the text of the page to the writer, and then show it.
+    fn write(&mut self, name: &str) {
+        let (now, revision) = (self.now(), self.revision);
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        let Some(state) = page.state.clone() else {
+            return;
+        };
+        if page.retry.as_ref().is_some_and(|retry| retry.at > now) {
+            return self.show(name);
+        }
+        let text = page_text(&state, &page.template);
+        let same_text = page
+            .shown
+            .as_ref()
+            .is_some_and(|shown| *shown.text == *text);
+        if same_text {
+            page.retry = None;
+            page.refused = None;
+        } else {
+            match self.host.writer.write(name, &text) {
+                Ok(()) => {
+                    page.shown = Some(Shown {
+                        text: text.into(),
+                        version: state.version(),
+                        end: match &state {
+                            State::Now {
+                                good: Good::Until(end),
+                                ..
+                            } => Some(*end),
+                            _ => None,
+                        },
+                        state,
+                        revision,
+                    });
+                    page.retry = None;
+                    page.refused = None;
+                }
+                Err(WriteRefused(why)) => {
+                    let delay = page.retry.as_ref().map_or(FIRST_RETRY, |retry| {
+                        retry.delay.saturating_mul(2).min(LONGEST_RETRY)
+                    });
+                    page.retry = now.checked_add(delay).map(|at| Retry { at, delay });
+                    page.refused = Some(format!("the page was not written: {}", safe_inline(why)));
+                }
+            }
+        }
+        self.show(name);
+    }
+
+    /// Switch the snapshot to the page as it is now, and wake the waiters.
+    fn show(&mut self, name: &str) {
+        let Some(page) = self.pages.get(name) else {
+            return;
+        };
+        self.views
+            .insert(name.to_owned(), Arc::new(page.view(name)));
+        self.switch();
+    }
+
+    fn switch(&self) {
+        // Before the first list a waiter does not know that its page is not there.
+        if self.listed {
+            self.published
+                .switch(Snapshot::of(self.revision, self.day, self.views.clone()));
+        }
+    }
+
+    /// All that is due by the clock.
+    fn timers(&mut self) {
+        let now = self.now();
+        let Some(today) = self.today() else { return };
+        if self.day != Some(today) {
+            let first = self.day.replace(today).is_none();
+            for page in self.pages.values_mut() {
+                // A text of `today` that decides ends at midnight.
+                page.dirty |= matches!(
+                    &page.basis,
+                    Basis::Compiled(kept) if !first && kept.result.decides && kept.result.read_today
+                );
+            }
+            self.switch();
+        }
+        for id in self.values.due().now {
+            if matches!(
+                self.values.start_refresh(self.rights.mark, id),
+                Err(ValueError::Stale)
+            ) {
+                self.stale = true;
+            }
+        }
+        let due: Vec<String> = self
+            .pages
+            .iter()
+            .filter(|(_, page)| {
+                page.next.is_some_and(|at| at <= now)
+                    || page.retry.as_ref().is_some_and(|retry| retry.at <= now)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in due {
+            self.read_again(&name, now, today);
+            self.render(&name);
+        }
+    }
+
+    /// Queue the compile that a page needs by the clock.
+    fn read_again(&mut self, name: &str, now: SystemTime, today: Date) {
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
+        let shown_day = page.shown_day();
+        let Basis::Compiled(kept) = &mut page.basis else {
+            return;
+        };
+        let new_day = kept.result.read_today
+            && !kept.result.decides
+            && kept.day < today
+            && shown_day < Some(today)
+            && new_day_at(today, name).is_some_and(|at| at <= now);
+        let old_files = kept.ends_with_its_files()
+            && !kept.read_again
+            && after(kept.local_read, LOCAL_AGAIN).is_some_and(|at| at <= now);
+        if old_files {
+            kept.read_again = true;
+            let read: Vec<PathBuf> = kept.seen.iter().chain(&kept.folders).cloned().collect();
+            self.files = self.files.without(&read);
+        }
+        page.dirty |= new_day || old_files;
+    }
+
+    /// The first moment after `now` at which the state of the page can change by the
+    /// clock.
+    fn next_change(&self, name: &str, page: &Page, now: SystemTime) -> Option<SystemTime> {
+        let Basis::Compiled(kept) = &page.basis else {
+            return None;
+        };
+        let mut moments: Vec<SystemTime> = kept
+            .used
+            .iter()
+            .filter_map(|used| self.shows(used).end)
+            .collect();
+        if let Some(State::Now {
+            good: Good::Until(end),
+            ..
+        }) = &page.state
+        {
+            moments.push(*end);
+        }
+        if kept.ends_with_its_files() {
+            moments.extend(after(kept.local_read, LOCAL_LIFETIME));
+            if !kept.read_again {
+                moments.extend(after(kept.local_read, LOCAL_AGAIN));
+            }
+        }
+        if !kept.result.decides {
+            let today = Date::of_time(now)?;
+            let tomorrow = today.start().and_then(|start| start.checked_add(DAY))?;
+            moments.extend(new_day_at(today, name));
+            moments.extend(new_day_at(Date::of_time(tomorrow)?, name));
+        }
+        moments.into_iter().filter(|at| *at > now).min()
+    }
+
+    /// How long the publisher may sleep.
+    fn nap(&self) -> Duration {
+        let now = self.now();
+        let pages = self.pages.values().flat_map(|page| {
+            let retry = page.retry.as_ref().map(|retry| retry.at);
+            page.next.into_iter().chain(retry)
+        });
+        pages.chain(self.values.due().next).min().map_or(NAP, |at| {
+            at.duration_since(now)
+                .unwrap_or_default()
+                .clamp(SHORTEST_NAP, NAP)
+        })
+    }
+
+    /// Write the stop texts, those of the pages that decide first, and end. Returns the
+    /// pages that the writer did not take.
+    fn stop(&mut self) -> Vec<String> {
+        self.jobs.stop();
+        self.host.permits.wake();
+        self.values.stop();
+        let since = self.now();
+        let mut order: Vec<(bool, String)> = self
+            .pages
+            .iter()
+            .map(|(name, page)| (!page.decides(), name.clone()))
+            .collect();
+        order.sort();
+        let mut failed = Vec::new();
+        for (_, name) in order {
+            let Some(page) = self.pages.get_mut(&name) else {
+                continue;
+            };
+            // A page with no file of any run gets none now.
+            if page.shown.is_none() && !self.host.writer.holds(&name) {
+                continue;
+            }
+            // Of a file of an earlier run that was not checked, no text stays.
+            let state = page
+                .state
+                .take()
+                .map_or(State::Stopped { since, kept: None }, |state| {
+                    state.stopped(since)
+                });
+            page.state = Some(state);
+            page.retry = None;
+            self.write(&name);
+            if self
+                .pages
+                .get(&name)
+                .is_some_and(|page| page.retry.is_some())
+            {
+                failed.push(name);
+            }
+        }
+        self.published.end();
+        failed
+    }
+}
+
+/// A compile that is complete, with what it was made from.
+struct Done {
+    page: String,
+    revision: u64,
+    files: Files,
+    day: Date,
+    values: HashMap<RequestId, (Source, Given)>,
+    template: String,
+    header: RuntimeHeader,
+    result: Box<CompileResult>,
+}
+
+fn work_of(
+    name: &str,
+    template: &str,
+    drive: &Drive,
+    rights: &Rights,
+    folder: &LiveFolder,
+    own_port: u16,
+) -> Work {
+    Work {
+        page: name.to_owned(),
+        revision: drive.revision,
+        mark: rights.mark,
+        entry: template
+            .split('/')
+            .fold(folder.path().to_owned(), |path: PathBuf, part| {
+                path.join(Path::new(part))
+            }),
+        files: drive.files.clone(),
+        driver: Arc::clone(&rights.driver),
+        grant: Arc::clone(&rights.grant),
+        own_port,
+        day: drive.day,
+        values: drive.values.clone(),
+    }
+}
+
+/// Check again each value of `used`, but those of `changed`, whose check is old.
+fn check_others(
+    values: &Values,
+    mark: Mark,
+    page: &mut Page,
+    used: &[Used],
+    changed: &[RequestId],
+    now: SystemTime,
+) {
+    for value in used.iter().filter(|value| !changed.contains(&value.id)) {
+        let checked = match values.peek(mark, value.id) {
+            Ok(Some(given)) => given.checked,
+            _ => value.given.checked,
+        };
+        let old = now.duration_since(checked).is_ok_and(|age| age > CHECK_AGE);
+        // A value that can not be sent now keeps the end that it has.
+        if old && values.start_refresh(mark, value.id).is_ok() {
+            page.checks.insert(value.id);
+        }
+    }
+}
+
+fn page_value(source: Source, given: &Given) -> PageValue {
+    PageValue {
+        source,
+        held: Held::Answer {
+            checked: given.checked,
+            lifetime: given
+                .end
+                .map(|end| end.duration_since(given.checked).unwrap_or_default()),
+            end: given.end,
+            past_end: given.past_end,
+            fault: given.fault,
+        },
+    }
+}
+
+/// A page with an error of a fixed code.
+fn fixed(code: &str, since: SystemTime) -> State {
+    State::Broken(Broken {
+        code: code.to_owned(),
+        line: None,
+        since,
+    })
+}
+
+fn needs_yes(needs: &[EntrySends]) -> (State, String) {
+    let mut origins: Vec<String> = needs
+        .iter()
+        .map(|record| safe_inline(&record.origin))
+        .collect();
+    origins.dedup();
+    let error = format!("the page needs a yes for {}", origins.join(", "));
+    (State::NeedsYes, error)
+}
+
+fn not_sendable(refused: &trust::Refused, now: SystemTime) -> (State, String) {
+    (fixed("mds::live_refused", now), safe_inline(refused))
+}
+
+/// An error that stays keeps the time at which it came.
+fn keep_since(before: Option<&State>, state: State) -> State {
+    match (before, state) {
+        (Some(State::Broken(old)), State::Broken(new))
+            if old.code == new.code && old.line == new.line =>
+        {
+            State::Broken(old.clone())
+        }
+        (_, state) => state,
+    }
+}
+
+/// A page that only gets a new day gets it at its own moment of the first hour.
+fn keep_day(shown: Option<&Shown>, state: State, name: &str, now: SystemTime) -> State {
+    let Some(shown) = shown else { return state };
+    let (
+        State::Now {
+            body,
+            good: Good::Confirmed(new),
+        },
+        State::Now {
+            body: old_body,
+            good: Good::Confirmed(old),
+        },
+    ) = (&state, &shown.state)
+    else {
+        return state;
+    };
+    let mut same_day = new.clone();
+    same_day.day = old.day;
+    let only_the_day = body == old_body && same_day == *old && old.day < new.day;
+    if only_the_day && new_day_at(new.day, name).is_some_and(|at| at > now) {
+        return shown.state.clone();
+    }
+    state
+}
+
+fn after(time: SystemTime, length: Duration) -> Option<SystemTime> {
+    time.checked_add(length)
+}
+
+// ── The handle ──────────────────────────────────────────────────────────────
+
+/// The publisher of one live folder. A drop stops it, and waits at most as long as the
+/// drop of its values.
+pub struct Publisher {
+    events: Sender<Event>,
+    published: Arc<Published>,
+    thread: Option<JoinHandle<()>>,
+    stopped: OnceLock<Vec<String>>,
+}
+
+impl fmt::Debug for Publisher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Publisher").finish_non_exhaustive()
+    }
+}
+
+impl Publisher {
+    /// Start the publisher of `folder`, with its `values` and under `grant`. It has no
+    /// page before [`Publisher::set_pages`].
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`].
+    pub fn launch(
+        folder: Arc<LiveFolder>,
+        values: Values,
+        grant: Grant,
+        host: Host,
+    ) -> Result<Self, StartError> {
+        let (events, inbox) = channel();
+        let landed = events.clone();
+        values.on_landed(move |id, result| {
+            // A publisher that ended hears nothing.
+            let _ = landed.send(Event::Landed(id, result.clone()));
+        });
+        let rights = permit(&values, grant, host.own_port)?;
+        let jobs = Arc::new(Jobs::default());
+        let published = Arc::new(Published::new());
+        let core = Core {
+            files: Files::new(folder.path(), Arc::clone(&host.clock)),
+            folder,
+            values,
+            host,
+            rights,
+            revision: 0,
+            day: None,
+            listed: false,
+            pages: BTreeMap::new(),
+            views: BTreeMap::new(),
+            published: Arc::clone(&published),
+            jobs: Arc::clone(&jobs),
+            outstanding: 0,
+            settles: Vec::new(),
+            stale: false,
+        };
+        for _ in 0..MAX_COMPILES_OF_FOLDER {
+            let (jobs, done) = (Arc::clone(&jobs), events.clone());
+            let (permits, guard) = (Arc::clone(&core.host.permits), Arc::clone(&core.host.guard));
+            thread::Builder::new()
+                .name("mds-compile".to_owned())
+                .spawn(move || jobs.work(&permits, guard.as_ref(), &done))
+                .map_err(|error| {
+                    core.jobs.stop();
+                    StartError::Thread(error)
+                })?;
+        }
+        let thread = thread::Builder::new()
+            .name("mds-publisher".to_owned())
+            .spawn(move || core.work(&inbox))
+            .map_err(|error| {
+                jobs.stop();
+                StartError::Thread(error)
+            })?;
+        Ok(Self {
+            events,
+            published,
+            thread: Some(thread),
+            stopped: OnceLock::new(),
+        })
+    }
+
+    fn post(&self, event: Event) {
+        // A publisher that ended takes no change.
+        let _ = self.events.send(event);
+    }
+
+    /// The pages of the folder are `pages`, and no other one.
+    pub fn set_pages(&self, pages: Vec<PageSpec>) {
+        self.post(Event::Pages(pages));
+    }
+
+    /// The files or folders `paths` changed. Each path begins as
+    /// [`LiveFolder::path`] does.
+    pub fn files_changed(&self, paths: Vec<PathBuf>) {
+        self.post(Event::Files(paths));
+    }
+
+    /// The yes of the folder is `grant` now.
+    pub fn grant(&self, grant: Grant) {
+        self.post(Event::Grant(Box::new(grant)));
+    }
+
+    /// The time changed: a new day, or a clock that jumped.
+    pub fn wake(&self) {
+        self.post(Event::Wake);
+    }
+
+    /// Where the readers get the snapshot and wait for a change.
+    #[must_use]
+    pub fn published(&self) -> Arc<Published> {
+        Arc::clone(&self.published)
+    }
+
+    /// Wait until no compile is queued or runs, and all changes before this call are
+    /// taken. A page can still wait for a value. `false`: not within `limit`.
+    #[must_use]
+    pub fn settle(&self, limit: Duration) -> bool {
+        let (reply, settled) = channel();
+        self.post(Event::Settle(reply));
+        settled.recv_timeout(limit).is_ok()
+    }
+
+    /// End new work, write the stop texts and wake each waiter. Returns the pages that
+    /// could not be written. A compile that runs is not waited for. A second call
+    /// changes nothing.
+    pub fn stop(&self) -> Vec<String> {
+        self.stopped
+            .get_or_init(|| {
+                let (reply, failed) = channel();
+                self.post(Event::Stop(reply));
+                // A publisher that ended on its own wrote no stop text.
+                failed.recv().unwrap_or_else(|_| {
+                    let snapshot = self.published.snapshot();
+                    snapshot.pages().map(|page| page.name.clone()).collect()
+                })
+            })
+            .clone()
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        if let Some(thread) = self.thread.take() {
+            // The thread drops the values, which waits for a send that runs.
+            let _ = thread.join();
+        }
+    }
+}

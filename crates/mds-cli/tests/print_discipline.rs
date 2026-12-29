@@ -686,6 +686,12 @@ const PATH_TEXT_METHODS: &[&str] = &["display", "to_string_lossy", "to_str"];
 /// the carve-outs, each saying why it shows or keeps a path some other way.
 const PATH_TEXT_HELPERS: &[(&str, &str, usize, &str)] = &[
     (
+        "jobs.rs",
+        "compile",
+        1,
+        "The core takes the path of a template as text. The path is not shown.",
+    ),
+    (
         "pages.rs",
         "from_compile",
         1,
