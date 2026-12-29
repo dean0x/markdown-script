@@ -443,7 +443,7 @@ fn a_folder_that_meets_a_live_folder_is_refused() {
         world.folder("p/q"),
         world.folder("p/q/r"),
     );
-    let _held = live.lock(Starter::Window).unwrap();
+    let _held = live.claim(Starter::Window).unwrap();
     let mut others = vec![(outer, Relation::Around), (inner, Relation::Inside)];
     #[cfg(unix)]
     {
@@ -452,13 +452,13 @@ fn a_folder_that_meets_a_live_folder_is_refused() {
         others.push((world.state().live(&link).unwrap(), Relation::Inside));
     }
     for (folder, expected) in others {
-        let error = folder.lock(Starter::Window).unwrap_err();
+        let error = folder.claim(Starter::Window).unwrap_err();
         assert!(
             matches!(error, StateError::Held { relation, .. } if relation == expected),
             "{error:?}"
         );
     }
-    world.folder("beside").lock(Starter::Window).unwrap();
+    world.folder("beside").claim(Starter::Window).unwrap();
 }
 
 // ── Free text ───────────────────────────────────────────────────────────────

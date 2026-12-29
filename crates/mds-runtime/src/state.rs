@@ -298,7 +298,7 @@ impl LiveFolder {
     /// [`StateError::Held`] when this folder, a folder inside it or a folder around it
     /// has an owner; [`StateError::Busy`], [`StateError::Full`], [`StateError::Folder`]
     /// and [`StateError::State`].
-    pub fn lock(&self, starter: Starter) -> Result<FolderLock, StateError> {
+    pub fn claim(&self, starter: Starter) -> Result<FolderLock, StateError> {
         // One start at a time: else two starts could each find the other's folder free.
         let _starts = wait_for_lock(&self.all.file("starts"))?;
         let (_, chain) = chain(&self.path)?;

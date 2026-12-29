@@ -936,6 +936,18 @@ const MESSAGE_FIELD: &str = "message";
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
+        "cache.rs",
+        "why",
+        1,
+        "The fixed text (`&'static str`) of `base::absolute_base` for a bad base folder.",
+    ),
+    (
+        "state.rs",
+        "why",
+        1,
+        "The fixed text (`&'static str`) of `base::absolute_base` for a bad base folder.",
+    ),
+    (
         "build.rs",
         "crate::output::safe_inline(&e)",
         1,

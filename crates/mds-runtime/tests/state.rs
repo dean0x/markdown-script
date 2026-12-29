@@ -286,7 +286,7 @@ fn start(command: &mut Command) -> Child {
 }
 
 fn lock(world: &World, folder: &Path, starter: Starter) -> Result<FolderLock, StateError> {
-    world.state().live(folder).unwrap().lock(starter)
+    world.state().live(folder).unwrap().claim(starter)
 }
 
 /// The refusal of a start: how the held folder stands to the new one, and its owner.
@@ -453,7 +453,7 @@ fn a_start_waits_for_the_starts_lock_with_a_limit() {
     // SAFETY: the descriptor is open for as long as `starts` lives.
     assert_eq!(unsafe { libc::flock(starts.as_raw_fd(), libc::LOCK_EX) }, 0);
     let began = Instant::now();
-    let error = live.lock(Starter::Window).unwrap_err();
+    let error = live.claim(Starter::Window).unwrap_err();
     let waited = began.elapsed();
     assert!(matches!(error, StateError::Busy), "{error:?}");
     assert!(
@@ -461,7 +461,7 @@ fn a_start_waits_for_the_starts_lock_with_a_limit() {
         "{waited:?}"
     );
     drop(starts);
-    live.lock(Starter::Window).unwrap();
+    live.claim(Starter::Window).unwrap();
 }
 
 /// Two starts at the same time for folders that meet: exactly one passes.
@@ -478,7 +478,7 @@ fn of_two_starts_at_one_time_exactly_one_passes() {
             let threads = live.each_ref().map(|live| {
                 scope.spawn(|| {
                     start.wait();
-                    live.lock(Starter::Window)
+                    live.claim(Starter::Window)
                 })
             });
             threads.map(|thread| thread.join().unwrap()).into()
@@ -502,7 +502,7 @@ fn child_that_holds_a_lock() {
     let base = PathBuf::from(base);
     let state = StateFolder::open(env(&base)).unwrap();
     let live = state.live(Path::new(&folder)).unwrap();
-    let _lock = live.lock(Starter::Autostart).unwrap();
+    let _lock = live.claim(Starter::Autostart).unwrap();
     fs::write(base.join("locked"), "").unwrap();
     // The hard limit of the child, if the parent does not kill it.
     std::thread::sleep(Duration::from_secs(60));
@@ -567,8 +567,8 @@ fn too_many_subfolders_are_refused() {
     for number in 1..4096 {
         fs::create_dir(made.join(format!("{number:064x}"))).unwrap();
     }
-    drop(live.lock(Starter::Window).unwrap());
+    drop(live.claim(Starter::Window).unwrap());
     fs::create_dir(made.join(format!("{:064x}", 4096))).unwrap();
-    let error = live.lock(Starter::Window).unwrap_err();
+    let error = live.claim(Starter::Window).unwrap_err();
     assert!(matches!(error, StateError::Full), "{error:?}");
 }
