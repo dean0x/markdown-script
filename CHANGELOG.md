@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-29
+
 ### Before you upgrade
 
 A template is a Markdown file with places for values; MDS fills them in and writes the finished page.
@@ -37,14 +39,14 @@ A template is a Markdown file with places for values; MDS fills them in and writ
   The program is there for macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
   `@mdscript/mds-wasm` and the bundler plugins do not carry the program by themselves.
 - Each install of `@mdscript/mds-napi` gets larger by one program, because its platform package carries it.
-  On macOS arm64, the program is 6.0 MB. The download of the platform package goes from 1.9 MB to 4.9 MB,
-  and its installed size goes from 3.7 MB to 9.8 MB. To keep the old size, stay on version 0.13.1.
+  On macOS arm64, the program is 6.2 MB. The download of the platform package goes from 1.9 MB to 5.3 MB,
+  and its installed size goes from 3.7 MB to 10.0 MB. To keep the old size, stay on version 0.13.1.
 - The Python package `markdown-script` gives the `mds` command. `pip install markdown-script` needs no Rust
   and no Node.js on macOS (x64, arm64), Linux (x64, arm64, with glibc or musl) and Windows (x64).
   The source package has no program. If pip builds the package from source, get the command with
   `cargo install mds-cli`. If you also installed `mds` with npm or cargo, your `PATH` selects the one that runs.
-- Each wheel gets larger by one program. On macOS arm64, the download of the wheel goes from 1.9 MB to 5.0 MB,
-  and its installed size goes from 3.6 MB to 9.6 MB. To keep the old size, stay on version 0.13.1.
+- Each wheel gets larger by one program. On macOS arm64, the download of the wheel goes from 1.9 MB to 5.3 MB,
+  and its installed size goes from 3.6 MB to 10.0 MB. To keep the old size, stay on version 0.13.1.
 - `NOTICE` has the license of the musl C library, which is a part of the Linux program.
 
 ### Changed
@@ -2695,7 +2697,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/dean0x/markdown-script/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/dean0x/markdown-script/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/dean0x/markdown-script/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/dean0x/mdscript/compare/v0.11.0...v0.12.0
