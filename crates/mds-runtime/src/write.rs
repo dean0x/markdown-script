@@ -880,6 +880,8 @@ enum Access {
     Shared,
     Private,
     /// A live page: read-only for its owner, and never written in place.
+    // Only the unix arm sets modes.
+    #[cfg_attr(not(unix), allow(dead_code))]
     LivePage,
 }
 
@@ -1629,6 +1631,8 @@ enum Failure {
     /// The file at a live page's name is over the limit of its look.
     TooLarge,
     /// A new live page, and no step that gives it its name without the write in place.
+    // Windows has a move that replaces no file.
+    #[cfg_attr(not(unix), allow(dead_code))]
     NoSafeStep,
     /// A step of the caller of a live page's write said no.
     Step(String),
