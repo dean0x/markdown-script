@@ -467,13 +467,19 @@ pub(crate) fn vlq_encode(value: i64, out: &mut String) {
 /// Segments within a line are comma-separated; lines are semicolon-separated.
 /// An output line with no segments contributes an empty string between two
 /// semicolons.
-pub(crate) fn encode_mappings(mut points: Vec<(u32, u32, u32, u32, u32)>) -> String {
+pub(crate) fn encode_mappings(points: Vec<(u32, u32, u32, u32, u32)>) -> String {
     if points.is_empty() {
         return String::new();
     }
 
-    // Sort by output position (out_line ascending, then out_col ascending).
-    points.sort_by_key(|&(ol, oc, _, _, _)| (ol, oc));
+    // Sort by output position (out_line ascending, then out_col ascending). The index
+    // keeps the order of points at one position. `sort()` sorts the same type.
+    let mut order: Vec<(u64, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(at, p)| (u64::from(p.0) << 32 | u64::from(p.1), at))
+        .collect();
+    order.sort_unstable();
 
     let max_line = points.iter().map(|p| p.0).max().unwrap_or(0);
 
@@ -483,7 +489,7 @@ pub(crate) fn encode_mappings(mut points: Vec<(u32, u32, u32, u32, u32)>) -> Str
     let mut prev_src_line: i64 = 0;
     let mut prev_src_col: i64 = 0;
 
-    let mut pi = 0usize; // index into sorted `points`
+    let mut pi = 0usize; // index into `order`
 
     for line in 0..=max_line {
         if line > 0 {
@@ -494,8 +500,8 @@ pub(crate) fn encode_mappings(mut points: Vec<(u32, u32, u32, u32, u32)>) -> Str
         let mut first_seg = true;
 
         // Emit all segments that fall on this output line.
-        while pi < points.len() && points[pi].0 == line {
-            let (_out_line, out_col, src_idx, src_line, src_col) = points[pi];
+        while pi < order.len() && points[order[pi].1].0 == line {
+            let (_out_line, out_col, src_idx, src_line, src_col) = points[order[pi].1];
             pi += 1;
 
             if !first_seg {
