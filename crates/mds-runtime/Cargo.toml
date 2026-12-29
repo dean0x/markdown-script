@@ -26,11 +26,22 @@ serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
+# The home folder of the account, which no variable gives.
+libc = { workspace = true }
 
 # The Windows arm of the writer makes its temporary file with tempfile; the unix arm
 # uses rustix and needs none.
 [target.'cfg(windows)'.dependencies]
 tempfile = { workspace = true }
+# The start by itself: the folders and the name of the account, and the console window.
+# `src/autostart/windows.rs`.
+windows-sys = { workspace = true, features = [
+  "Win32_Security_Authentication_Identity",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_SystemInformation",
+  "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 # The test server of a request with a secret speaks TLS, with its own certificate.
@@ -38,5 +49,3 @@ rcgen = { workspace = true }
 rustls = { workspace = true }
 tempfile = { workspace = true }
 
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }

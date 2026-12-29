@@ -31,6 +31,10 @@ const CHILD_PIPES: &[(&str, &str, usize)] = &[
     ("repo.rs", "child.stdout.take()", 1),
     ("repo.rs", ".stdout(Stdio::piped())", 1),
     ("repo.rs", ".stderr(Stdio::null())", 1),
+    ("autostart/system.rs", "child.stdout.take()", 1),
+    ("autostart/system.rs", "child.stderr.take()", 1),
+    ("autostart/system.rs", ".stdout(Stdio::piped())", 1),
+    ("autostart/system.rs", ".stderr(Stdio::piped())", 1),
 ];
 
 /// `code` of the file `name` without its [`CHILD_PIPES`], and each count that differs.

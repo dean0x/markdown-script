@@ -12,6 +12,8 @@ pub mod address;
 #[doc(hidden)]
 pub mod answers;
 #[doc(hidden)]
+pub mod autostart;
+#[doc(hidden)]
 pub mod base;
 #[doc(hidden)]
 pub mod burst;

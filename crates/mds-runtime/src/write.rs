@@ -879,6 +879,9 @@ fn write_bytes(
 enum Access {
     Shared,
     Private,
+    /// The copy of the program that starts by itself: its owner alone reads, writes and
+    /// runs it.
+    Program,
     /// A live page: read-only for its owner, and never written in place.
     // Only the unix arm sets modes.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -994,6 +997,23 @@ pub fn replace_private(target: &WriteTarget, content: &[u8]) -> Result<(), Priva
         Parents::Existing,
         Commit::Replace(None),
         Access::Private,
+    )?;
+    match landed.not_synced {
+        Some(error) => Err(PrivateIo::NotSynced(error)),
+        None => Ok(()),
+    }
+}
+
+/// Replace the program `target` in a folder that is there, for its owner alone, and sync
+/// it and its folder.
+pub fn replace_program(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    let landed = write_bytes(
+        target,
+        content,
+        Durability::Fsync,
+        Parents::Existing,
+        Commit::Replace(None),
+        Access::Program,
     )?;
     match landed.not_synced {
         Some(error) => Err(PrivateIo::NotSynced(error)),
@@ -1972,6 +1992,9 @@ mod unix {
     /// never readable by anyone the file it replaces did not allow.
     const OWNER_ONLY: Mode = Mode::RUSR.union(Mode::WUSR);
 
+    /// The mode of a copy of the program.
+    const PROGRAM: Mode = Mode::RWXU;
+
     /// The mode of a live page: most editors then warn before a change.
     const LIVE_PAGE: Mode = Mode::RUSR;
 
@@ -1987,6 +2010,7 @@ mod unix {
             match self {
                 Self::Shared => NEW_FILE,
                 Self::Private => OWNER_ONLY,
+                Self::Program => PROGRAM,
                 Self::LivePage => LIVE_PAGE,
             }
         }
@@ -1994,7 +2018,7 @@ mod unix {
         fn directory_mode(self) -> Mode {
             match self {
                 Self::Shared | Self::LivePage => NEW_DIR,
-                Self::Private => Mode::from_raw_mode(0o700),
+                Self::Private | Self::Program => Mode::from_raw_mode(0o700),
             }
         }
     }
@@ -2597,6 +2621,10 @@ mod unix {
             (Some(replaced), Access::Shared) => create_replacement(dir.as_fd(), replaced)?,
             _ => create_temp(dir.as_fd(), access.file_mode(), temp_names())?,
         };
+        if access == Access::Program {
+            // The umask of the run can take the right to run away.
+            fs::fchmod(&file, PROGRAM)?;
+        }
         fill(file, content, durability)?;
         match commit {
             Commit::Replace(_) | Commit::Output { .. } => {
@@ -2821,8 +2849,8 @@ mod unix {
             Err(errno) if no_such_rename(errno) => match (steps.link)(dir, &temp.name, name) {
                 Ok(()) => Ok(()),
                 Err(errno) if no_hard_links(errno) => match access {
-                    // A live page is complete or not there.
-                    Access::LivePage => Err(Failure::NoSafeStep),
+                    // A live page, and a program, are complete or not there.
+                    Access::LivePage | Access::Program => Err(Failure::NoSafeStep),
                     Access::Shared | Access::Private => {
                         write_in_place(dir, name, content, durability, access, steps.fill)
                     }

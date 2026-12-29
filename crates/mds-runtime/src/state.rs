@@ -192,7 +192,7 @@ impl Dir {
         Ok(Self { path, identity })
     }
 
-    fn child(&self, name: &str) -> Result<Self, StateError> {
+    pub(crate) fn child(&self, name: &str) -> Result<Self, StateError> {
         Self::make(&self.file(name), self.path.join(name))
     }
 
@@ -271,6 +271,33 @@ impl StateFolder {
         };
         let live = Dir::found(&root.file("live"), root.path.join("live"))?;
         Ok(live.map(|live| Self { root, live }))
+    }
+
+    /// The state folder at `root`, which is there: the program that starts by itself is
+    /// given it, because the system can start it with another environment.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::State`], also when there is no state folder at `root`.
+    pub(crate) fn opened_at(root: &Path) -> Result<Self, StateError> {
+        let target = WriteTarget::new(root.to_owned(), PathBuf::from("state"));
+        let root = Dir::found(&target, root.to_owned())?.ok_or_else(missing)?;
+        let live = root.child("live")?;
+        Ok(Self { root, live })
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        self.root.path()
+    }
+
+    /// The private folder `name` of the state folder, made when it is missing.
+    pub(crate) fn child(&self, name: &str) -> Result<Dir, StateError> {
+        self.root.child(name)
+    }
+
+    /// The private folder `name` of the state folder when it is there.
+    pub(crate) fn found_child(&self, name: &str) -> Result<Option<Dir>, StateError> {
+        Dir::found(&self.root.file(name), self.root.path.join(name))
     }
 
     /// The live folder at `folder` that a start recorded here; a link to it is the folder.
@@ -867,7 +894,7 @@ fn identity_of(mark: &str) -> &str {
 }
 
 /// The name of the subfolder of the folder at the canonical path `path`.
-fn folder_name(path: &Path) -> String {
+pub(crate) fn folder_name(path: &Path) -> String {
     mds::sha256_hex(&[NAME_DOMAIN, path.as_os_str().as_encoded_bytes()])
 }
 

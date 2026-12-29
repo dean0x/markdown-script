@@ -79,7 +79,8 @@ rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"]
 # ctrlc, at the version here, so it adds a dependency edge and no package. MIT OR
 # Apache-2.0.
 windows-sys = "0.61.2"
-# libc: test-only. The unix tests of mds-cli and mds-runtime send signals with it.
+# libc: the unix tests of mds-cli and mds-runtime send signals with it, and mds-runtime
+# reads the home folder of the account with it.
 libc = "0.2"
 # The sender of URL data entries (crates/mds-fetch). Pins are exact and soak-checked on
 # the crates.io API (2026-11-25; cut-off 2026-10-26). mds-core and mds-wasm never depend
