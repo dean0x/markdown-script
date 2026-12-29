@@ -29,6 +29,7 @@ A template is a Markdown file with places for values; MDS fills them in and writ
   result says if the page decides on data (`decides`) and which requests it used (`used_requests`).
   A condition or a `@for` list that reads data decides.
 - For Rust hosts: `NativeFs::with_default_root` sets the root of a folder that has no `.git` or `.mdsroot`.
+- For Rust hosts: `mds-fetch` can send a kept `etag` (`Fetcher::send_conditional`), count requests in a time window (`Driver::with_window`) and compile from given answers with no send (`Driver::drive_from`).
 - Compare numbers or dates with `<`, `<=`, `>` and `>=`. Calculate with `+`, `-`, `*` and `/`.
   These operators reject non-finite numbers and numbers with an absolute value greater than 2^53 - 1.
 - Use `date()`, `days_between()`, and a UTC day from the program that calls the compiler.

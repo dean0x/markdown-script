@@ -5,6 +5,7 @@
 mod common;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
@@ -16,11 +17,11 @@ use common::{
 };
 use mds::{
     AllowItem, CompileOptions, CompileResult, CompiledOutput, FetchState, HeaderValue, MdsError,
-    Method, NetworkPolicy, Request, Response, Secret, SecretValue, Step, TransportFailure,
-    MAX_EFFECT_RECORD_BYTES, MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS,
+    Method, NetworkPolicy, Request, RequestId, Response, Secret, SecretValue, Step,
+    TransportFailure, MAX_EFFECT_RECORD_BYTES, MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS,
     MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
-use mds_fetch::{add_group, body_share, Driver, Fetcher, ResponseStore};
+use mds_fetch::{add_group, body_share, Driven, Driver, Fetcher, ResponseStore};
 
 fn code(error: &MdsError) -> String {
     error.serialize().code
@@ -1027,4 +1028,171 @@ fn a_round_over_the_window_sends_nothing() {
     let (result, connections) = round(2);
     assert!(result.is_ok(), "control: two places");
     assert_eq!(connections, 2);
+}
+
+/// One compile of `source` on `run` from the given answers.
+fn from_answers(
+    run: &Driver,
+    answers: &HashMap<RequestId, Response>,
+    source: &str,
+) -> Result<Driven, MdsError> {
+    run.drive_from(answers, |ctx, state| try_step(source, ctx, state))
+}
+
+/// The missing requests of a compile from the given answers.
+fn missing(driven: Result<Driven, MdsError>) -> Vec<Request> {
+    match driven.expect("the compile must not fail") {
+        Driven::Missing(requests) => requests,
+        other => panic!("expected missing requests, got {other:?}"),
+    }
+}
+
+/// The output of a finished compile from the given answers.
+fn finished(driven: Result<Driven, MdsError>) -> CompiledOutput {
+    match driven.expect("the compile must not fail") {
+        Driven::Done(result) => result.output,
+        other => panic!("expected a finished compile, got {other:?}"),
+    }
+}
+
+fn paths(requests: &[Request]) -> Vec<&str> {
+    requests
+        .iter()
+        .map(|request| request.url().path())
+        .collect()
+}
+
+fn json(body: &str) -> Response {
+    Response::http(200, Vec::new(), body.as_bytes().to_vec())
+}
+
+/// Each missing round names its requests, and the given answers finish the compile. The
+/// driver sends nothing, counts nothing against its window and calls no store.
+#[test]
+fn a_compile_from_given_answers_sends_nothing_and_names_what_is_missing() {
+    let server = ok_server();
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let store = Arc::new(TestStore {
+        hit: Some(json(r#"{"x": "stored", "n": 9}"#)),
+        ..TestStore::default()
+    });
+    let run = driver(&[&item])
+        .with_window(0, PERIOD)
+        .with_store(store.clone());
+    let source = format!(
+        "---\ndata:\n  a: {{url: '{item}/a', cache: 1h}}\n  b: {{url: '{item}/{{{{a.x}}}}', cache: 1h}}\n---\n{{{{b.n}}}}\n"
+    );
+    let mut answers = HashMap::new();
+    let first = missing(from_answers(&run, &answers, &source));
+    assert_eq!(paths(&first), ["/a"]);
+    answers.insert(first[0].id(), json(r#"{"x": "next"}"#));
+    let second = missing(from_answers(&run, &answers, &source));
+    assert_eq!(paths(&second), ["/next"]);
+    answers.insert(second[0].id(), json(r#"{"n": 1}"#));
+    assert_eq!(
+        finished(from_answers(&run, &answers, &source)),
+        CompiledOutput::Markdown("1\n".into())
+    );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(server.stop().connections, 0);
+}
+
+/// The missing requests are all those of the first round with a gap, each one time.
+#[test]
+fn the_missing_requests_are_the_whole_gap_of_one_round() {
+    let run = driver(&["api.example"]);
+    let source = "---\ndata:\n  a: https://api.example/a\n  b: https://api.example/b\n  c: https://api.example/c\n  d: https://api.example/c\n  e: 'https://api.example/{{a.x}}'\n---\n{{b.n}} {{c.n}} {{d.n}} {{e.n}}\n";
+    let all = missing(from_answers(&run, &HashMap::new(), source));
+    assert_eq!(paths(&all), ["/a", "/b", "/c"]);
+    let answers = HashMap::from([(all[1].id(), json(r#"{"n": 2}"#))]);
+    let rest = missing(from_answers(&run, &answers, source));
+    assert_eq!(paths(&rest), ["/a", "/c"]);
+    let driven = from_answers(&run, &answers, source).unwrap();
+    assert_eq!(format!("{driven:?}"), "Missing(2)");
+}
+
+/// The policy of the context and of the sender binds a given answer: an answer for a
+/// request that they refuse is not used. Control: the permitted driver finishes.
+#[test]
+fn the_policy_is_checked_before_a_given_answer_is_used() {
+    let source = entry("url: 'https://api.example/x'");
+    let permitted = driver(&["api.example"]);
+    let request = missing(from_answers(&permitted, &HashMap::new(), &source)).remove(0);
+    let answers = HashMap::from([(request.id(), json(r#"{"n": 1}"#))]);
+    assert_eq!(
+        finished(from_answers(&permitted, &answers, &source)),
+        CompiledOutput::Markdown("1\n".into()),
+        "control: the permitted driver uses the answer"
+    );
+
+    let allowed = policy(&["api.example"]);
+    let closed = Arc::unwrap_or_clone(allowed.clone()).with_closed_list(Vec::new());
+    let other = policy(&["other.example"]);
+    for (step_policy, send_policy) in [
+        (&closed, allowed.clone()),
+        (other.as_ref(), allowed.clone()),
+        (allowed.as_ref(), other.clone()),
+    ] {
+        let run = Driver::new(
+            context(step_policy),
+            Fetcher::new(send_policy, &[]).unwrap(),
+        );
+        let error = from_answers(&run, &answers, &source).unwrap_err();
+        assert_eq!(code(&error), "mds::network_denied", "{error}");
+    }
+}
+
+/// The given answers can hold the answer of a request with a secret.
+#[test]
+fn a_given_answer_of_a_request_with_a_secret_is_used() {
+    let item = AllowItem::parse("api.test").unwrap();
+    let value = SecretValue::new("fixture-value".into()).unwrap();
+    let secret = Secret::new("token", value, item.origin()).unwrap();
+    let policy = NetworkPolicy::new(vec![item])
+        .unwrap()
+        .with_secret(secret)
+        .unwrap();
+    let store = Arc::new(TestStore::default());
+    let run = Driver::new(
+        context(&policy),
+        Fetcher::new(Arc::new(policy), &[]).unwrap(),
+    )
+    .with_store(store.clone());
+    let source = entry(
+        "url: 'https://api.test/x', headers: {Authorization: {secret: token, prefix: 'Bearer '}}",
+    );
+    let request = missing(from_answers(&run, &HashMap::new(), &source)).remove(0);
+    let answers = HashMap::from([(request.id(), json(r#"{"n": 1}"#))]);
+    assert_eq!(
+        finished(from_answers(&run, &answers, &source)),
+        CompiledOutput::Markdown("1\n".into())
+    );
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+}
+
+/// A missing effect request is an error: this form can not send it. Control: a given
+/// answer of the request is used.
+#[test]
+fn a_missing_effect_request_is_an_error_of_a_compile_from_given_answers() {
+    let item = "http://127.0.0.1:9";
+    for repeated in [false, true] {
+        let run = post_driver(item, repeated);
+        let source = post(item, "x", "1");
+        let error = from_answers(&run, &HashMap::new(), &source).unwrap_err();
+        assert_eq!(code(&error), "mds::invalid_options");
+        assert!(error.to_string().contains("effect request"), "{error}");
+
+        let mut needed = Vec::new();
+        let policy = post_policy(&[item], repeated);
+        if let Ok(Step::Need(requests)) = try_step(&source, &context(&policy), &FetchState::new()) {
+            needed = requests;
+        }
+        let answers = HashMap::from([(needed[0].id(), json(r#"{"n": 1}"#))]);
+        assert_eq!(
+            finished(from_answers(&run, &answers, &source)),
+            CompiledOutput::Markdown("1\n".into()),
+            "control: {repeated}"
+        );
+    }
 }

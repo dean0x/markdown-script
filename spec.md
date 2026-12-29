@@ -1845,6 +1845,15 @@ the count as it was. The refusal gives the time to wait (`Driver::try_reserve`).
 512 requests for one run. Tests: `the_window_refuses_one_over_the_limit_and_leaves_the_count` and
 `old_requests_leave_the_window_and_a_refusal_names_the_wait` in `crates/mds-fetch/tests/drive.rs`.
 
+**Given answers.** A Rust host can run a compile from the answers that it has
+(`Driver::drive_from` of `mds-fetch`). The driver sends nothing and writes to no store. The result
+is the finished compile, or the requests with no answer: all those of the first round with a gap.
+The core checks the policy, also the closed list, before it needs a request. The sender's allow
+list and method grant apply too. A request with no answer that has an effect method is an error.
+Tests: `the_policy_is_checked_before_a_given_answer_is_used` and
+`a_compile_from_given_answers_sends_nothing_and_names_what_is_missing` in
+`crates/mds-fetch/tests/drive.rs`.
+
 ##### Response cache
 
 **Scope.** The disk cache is off by default. Only native `mds build --cache` uses it to

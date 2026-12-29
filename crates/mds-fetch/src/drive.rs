@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,6 +26,31 @@ use crate::window::{ReserveRefused, Window};
 use crate::{run_key, Delivery, Fetcher, ResponseStore, SetupError};
 
 type AnswerObserver<'a> = dyn FnMut(&Request, &Response, bool) + 'a;
+/// What a round gives: the next state, or the requests that it can not answer.
+type Round = ControlFlow<Vec<Request>, FetchState>;
+/// How the round loop ends: a finished compile with its last state, or the requests that
+/// the last round could not answer.
+type Rounds = ControlFlow<Vec<Request>, (Box<CompileResult>, FetchState)>;
+
+/// What [`Driver::drive_from`] gives. Its `Debug` shows no page and no request.
+///
+/// This enum is `#[non_exhaustive]`: new results may be added in minor releases.
+#[non_exhaustive]
+pub enum Driven {
+    /// The finished compile.
+    Done(Box<CompileResult>),
+    /// The requests that have no answer.
+    Missing(Vec<Request>),
+}
+
+impl fmt::Debug for Driven {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Driven::Done(_) => f.write_str("Done"),
+            Driven::Missing(requests) => f.debug_tuple("Missing").field(&requests.len()).finish(),
+        }
+    }
+}
 
 /// What [`Driver::reserve`] counts against.
 #[derive(Debug)]
@@ -249,35 +275,89 @@ impl Driver {
         self.drive_inner(step, Some(observe))
     }
 
+    /// Run step compiles from `answers`, the answers that the host has, by request
+    /// identity. The driver sends nothing, counts nothing against its cap or window, and
+    /// does not read or write its store. So the answers can hold those of requests with a
+    /// secret, in memory only.
+    ///
+    /// The compile gives an answer to a step only for a request that it needs, after the
+    /// policy of the context permits the request. The sender's origin and method grants
+    /// apply too: a request that they refuse gets their refusal, not the given answer.
+    ///
+    /// The result is the finished compile, or the requests that have no answer: all
+    /// those of the first round with a gap, each one time.
+    ///
+    /// # Errors
+    ///
+    /// The error of `step` and the refusals of [`FetchState::with_response`].
+    /// `mds::invalid_options` when a request with no answer has an effect method, and
+    /// `MdsError::Internal` as in [`Self::drive`].
+    #[must_use = "the result of the compile must be checked"]
+    pub fn drive_from(
+        &self,
+        answers: &HashMap<RequestId, Response>,
+        step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
+    ) -> Result<Driven, MdsError> {
+        let end = self.rounds(step, |requests, state| {
+            self.given_round(requests, answers, state)
+        })?;
+        Ok(match end {
+            ControlFlow::Continue((result, _)) => Driven::Done(result),
+            ControlFlow::Break(missing) => Driven::Missing(missing),
+        })
+    }
+
     fn drive_inner(
         &self,
-        mut step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
+        step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
         observe: Option<&mut AnswerObserver<'_>>,
     ) -> Result<CompileResult, MdsError> {
         let mut deadline = None;
-        let mut state = FetchState::new();
         let mut sent: Vec<Request> = Vec::new();
         let mut observation = observe.map(|observe| (observe, Vec::<Request>::new()));
+        let end = self.rounds(step, |requests, state| {
+            if let Some((_, observed)) = &mut observation {
+                // Capture the whole round before cache lookup or effect replay. A
+                // successful round adds one response per ID within the state cap.
+                observed.extend_from_slice(&requests);
+            }
+            self.round(requests, &mut deadline, state, &mut sent)
+                .map(ControlFlow::Continue)
+        })?;
+        // A round that sends always gives the next state.
+        let ControlFlow::Continue((result, state)) = end else {
+            return Err(MdsError::Internal);
+        };
+        if let Some(store) = self.store.as_deref() {
+            for request in sent {
+                if let Some(response) = state.response(request.id()) {
+                    store_answer(store, self.ctx.policy(), &request, response);
+                }
+            }
+        }
+        if let Some((observe, requests)) = observation {
+            for request in requests {
+                if let Some(response) = state.response(request.id()) {
+                    let holds_secret = answer_holds_secret(self.ctx.policy(), response);
+                    observe(&request, response, holds_secret);
+                }
+            }
+        }
+        Ok(*result)
+    }
+
+    /// The one round loop. `round` gets the requests that the compile needs and the
+    /// state. It gives the next state, or ends the loop with the requests that it can
+    /// not answer. A finished compile comes with its last state.
+    fn rounds(
+        &self,
+        mut step: impl FnMut(&FetchContext, &FetchState) -> Result<Step, MdsError>,
+        mut round: impl FnMut(Vec<Request>, FetchState) -> Result<Round, MdsError>,
+    ) -> Result<Rounds, MdsError> {
+        let mut state = FetchState::new();
         for _ in 0..=MAX_REQUESTS_PER_COMPILE {
             let requests = match step(&self.ctx, &state)? {
-                Step::Done(result) => {
-                    if let Some(store) = self.store.as_deref() {
-                        for request in sent {
-                            if let Some(response) = state.response(request.id()) {
-                                store_answer(store, self.ctx.policy(), &request, response);
-                            }
-                        }
-                    }
-                    if let Some((observe, requests)) = observation {
-                        for request in requests {
-                            if let Some(response) = state.response(request.id()) {
-                                let holds_secret = answer_holds_secret(self.ctx.policy(), response);
-                                observe(&request, response, holds_secret);
-                            }
-                        }
-                    }
-                    return Ok(*result);
-                }
+                Step::Done(result) => return Ok(ControlFlow::Continue((result, state))),
                 Step::Need(requests)
                     if (1..=MAX_REQUESTS_PER_COMPILE).contains(&requests.len()) =>
                 {
@@ -285,15 +365,45 @@ impl Driver {
                 }
                 _ => return Err(MdsError::Internal),
             };
-            if let Some((_, observed)) = &mut observation {
-                // Capture the whole round before cache lookup or effect replay. A
-                // successful round adds one response per ID within the state cap.
-                observed.extend_from_slice(&requests);
-            }
-            state = self.round(requests, &mut deadline, state, &mut sent)?;
+            state = match round(requests, state)? {
+                ControlFlow::Continue(state) => state,
+                ControlFlow::Break(missing) => return Ok(ControlFlow::Break(missing)),
+            };
         }
         // The core needs at most one round per request of a compile and one more.
         Err(MdsError::Internal)
+    }
+
+    /// Answer a round from `answers`. A request with no answer ends the loop.
+    fn given_round(
+        &self,
+        requests: Vec<Request>,
+        answers: &HashMap<RequestId, Response>,
+        mut state: FetchState,
+    ) -> Result<Round, MdsError> {
+        let mut missing = Vec::new();
+        for request in requests {
+            let response = match self.fetcher.admit(&request) {
+                Err(failure) => Response::failed(failure),
+                Ok(()) => match answers.get(&request.id()) {
+                    Some(response) => response.clone(),
+                    None => {
+                        missing.push(request);
+                        continue;
+                    }
+                },
+            };
+            state = state.with_response(request.id(), response)?;
+        }
+        if missing.is_empty() {
+            return Ok(ControlFlow::Continue(state));
+        }
+        if missing.iter().any(|request| request.method().is_effect()) {
+            return Err(MdsError::invalid_options(
+                "a compile from given answers can not send an effect request",
+            ));
+        }
+        Ok(ControlFlow::Break(missing))
     }
 
     /// Resolve hits and refusals before either send path. Count and send only the
