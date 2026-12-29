@@ -1364,11 +1364,9 @@ impl Core {
                 continue;
             }
             // Of a file of an earlier run that was not checked, no text stays.
-            let listed = page.of_a_list();
             let state = page
                 .state
                 .take()
-                .filter(|_| !listed)
                 .map_or(State::Stopped { since, kept: None }, |state| {
                     state.stopped(since)
                 });

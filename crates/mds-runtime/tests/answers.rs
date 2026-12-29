@@ -908,6 +908,38 @@ fn a_stop_writes_the_list_and_each_answer_with_no_text() {
 }
 
 #[test]
+fn a_stop_writes_an_answer_page_of_an_earlier_run_before_a_page_that_only_shows() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("deploy", "---\nask:\n  service: [a]\n---\nAn answer.\n");
+    site.template("aaa", "Only text.\n");
+    site.writer
+        .write(&answer_name("a"), "An old answer.\n")
+        .unwrap();
+    // No compile of the two ends before the stop.
+    let held = [
+        site.checks.hold("deploy"),
+        site.checks.hold(&answer_name("a")),
+    ];
+    let publisher = site.start(&["aaa", "deploy"]);
+    for hold in &held {
+        hold.entered();
+    }
+    site.writer.wait_for("aaa", "Only text.");
+    let calls = site.writer.count();
+
+    publisher.stop();
+
+    assert_eq!(
+        site.writer.order(calls),
+        [answer_name("a"), "aaa".to_owned()]
+    );
+    for hold in &held {
+        hold.open();
+    }
+}
+
+#[test]
 fn a_removed_yes_stops_the_list_and_its_answers_and_no_name_leaves() {
     let world = World::new();
     let ops = Ops::new(&["billing"]);
