@@ -190,6 +190,13 @@ impl Dir {
         Self::make(&self.file(name), self.path.join(name))
     }
 
+    /// The folder `target`, at `path`, when it is there and for its owner alone. Nothing
+    /// is made.
+    fn found(target: &WriteTarget, path: PathBuf) -> Result<Option<Self>, StateError> {
+        let identity = private_folder(target, false).map_err(|failure| state_failure(&failure))?;
+        Ok(identity.map(|identity| Self { path, identity }))
+    }
+
     /// The names of the entries of this folder that are text, at most `most` of them.
     pub(crate) fn names(&self, most: usize) -> Result<Vec<String>, StateError> {
         let failed = |e: std::io::Error| StateError::State(safe_inline(io_cause(&e)));
@@ -242,6 +249,46 @@ impl StateFolder {
         let root = Dir::make(&target, path)?;
         let live = root.child("live")?;
         Ok(Self { root, live })
+    }
+
+    /// The state folder below [`user_base`] as it is, for a reader: nothing is made.
+    /// `None`: no program made one.
+    ///
+    /// # Errors
+    ///
+    /// As [`StateFolder::open`].
+    pub fn look(var: impl FnMut(&str) -> Option<OsString>) -> Result<Option<Self>, StateError> {
+        let path = user_base(var)?.join("mds");
+        let target = WriteTarget::new(path.clone(), PathBuf::from("state"));
+        let Some(root) = Dir::found(&target, path)? else {
+            return Ok(None);
+        };
+        let live = Dir::found(&root.file("live"), root.path.join("live"))?;
+        Ok(live.map(|live| Self { root, live }))
+    }
+
+    /// The live folder at `folder` that a start recorded here; a link to it is the folder.
+    /// `None`: no folder is there, or no start recorded it. Nothing is made.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::State`].
+    pub fn recorded(&self, folder: &Path) -> Result<Option<LiveFolder>, StateError> {
+        let Ok(path) = fs::canonicalize(folder) else {
+            return Ok(None);
+        };
+        let name = folder_name(&path);
+        let Some(state) = Dir::found(&self.live.file(&name), self.live.path.join(&name))? else {
+            return Ok(None);
+        };
+        Ok(
+            read_record(&state.file("record.json")).map(|record| LiveFolder {
+                path,
+                identity: record.identity,
+                state,
+                all: self.live.clone(),
+            }),
+        )
     }
 
     /// The live folder `folder` with its subfolder here, whose record says which folder

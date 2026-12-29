@@ -3,9 +3,9 @@
 //!
 //! This crate is the file writer of the `mds` program, and the private state that the
 //! program keeps for a folder, with the values of a live folder, the address that gives its
-//! pages to other programs of this computer and the client of that address. It has no public
-//! API: each module is hidden, and it can change in any release. It writes to no standard
-//! stream.
+//! pages to other programs of this computer, the client of that address and the call
+//! [`read()`] on top of it. It has no public API: each module is hidden, and it can change in
+//! any release. It writes to no standard stream.
 
 #[doc(hidden)]
 pub mod address;
@@ -37,6 +37,10 @@ pub mod policy;
 pub mod publish;
 #[doc(hidden)]
 pub mod publisher;
+#[doc(hidden)]
+pub mod read;
+#[doc(hidden)]
+pub use read::read;
 #[doc(hidden)]
 pub mod refresh;
 #[doc(hidden)]

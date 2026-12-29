@@ -1,0 +1,337 @@
+//! Read one live page: a path of its template or of its page file gives the page of the
+//! program that holds its live folder, or a typed error.
+//!
+//! It only reads. It makes nothing on disk, it starts no program, and it asks the program
+//! through [`crate::client`]. No `Debug` shows the text of a page or an answer.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::answers::parts_of;
+use crate::client::{self, AskError, AskLimits, Kind, ShownPage};
+use crate::folder::TEMPLATES;
+use crate::notice::utc;
+use crate::refresh::{Clock, SystemClock};
+use crate::state::{LiveFolder, StateError, StateFolder};
+
+/// The longest wait for the first text of a page.
+pub const FIRST_READ: Duration = Duration::from_secs(30);
+/// The pause before the next request, when a request ended with no text.
+const PAUSE: Duration = Duration::from_millis(100);
+/// The most folders above a path that are looked at.
+const MAX_FOLDERS_ABOVE: usize = 512;
+
+/// The limits of one read. [`Default`] gives the numbers of the program.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadLimits {
+    pub first_text: Duration,
+    pub ask: AskLimits,
+}
+
+impl Default for ReadLimits {
+    fn default() -> Self {
+        Self {
+            first_text: FIRST_READ,
+            ask: AskLimits::default(),
+        }
+    }
+}
+
+/// How current the text of a page is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    Now,
+    /// The page shows values from before, and its text says so.
+    Old,
+}
+
+/// The text of a page that can be used.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub text: String,
+    pub state: Freshness,
+    /// Until when the text is good, as `2026-12-28T12:05:00Z`.
+    pub end: Option<String>,
+    pub version: String,
+}
+
+impl fmt::Debug for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reading")
+            .field("state", &self.state)
+            .field("end", &self.end)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a read gives no text to use. `text` is the short text of the page that says why.
+pub enum ReadError {
+    /// The page has no answer now, or its first text did not come in time.
+    NoAnswer {
+        text: Option<String>,
+    },
+    NeedsYes {
+        text: String,
+    },
+    NeedsValue {
+        questions: Vec<String>,
+        /// Which answer is missing, wrong or not known.
+        why: Option<String>,
+        text: String,
+    },
+    /// The template has an error.
+    Template {
+        text: String,
+    },
+    NoSuchPage,
+    NotInLiveFolder,
+    /// No program runs for the folder, or it stops now.
+    NoProgram {
+        text: Option<String>,
+    },
+    /// A program holds the folder, and it gives no answer that can be used.
+    Silent {
+        why: &'static str,
+        program: Option<String>,
+    },
+    BadAnswers,
+    AnswersTooLarge,
+    TooManyReaders,
+    State(StateError),
+}
+
+impl ReadError {
+    /// The short text of the page that says why.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::NoAnswer { text } | Self::NoProgram { text } => text.as_deref(),
+            Self::NeedsYes { text } | Self::NeedsValue { text, .. } | Self::Template { text } => {
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAnswer { .. } => f.write_str("the page has no answer now"),
+            Self::NeedsYes { .. } => f.write_str("the page needs a yes"),
+            Self::NeedsValue { questions, why, .. } => {
+                write!(f, "the page needs a value for: {}", questions.join(", "))?;
+                why.as_ref().map_or(Ok(()), |why| write!(f, " ({why})"))
+            }
+            Self::Template { .. } => f.write_str("the template of the page has an error"),
+            Self::NoSuchPage => AskError::NoSuchPage.fmt(f),
+            Self::NotInLiveFolder => f.write_str("the path is not in a live folder"),
+            Self::NoProgram { .. } => AskError::NoProgram.fmt(f),
+            Self::Silent { why, .. } => AskError::NoAnswer { why, program: None }.fmt(f),
+            Self::BadAnswers => AskError::BadAnswers.fmt(f),
+            Self::AnswersTooLarge => AskError::AnswersTooLarge.fmt(f),
+            Self::TooManyReaders => AskError::TooManyReaders.fmt(f),
+            Self::State(error) => error.fmt(f),
+        }
+    }
+}
+
+impl fmt::Debug for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ReadError::")?;
+        let kind = match self {
+            Self::NoAnswer { .. } => "NoAnswer",
+            Self::NeedsYes { .. } => "NeedsYes",
+            Self::NeedsValue { .. } => "NeedsValue",
+            Self::Template { .. } => "Template",
+            Self::NoSuchPage => "NoSuchPage",
+            Self::NotInLiveFolder => "NotInLiveFolder",
+            Self::NoProgram { .. } => "NoProgram",
+            Self::Silent { .. } => "Silent",
+            Self::BadAnswers => "BadAnswers",
+            Self::AnswersTooLarge => "AnswersTooLarge",
+            Self::TooManyReaders => "TooManyReaders",
+            Self::State(_) => "State",
+        };
+        write!(f, "{kind}({self})")
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<AskError> for ReadError {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::NoProgram => Self::NoProgram { text: None },
+            AskError::NoAnswer { why, program } => Self::Silent { why, program },
+            AskError::NoSuchPage => Self::NoSuchPage,
+            AskError::TooManyReaders => Self::TooManyReaders,
+            AskError::BadAnswers => Self::BadAnswers,
+            AskError::AnswersTooLarge => Self::AnswersTooLarge,
+            AskError::State(error) => Self::State(error),
+        }
+    }
+}
+
+/// The page of `path`, with `answers`, each the name of a question and its value. `path` is
+/// a template (`<live folder>/_templates/ops/deploy.mds`) or a page file
+/// (`<live folder>/ops/deploy.md`), which can be missing: both give the page `ops/deploy`.
+///
+/// # Errors
+///
+/// [`ReadError`].
+pub fn read(path: impl AsRef<Path>, answers: &[(&str, &str)]) -> Result<Reading, ReadError> {
+    let var = |name: &str| std::env::var_os(name);
+    let limits = ReadLimits::default();
+    read_from(var, &SystemClock, path.as_ref(), answers, &limits)
+}
+
+/// [`read`] with the variables of `var`, which give the state folder, the clock of the
+/// reader and `limits`.
+///
+/// # Errors
+///
+/// [`ReadError`].
+pub fn read_from(
+    var: impl FnMut(&str) -> Option<OsString>,
+    clock: &dyn Clock,
+    path: &Path,
+    answers: &[(&str, &str)],
+    limits: &ReadLimits,
+) -> Result<Reading, ReadError> {
+    let path = std::path::absolute(path).map_err(|_| ReadError::NotInLiveFolder)?;
+    let state = StateFolder::look(var)
+        .map_err(ReadError::State)?
+        .ok_or(ReadError::NotInLiveFolder)?;
+    let (folder, below) = live_folder(&state, &path)?;
+    let name = page_name(&below).ok_or(ReadError::NoSuchPage)?;
+    let (shown, why) = first_text(&folder, &name, answers, limits)?;
+    reading(&name, shown, why, clock.wall())
+}
+
+/// The live folder that holds `path`, and `path` below it: the nearest recorded folder
+/// that a program holds, else the nearest recorded one. A link to a folder is the folder;
+/// below it, `path` is taken as written, as the folder follows no link.
+fn live_folder(state: &StateFolder, path: &Path) -> Result<(LiveFolder, PathBuf), ReadError> {
+    let mut idle = None;
+    for above in path.ancestors().skip(1).take(MAX_FOLDERS_ABOVE) {
+        let Some(folder) = state.recorded(above).map_err(ReadError::State)? else {
+            continue;
+        };
+        let Ok(below) = path.strip_prefix(above) else {
+            continue;
+        };
+        if folder.owner_now().map_err(ReadError::State)?.is_some() {
+            return Ok((folder, below.to_owned()));
+        }
+        idle.get_or_insert((folder, below.to_owned()));
+    }
+    idle.ok_or(ReadError::NotInLiveFolder)
+}
+
+/// The name of the page whose template or page file is at `below` of its live folder.
+fn page_name(below: &Path) -> Option<String> {
+    let mut parts = below
+        .components()
+        .map(|part| match part {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let extension = if parts.first() == Some(&TEMPLATES) {
+        parts.remove(0);
+        ".mds"
+    } else {
+        ".md"
+    };
+    let file = parts.pop()?.strip_suffix(extension)?;
+    parts.push(file);
+    (!file.is_empty()).then(|| parts.join("/"))
+}
+
+/// The first text of the page `name` and why it is not current, in requests of the client,
+/// at most [`ReadLimits::first_text`] after the first one.
+fn first_text(
+    folder: &LiveFolder,
+    name: &str,
+    answers: &[(&str, &str)],
+    limits: &ReadLimits,
+) -> Result<(ShownPage, Option<String>), ReadError> {
+    let end = Instant::now() + limits.first_text;
+    let mut left = limits.first_text;
+    // Each pass takes a pause at least, so the time ends the loop.
+    loop {
+        let answer = client::ask_page(folder, name, answers, None, left, &limits.ask)?;
+        if let Some(shown) = answer.shown {
+            return Ok((shown, answer.error));
+        }
+        thread::sleep(PAUSE.min(end.saturating_duration_since(Instant::now())));
+        left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ReadError::NoAnswer { text: None });
+        }
+    }
+}
+
+/// What the text of the page `name` is to a reader at `now`; `why` says why it is not
+/// current.
+fn reading(
+    name: &str,
+    shown: ShownPage,
+    why: Option<String>,
+    now: SystemTime,
+) -> Result<Reading, ReadError> {
+    let state = match shown.state {
+        Kind::Now if shown.end.as_deref().is_some_and(|end| is_over(end, now)) => {
+            // Its text says that it is good, so no byte of it is given.
+            return Err(ReadError::NoAnswer { text: None });
+        }
+        Kind::Now => Freshness::Now,
+        Kind::Old => Freshness::Old,
+        kind => return Err(no_text(kind, name, shown, why)),
+    };
+    Ok(Reading {
+        text: shown.text,
+        state,
+        end: shown.end,
+        version: shown.version,
+    })
+}
+
+/// The error of a page of the kind `kind`, which gives no answer.
+fn no_text(kind: Kind, name: &str, shown: ShownPage, why: Option<String>) -> ReadError {
+    let text = shown.text;
+    match kind {
+        Kind::NeedsYes => ReadError::NeedsYes { text },
+        Kind::NeedsValue => ReadError::NeedsValue {
+            questions: shown.questions,
+            why,
+            text,
+        },
+        // Its name left its list: another value of the question is needed.
+        Kind::Left => ReadError::NeedsValue {
+            questions: name
+                .rsplit_once('/')
+                .and_then(|(list, _)| parts_of(list, name))
+                .map(|(question, _)| question.to_owned())
+                .into_iter()
+                .collect(),
+            why: None,
+            text,
+        },
+        Kind::Error => ReadError::Template { text },
+        Kind::Stopped => ReadError::NoProgram { text: Some(text) },
+        Kind::Now | Kind::Old | Kind::NoAnswer => ReadError::NoAnswer { text: Some(text) },
+    }
+}
+
+/// Whether the end `end` is over at `now`. Both have the form of [`utc`], in which a later
+/// time is longer or sorts after.
+fn is_over(end: &str, now: SystemTime) -> bool {
+    let now = utc(now);
+    (now.len(), now.as_str()) >= (end.len(), end)
+}
