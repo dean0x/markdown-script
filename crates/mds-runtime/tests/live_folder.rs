@@ -947,11 +947,9 @@ fn a_git_folder_outside_the_project_is_accepted_once_it_names_the_work_tree() {
         let tree = home.join(name);
         let exclude = home.join(format!("{name}.git/info/exclude"));
         refused_and_unchanged(&home, &tree, &exclude);
-        git(
-            &home,
-            &tree,
-            &["config", "core.worktree", tree.to_str().unwrap()],
-        );
+        // As a person types it: Git takes no `\\?\` of Windows there.
+        let typed = tree.to_str().unwrap().trim_start_matches(r"\\?\");
+        git(&home, &tree, &["config", "core.worktree", typed]);
         let answers = ask_for(&home, &tree, "a1", &["node"]);
         assert_eq!(answers.pages["node"].answer, Ok(()), "{name}");
     }
