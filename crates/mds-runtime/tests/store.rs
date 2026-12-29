@@ -350,9 +350,9 @@ fn two_calls_for_one_value_at_one_time_send_one_request() {
     let (live, id) = compiled(&world, &clock, &one(&server.url("/a")));
 
     let before = clock.wall();
-    let first = live.values.start(live.mark, id).unwrap();
+    let first = live.values.start_refresh(live.mark, id).unwrap();
     server.wait_for(2);
-    let second = live.values.start(live.mark, id).unwrap();
+    let second = live.values.start_refresh(live.mark, id).unwrap();
     clock.pass(7);
     gate.open();
     let outcome = first.wait().unwrap();
@@ -509,7 +509,7 @@ fn a_send_that_runs_while_the_yes_goes_enters_no_answer() {
         let server = held_back(&gate, json("1", &[]), json("2", &[]));
         let (mut live, id) = compiled(&world, &clock, &one(&server.url("/a")));
         clock.pass(100);
-        let pending = live.values.start(live.mark, id).unwrap();
+        let pending = live.values.start_refresh(live.mark, id).unwrap();
         server.wait_for(2);
         if removed {
             trust::remove(&live.folder).unwrap();
@@ -740,7 +740,7 @@ fn a_hanging_source_stops_only_its_own_origin() {
     let b = live.requests(&second)[0].id();
 
     let started = Instant::now();
-    let held = live.values.start(live.mark, a).unwrap();
+    let held = live.values.start_refresh(live.mark, a).unwrap();
     hanging.wait_for(2);
     live.values.refresh(live.mark, b).unwrap();
     assert!(started.elapsed() < Duration::from_secs(4));
@@ -760,7 +760,7 @@ fn a_drop_ends_within_the_send_deadline() {
     live.allow(&text);
     live.compile("p.mds", &text).unwrap();
     let id = live.requests(&text)[0].id();
-    let pending = live.values.start(live.mark, id).unwrap();
+    let pending = live.values.start_refresh(live.mark, id).unwrap();
     server.wait_for(2);
 
     let started = Instant::now();

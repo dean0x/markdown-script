@@ -118,17 +118,20 @@ pub enum ValueError {
 
 impl fmt::Display for ValueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = |origin: &Origin| safe_inline(origin.to_string());
+        let shown = |origin: &Origin| safe_inline(origin.to_string());
         match self {
             Self::Stale => f.write_str("the yes of this folder changed; compile the page again"),
             Self::NotNamed => f.write_str("no page asked for this value"),
-            Self::Cache { origin, rule } => write!(f, "a value from {}: {rule}", name(origin)),
+            Self::Cache { origin, rule: why } => write!(f, "a value from {}: {why}", shown(origin)),
             Self::Full(full) => full.fmt(f),
-            Self::Wait { origin, free_in } => write!(
+            Self::Wait {
+                origin,
+                free_in: left,
+            } => write!(
                 f,
                 "{} can get the next request in {} s",
-                name(origin),
-                free_in.as_secs()
+                shown(origin),
+                left.as_secs()
             ),
             Self::Window { .. } => write!(
                 f,
@@ -136,7 +139,7 @@ impl fmt::Display for ValueError {
                 WINDOW.as_secs() / 60
             ),
             Self::Fault { origin, fault } => {
-                write!(f, "no value from {}: {fault:?}", name(origin))
+                write!(f, "no value from {}: {fault}", shown(origin))
             }
             Self::Stopped => f.write_str("the program stops"),
         }
@@ -383,7 +386,7 @@ impl Values {
     ) -> Vec<Result<Given, ValueError>> {
         let asked: Vec<_> = requests
             .iter()
-            .map(|request| self.name(mark, user, request))
+            .map(|request| self.name_request(mark, user, request))
             .collect();
         asked
             .into_iter()
@@ -407,7 +410,7 @@ impl Values {
     }
 
     /// Name `request`, and give its stored answer or the send that gets one.
-    fn name(
+    fn name_request(
         &self,
         mark: Mark,
         user: &str,
@@ -441,19 +444,19 @@ impl Values {
     /// # Errors
     ///
     /// [`ValueError`]; nothing is sent then.
-    pub fn start(&self, mark: Mark, id: RequestId) -> Result<Pending, ValueError> {
+    pub fn start_refresh(&self, mark: Mark, id: RequestId) -> Result<Pending, ValueError> {
         let mut state = self.shared.held();
         self.shared.current(&mut state, mark)?;
         self.shared.send(&mut state, mark, id)
     }
 
-    /// [`Values::start`], then wait.
+    /// [`Values::start_refresh`], then wait.
     ///
     /// # Errors
     ///
     /// [`ValueError`].
     pub fn refresh(&self, mark: Mark, id: RequestId) -> Result<Outcome, ValueError> {
-        self.start(mark, id)?.wait()
+        self.start_refresh(mark, id)?.wait()
     }
 
     /// The page `user` uses the values of `used`, the list of its last compile, and no
@@ -612,7 +615,7 @@ impl State {
     }
 
     /// The send of `job` is over.
-    fn end(&mut self, job: Job, result: Result<Outcome, ValueError>) {
+    fn finish_job(&mut self, job: Job, result: Result<Outcome, ValueError>) {
         let ours = self.flights.get(&job.id);
         if ours.is_some_and(|flight| Arc::ptr_eq(flight, &job.flight)) {
             self.flights.remove(&job.id);
@@ -680,7 +683,7 @@ impl Shared {
     fn work(&self) {
         let mut state = self.held();
         while !state.stopping {
-            match state.queue.take(self.clock.mono()) {
+            match state.queue.next_job(self.clock.mono()) {
                 Some(Taken::Send(origin, job)) => {
                     drop(state);
                     self.run(&origin, job);
@@ -688,7 +691,7 @@ impl Shared {
                 }
                 Some(Taken::Wait(job, free_in)) => {
                     let origin = job.request.url().origin();
-                    state.end(job, Err(ValueError::Wait { origin, free_in }));
+                    state.finish_job(job, Err(ValueError::Wait { origin, free_in }));
                 }
                 None => {
                     state = self
@@ -716,8 +719,10 @@ impl Shared {
         let current = match self.ready(&mut state, &job) {
             Ok(current) => current,
             Err(refused) => {
-                state.queue.done(origin, Health::Neutral, self.clock.mono());
-                state.end(job, Err(refused));
+                state
+                    .queue
+                    .job_done(origin, Health::Neutral, self.clock.mono());
+                state.finish_job(job, Err(refused));
                 self.changed.notify_all();
                 return;
             }
@@ -759,8 +764,8 @@ impl Shared {
             }
             Err(stale) => (Health::Neutral, Err(stale)),
         };
-        state.queue.done(origin, health, self.clock.mono());
-        state.end(job, result);
+        state.queue.job_done(origin, health, self.clock.mono());
+        state.finish_job(job, result);
         self.changed.notify_all();
     }
 

@@ -173,23 +173,23 @@ fn at_most_4_origins_send_at_one_time() {
     queue.push(origins[0].clone(), 10);
 
     for job in 0..4 {
-        assert_eq!(sent(queue.take(now)).1, job);
+        assert_eq!(sent(queue.next_job(now)).1, job);
     }
-    assert!(queue.take(now).is_none(), "the fifth origin waits");
-    queue.done(&origins[0], Health::Good, now);
-    assert_eq!(sent(queue.take(now)), (origins[4].clone(), 4));
-    assert!(queue.take(now).is_none(), "four origins send again");
-    queue.done(&origins[1], Health::Good, now);
-    assert_eq!(sent(queue.take(now)), (origins[0].clone(), 10));
+    assert!(queue.next_job(now).is_none(), "the fifth origin waits");
+    queue.job_done(&origins[0], Health::Good, now);
+    assert_eq!(sent(queue.next_job(now)), (origins[4].clone(), 4));
+    assert!(queue.next_job(now).is_none(), "four origins send again");
+    queue.job_done(&origins[1], Health::Good, now);
+    assert_eq!(sent(queue.next_job(now)), (origins[0].clone(), 10));
     assert_eq!(queue.queued(), 0);
 
     let mut one = OriginQueue::default();
     one.push(origins[0].clone(), 1);
     one.push(origins[0].clone(), 2);
-    assert_eq!(sent(one.take(now)).1, 1);
-    assert!(one.take(now).is_none(), "one request at a time");
-    one.done(&origins[0], Health::Good, now);
-    assert_eq!(sent(one.take(now)).1, 2);
+    assert_eq!(sent(one.next_job(now)).1, 1);
+    assert!(one.next_job(now).is_none(), "one request at a time");
+    one.job_done(&origins[0], Health::Good, now);
+    assert_eq!(sent(one.next_job(now)).1, 2);
 }
 
 /// A fault makes its origin wait 5 seconds, then twice as long each time, at most 15
@@ -204,24 +204,24 @@ fn the_wait_after_a_fault_doubles_up_to_15_minutes() {
     queue.push(a.clone(), 0);
     let mut waited = Vec::new();
     for job in 1..=11 {
-        sent(queue.take(now));
-        queue.done(&a, Health::Fault(None), now);
+        sent(queue.next_job(now));
+        queue.job_done(&a, Health::Fault(None), now);
         let wait = queue.wait(&a, now).unwrap();
         waited.push(wait.as_secs());
         queue.push(a.clone(), job);
-        assert_eq!(waits(queue.take(now + wait - tick)), tick);
+        assert_eq!(waits(queue.next_job(now + wait - tick)), tick);
         queue.push(a.clone(), job);
         now += wait;
     }
     assert_eq!(waited, [5, 10, 20, 40, 80, 160, 320, 640, 900, 900, 900]);
     assert_eq!(queue.wait(&b, now), None);
 
-    sent(queue.take(now));
-    queue.done(&a, Health::Good, now);
+    sent(queue.next_job(now));
+    queue.job_done(&a, Health::Good, now);
     assert_eq!(queue.wait(&a, now), None);
     queue.push(a.clone(), 12);
-    sent(queue.take(now));
-    queue.done(&a, Health::Fault(None), now);
+    sent(queue.next_job(now));
+    queue.job_done(&a, Health::Fault(None), now);
     assert_eq!(queue.wait(&a, now), Some(Duration::from_secs(5)));
 }
 
@@ -235,27 +235,27 @@ fn the_time_that_a_server_asks_for_stops_the_origin() {
     for health in [Health::Fault(Some(half)), Health::Asked(half)] {
         let mut queue = OriginQueue::<u32>::default();
         queue.push(a.clone(), 0);
-        sent(queue.take(now));
-        queue.done(&a, health, now);
+        sent(queue.next_job(now));
+        queue.job_done(&a, health, now);
         assert_eq!(queue.wait(&a, now), Some(half), "{health:?}");
         assert_eq!(queue.wait(&a, now + half), None, "{health:?}");
         queue.push(a.clone(), 1);
-        sent(queue.take(now + half));
-        queue.done(&a, Health::Neutral, now + half);
+        sent(queue.next_job(now + half));
+        queue.job_done(&a, Health::Neutral, now + half);
         assert_eq!(queue.wait(&a, now + half), None, "{health:?}");
         queue.push(a.clone(), 4);
-        sent(queue.take(now + half));
-        queue.done(&a, Health::Fault(None), now + half);
+        sent(queue.next_job(now + half));
+        queue.job_done(&a, Health::Fault(None), now + half);
         let first = Some(FIRST_WAIT);
         assert_eq!(queue.wait(&a, now + half), first, "after {health:?}");
     }
     let mut queue = OriginQueue::<u32>::default();
     queue.push(a.clone(), 2);
-    sent(queue.take(now));
-    queue.done(&a, Health::Asked(half), now);
+    sent(queue.next_job(now));
+    queue.job_done(&a, Health::Asked(half), now);
     queue.push(a.clone(), 3);
-    sent(queue.take(now + half));
-    queue.done(&a, Health::Fault(None), now + half);
+    sent(queue.next_job(now + half));
+    queue.job_done(&a, Health::Fault(None), now + half);
     assert_eq!(queue.wait(&a, now + half), Some(Duration::from_secs(5)));
 
     // A fault of one value does not end the count of the faults of its origin.
@@ -267,8 +267,8 @@ fn the_time_that_a_server_asks_for_stops_the_origin() {
         (Health::Fault(None), Some(2 * FIRST_WAIT)),
     ] {
         queue.push(a.clone(), 5);
-        sent(queue.take(at));
-        queue.done(&a, health, at);
+        sent(queue.next_job(at));
+        queue.job_done(&a, health, at);
         assert_eq!(queue.wait(&a, at), wait, "{health:?}");
         at += wait.unwrap_or_default();
     }
@@ -330,13 +330,16 @@ fn retry_after_counts_at_most_24_hours() {
     let start = Instant::now();
     let mut queue = OriginQueue::<u32>::default();
     queue.push(a.clone(), 0);
-    sent(queue.take(start));
-    queue.done(&a, Health::Fault(read(&["999999"])), start);
+    sent(queue.next_job(start));
+    queue.job_done(&a, Health::Fault(read(&["999999"])), start);
     let tick = Duration::from_millis(1);
     queue.push(a.clone(), 1);
-    assert_eq!(waits(queue.take(start + LONGEST_RETRY_AFTER - tick)), tick);
+    assert_eq!(
+        waits(queue.next_job(start + LONGEST_RETRY_AFTER - tick)),
+        tick
+    );
     queue.push(a.clone(), 2);
-    sent(queue.take(start + LONGEST_RETRY_AFTER));
+    sent(queue.next_job(start + LONGEST_RETRY_AFTER));
 }
 
 /// A page that shows the `id` of the value of `url`.

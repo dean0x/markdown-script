@@ -113,10 +113,10 @@ pub enum Health {
     Neutral,
 }
 
-/// A job that [`OriginQueue::take`] gives.
+/// A job that [`OriginQueue::next_job`] gives.
 #[derive(Debug)]
 pub enum Taken<J> {
-    /// Send it now. Call [`OriginQueue::done`] for its origin after the send.
+    /// Send it now. Call [`OriginQueue::job_done`] for its origin after the send.
     Send(Origin, J),
     /// Do not send it: its origin waits for this time.
     Wait(J, Duration),
@@ -162,7 +162,7 @@ impl<J> OriginQueue<J> {
     }
 
     /// The oldest job that can leave the queue at `now`, if any.
-    pub fn take(&mut self, now: Instant) -> Option<Taken<J>> {
+    pub fn next_job(&mut self, now: Instant) -> Option<Taken<J>> {
         let room = self.sending.len() < ORIGINS_AT_ONCE;
         let (place, wait) = self
             .jobs
@@ -182,7 +182,7 @@ impl<J> OriginQueue<J> {
     }
 
     /// The send of `origin` ended at `now` with `health`.
-    pub fn done(&mut self, origin: &Origin, health: Health, now: Instant) {
+    pub fn job_done(&mut self, origin: &Origin, health: Health, now: Instant) {
         self.sending.retain(|sending| sending != origin);
         let wait = match health {
             Health::Good => {

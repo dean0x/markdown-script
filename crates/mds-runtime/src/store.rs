@@ -161,6 +161,26 @@ pub enum Fault {
     Panic,
 }
 
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answer(BadAnswer::Transport(_)) => f.write_str("the server gave no answer"),
+            Self::Answer(BadAnswer::Status(status)) => {
+                write!(f, "the server answered with HTTP status {status}")
+            }
+            Self::Answer(BadAnswer::Redirect) => {
+                f.write_str("the server sent a redirect that is not followed")
+            }
+            Self::Answer(BadAnswer::Secret) => {
+                f.write_str("the answer holds a secret of this computer")
+            }
+            Self::Answer(_) => f.write_str("the answer can not be read"),
+            Self::Full(full) => full.fmt(f),
+            Self::Panic => f.write_str("the send stopped with a fault of this program"),
+        }
+    }
+}
+
 /// The fault of a value and when a send of it may go again.
 #[derive(Clone, Copy)]
 pub(crate) struct Trouble {
