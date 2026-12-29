@@ -481,8 +481,11 @@ The yes:
 
 The stop:
 
-- Ctrl-C, terminate and, on macOS and Linux, a closed terminal write the stop texts. Each page
+- Ctrl-C, terminate and a closed terminal or console window write the stop texts. Each page
   then says that it is not kept current.
+- When you close a console window, Windows gives the command about 5 seconds. A page that the
+  stop does not reach in this time keeps its end time or its day.
+- A sign-out or a shutdown of Windows is not covered: the stop texts can be missing.
 - A kill does not write them. Then the end time or the day on the page is the only safety.
 
 ### `mds start [FOLDER]`

@@ -3,6 +3,8 @@
 //! say what happens.
 
 mod ask_person;
+#[cfg(windows)]
+mod console_close;
 mod example;
 mod read_page;
 mod status;

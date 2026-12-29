@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal as _;
 use std::mem::discriminant;
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,9 +45,8 @@ fn ends_now(
     }
 }
 
-/// Take Ctrl-C, terminate and hang-up. The first one asks for a stop.
-fn take_signals() -> Result<Receiver<()>, MdsError> {
-    let (sent, signals) = sync_channel(1);
+/// Take Ctrl-C, terminate and hang-up. The first one asks for a stop on `sent`.
+fn take_signals(sent: SyncSender<()>) -> Result<(), MdsError> {
     let mut first = None;
     ctrlc::set_handler(move || {
         panic_in_handler("ctrlc");
@@ -59,8 +58,7 @@ fn take_signals() -> Result<Receiver<()>, MdsError> {
         // A full channel holds a stop already.
         let _ = sent.try_send(());
     })
-    .map_err(failed)?;
-    Ok(signals)
+    .map_err(failed)
 }
 
 /// Why the run ends.
@@ -249,7 +247,12 @@ pub(super) fn keep_current(
     refused: &[(String, String)],
     quiet: bool,
 ) -> Result<i32, MdsError> {
-    let signals = take_signals()?;
+    let (sent, signals) = sync_channel(1);
+    take_signals(sent.clone())?;
+    // After `ctrlc`, because Windows calls the last handler first. It is declared before
+    // the run, so its drop, which ends the wait of a close, comes after that of the run.
+    #[cfg(windows)]
+    let _close = super::console_close::take(sent).map_err(failed)?;
     let lines = Lines {
         folder,
         listed: grant.is_some(),

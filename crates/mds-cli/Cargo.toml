@@ -48,6 +48,10 @@ subtle = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
+[target.'cfg(windows)'.dependencies]
+# The close of a console window: `src/live/console_close.rs`.
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -58,3 +62,13 @@ rustls = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The pseudo console of `tests/console_close.rs`.
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
