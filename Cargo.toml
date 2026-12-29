@@ -75,6 +75,8 @@ similar = "3.1"
 # dependency edge and no package. Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT;
 # rust-version 1.63, within the workspace MSRV.
 rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
+# libc: test-only. The unix tests of mds-cli and mds-runtime send signals with it.
+libc = "0.2"
 # The sender of URL data entries (crates/mds-fetch). Pins are exact and soak-checked on
 # the crates.io API (2026-11-25; cut-off 2026-10-26). mds-core and mds-wasm never depend
 # on these crates (crates/mds-core/tests/supply_chain.rs).

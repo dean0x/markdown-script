@@ -57,4 +57,4 @@ rcgen = { workspace = true }
 rustls = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
