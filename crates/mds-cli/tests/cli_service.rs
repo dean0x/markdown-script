@@ -404,8 +404,10 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
                 let bytes = fs::read(&task).unwrap();
                 assert_eq!(&bytes[..2], [0xff, 0xfe], "UTF-16 with its mark");
                 let units: Vec<u16> = bytes[2..]
-                    .chunks_exact(2)
-                    .map(|two| u16::from_le_bytes([two[0], two[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|two| u16::from_le_bytes(*two))
                     .collect();
                 String::from_utf16(&units).unwrap()
             }
