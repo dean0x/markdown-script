@@ -20,8 +20,8 @@ fn env(base: &Path) -> impl FnMut(&str) -> Option<OsString> + '_ {
     }
 }
 
-/// Windows tells two folders apart by their creation time alone, and two folders of one
-/// clock tick have the same. So a test waits before and after it makes a folder.
+/// Windows gives a folder no number, only the time it was made, and folders of one clock
+/// tick share it. So a test waits before and after it makes a folder.
 fn settle() {
     if cfg!(windows) {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -366,6 +366,46 @@ fn a_folder_that_meets_a_held_folder_is_refused() {
     for folder in [&r, &p] {
         drop(lock(&world, folder, Starter::Window).unwrap());
     }
+}
+
+#[cfg(target_os = "macos")]
+fn made_at(folder: &Path, time: SystemTime) {
+    use std::os::macos::fs::FileTimesExt as _;
+
+    let times = fs::FileTimes::new().set_created(time);
+    fs::File::open(folder).unwrap().set_times(times).unwrap();
+}
+
+#[cfg(windows)]
+fn made_at(folder: &Path, time: SystemTime) {
+    use std::os::windows::fs::{FileTimesExt as _, OpenOptionsExt as _};
+
+    // The right to write the attributes, and the flag that a folder needs to open.
+    let folder = fs::OpenOptions::new()
+        .access_mode(0x0100)
+        .custom_flags(0x0200_0000)
+        .open(folder)
+        .unwrap();
+    let times = fs::FileTimes::new().set_created(time);
+    folder.set_times(times).unwrap();
+}
+
+/// Windows gives a folder no number, only the time it was made. Folders that were made at
+/// one time, the state folder among them, still do not meet.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn folders_made_at_one_time_do_not_meet() {
+    let _quiet = no_program_starts();
+    let world = World::new();
+    world.state();
+    let (notes, beside) = (world.folder("notes"), world.folder("beside"));
+    let time = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for folder in [&world.root(), &notes, &beside] {
+        made_at(folder, time);
+        assert_eq!(fs::metadata(folder).unwrap().created().unwrap(), time);
+    }
+    let _notes = lock(&world, &notes, Starter::Window).unwrap();
+    let _beside = lock(&world, &beside, Starter::Window).unwrap();
 }
 
 /// The one subfolder of a world with one live folder.

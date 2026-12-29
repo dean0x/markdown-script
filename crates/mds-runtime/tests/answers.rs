@@ -1068,12 +1068,13 @@ fn a_new_end_of_the_list_keeps_its_version() {
 
     pass(&site, &publisher, 49);
     ops.server.wait_for(2);
-    for _ in 0..200 {
-        settle(&publisher);
-        if shown(&publisher, "deploy").end != before.end {
-            break;
-        }
+    // The server has the request. When its answer lands is not seen here.
+    let limit = Instant::now() + LIMIT;
+    while shown(&publisher, "deploy").end == before.end {
+        assert!(Instant::now() < limit, "the list got no new end");
+        std::thread::sleep(Duration::from_millis(5));
         publisher.wake();
+        settle(&publisher);
     }
 
     let after = shown(&publisher, "deploy");

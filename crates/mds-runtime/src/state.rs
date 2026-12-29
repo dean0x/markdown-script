@@ -290,7 +290,7 @@ impl StateFolder {
         Ok(
             read_record(&state.file("record.json")).map(|record| LiveFolder {
                 path,
-                identity: record.identity,
+                identity: identity_of(&record.identity).to_owned(),
                 state,
                 all: self.live.clone(),
             }),
@@ -338,7 +338,8 @@ impl StateFolder {
         }
         let state = self.live.child(&folder_name(&path))?;
         write_record(&state, &chain)?;
-        let identity = chain.into_iter().next().ok_or_else(unidentified)?;
+        let mark = chain.first().ok_or_else(unidentified)?;
+        let identity = identity_of(mark).to_owned();
         Ok(LiveFolder {
             path,
             identity,
@@ -660,7 +661,7 @@ fn waited_lock(target: &WriteTarget, create: bool) -> Result<Option<Locked>, Sta
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u32,
-    /// [`DirIdentity::record_text`] of the live folder.
+    /// The mark of the live folder ([`mark_of`]).
     identity: String,
     /// The same of each folder around it, the nearest first.
     parents: Vec<String>,
@@ -720,7 +721,7 @@ fn unidentified() -> StateError {
     StateError::Folder("cannot identify the folder".to_owned())
 }
 
-/// The canonical form of the folder `path`, and the identity of it and of each folder
+/// The canonical form of the folder `path`, and the mark of it and of each folder
 /// around it.
 fn chain(path: &Path) -> Result<(PathBuf, Vec<String>), StateError> {
     let path = fs::canonicalize(path).map_err(|e| StateError::Folder(safe_inline(io_cause(&e))))?;
@@ -734,13 +735,13 @@ fn chain(path: &Path) -> Result<(PathBuf, Vec<String>), StateError> {
             .ok_or_else(|| {
                 StateError::Folder("it is not a folder that can be identified".to_owned())
             })?;
-        chain.push(identity);
+        chain.push(mark_of(identity, folder));
     }
     Ok((path, chain))
 }
 
 /// How the folder of the chain `held` stands to the folder of the chain `new`, by the
-/// identity of each folder and of each folder around it. `None`: they do not meet.
+/// mark of each folder and of each folder around it. `None`: they do not meet.
 fn relation(held: &[String], new: &[String]) -> Option<Relation> {
     let (held_folder, new_folder) = (held.first()?, new.first()?);
     if held_folder == new_folder {
@@ -752,6 +753,27 @@ fn relation(held: &[String], new: &[String]) -> Option<Relation> {
     } else {
         None
     }
+}
+
+/// The mark of the folder at the canonical path `path` with the identity `identity`, by
+/// which two folders are told to meet.
+fn mark_of(identity: String, path: &Path) -> String {
+    if cfg!(windows) {
+        timed_mark(&identity, path)
+    } else {
+        identity
+    }
+}
+
+/// The mark where the identity is only the time the folder was made, as on Windows:
+/// folders made in one clock tick share it, so the path is a part of the mark.
+fn timed_mark(identity: &str, path: &Path) -> String {
+    format!("{identity}|{}", folder_name(path))
+}
+
+/// The identity in a mark.
+fn identity_of(mark: &str) -> &str {
+    mark.split_once('|').map_or(mark, |(identity, _)| identity)
 }
 
 /// The name of the subfolder of the folder at the canonical path `path`.
@@ -771,4 +793,35 @@ fn state_failure(failure: &PrivateIo) -> StateError {
         }
         PrivateIo::Io(e) | PrivateIo::NotSynced(e) => safe_inline(io_cause(e)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows gives a folder no number: folders made in one clock tick have one
+    /// identity. So its marks alone must tell how two folders stand to each other.
+    #[test]
+    fn folders_made_at_one_time_meet_only_by_their_paths() {
+        let chain = |path: &str| -> Vec<String> {
+            Path::new(path)
+                .ancestors()
+                .map(|folder| timed_mark("7.000000000", folder))
+                .collect()
+        };
+        let notes = chain("/a/notes");
+        assert_eq!(relation(&chain("/a/state"), &notes), None);
+        assert_eq!(relation(&notes, &notes), Some(Relation::Same));
+        assert_eq!(
+            relation(&notes, &chain("/a/notes/sub")),
+            Some(Relation::Inside)
+        );
+        assert_eq!(
+            relation(&chain("/a/notes/sub"), &notes),
+            Some(Relation::Around)
+        );
+        // A folder that was made again at the same path is another folder.
+        assert_ne!(timed_mark("8.000000000", Path::new("/a/notes")), notes[0]);
+        assert_eq!(identity_of(&notes[0]), "7.000000000");
+    }
 }

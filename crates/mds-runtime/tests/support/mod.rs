@@ -221,8 +221,8 @@ impl Gate {
 
 // ── Folders ─────────────────────────────────────────────────────────────────
 
-/// Windows tells two folders apart by their creation time alone, and two folders of one
-/// clock tick have the same. So a test waits before and after it makes a folder.
+/// Windows gives a folder no number, only the time it was made, and folders of one clock
+/// tick share it. So a test waits before and after it makes a folder.
 fn settle() {
     if cfg!(windows) {
         std::thread::sleep(std::time::Duration::from_millis(20));
