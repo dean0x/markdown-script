@@ -130,7 +130,7 @@ pub(crate) fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     /// The bytes of the block that is not full yet.
     pending: [u8; BLOCK],
@@ -141,7 +141,7 @@ struct Sha256 {
 }
 
 impl Sha256 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: INITIAL,
             pending: [0; BLOCK],
@@ -150,7 +150,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&mut self, data: &[u8]) {
         self.length = self.length.wrapping_add(data.len() as u64);
         let mut data = data;
         if self.filled > 0 {
@@ -177,7 +177,7 @@ impl Sha256 {
         self.filled = tail.len();
     }
 
-    fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(mut self) -> [u8; 32] {
         let bits = self.length.wrapping_mul(8).to_be_bytes();
         let mut last = self.pending;
         for (index, slot) in last.iter_mut().enumerate().skip(self.filled) {

@@ -200,7 +200,8 @@ fn a_joined_request_holds_what_each_entry_reads() {
         Err(BadAnswer::Status(404))
     );
     // Another request changes nothing.
-    let mut other = first_request("{url: 'https://a.example/other'}", &listed);
+    let entry = "{url: 'https://a.example/other'}";
+    let mut other = first_request(entry, &context(Some(entry)));
     other.join(&first_request(JSON, &listed));
     assert_eq!(other.sends().len(), 1);
 }

@@ -1,10 +1,12 @@
-//! What the request of each URL entry sends, as names and origins. It never holds a value.
+//! What the request of each URL entry sends, as names, origins and hashes of its fixed
+//! text. It never holds a value or a text of a request.
 //!
 //! The list comes from the resolved declarations, before any read or send: each
 //! reference of a request is followed to the source of its value, also through other
 //! entries.
 
-use super::decl::{HeaderSource, RequestTemplate, Source};
+use super::decl::{BodyNode, BodyTemplate, HeaderSource, RequestTemplate, Source};
+use super::digest::Sha256;
 use super::graph::{Graph, Node};
 use super::request::Method;
 use super::resolve::{self, Chain};
@@ -43,9 +45,136 @@ pub enum SentSource {
     Frontmatter { module: String, name: String },
 }
 
+/// The SHA-256 hashes of the fixed text of a request, one for each part: the text of its
+/// declaration as it is written, with its `{{…}}` references. A hash is never the text.
+///
+/// This type is `#[non_exhaustive]`: obtain values from [`FixedText::new`] and the list
+/// functions.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedText {
+    /// The URL before its first `?`.
+    pub address: [u8; 32],
+    /// The URL after its first `?`.
+    pub query: [u8; 32],
+    /// The header names and values. A secret header gives its literal prefix and the
+    /// name of its secret.
+    pub headers: [u8; 32],
+    /// The body.
+    pub body: [u8; 32],
+}
+
+impl FixedText {
+    /// Hashes that a host kept, as a record of the list functions gave them.
+    #[must_use]
+    pub fn new(address: [u8; 32], query: [u8; 32], headers: [u8; 32], body: [u8; 32]) -> Self {
+        Self {
+            address,
+            query,
+            headers,
+            body,
+        }
+    }
+
+    /// The hashes of the request that `template` declares. Each part has its own domain,
+    /// and each text and list gives its length first, so two declarations that differ
+    /// never give one input.
+    fn of(template: &RequestTemplate) -> Self {
+        let (address, query) = match template.url.split_once('?') {
+            Some((address, query)) => (address, Some(query)),
+            None => (template.url.as_str(), None),
+        };
+        Self {
+            address: Hashed::part(b"mds fixed address 1\0").text(address).end(),
+            query: match query {
+                Some(query) => Hashed::part(b"mds fixed query 1\0").tag(1).text(query),
+                None => Hashed::part(b"mds fixed query 1\0").tag(0),
+            }
+            .end(),
+            headers: headers_hash(template),
+            body: match &template.body {
+                None => Hashed::part(b"mds fixed body 1\0").tag(0),
+                Some(BodyTemplate::Text(text)) => {
+                    Hashed::part(b"mds fixed body 1\0").tag(1).text(text)
+                }
+                Some(BodyTemplate::Json(node)) => {
+                    Hashed::part(b"mds fixed body 1\0").tag(2).node(node)
+                }
+            }
+            .end(),
+        }
+    }
+}
+
+fn headers_hash(template: &RequestTemplate) -> [u8; 32] {
+    let mut hashed = Hashed::part(b"mds fixed headers 1\0").count(template.headers.len());
+    for header in &template.headers {
+        hashed = hashed.text(&header.name);
+        hashed = match &header.value {
+            HeaderSource::Text(text) => hashed.tag(0).text(text),
+            HeaderSource::Secret { name, prefix } => hashed.tag(1).text(prefix).text(name),
+        };
+    }
+    hashed.end()
+}
+
+/// The input of one hash, given piece by piece, so no copy of the text is made.
+struct Hashed(Sha256);
+
+impl Hashed {
+    fn part(domain: &[u8]) -> Self {
+        let mut state = Sha256::new();
+        state.update(domain);
+        Self(state)
+    }
+
+    /// The kind of what comes next.
+    fn tag(mut self, tag: u8) -> Self {
+        self.0.update(&[tag]);
+        self
+    }
+
+    fn count(mut self, count: usize) -> Self {
+        self.0.update(&(count as u64).to_le_bytes());
+        self
+    }
+
+    fn text(self, text: &str) -> Self {
+        let mut hashed = self.count(text.len());
+        hashed.0.update(text.as_bytes());
+        hashed
+    }
+
+    /// One value of a mapping body. The parser bounds the depth of the tree.
+    fn node(self, node: &BodyNode) -> Self {
+        match node {
+            BodyNode::Map(entries) => entries
+                .iter()
+                .fold(self.tag(0).count(entries.len()), |hashed, (key, value)| {
+                    hashed.text(key).node(value)
+                }),
+            BodyNode::List(items) => items
+                .iter()
+                .fold(self.tag(1).count(items.len()), Self::node),
+            BodyNode::Text(text) => self.tag(2).text(text),
+            BodyNode::Bool(flag) => self.tag(3).tag(u8::from(*flag)),
+            BodyNode::Number(number) => {
+                let mut hashed = self.tag(4);
+                hashed.0.update(&number.to_bits().to_le_bytes());
+                hashed
+            }
+            BodyNode::Null => self.tag(5),
+        }
+    }
+
+    fn end(self) -> [u8; 32] {
+        self.0.finish()
+    }
+}
+
 /// What the request of one URL entry sends: the file that declares the entry, the entry,
-/// the origin, the method, the secret names and each source of a value in its URL,
-/// headers and body.
+/// the origin, the method, the secret names, each source of a value in its URL, headers
+/// and body, and the hashes of its fixed text.
 ///
 /// This type is `#[non_exhaustive]`: obtain values from [`EntrySends::new`] and the list
 /// functions, such as [`list_sends_native_fs`](crate::list_sends_native_fs).
@@ -60,10 +189,14 @@ pub struct EntrySends {
     /// The names of the secrets of the secret headers.
     pub secrets: Vec<String>,
     pub sources: Vec<SentSource>,
+    /// The hashes of the fixed text of the request. The list functions always give them.
+    /// A record with none covers each fixed text.
+    pub fixed_text: Option<FixedText>,
 }
 
 impl EntrySends {
-    /// An entry that sends no secret and no value of a source.
+    /// An entry that sends no secret and no value of a source. The record names no fixed
+    /// text, so it covers each fixed text.
     #[must_use]
     pub fn new(
         module: impl Into<String>,
@@ -78,6 +211,7 @@ impl EntrySends {
             method,
             secrets: Vec::new(),
             sources: Vec::new(),
+            fixed_text: None,
         }
     }
 
@@ -93,11 +227,25 @@ impl EntrySends {
         Self { sources, ..self }
     }
 
+    /// The same entry with these hashes of its fixed text.
+    #[must_use]
+    pub fn with_fixed_text(self, fixed_text: FixedText) -> Self {
+        Self {
+            fixed_text: Some(fixed_text),
+            ..self
+        }
+    }
+
     /// This record names the file, the entry, the origin and the method of `other`, and
-    /// each secret and source that `other` sends.
+    /// each secret and source that `other` sends. A record with hashes of its fixed text
+    /// ([`EntrySends::fixed_text`]) covers only a record with the same hashes. A record
+    /// with none, as [`EntrySends::new`] gives it, covers each fixed text.
     #[must_use]
     pub fn covers(&self, other: &Self) -> bool {
         self.same_request(other)
+            && self
+                .fixed_text
+                .is_none_or(|fixed| other.fixed_text == Some(fixed))
             && other.secrets.iter().all(|name| self.secrets.contains(name))
             && other
                 .sources
@@ -115,9 +263,13 @@ impl EntrySends {
 }
 
 /// Add `sends` to `list`. One file can be resolved more than once in a compile (as a
-/// base and through its child), so the same request joins its names.
+/// base and through its child), so the same request joins its names. A request with other
+/// fixed text is another one.
 pub(crate) fn add(list: &mut Vec<EntrySends>, sends: EntrySends) {
-    let Some(known) = list.iter_mut().find(|known| known.same_request(&sends)) else {
+    let Some(known) = list
+        .iter_mut()
+        .find(|known| known.same_request(&sends) && known.fixed_text == sends.fixed_text)
+    else {
         list.push(sends);
         return;
     };
@@ -152,7 +304,8 @@ pub(crate) fn entry_sends<'g>(
     mem: &mut MemBudget,
 ) -> Result<Option<EntrySends>, MdsError> {
     let origin = literal_origin(&template.url, mem)?;
-    let mut sends = EntrySends::new(node.module, &node.entry.name, origin, template.method);
+    let mut sends = EntrySends::new(node.module, &node.entry.name, origin, template.method)
+        .with_fixed_text(FixedText::of(template));
     charge(
         mem,
         size_of::<EntrySends>() + node.module.len() + node.entry.name.len(),
@@ -280,6 +433,24 @@ mod tests {
     use super::*;
     use crate::data::{decl, graph};
     use crate::VirtualFs;
+
+    /// Two records of one request join their names only with the same fixed text: a
+    /// record of other text stays its own.
+    #[test]
+    fn only_records_of_one_fixed_text_join() {
+        let origin = crate::AllowItem::parse("a.example").unwrap().origin();
+        let record = |byte: u8, secret: &str| {
+            EntrySends::new("main.mds", "u", origin.clone(), Method::Get)
+                .with_secrets(vec![secret.to_owned()])
+                .with_fixed_text(FixedText::new([byte; 32], [0; 32], [0; 32], [0; 32]))
+        };
+        let mut list = Vec::new();
+        add(&mut list, record(1, "A"));
+        add(&mut list, record(1, "B"));
+        add(&mut list, record(2, "C"));
+        let secrets: Vec<&[String]> = list.iter().map(|sends| &sends.secrets[..]).collect();
+        assert_eq!(secrets, [&["A", "B"][..], &["C"][..]]);
+    }
 
     /// A name that the graph accepts as a frontmatter value, but that no file of the
     /// chain declares, has no known source: there is no record to permit. Control: a

@@ -533,11 +533,12 @@ impl NetworkPolicy {
 
     /// Hold each request to a closed list: a request passes only when one record of the
     /// list names its file, entry, origin and method, and each secret and source that it
-    /// sends ([`EntrySends::covers`]). The core refuses each other request at the
-    /// `closed-list` check before any send and before a stored response is used, and a
-    /// redirect hop to an origin that no record of the entry names before the hop is
-    /// sent. A list only narrows: each other check stays, and a policy with more than
-    /// one list needs each of them to permit a request. An empty list permits none.
+    /// sends, with the same fixed text when the record has its hashes
+    /// ([`EntrySends::covers`]). The core refuses each other request at the
+    /// `closed-list` check before any send and before a stored response is used, and,
+    /// before the hop is sent, a redirect hop to an origin that no such record of the
+    /// entry names. A list only narrows: each other check stays, and a policy with more
+    /// than one list needs each of them to permit a request. An empty list permits none.
     ///
     /// Get the records of a template from
     /// [`list_sends_native_fs`](crate::list_sends_native_fs).

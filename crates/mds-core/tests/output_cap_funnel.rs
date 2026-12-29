@@ -336,7 +336,7 @@ fn check_budget_source(name: &str, raw: &str) -> Result<(), String> {
                     "dependency_dirs: cache",
                     "fn page_read_set_with_memo(",
                     "pub use data::request::DeclaredCache;",
-                    "pub use data::sends::{EntrySends, SentSource};",
+                    "pub use data::sends::{EntrySends, FixedText, SentSource};",
                     "pub use data::step::{BadAnswer, UsedRequest};",
                     "pub fn safe_line(value: &str) -> Result<String, MdsError> {",
                     "pub fn header_end(source: &str) -> Option<usize> {",

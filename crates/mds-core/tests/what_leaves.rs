@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use mds::{
     list_sends_virtual_fs, AllowItem, CompileOptions, EntrySends, FetchContext, FetchState,
-    MdsError, Method, NativeFs, NetworkPolicy, Request, Response, RunKey, Secret, SecretValue,
-    SentSource, Step, Value, VirtualFs,
+    FixedText, MdsError, Method, NativeFs, NetworkPolicy, Request, Response, RunKey, Secret,
+    SecretValue, SentSource, Step, Value, VirtualFs,
 };
 
 fn files(files: &[(&str, &str)]) -> VirtualFs {
@@ -281,6 +281,42 @@ fn assert_not_listed(result: Result<Step, MdsError>, reason: &str) {
     );
 }
 
+/// A request with fixed text in each part of it.
+const FIXED: &str = "---
+data:
+  cfg: ./cfg.json
+  u:
+    url: https://a.example/path/{{cfg.id}}?q=fixed&r={{cfg.id}}
+    method: POST
+    headers:
+      x-name: value {{cfg.id}}
+      authorization: {secret: KEY, prefix: 'Bearer '}
+    body:
+      k: text
+      list: [1, true, null]
+---
+{{u}}
+";
+
+/// One change of the fixed text in each part of [`FIXED`].
+const FIXED_TEXT_CHANGES: [(&str, &str); 9] = [
+    ("/path/", "/other/"),
+    ("q=fixed", "q=other"),
+    ("x-name:", "x-other:"),
+    ("value {{", "worth {{"),
+    ("'Bearer '", "'Token '"),
+    ("k: text", "k: word"),
+    ("k: text", "j: text"),
+    ("[1, true, null]", "[1, false, null]"),
+    ("r={{cfg.id}}", "r=1&s={{cfg.id}}"),
+];
+
+/// `text` with its one `old` replaced by `new`.
+fn change(text: &str, old: &str, new: &str) -> String {
+    assert_eq!(text.matches(old).count(), 1, "{old}");
+    text.replace(old, new)
+}
+
 const NOT_LISTED: &str = "the request is not in the closed list";
 const REDIRECT_NOT_LISTED: &str = "the redirect target is not in the closed list";
 
@@ -382,8 +418,17 @@ fn a_redirect_to_an_origin_outside_the_list_stops() {
         REDIRECT_NOT_LISTED,
     );
     let mut list = listed(approved);
+    // A hop keeps the fixed text of its entry, so a record of other text for the other
+    // origin does not permit it.
     let elsewhere = "---\ndata:\n  u: https://b.example/a\n---\n{{u}}\n";
-    list.extend(listed(elsewhere));
+    let other_text = [list.clone(), listed(elsewhere)].concat();
+    assert_not_listed(
+        step(approved, policy().with_closed_list(other_text), &other),
+        REDIRECT_NOT_LISTED,
+    );
+    let mut also = list[0].clone();
+    also.origin = AllowItem::parse("b.example").unwrap().origin();
+    list.push(also);
     let next = need(step(approved, policy().with_closed_list(list), &other));
     assert_eq!(next[0].url().origin().to_string(), "https://b.example");
 }
@@ -418,6 +463,169 @@ fn a_shared_redirect_chain_is_held_to_each_record() {
         step(main, policy().with_closed_list(list), &state),
         REDIRECT_NOT_LISTED,
     );
+}
+
+/// The closed list alone, with no check of the host before it, stops a request whose
+/// fixed text is not the text of the list: nothing of it is needed. Control: the list of
+/// the changed template permits it.
+#[test]
+fn a_closed_list_stops_a_request_with_other_fixed_text() {
+    let empty = FetchState::new();
+    for (old, new) in FIXED_TEXT_CHANGES {
+        let changed = change(FIXED, old, new);
+        assert_not_listed(step(&changed, closed(FIXED), &empty), NOT_LISTED);
+        assert_eq!(need(step(&changed, closed(&changed), &empty)).len(), 1);
+    }
+}
+
+/// The parts of the fixed text of `u` in `main`: address, query, headers, body.
+fn parts(main: &str) -> [[u8; 32]; 4] {
+    let list = listed(main);
+    let fixed = entry(&list, "u")
+        .fixed_text
+        .expect("the list gives the hashes");
+    [fixed.address, fixed.query, fixed.headers, fixed.body]
+}
+
+/// The parts of `changed` that are not those of `main`.
+fn changed_parts(main: &str, changed: &str) -> Vec<&'static str> {
+    let names = ["address", "query", "headers", "body"];
+    let pairs = parts(main).into_iter().zip(parts(changed));
+    names
+        .into_iter()
+        .zip(pairs)
+        .filter_map(|(name, (old, new))| (old != new).then_some(name))
+        .collect()
+}
+
+/// Each part has its own hash, over the text as it is written, so a change of a part
+/// changes that hash alone, and a reference that moves is a change too.
+#[test]
+fn each_part_of_the_fixed_text_has_its_own_hash() {
+    let expected: [&[&str]; 9] = [
+        &["address"],
+        &["query"],
+        &["headers"],
+        &["headers"],
+        &["headers"],
+        &["body"],
+        &["body"],
+        &["body"],
+        &["query"],
+    ];
+    for ((old, new), parts) in FIXED_TEXT_CHANGES.into_iter().zip(expected) {
+        assert_eq!(
+            changed_parts(FIXED, &change(FIXED, old, new)),
+            parts,
+            "{new}"
+        );
+    }
+    let others: [(&str, &str, &[&str]); 5] = [
+        ("secret: KEY", "secret: OTHER", &["headers"]),
+        ("path/{{cfg.id}}?", "path{{cfg.id}}/?", &["address"]),
+        ("/{{cfg.id}}?q", "/x?q", &["address"]),
+        ("?q=fixed&r={{cfg.id}}", "", &["query"]),
+        (
+            "    body:\n      k: text\n      list: [1, true, null]\n",
+            "",
+            &["body"],
+        ),
+    ];
+    for (old, new, parts) in others {
+        assert_eq!(
+            changed_parts(FIXED, &change(FIXED, old, new)),
+            parts,
+            "{new}"
+        );
+    }
+}
+
+/// A change of prose, of a value rule, of the layout of the YAML or of an entry that
+/// sends nothing keeps each hash. Control: the list of the request has the hashes.
+#[test]
+fn a_change_that_is_not_in_the_request_keeps_the_hashes() {
+    let changes = [
+        ("{{u}}\n", "Other prose {{u}}\n"),
+        ("    method: POST\n", "    method: POST\n    accept: text\n"),
+        (
+            "    method: POST\n",
+            "    method: POST\n    envelope: true\n",
+        ),
+        ("    method: POST\n", "    method: POST # a comment\n\n"),
+        ("k: text", "k:    \"text\""),
+        ("[1, true, null]", "[ 1,  true,  null ]"),
+        (
+            "  cfg: ./cfg.json\n",
+            "  cfg: ./cfg.json\n  more: ./private.json\n",
+        ),
+    ];
+    for (old, new) in changes {
+        let changed = change(FIXED, old, new);
+        assert_eq!(changed_parts(FIXED, &changed), [""; 0], "{new}");
+        assert_eq!(listed(FIXED), listed(&changed), "{new}");
+        assert_eq!(
+            need(step(&changed, closed(FIXED), &FetchState::new())).len(),
+            1
+        );
+    }
+    let get = "---\ndata:\n  u: {url: 'https://a.example/a', cache: 1h}\n---\n{{u}}\n";
+    assert_eq!(
+        changed_parts(get, &change(get, "cache: 1h", "cache: 2h")),
+        [""; 0]
+    );
+}
+
+/// Two requests whose texts join to the same string give other hashes.
+#[test]
+fn texts_that_join_alike_give_other_hashes() {
+    let post = |rest: &str| {
+        format!(
+            "---\ndata:\n  u:\n    url: https://a.example/a\n    method: POST\n{rest}---\n{{{{u}}}}\n"
+        )
+    };
+    let pairs = [
+        ("    headers: {a: bc}\n", "    headers: {ab: c}\n"),
+        ("    headers: {a: b, c: d}\n", "    headers: {a: bcd}\n"),
+        ("    body: {a: [b, c]}\n", "    body: {a: [bc]}\n"),
+        ("    body: {a: [x, [y]]}\n", "    body: {a: [[x], y]}\n"),
+        ("    body: {a: {b: c}}\n", "    body: {a: {}, b: c}\n"),
+        ("    body: {a: '1'}\n", "    body: {a: 1}\n"),
+        ("    body: {a: 'true'}\n", "    body: {a: true}\n"),
+        ("    body: {a: ''}\n", "    body: {a: null}\n"),
+        ("    body: 'x'\n", "    body: {x: null}\n"),
+        ("    body: ''\n", ""),
+        ("    headers: {a: ''}\n", ""),
+    ];
+    for (one, other) in pairs {
+        assert_ne!(parts(&post(one)), parts(&post(other)), "{one} {other}");
+    }
+    let secret = |name: &str, prefix: &str| {
+        post(&format!(
+            "    headers:\n      authorization: {{secret: {name}, prefix: '{prefix}'}}\n"
+        ))
+    };
+    assert_ne!(parts(&secret("KEY", "ab")), parts(&secret("bKEY", "a")));
+}
+
+/// A record with hashes covers only the same hashes. A record with none, as a host
+/// makes it with `EntrySends::new`, covers each fixed text. The hashes are no text.
+#[test]
+fn a_record_with_hashes_covers_only_its_own_text() {
+    let changed = change(FIXED, "q=fixed", "q=other");
+    let (list, other) = (listed(FIXED), listed(&changed));
+    let (one, two) = (entry(&list, "u"), entry(&other, "u"));
+    assert!(one.covers(one));
+    assert!(!one.covers(two) && !two.covers(one));
+    let mut any = one.clone();
+    any.fixed_text = None;
+    assert!(any.covers(one) && any.covers(two));
+    assert!(!one.covers(&any), "a record with hashes needs hashes");
+    let kept = one.fixed_text.unwrap();
+    let again = EntrySends::new("main.mds", "u", one.origin.clone(), Method::Post).with_fixed_text(
+        FixedText::new(kept.address, kept.query, kept.headers, kept.body),
+    );
+    assert_eq!(again.fixed_text, one.fixed_text);
+    assert!(!format!("{one:?}").contains("q=fixed"), "{one:?}");
 }
 
 /// A list only narrows: it permits nothing that the allow list refuses, and a second

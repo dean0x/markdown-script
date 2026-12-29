@@ -94,7 +94,7 @@ pub use data::request::{
     USER_AGENT,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use data::sends::{EntrySends, SentSource};
+pub use data::sends::{EntrySends, FixedText, SentSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use data::step::{BadAnswer, UsedRequest};
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
