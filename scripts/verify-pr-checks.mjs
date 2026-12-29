@@ -165,6 +165,7 @@ export const EXPECTED_CONTEXTS = [
   'examples/ gitignore coverage',
   'Python — wheel install smoke',
   'Rust — clippy, test (windows-latest)',
+  'Rust — test (macos-latest)',
   DEPENDENCY_POLICY_CONTEXT,
 ];
 

@@ -784,14 +784,43 @@ fn builtin_sort(args: &[Value]) -> Result<Value, MdsError> {
         }
     }
     // Equal elements have identical values, including the bit patterns of numbers.
-    let mut sorted = arr.to_vec();
-    sorted.sort_unstable_by(|a, b| match (a, b) {
-        (Value::String(a), Value::String(b)) => a.cmp(b),
-        (Value::Number(a), Value::Number(b)) => a.total_cmp(b),
-        (Value::Date(a), Value::Date(b)) => a.cmp(b),
-        _ => unreachable!(),
-    });
-    Ok(Value::Array(sorted))
+    // Both sorts use a type that the crate sorts elsewhere, so they add no sort code.
+    if matches!(first, Value::String(_)) {
+        let mut texts: Vec<&String> = arr
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        texts.sort_unstable();
+        return Ok(Value::Array(
+            texts.into_iter().cloned().map(Value::String).collect(),
+        ));
+    }
+    let mut keys: Vec<(u64, usize)> = arr
+        .iter()
+        .enumerate()
+        .map(|(at, item)| match item {
+            Value::Date(date) => (u64::from(date.ordinal().unsigned_abs()), at),
+            Value::Number(n) => (total_order_key(*n), at),
+            _ => (0, at),
+        })
+        .collect();
+    keys.sort_unstable();
+    Ok(Value::Array(
+        keys.into_iter().map(|(_, at)| arr[at].clone()).collect(),
+    ))
+}
+
+/// Give a key whose integer order is the order of `f64::total_cmp`.
+fn total_order_key(n: f64) -> u64 {
+    let bits = n.to_bits();
+    if n.is_sign_negative() {
+        !bits
+    } else {
+        bits | 1 << 63
+    }
 }
 
 /// Produce a type-discriminated key for use in `builtin_unique`'s seen-set.
@@ -1537,6 +1566,35 @@ mod tests {
 
     #[test]
     fn sort_numbers_ascending() {
+        let edges = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            5e-324,
+            -5e-324,
+            1.0,
+            0.0,
+            -0.0,
+        ];
+        let mut expected = edges;
+        expected.sort_by(f64::total_cmp);
+        let Value::Array(sorted) = call_builtin("sort", &[num_arr(&edges)]).unwrap() else {
+            panic!("sort() must return an array");
+        };
+        let bits: Vec<u64> = sorted
+            .iter()
+            .map(|item| match item {
+                Value::Number(n) => n.to_bits(),
+                other => panic!("not a number: {other:?}"),
+            })
+            .collect();
+        assert_eq!(bits, expected.map(f64::to_bits));
+
         let result = call_builtin("sort", &[num_arr(&[3.0, 1.0, 2.0])]).unwrap();
         assert_eq!(result, num_arr(&[1.0, 2.0, 3.0]));
     }

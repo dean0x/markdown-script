@@ -58,6 +58,7 @@ fn markdown_marks_at_the_start_and_in_the_middle() {
     for (raw, safe, middle) in [
         ("a\r\nb\nc", "a b c", "a b c"),
         ("[ref]: place", r"\[ref]: place", r"\[ref]: place"),
+        ("```lang", r"\`\`\`lang", r"\`\`\`lang"),
         ("[open", r"\[open", r"\[open"),
         (
             "[link](place) [x][ref",
@@ -202,6 +203,7 @@ fn code_checks_where_a_block_is_printed_but_not_where_it_is_held() {
         "@for item in x:\n- {{code(item)}}\n@end",
         "@if x:\n> {{code(x)}}\n@end",
         "@message user:\n- {{code(x)}}\n@end",
+        "@define f(p):\n{{code(p)}}\n@end\n> {{f(x)}}",
         "@define inner(p):\n{{code(p)}}\n@end\n@define outer(p):\n{{inner(p)}}\n@end\n- {{outer(x)}}",
     ] {
         let error = compile_error(body, json!(["text"]));
