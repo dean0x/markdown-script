@@ -5,6 +5,8 @@
 //! reference of a request is followed to the source of its value, also through other
 //! entries.
 
+use std::collections::BTreeMap;
+
 use super::decl::{BodyNode, BodyTemplate, HeaderSource, RequestTemplate, Source};
 use super::digest::Sha256;
 use super::graph::{Graph, Node};
@@ -13,7 +15,7 @@ use super::resolve::{self, Chain};
 use super::step::literal_origin;
 use super::url::Origin;
 use super::DataLabel;
-use crate::ask::Questions;
+use crate::ask::{ChoiceSource, Questions};
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::scope::VarLayer;
 use crate::{FileSystem, MdsError};
@@ -46,10 +48,11 @@ pub enum SentSource {
 }
 
 /// The SHA-256 hashes of the fixed text of a request, one for each part: the text of its
-/// declaration as it is written, with its `{{…}}` references. A hash is never the text.
+/// declaration as it is written, with its `{{…}}` references, and where the choices of its
+/// questions come from. A hash is never the text.
 ///
-/// This type is `#[non_exhaustive]`: obtain values from [`FixedText::new`] and the list
-/// functions.
+/// This type is `#[non_exhaustive]`: obtain values from [`FixedText::new`],
+/// [`FixedText::with_choices`] and the list functions.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixedText {
@@ -62,10 +65,14 @@ pub struct FixedText {
     pub headers: [u8; 32],
     /// The body.
     pub body: [u8; 32],
+    /// The `from:` path and `each:` of each question with `from:` that the request itself
+    /// uses. `None` when it uses no such question.
+    pub choices: Option<[u8; 32]>,
 }
 
 impl FixedText {
-    /// Hashes that a host kept, as a record of the list functions gave them.
+    /// Hashes that a host kept, as a record of the list functions gave them, with no
+    /// question with `from:`.
     #[must_use]
     pub fn new(address: [u8; 32], query: [u8; 32], headers: [u8; 32], body: [u8; 32]) -> Self {
         Self {
@@ -73,6 +80,16 @@ impl FixedText {
             query,
             headers,
             body,
+            choices: None,
+        }
+    }
+
+    /// The same hashes with the hash of the choice sources.
+    #[must_use]
+    pub fn with_choices(self, choices: [u8; 32]) -> Self {
+        Self {
+            choices: Some(choices),
+            ..self
         }
     }
 
@@ -102,6 +119,7 @@ impl FixedText {
                 }
             }
             .end(),
+            choices: None,
         }
     }
 }
@@ -304,6 +322,8 @@ pub(crate) fn entry_sends<'g>(
     mem: &mut MemBudget,
 ) -> Result<Option<EntrySends>, MdsError> {
     let origin = literal_origin(&template.url, mem)?;
+    // Where the choices of each question that the request itself uses come from, by name.
+    let mut chosen = BTreeMap::new();
     let mut sends = EntrySends::new(node.module, &node.entry.name, origin, template.method)
         .with_fixed_text(FixedText::of(template));
     charge(
@@ -339,6 +359,14 @@ pub(crate) fn entry_sends<'g>(
                     free: questions.is_free(name),
                 };
                 push(&mut sends.sources, question, name.len(), mem)?;
+                // An entry that the request takes a value from has its own record, and
+                // that record asks for its questions.
+                if next == 1 && !chosen.contains_key(name) {
+                    if let Some(source) = questions.choice_source(name) {
+                        charge(mem, size_of::<(&str, ChoiceSource<'_>)>() + name.len())?;
+                        chosen.insert(name, source);
+                    }
+                }
                 let Some(from) = from else { continue };
                 root = from;
             }
@@ -407,7 +435,26 @@ pub(crate) fn entry_sends<'g>(
             }
         }
     }
+    if !chosen.is_empty() {
+        let choices = choices_hash(&chosen);
+        sends.fixed_text = sends.fixed_text.map(|fixed| fixed.with_choices(choices));
+    }
     Ok(Some(sends))
+}
+
+/// The hash of the name, the `from:` path and the `each:` of each question of `chosen`.
+fn choices_hash(chosen: &BTreeMap<&str, ChoiceSource<'_>>) -> [u8; 32] {
+    let start = Hashed::part(b"mds fixed choices 1\0").count(chosen.len());
+    chosen
+        .iter()
+        .fold(start, |hashed, (name, (from, each))| {
+            let hashed = hashed.text(name).text(from);
+            match each {
+                Some(each) => hashed.tag(1).text(each),
+                None => hashed.tag(0),
+            }
+        })
+        .end()
 }
 
 fn push(
@@ -450,6 +497,15 @@ mod tests {
         add(&mut list, record(2, "C"));
         let secrets: Vec<&[String]> = list.iter().map(|sends| &sends.secrets[..]).collect();
         assert_eq!(secrets, [&["A", "B"][..], &["C"][..]]);
+
+        // Other choice sources are other fixed text too.
+        let mut list = Vec::new();
+        let fixed = FixedText::new([1; 32], [0; 32], [0; 32], [0; 32]);
+        let chosen = |byte: u8| record(1, "A").with_fixed_text(fixed.with_choices([byte; 32]));
+        for one in [record(1, "A"), chosen(1), chosen(2), chosen(1)] {
+            add(&mut list, one);
+        }
+        assert_eq!(list, [record(1, "A"), chosen(1), chosen(2)]);
     }
 
     /// A name that the graph accepts as a frontmatter value, but that no file of the

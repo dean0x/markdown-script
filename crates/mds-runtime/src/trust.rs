@@ -137,6 +137,8 @@ pub enum TextPart {
     Query,
     Headers,
     Body,
+    /// Where the choices of a question come from.
+    Choices,
 }
 
 /// How a record differs from the stored yes of its entry.
@@ -494,6 +496,13 @@ fn other_parts(yes: Option<FixedText>, record: Option<FixedText>) -> Vec<TextPar
         (TextPart::Query, yes.query != record.query),
         (TextPart::Headers, yes.headers != record.headers),
         (TextPart::Body, yes.body != record.body),
+        (
+            TextPart::Choices,
+            // A yes with none had no such question: nothing changed since it.
+            yes.choices
+                .zip(record.choices)
+                .is_some_and(|(yes, record)| yes != record),
+        ),
     ]
     .into_iter()
     .filter_map(|(part, other)| other.then_some(part))
@@ -571,6 +580,9 @@ struct StoredText {
     query: String,
     headers: String,
     body: String,
+    /// Not written for a request with no question with `from:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choices: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -713,6 +725,7 @@ fn stored(record: &EntrySends) -> Option<StoredRecord> {
             query: hex(&fixed.query),
             headers: hex(&fixed.headers),
             body: hex(&fixed.body),
+            choices: fixed.choices.as_ref().map(hex),
         },
     })
 }
@@ -745,12 +758,15 @@ fn loaded(record: StoredRecord) -> Option<EntrySends> {
         })
         .collect::<Option<_>>()?;
     let text = record.fixed_text;
-    let fixed = FixedText::new(
+    let mut fixed = FixedText::new(
         unhex(&text.address)?,
         unhex(&text.query)?,
         unhex(&text.headers)?,
         unhex(&text.body)?,
     );
+    if let Some(choices) = &text.choices {
+        fixed = fixed.with_choices(unhex(choices)?);
+    }
     Some(
         EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)
             .with_secrets(record.secrets)

@@ -185,6 +185,10 @@ impl AskQuestion {
     }
 }
 
+/// The `from:` path of a question as it is written, and its `each:`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type ChoiceSource<'a> = (&'a str, Option<&'a str>);
+
 #[derive(Clone, Copy)]
 pub(crate) struct Questions<'a> {
     rules: &'a Mapping,
@@ -205,6 +209,13 @@ impl<'a> Questions<'a> {
 
     pub(crate) fn source(self, name: &str) -> Option<Option<&'a str>> {
         Some(source_path(self.rules.get(name)?).map(root))
+    }
+
+    /// Where the choices of a question come from, when it has `from:`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn choice_source(self, name: &str) -> Option<ChoiceSource<'a>> {
+        let rule = self.rules.get(name)?;
+        Some((source_path(rule)?, rule.get("each").and_then(Value::as_str)))
     }
 
     /// The question has no choice list and no `from:`, so the reader writes the answer.
