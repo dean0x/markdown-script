@@ -277,7 +277,9 @@ impl SecretStore {
     ///
     /// # Errors
     ///
-    /// [`SecretError`]. Then nothing is changed.
+    /// [`SecretError`]. Then nothing is changed, with one exception: a [`SecretError::State`]
+    /// can also come after the new file is in place, when the system can not sync it. Then
+    /// a crash can bring back the old file.
     pub fn set_secret(
         &self,
         name: &str,
@@ -318,7 +320,9 @@ impl SecretStore {
     ///
     /// # Errors
     ///
-    /// [`SecretError`]. Then nothing is changed.
+    /// [`SecretError`]. Then nothing is changed, with one exception: a [`SecretError::State`]
+    /// can also come after the new file is in place, when the system can not sync it. Then
+    /// a crash can bring back the old file.
     pub fn remove_secret(&self, name: &str) -> Result<(), SecretError> {
         self.change_secrets(|secrets| {
             let before = secrets.len();
