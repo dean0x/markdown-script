@@ -84,7 +84,8 @@ In watch mode, each name appears at most once. The loader gives no such notice i
 **The cache.** The loader marks an MDS module as not cacheable when the rule has an `options`
 object, also an empty one. Each build and each rebuild of a watch then compiles these pages again
 and sends their GET requests again. So a new value of `vars`, `ask` or `today`, or a new answer
-of an address, also reaches a page with `cache: { type: 'persistent' }`. With no `options`, the pages stay in the cache.
+of an address, also reaches a page with `cache: { type: 'persistent' }`. With no `options`, the pages stay in the cache
+until one of their files changes. A new file in a `pages:` folder is not such a change.
 Rspack does not see the first `options` object of a rule by itself: name the config file in
 `cache.buildDependencies`. Rspack CLI does this for you.
 
