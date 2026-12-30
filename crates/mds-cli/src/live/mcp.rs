@@ -406,8 +406,8 @@ impl ToolResult {
         }
     }
 
-    /// The result of the protocol. The second content repeats the structured one, for a
-    /// client that shows the content only.
+    /// The result of the protocol: the text of the page, then its state as JSON. It has no
+    /// structured content, because a client can give its model only that, without the text.
     fn protocol_result(&self) -> Value {
         let mut shape = json!({"state": self.state});
         if let Some(end) = &self.end {
@@ -427,7 +427,6 @@ impl ToolResult {
                 {"type": "text", "text": self.text},
                 {"type": "text", "text": shape.to_string()},
             ],
-            "structuredContent": shape,
             "isError": self.error,
         })
     }

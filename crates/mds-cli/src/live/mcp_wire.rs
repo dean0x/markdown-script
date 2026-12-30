@@ -352,18 +352,6 @@ fn tool_schemas() -> Value {
         "description": "The answers to the questions of the page: the name of each \
                         question and its value.",
     });
-    let output = json!({
-        "type": "object",
-        "properties": {
-            "state": {"type": "string", "enum": ["now", "old", "none"]},
-            "end": {"type": "string"},
-            "version": {"type": "string"},
-            "code": {"type": "string"},
-            "changed": {"type": "boolean"},
-        },
-        "required": ["state"],
-        "additionalProperties": false,
-    });
     json!([
         {
             "name": "read_page",
@@ -376,7 +364,6 @@ fn tool_schemas() -> Value {
                 "required": ["page"],
                 "additionalProperties": false,
             },
-            "outputSchema": output,
             "annotations": {"readOnlyHint": true},
         },
         {
@@ -404,7 +391,6 @@ fn tool_schemas() -> Value {
                 "required": ["page", "seen"],
                 "additionalProperties": false,
             },
-            "outputSchema": output,
             "annotations": {"readOnlyHint": true},
         },
     ])

@@ -165,13 +165,14 @@ fn text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
 }
 
-/// The structured content, which the second text content repeats as JSON.
+/// The state of the page, which the second text content holds as JSON. A client can give
+/// its model only the structured content of a result, so a result has none: else the model
+/// does not get the text of the page.
 #[track_caller]
-fn shape(result: &Value) -> &Value {
-    let structured = &result["structuredContent"];
-    let again = result["content"][1]["text"].as_str().unwrap();
-    assert_eq!(&serde_json::from_str::<Value>(again).unwrap(), structured);
-    structured
+fn shape(result: &Value) -> Value {
+    assert_eq!(result.get("structuredContent"), None, "{result}");
+    let state = result["content"][1]["text"].as_str().unwrap();
+    serde_json::from_str(state).unwrap()
 }
 
 #[track_caller]
@@ -213,7 +214,7 @@ fn two_tools(result: &Value) {
         assert_eq!(tool["annotations"], json!({"readOnlyHint": true}), "{tool}");
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
-        assert_eq!(tool["outputSchema"]["required"], json!(["state"]), "{tool}");
+        assert_eq!(tool.get("outputSchema"), None, "{tool}");
         assert!(!tool["description"].as_str().unwrap().is_empty(), "{tool}");
     }
     let wait = &tools[1]["inputSchema"];
@@ -260,7 +261,8 @@ fn a_client_of_2026_07_28_reads_and_waits_for_a_change() {
     assert_eq!(shape(&first).get("end"), None, "{first}");
     // A page that decides is good until a time, and the result says it.
     let decides = agent.read("chooses.md");
-    let end = shape(&decides)["end"].as_str().unwrap();
+    let state = shape(&decides);
+    let end = state["end"].as_str().unwrap();
     assert!(end.ends_with('Z'), "{decides}");
     let seen = version(&first);
 
@@ -716,7 +718,7 @@ fn a_wrong_message_gets_the_error_code_of_the_protocol() {
         let got = agent.call(tool, arguments.clone());
         assert!(is_error(&got), "{arguments}: {got}");
         assert!(text(&got).starts_with(why), "{arguments}: {got}");
-        assert_eq!(shape(&got), &json!({"state": "none"}), "{got}");
+        assert_eq!(shape(&got), json!({"state": "none"}), "{got}");
         assert!(!got.to_string().contains(&"x".repeat(81)), "{got}");
     }
 
