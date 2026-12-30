@@ -227,7 +227,8 @@ same read can give the page that lists the answers instead.
 - `close` waits for a request that runs, at most until its time limit. After `close`, each
   call raises `mds::engine_closed`.
 - After `os.fork`, an engine of the parent does not work in the child
-  (`mds::engine_forked`). Open a new one.
+  (`mds::engine_forked`). Open a new one. The end of a `with` block does nothing in the
+  child.
 - For `asyncio`, write `await asyncio.to_thread(engine.wait, "escalate.md", seen=first.version)`.
   A cancelled task does not end the thread, but `engine.close()` does.
 

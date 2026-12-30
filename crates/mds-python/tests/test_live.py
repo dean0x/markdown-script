@@ -1008,6 +1008,59 @@ def test_each_call_in_a_fork_is_refused_and_the_fork_ends(
     assert out.splitlines() == ["mds::engine_forked True"] * 4 + ["fork ended 0", "True"], err
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+def test_a_fork_in_a_with_block_ends_with_its_own_exit(
+    notes: Path, tmp_path: Path
+) -> None:
+    template(notes, "note", "a note\n")
+    process = child(
+        tmp_path,
+        """
+        import os, sys, time, warnings
+        import markdown_script as m
+
+        warnings.simplefilter("ignore", DeprecationWarning)
+
+        def code_of(forked):
+            end = time.monotonic() + 20
+            while True:
+                done, status = os.waitpid(forked, os.WNOHANG)
+                if done:
+                    return os.waitstatus_to_exitcode(status)
+                if time.monotonic() > end:
+                    os.kill(forked, 9)
+                    sys.exit("the fork did not end")
+                time.sleep(0.05)
+
+        with m.Engine.open(sys.argv[1]) as engine:
+            forked = os.fork()
+            if forked == 0:
+                sys.exit(0)
+            print("exit", code_of(forked), flush=True)
+
+        try:
+            with m.Engine.open(sys.argv[1]) as engine:
+                forked = os.fork()
+                if forked == 0:
+                    raise KeyError("of the child")
+                print("raise", code_of(forked), flush=True)
+                print(engine.read("note").state)
+        except KeyError:
+            os._exit(7)
+
+        # The block of the parent closed its engine.
+        try:
+            engine.read("note")
+        except m.MdsError as error:
+            print(error.code)
+        """,
+        str(notes),
+    )
+    code, out, err = output(process)
+    assert code == 0, err
+    assert out.splitlines() == ["exit 0", "raise 7", "now", "mds::engine_closed"], err
+
+
 # ── The documents ─────────────────────────────────────────────────────────────
 
 

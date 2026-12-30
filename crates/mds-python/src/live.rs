@@ -410,9 +410,14 @@ impl Engine {
         }
     }
 
+    /// Close the engine. A child of a fork has none of its threads and closes nothing,
+    /// so it ends with its own exit or exception.
     #[pyo3(signature = (*_exception))]
     fn __exit__(&self, py: Python<'_>, _exception: &Bound<'_, PyTuple>) -> PyResult<()> {
-        self.close(py)
+        match self.held.ready() {
+            Err(ReadError::Forked) => Ok(()),
+            _ => self.close(py),
+        }
     }
 }
 
