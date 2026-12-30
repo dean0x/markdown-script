@@ -681,18 +681,25 @@ fn a_page_that_decides_has_its_end_in_utc() {
 #[test]
 fn an_older_revision_never_comes_back_at_the_address() {
     let live = Folder::new();
-    live.template("a", "---\ndata:\n  d: ./d.json\n---\n{{d.n}}\n");
+    let deciding = "---\ndata:\n  d: ./d.json\n---\n@if d.n != \"\":\n{{d.n}}\n@end\n";
+    live.template("a", deciding);
     live.put("_templates/d.json", r#"{"n": "one"}"#);
-    let older = live.checks.hold_after("a");
     let running = live.start_with(still(&live));
-    older.entered();
+    live.holds("a.md", "one");
+    assert!(running.settle(LIMIT));
 
+    let older = live.checks.hold_after("a");
     live.put("_templates/d.json", r#"{"n": "two"}"#);
     assert!(running.look_now(LIMIT));
-    live.holds("a.md", "two");
+    older.entered();
+    // The clock reads the files again in a newer round, beside the older one.
+    live.put("_templates/d.json", r#"{"n": "three"}"#);
+    live.clock.pass(8 * 60);
+    assert!(running.look_now(LIMIT));
+    live.holds("a.md", "three");
     until("the newer page is not at the address", || {
         let got = get(&live.world, "/page/a");
-        (got.status == 200 && got.body.contains("two")).then_some(())
+        (got.status == 200 && got.body.contains("three")).then_some(())
     });
     let newer = page_of(&live.world, "a")["shown"]["revision"].clone();
     older.open();
@@ -701,7 +708,7 @@ fn an_older_revision_never_comes_back_at_the_address() {
     let page = page_of(&live.world, "a");
     assert_eq!(page["shown"]["revision"], newer);
     assert_eq!(page["shown"]["text"], live.read("a.md").unwrap());
-    assert!(page["shown"]["text"].as_str().unwrap().contains("two"));
+    assert!(page["shown"]["text"].as_str().unwrap().contains("three"));
 }
 
 #[test]
