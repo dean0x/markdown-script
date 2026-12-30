@@ -240,6 +240,24 @@ fn program_name(version: &str) -> String {
     format!("{PROGRAM_PREFIX}{version}{suffix}")
 }
 
+/// Where the state folder `root` has the copy of the version `version`.
+fn copy_at(root: &Path, version: &str) -> PathBuf {
+    root.join(BIN).join(program_name(version))
+}
+
+/// What the entry of the state folder `root` names for the copy `copy` of mds `version`.
+fn named_for<'a>(
+    root: &'a Path,
+    copy: &'a Path,
+    version: &'a str,
+) -> Result<Named<'a>, AutostartError> {
+    Ok(Named {
+        program: as_text(copy)?,
+        state: as_text(root)?,
+        version,
+    })
+}
+
 // ── The list ────────────────────────────────────────────────────────────────
 
 fn read_list(dir: &Dir) -> Result<Vec<Listed>, AutostartError> {
@@ -554,13 +572,9 @@ pub fn turn_on(
     let change = hold_list(state)?;
     let before = read_list(&change.dir)?;
     let name = program_name(version);
-    let copy_of = |version: &str| root.join(BIN).join(program_name(version));
-    let copy = copy_of(version);
-    let named = Named {
-        program: as_text(&copy)?,
-        state: as_text(&root)?,
-        version,
-    };
+    let copy = copy_at(&root, version);
+    let named = named_for(&root, &copy, version)?;
+    let copy_of = |version: &str| copy_at(&root, version);
     let entry = system.entry_of(&named)?;
     let record = change.dir.file(TASK);
     let found = system.standing_entry(&named, copy_of, &record)?;
@@ -703,19 +717,63 @@ pub fn tear_down(
         return Ok(nothing);
     }
     let root = canonical_root(state)?;
-    let copy_of = |version: &str| root.join(BIN).join(program_name(version));
-    let copy = copy_of(version);
-    let named = Named {
-        program: as_text(&copy)?,
-        state: as_text(&root)?,
-        version,
-    };
+    let copy = copy_at(&root, version);
+    let named = named_for(&root, &copy, version)?;
+    let copy_of = |version: &str| copy_at(&root, version);
     let entry = remove_entry(system, &named, copy_of, &change.dir.file(TASK))?;
     let left = match state.found_child(BIN)? {
         Some(bin) => remove_programs(&bin, None)?,
         None => Vec::new(),
     };
     Ok(TornDown { entry, left })
+}
+
+/// For a folder that the program keeps and that is in the list: when the entry of mds
+/// `version` stands with the text of now, switch it on again. A person can have switched it
+/// off. `false`: the entry is gone or not current, so a turn on follows. The list is not
+/// changed.
+///
+/// # Errors
+///
+/// [`AutostartError`] when the system can not be asked or refuses.
+pub fn switch_on_again(
+    system: &System<'_>,
+    state: &StateFolder,
+    version: &str,
+) -> Result<bool, AutostartError> {
+    system.possible()?;
+    let root = canonical_root(state)?;
+    let copy = copy_at(&root, version);
+    let named = named_for(&root, &copy, version)?;
+    let change = hold_list(state)?;
+    let record = change.dir.file(TASK);
+    let found = system.standing_entry(&named, |version| copy_at(&root, version), &record)?;
+    if found != (Found::Ours { current: true }) {
+        return Ok(false);
+    }
+    system.load(false, &record.path)?;
+    Ok(true)
+}
+
+/// Whether the entry of this state folder stands: it is there, mds of any version wrote it,
+/// and it is switched on as far as a read tells. It changes nothing. On macOS and Linux it
+/// calls no program; on Windows it asks for the task one time.
+///
+/// # Errors
+///
+/// [`AutostartError`] when that can not be checked.
+pub fn entry_stands(
+    system: &System<'_>,
+    state: &StateFolder,
+    version: &str,
+) -> Result<bool, AutostartError> {
+    let Some(dir) = state.found_child(FOLDER)? else {
+        return Ok(false);
+    };
+    let root = canonical_root(state)?;
+    let copy = copy_at(&root, version);
+    let named = named_for(&root, &copy, version)?;
+    system.stands(&named, |version| copy_at(&root, version), &dir.file(TASK))
 }
 
 /// The state folder `root`, when `program` is a copy that it holds. The program of the

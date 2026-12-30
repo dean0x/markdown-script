@@ -62,15 +62,37 @@ fn held_by_another_run(folder: &Folder) -> Result<Option<i32>, MdsError> {
             let live = state.recorded(&folder.path).map_err(failed)?;
             let same = live.is_some_and(|live| other_version(&live).is_none());
             if same && is_listed(&state, &folder.path)? {
-                ewriteln!(
-                    "{} starts by itself after you restart the computer already. Nothing is \
-                     changed.",
-                    safe_inline(folder.name())
-                );
-                return Ok(Some(0));
+                return Ok(kept_already(folder, &state));
             }
             // Another version keeps it: this one puts in its copy and starts again.
             Ok(None)
+        }
+    }
+}
+
+/// What `--autostart` says for a folder that the program of this version keeps and that is
+/// in the list; `None`: the entry is gone or not current, so it goes on.
+fn kept_already(folder: &Folder, state: &StateFolder) -> Option<i32> {
+    let runner = SystemRunner::for_environment(environment);
+    let switched = System::of_this_computer(&runner, environment)
+        .and_then(|system| autostart::switch_on_again(&system, state, client::PROGRAM));
+    match switched {
+        Ok(true) => {
+            ewriteln!(
+                "{} starts by itself after you restart the computer. The program keeps it already.",
+                safe_inline(folder.name())
+            );
+            Some(0)
+        }
+        Ok(false) => None,
+        Err(why) => {
+            ewriteln!(
+                "The program keeps {}, but `mds` can not check the entry that starts it after a \
+                 restart: {}.",
+                safe_inline(folder.name()),
+                safe_inline(why)
+            );
+            Some(2)
         }
     }
 }
@@ -409,14 +431,47 @@ fn forms_of_gone(typed: &Path, current: Option<PathBuf>) -> Vec<PathBuf> {
     resolved.into_iter().chain([absolute]).collect()
 }
 
-/// What `mds status` adds for the folder at `path`: whether it starts by itself, and why
-/// its last start failed. Empty for another folder.
-pub(super) fn status_words(state: &StateFolder, listed: &[PathBuf], path: &Path) -> String {
+/// The folders that start by themselves, and whether the entry of the system stands.
+pub(super) struct SelfStarts {
+    folders: Vec<PathBuf>,
+    /// `None`: no folder starts by itself, so the system is not asked.
+    entry: Option<Result<bool, AutostartError>>,
+}
+
+/// Look one time for a whole command: Windows is asked for its task.
+pub(super) fn self_starts(state: &StateFolder) -> Result<SelfStarts, MdsError> {
+    let listed = autostart::listed(state).map_err(failed)?;
+    let folders: Vec<PathBuf> = listed
+        .into_iter()
+        .map(|listed| PathBuf::from(listed.path))
+        .collect();
+    let entry = (!folders.is_empty()).then(|| {
+        let runner = SystemRunner::for_environment(environment);
+        System::of_this_computer(&runner, environment)
+            .and_then(|system| autostart::entry_stands(&system, state, client::PROGRAM))
+    });
+    Ok(SelfStarts { folders, entry })
+}
+
+/// What `mds status` adds for `folder`: how it starts by itself, and why its last start
+/// failed. Empty for another folder.
+pub(super) fn status_words(state: &StateFolder, starts: &SelfStarts, folder: &Folder) -> String {
     let mut words = String::new();
-    if listed.iter().any(|one| one == path) {
-        words.push_str(" It starts by itself after you restart the computer.");
+    let entry = starts.entry.as_ref();
+    if let Some(entry) = entry.filter(|_| starts.folders.contains(&folder.path)) {
+        match entry {
+            Ok(true) => words.push_str(" It starts by itself after you restart the computer."),
+            Ok(false) => words.push_str(&format!(
+                " It does not start by itself now: the entry of the system is missing or off. To \
+                 repair this, run {}.",
+                folder.command("start", " --autostart")
+            )),
+            Err(why) => words.push_str(&format!(
+                " `mds` can not check the entry that starts it after a restart: {why}."
+            )),
+        }
     }
-    if let Some(failure) = autostart::last_failure(state, path) {
+    if let Some(failure) = autostart::last_failure(state, &folder.path) {
         words.push_str(" The last start by itself failed: ");
         words.push_str(&failure.why);
     }

@@ -23,6 +23,8 @@ const CALL_STEP: Duration = Duration::from_millis(20);
 const MAX_OUTPUT: u64 = 256 * 1024;
 /// The most characters of the line of a call that a message shows.
 const MAX_LINE: usize = 300;
+/// What the XML of a task holds after `schtasks /Change /DISABLE`. Our own text never does.
+const SWITCHED_OFF: &str = "<Enabled>false</Enabled>";
 /// The tries of a start that the system refuses although no old agent is left.
 const START_TRIES: u32 = 10;
 /// The most that a start waits, in tries and in time, for an agent that was taken out and
@@ -370,25 +372,63 @@ impl<'a> System<'a> {
         })
     }
 
+    /// The task as the system has it.
+    fn query_task(&self) -> Result<Ran, AutostartError> {
+        self.call_tool(&["/Query", "/TN", &self.task_name(), "/XML"])
+    }
+
     fn standing_task(
         &self,
         state: &str,
         now: &str,
         record: &WriteTarget,
     ) -> Result<Found, AutostartError> {
-        let ran = self.call_tool(&["/Query", "/TN", &self.task_name(), "/XML"])?;
+        let ran = self.query_task()?;
         if !ran.ok {
             return Ok(Found::Nothing);
         }
-        if !holds_mark(&ran.out, &entry_text::task_mark(state)) {
+        if !holds_text(&ran.out, &entry_text::task_mark(state)) {
             return Ok(Found::Foreign);
         }
         let written = write::read_capped(record, MAX_OUTPUT);
-        let current = matches!(
-            written,
-            Ok(Some(CappedRead::Bytes { bytes, .. })) if bytes == utf16(now)
-        );
+        // A task that a person switched off is not current: it is made again.
+        let current = !holds_text(&ran.out, SWITCHED_OFF)
+            && matches!(
+                written,
+                Ok(Some(CappedRead::Bytes { bytes, .. })) if bytes == utf16(now)
+            );
         Ok(Found::Ours { current })
+    }
+
+    /// Whether the entry of this state folder stands: it is ours, of any version, and it is
+    /// switched on as far as a read tells. It only reads; on Windows it asks for the task.
+    /// macOS keeps what `launchctl disable` switched off to itself, so that is not seen.
+    ///
+    /// # Errors
+    ///
+    /// [`AutostartError`].
+    pub(super) fn stands(
+        &self,
+        named: &Named<'_>,
+        older: impl Fn(&str) -> PathBuf,
+        record: &WriteTarget,
+    ) -> Result<bool, AutostartError> {
+        if self.os == Os::Windows {
+            let ran = self.query_task()?;
+            return Ok(ran.ok
+                && holds_text(&ran.out, &entry_text::task_mark(named.state))
+                && !holds_text(&ran.out, SWITCHED_OFF));
+        }
+        let ours = matches!(
+            self.standing_entry(named, older, record)?,
+            Found::Ours { .. }
+        );
+        // `systemctl --user disable` removes only this link beside the unit.
+        let linked = || {
+            let link = self.entries.join("default.target.wants").join(UNIT);
+            link.symlink_metadata().is_ok()
+        };
+        Ok(ours && (self.os != Os::Linux || linked()))
     }
 
     /// Where the text of the entry is: on Windows the private copy of the task, `record`.
@@ -471,11 +511,12 @@ impl<'a> System<'a> {
     fn start_agent(&self, changed: bool) -> Result<(), AutostartError> {
         let domain = format!("gui/{}", self.uid);
         let agent = format!("{domain}/{LABEL}");
+        // A person can have switched the agent off, also one that still runs; this command
+        // switches it on.
+        self.must(&["enable", &agent])?;
         if !changed && self.call_tool(&["print", &agent])?.ok {
             return Ok(());
         }
-        // A person can have switched the agent off; this command switches it on.
-        self.must(&["enable", &agent])?;
         // An agent that is not loaded has nothing to take out.
         let _ = self.call_tool(&["bootout", &agent])?;
         let file = self.entry_file().unwrap_or_default();
@@ -577,13 +618,13 @@ fn utf16(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Whether the output of `schtasks` holds the plain ASCII text `mark`, in 8 or 16 bits
+/// Whether the output of `schtasks` holds the plain ASCII text `text`, in 8 or 16 bits
 /// for each character.
-fn holds_mark(output: &[u8], mark: &str) -> bool {
+fn holds_text(output: &[u8], text: &str) -> bool {
     let narrow: Vec<u8> = output.iter().copied().filter(|byte| *byte != 0).collect();
     narrow
-        .windows(mark.len().max(1))
-        .any(|window| window == mark.as_bytes())
+        .windows(text.len().max(1))
+        .any(|window| window == text.as_bytes())
 }
 
 #[cfg(test)]
@@ -593,12 +634,12 @@ mod tests {
     #[test]
     fn a_mark_is_found_in_both_forms_of_the_output() {
         let mark = "mds-autostart abc";
-        assert!(holds_mark(
+        assert!(holds_text(
             b"<Description>mds-autostart abc</Description>",
             mark
         ));
-        assert!(holds_mark(&utf16("<D>mds-autostart abc</D>"), mark));
-        assert!(!holds_mark(
+        assert!(holds_text(&utf16("<D>mds-autostart abc</D>"), mark));
+        assert!(!holds_text(
             b"<Description>mds-autostart abd</Description>",
             mark
         ));

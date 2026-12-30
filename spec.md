@@ -4337,7 +4337,7 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | Code | Command | Meaning | Test |
 |------|---------|---------|------|
 | `0` | `start` | A stop ended the run | `a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window` |
-| `0` | `start` | With `--autostart`: the folder starts by itself, also when it did before | `autostart_on_a_folder_that_starts_by_itself_says_so` |
+| `0` | `start` | With `--autostart`: the folder starts by itself, also when it did before | `a_current_entry_is_switched_on_again_and_the_list_stays` |
 | `0` | `allow` | The yes is stored or removed, or nothing is new | `remove_takes_the_yes_and_needs_no_terminal` |
 | `0` | `stop` | The program stopped, or no program keeps the folder | `stop_with_no_program_says_so_and_makes_nothing` |
 | `0` | `status` | The status was read, also with a page that has an error or with no program | `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
@@ -4348,6 +4348,8 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | `2` | `start`, `allow` | A question with no terminal | `with_no_terminal_start_and_allow_print_the_question_and_change_nothing` |
 | `2` | `start`, `allow`, `stop` | A program of another version keeps the folder; for `start`, any program | `a_program_of_another_version_is_not_touched`, `a_second_start_names_the_first_and_changes_nothing` |
 | `2` | `start` | With `--autostart`: the folder does not start by itself, for example when a window keeps it or `--allow-net` is also given | `autostart_where_the_system_may_not_change_registers_nothing`, `a_window_keeps_the_folder_so_autostart_says_stop_it_first`, `autostart_with_a_list_of_addresses_is_wrong_use` |
+| `2` | `start` | With `--autostart`, a folder that the program keeps already: `mds` cannot check its entry, and the folder goes on | `autostart_on_a_folder_that_the_program_keeps_asks_about_its_entry_first` |
+| `2` | `stop` | The system refused to remove the entry of the start by itself; the entry stays | `a_later_stop_tries_the_removal_again_and_does_not_hide_a_refusal` |
 | `2` | `status` | The status could not be read | `a_program_of_another_version_is_shown_and_one_with_no_answer_exits_2` |
 | `2` | `read` | Wrong use, a path in no live folder, or a fault of the state folder | `wrong_use_and_a_path_in_no_live_folder_exit_2`, `a_fault_of_the_state_folder_exits_2` |
 | `6` | `read` | No answer now | `a_page_whose_source_gives_no_answer_exits_6`, `with_no_program_and_after_a_stop_read_exits_6_and_names_start` |

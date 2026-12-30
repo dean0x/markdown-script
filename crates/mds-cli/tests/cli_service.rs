@@ -94,6 +94,7 @@ impl Runner for Fake {
     }
 
     fn run(&self, call: &Call) -> Result<Ran, String> {
+        self.allowed()?;
         let args: Vec<String> = call
             .args
             .iter()
@@ -161,6 +162,34 @@ fn here<'a>(fake: &'a Fake, home: &Home) -> System<'a> {
         entries: home.temp.path().join(entries),
         ..system(Os::this(), fake, home)
     }
+}
+
+/// The link that `systemctl --user enable` makes beside the unit and `disable` removes.
+fn wanted(system: &System<'_>) -> PathBuf {
+    system
+        .entries
+        .join("default.target.wants")
+        .join(entry_text::UNIT)
+}
+
+/// Make that link, as the real `systemctl` does and the fake does not.
+fn enable_link(system: &System<'_>) {
+    let link = wanted(system);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../mds-autostart.service", link).unwrap();
+}
+
+/// Turn the start by itself on, with the entry where a command of a test looks for it. The
+/// result is the copy of the program.
+fn on_here(home: &Home, folder: &Path, program: &[u8]) -> PathBuf {
+    let fake = Fake::default();
+    let system = here(&fake, home);
+    let turned = autostart::turn_on(&system, &state(home), folder, program, VERSION).unwrap();
+    if system.os == Os::Linux {
+        enable_link(&system);
+    }
+    turned.program
 }
 
 /// A home whose folders are closed to other users, with the folder `notes` that has one
@@ -475,7 +504,7 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
         // A second folder: the entry is the same, so nothing is replaced.
         autostart::turn_on(&system, &state, &two, BYTES, VERSION).unwrap();
         let second: Vec<String> = match os {
-            Os::Macos => vec!["print gui/501/io.github.dean0x.mdscript.autostart".to_owned()],
+            Os::Macos => vec![format!("enable {AGENT}"), format!("print {AGENT}")],
             Os::Linux => [
                 "--user show-environment",
                 "--user enable mds-autostart.service",
@@ -1136,6 +1165,231 @@ fn the_real_runner_runs_nothing_for_a_home_that_is_not_of_the_account() {
     assert_eq!(runner.allowed(), Err(why));
 }
 
+// ── A folder that starts by itself already, and its entry ───────────────────
+
+/// The calls that switch an entry with the same text on again.
+fn load_of_current(os: Os) -> Vec<String> {
+    match os {
+        Os::Macos => vec![format!("enable {AGENT}"), format!("print {AGENT}")],
+        Os::Linux => [
+            "--user show-environment",
+            "--user enable mds-autostart.service",
+            "--user start mds-autostart.service",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        Os::Windows => vec![QUERY.to_owned(), "/Run /TN mds-autostart-sam".to_owned()],
+    }
+}
+
+/// The calls that look whether the entry can be switched on, and no more.
+fn look_of_current(os: Os) -> Vec<String> {
+    match os {
+        Os::Macos => Vec::new(),
+        Os::Linux => vec!["--user show-environment".to_owned()],
+        Os::Windows => vec![QUERY.to_owned()],
+    }
+}
+
+const QUERY: &str = "/Query /TN mds-autostart-sam /XML";
+
+/// Take the entry of `os` away as a person or a tool does: the file, or the task.
+fn take_away(fake: &Fake, system: &System<'_>) {
+    match system.entry_file() {
+        Some(file) => fs::remove_file(file).unwrap(),
+        None => *fake.task.lock().unwrap() = None,
+    }
+}
+
+#[test]
+fn a_current_entry_is_switched_on_again_and_the_list_stays() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let system = system(os, &fake, &home);
+        autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION).unwrap();
+        let written = fs::read(entry_at(&home, &system)).unwrap();
+        let before = autostart::listed(&state).unwrap();
+        fake.taken();
+
+        let on = autostart::switch_on_again(&system, &state, VERSION).unwrap();
+        assert!(on, "{os:?}");
+        assert_eq!(fake.taken(), load_of_current(os), "{os:?}");
+        assert_eq!(autostart::listed(&state).unwrap(), before, "{os:?}");
+        assert_eq!(
+            fs::read(entry_at(&home, &system)).unwrap(),
+            written,
+            "{os:?}"
+        );
+    }
+}
+
+#[test]
+fn an_entry_that_is_gone_or_of_an_earlier_version_is_not_switched_on() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let system = system(os, &fake, &home);
+        autostart::turn_on(&system, &state, &notes(&home), b"old", "0.0.1").unwrap();
+        fake.taken();
+        let off = || {
+            let on = autostart::switch_on_again(&system, &state, VERSION).unwrap();
+            assert!(!on, "{os:?}");
+            assert_eq!(fake.taken(), look_of_current(os), "{os:?}");
+        };
+        off();
+        take_away(&fake, &system);
+        off();
+    }
+}
+
+#[test]
+fn a_system_that_can_not_be_asked_about_the_entry_is_an_error() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        autostart::turn_on(
+            &system(os, &fake, &home),
+            &state,
+            &notes(&home),
+            BYTES,
+            VERSION,
+        )
+        .unwrap();
+        let ask = |fake: &Fake| {
+            let error =
+                autostart::switch_on_again(&system(os, fake, &home), &state, VERSION).unwrap_err();
+            (error.to_string(), fake.taken())
+        };
+
+        let may_not = Fake {
+            refused: true,
+            ..fake.refusing(&[])
+        };
+        let (error, calls) = ask(&may_not);
+        assert!(error.ends_with("a test says no"), "{os:?}: {error}");
+        assert!(calls.is_empty(), "{os:?}: {calls:?}");
+
+        // The call that switches it on is refused.
+        let (word, calls_until_it) = match os {
+            Os::Macos => ("enable", 1),
+            Os::Linux => ("start", 3),
+            Os::Windows => ("/Run", 2),
+        };
+        let (error, calls) = ask(&fake.refusing(&[word]));
+        assert!(error.contains("failed: refused"), "{os:?}: {error}");
+        assert_eq!(calls, load_of_current(os)[..calls_until_it], "{os:?}");
+    }
+}
+
+#[test]
+fn a_task_that_a_person_switched_off_is_made_again() {
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    let system = system(Os::Windows, &fake, &home);
+    autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION).unwrap();
+    switch_task_off(&fake);
+    fake.taken();
+
+    assert!(!autostart::switch_on_again(&system, &state, VERSION).unwrap());
+    assert_eq!(fake.taken(), [QUERY]);
+    autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION).unwrap();
+    assert!(
+        fake.taken().iter().any(|call| call.starts_with("/Create")),
+        "the task is made again"
+    );
+    assert!(autostart::switch_on_again(&system, &state, VERSION).unwrap());
+}
+
+/// The task as `schtasks /Change /DISABLE` leaves it.
+fn switch_task_off(fake: &Fake) {
+    let mut task = fake.task.lock().unwrap();
+    let text = task.take().unwrap();
+    let settings = "<AllowStartOnDemand>true</AllowStartOnDemand>";
+    assert!(text.contains(settings), "{text}");
+    *task = Some(text.replace(settings, "<Enabled>false</Enabled>"));
+}
+
+#[test]
+fn the_entry_stands_when_it_is_ours_and_switched_on_and_a_look_changes_nothing() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let system = system(os, &fake, &home);
+        let stands = |expected: bool, what: &str| {
+            let before = home.files();
+            let stands = autostart::entry_stands(&system, &state, VERSION).unwrap();
+            assert_eq!(stands, expected, "{os:?}: {what}");
+            assert!(home.files() == before, "{os:?}: {what}: a look wrote");
+            // macOS and Linux read files and call no program.
+            let calls = fake.taken();
+            let asked = if os == Os::Windows && !calls.is_empty() {
+                vec![QUERY.to_owned()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(calls, asked, "{os:?}: {what}");
+        };
+        stands(false, "never turned on");
+
+        // The entry of another version stands too.
+        autostart::turn_on(&system, &state, &notes(&home), b"old", "0.0.1").unwrap();
+        if os == Os::Linux {
+            enable_link(&system);
+        }
+        fake.taken();
+        stands(true, "of an earlier version");
+
+        match os {
+            Os::Macos => {}
+            Os::Linux => {
+                fs::remove_file(wanted(&system)).unwrap();
+                stands(false, "disabled");
+                enable_link(&system);
+                stands(true, "enabled");
+            }
+            Os::Windows => {
+                let text = fake.task.lock().unwrap().clone();
+                switch_task_off(&fake);
+                stands(false, "disabled");
+                *fake.task.lock().unwrap() = text;
+                stands(true, "enabled");
+            }
+        }
+
+        match system.entry_file() {
+            Some(file) => fs::write(file, "made by a person\n").unwrap(),
+            None => *fake.task.lock().unwrap() = Some("<Task/>".to_owned()),
+        }
+        stands(false, "another's");
+        take_away(&fake, &system);
+        stands(false, "gone");
+    }
+}
+
+#[test]
+fn a_task_that_can_not_be_asked_for_is_not_known() {
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    let good = system(Os::Windows, &fake, &home);
+    autostart::turn_on(&good, &state, &notes(&home), BYTES, VERSION).unwrap();
+    let may_not = Fake {
+        refused: true,
+        ..fake.refusing(&[])
+    };
+    // The fake refuses as the real runner does: the call does not run.
+    let error = autostart::entry_stands(&system(Os::Windows, &may_not, &home), &state, VERSION)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "schtasks did not run: a test says no");
+}
+
 // ── The copy, and what is already there ─────────────────────────────────────
 
 #[test]
@@ -1535,35 +1789,66 @@ fn a_quiet_start_and_a_start_with_a_list_name_no_flag() {
     assert!(!start.text().contains("--autostart"), "{}", start.text());
 }
 
+/// What `mds status` says of a folder of the list when the entry is as `stands` says.
+/// On Windows the real runner of a test run may not ask for the task.
+fn entry_says(stands: bool, repair: &str) -> String {
+    if cfg!(windows) {
+        format!("`mds` can not check the entry that starts it after a restart: {NOT_HERE}")
+    } else if stands {
+        "It starts by itself after you restart the computer.".to_owned()
+    } else {
+        format!(
+            "It does not start by itself now: the entry of the system is missing or off. To \
+             repair this, run `{repair}`."
+        )
+    }
+}
+
+#[cfg(debug_assertions)]
 #[test]
-fn autostart_on_a_folder_that_starts_by_itself_says_so() {
+fn autostart_on_a_folder_that_the_program_keeps_asks_about_its_entry_first() {
     let home = home();
-    let copy = on(&home, &notes(&home), &Fake::default(), &program());
+    let copy = on_here(&home, &notes(&home), &program());
     let entry_program = entry_run(&home, &copy);
     until("notes is live", || page(&notes(&home)).contains('A'));
 
+    // The real runner of a test run may not ask the system.
     let (code, text) = run(mds(&home, &["start", "notes", "--autostart"]));
-    assert_eq!(code, Some(0), "{text}");
-    assert_eq!(
-        text,
-        "notes starts by itself after you restart the computer already. Nothing is changed.\n"
+    assert_eq!(code, Some(2), "{text}");
+    assert!(
+        text.starts_with(&format!(
+            "The program keeps notes, but `mds` can not check the entry that starts it after a \
+             restart: {NOT_HERE}"
+        )),
+        "{text}"
     );
+    assert!(!text.contains("in a window"), "{text}");
+    assert!(page(&notes(&home)).contains('A'), "the folder goes on");
 
     // A second start in a window names the owner and changes nothing.
     let (code, text) = run(mds(&home, &["start", "notes"]));
     assert_eq!(code, Some(2), "{text}");
     assert!(text.contains("the autostart"), "{text}");
 
-    let (code, out, errors) = outputs(mds(&home, &["status", "notes"]));
-    assert_eq!(code, Some(0), "{errors}");
+    let status = || {
+        let (code, out, errors) = outputs(mds(&home, &["status", "notes"]));
+        assert_eq!(code, Some(0), "{errors}");
+        out
+    };
+    let repair = "mds start notes --autostart";
+    let out = status();
     assert!(
         out.contains("is kept by the program that starts by itself (process "),
         "{out}"
     );
-    assert!(
-        out.contains("It starts by itself after you restart the computer."),
-        "{out}"
-    );
+    assert!(out.contains(&entry_says(true, repair)), "{out}");
+
+    // The entry is taken away by hand.
+    let fake = Fake::default();
+    let system = here(&fake, &home);
+    fs::remove_file(entry_at(&home, &system)).unwrap();
+    let out = status();
+    assert!(out.contains(&entry_says(false, repair)), "{out}");
     drop(entry_program);
 }
 
@@ -1572,32 +1857,43 @@ fn status_says_which_folders_start_by_themselves_and_why_one_failed() {
     let home = home();
     let state = state(&home);
     let two = folder(&home, "two", "B");
-    on(&home, &notes(&home), &Fake::default(), BYTES);
+    on_here(&home, &notes(&home), BYTES);
     for folder in [&notes(&home), &two] {
         state.live(folder).unwrap();
     }
     autostart::record_failure(&state, &two, "the folder can not be written\u{1b}").unwrap();
 
-    let (code, out, errors) = outputs(mds(&home, &["status"]));
-    assert_eq!(code, Some(0), "{errors}");
-    let line = |name: &str| {
-        let end = format!("{}{name}:", std::path::MAIN_SEPARATOR);
-        out.lines()
-            .find(|line| line.contains(&end))
-            .unwrap_or_else(|| panic!("no line of {name}:\n{out}"))
-            .to_owned()
+    let lines = || {
+        let (code, out, errors) = outputs(mds(&home, &["status"]));
+        assert_eq!(code, Some(0), "{errors}");
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+        ["notes", "two"].map(|name| {
+            let end = format!("{}{name}:", std::path::MAIN_SEPARATOR);
+            out.lines()
+                .find(|line| line.contains(&end))
+                .unwrap_or_else(|| panic!("no line of {name}:\n{out}"))
+                .to_owned()
+        })
     };
-    assert!(line("notes").contains("It starts by itself"), "{out}");
-    assert!(!line("notes").contains("failed"), "{out}");
-    assert!(!line("two").contains("It starts by itself"), "{out}");
+    // The folder of a line is the path of the list.
+    let word = mds_runtime::text::command_path(&notes(&home)).unwrap();
+    let repair = format!("mds start {word} --autostart");
+    let [on_line, off_line] = lines();
+    assert!(on_line.contains(&entry_says(true, &repair)), "{on_line}");
+    assert!(!on_line.contains("failed"), "{on_line}");
+    assert!(!off_line.contains("by itself after"), "{off_line}");
     assert!(
-        line("two").contains("The last start by itself failed: the folder can not be written"),
-        "{out}"
+        off_line.contains("The last start by itself failed: the folder can not be written"),
+        "{off_line}"
     );
-    assert!(!out.contains('\u{1b}'), "{out:?}");
 
     let (_, out, _) = outputs(mds(&home, &["status", "two"]));
     assert!(out.contains("The last start by itself failed:"), "{out}");
+
+    let fake = Fake::default();
+    fs::remove_file(entry_at(&home, &here(&fake, &home))).unwrap();
+    let [on_line, _] = lines();
+    assert!(on_line.contains(&entry_says(false, &repair)), "{on_line}");
 }
 
 #[test]

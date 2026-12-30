@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use mds::MdsError;
 use mds_runtime::answers::MAX_PAGES;
-use mds_runtime::autostart;
 use mds_runtime::changes::LOOK_EVERY;
 use mds_runtime::client::{self, AskError, AskLimits, FolderAnswer, Kind, PageStatus};
 use mds_runtime::notice::utc;
@@ -139,19 +138,11 @@ fn one_folder(folder: &Folder) -> Result<i32, MdsError> {
     Ok(code)
 }
 
-/// The folders that start by themselves.
-fn listed_folders(state: &StateFolder) -> Result<Vec<PathBuf>, MdsError> {
-    let listed = autostart::listed(state).map_err(failed)?;
-    Ok(listed
-        .into_iter()
-        .map(|listed| PathBuf::from(listed.path))
-        .collect())
-}
-
 /// Whether the folder starts by itself, and why its last start failed.
 fn by_itself(report: &mut Report, folder: &Folder) -> Result<(), MdsError> {
     if let Some(state) = StateFolder::look(environment).map_err(failed)? {
-        let words = service::status_words(&state, &listed_folders(&state)?, &folder.path);
+        let starts = service::self_starts(&state)?;
+        let words = service::status_words(&state, &starts, folder);
         if !words.is_empty() {
             report.line(words.trim_start());
         }
@@ -278,15 +269,20 @@ fn each_folder() -> Result<i32, MdsError> {
         report.print()?;
         return Ok(0);
     };
-    let listed = listed_folders(&state)?;
+    let starts = service::self_starts(&state)?;
     // One line for each, printed as it is known: an answer can take its time.
     for folder in &known.folders {
         let mut line = Report::default();
+        let path = folder.folder.path().to_owned();
+        let named = Folder {
+            typed: path.clone(),
+            path,
+        };
         line.line(format_args!(
             "{}: {}{}",
             safe_path(folder.folder.path()),
             how_it_stands(folder),
-            service::status_words(&state, &listed, folder.folder.path())
+            service::status_words(&state, &starts, &named)
         ));
         line.print()?;
     }
