@@ -131,12 +131,15 @@ pub fn wait_page(
 
 /// Whether `answers` are at most [`MAX_ASKED`], each with a name, and each name one time.
 pub(crate) fn good_answers(answers: &[(&str, &str)]) -> bool {
+    // The count first: the names of many answers are not compared.
+    if answers.len() > MAX_ASKED {
+        return false;
+    }
     let twice = |at: usize, name: &str| answers[..at].iter().any(|(known, _)| *known == name);
-    let named = answers
+    answers
         .iter()
         .enumerate()
-        .all(|(at, (name, _))| !name.is_empty() && !twice(at, name));
-    named && answers.len() <= MAX_ASKED
+        .all(|(at, (name, _))| !name.is_empty() && !twice(at, name))
 }
 
 /// [`wait_page`] for the page with `answers`, each the name of a question and its value.

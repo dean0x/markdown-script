@@ -1691,6 +1691,17 @@ fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
         let error = ask(bad);
         assert!(matches!(error, AskError::BadAnswers), "{error:?}");
     }
+    // Too many answers are refused by their count, so their names are not compared.
+    let names: Vec<String> = (0..100_000).map(|at| format!("n{at}")).collect();
+    let flood: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
+    let begun = Instant::now();
+    let error = ask(&flood);
+    assert!(matches!(error, AskError::BadAnswers), "{error:?}");
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
     assert!(got_nothing(&listener));
     // The control: a small request arrives.
     let small = thread::scope(|scope| {
