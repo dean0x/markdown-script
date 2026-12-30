@@ -18,13 +18,26 @@ _PYRIGHT_PROJECT = Path(__file__).parent.parent
 # Known, structurally-justified stub/runtime diffs `stubtest` cannot resolve
 # statically — not stub bugs. Substring-matched against each `error:` line so a
 # minor mypy wording change doesn't break the filter. The binding attaches the
-# `MdsError` fields to each raised instance. The class has no descriptors for them.
+# fields of `MdsError` and of its three subclasses to each raised instance. The classes
+# have no descriptors for them.
 _KNOWN_STUBTEST_DIFFS = (
     "markdown_script.MdsError.code",
     "markdown_script.MdsError.message",
     "markdown_script.MdsError.help",
     "markdown_script.MdsError.span",
     "markdown_script.MdsError.questions",
+    "markdown_script.NoAnswerError.text",
+    "markdown_script.NoAnswerError.version",
+    "markdown_script.NeedsYesError.reason",
+    "markdown_script.NeedsYesError.why",
+    "markdown_script.NeedsYesError.text",
+    "markdown_script.NeedsYesError.version",
+    "markdown_script.NeedsValueError.title",
+    "markdown_script.NeedsValueError.questions",
+    "markdown_script.NeedsValueError.why",
+    "markdown_script.NeedsValueError.list",
+    "markdown_script.NeedsValueError.text",
+    "markdown_script.NeedsValueError.version",
 )
 
 

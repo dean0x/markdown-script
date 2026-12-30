@@ -1,10 +1,10 @@
 //! Native Python bindings for the MDS compiler via PyO3.
 //!
-//! Exposes eleven functions to Python as the native extension module
+//! Exposes twelve functions to Python as the native extension module
 //! `markdown_script._markdown_script` (re-exported by the pure-Python `markdown_script` package):
 //! [`compile`], [`compile_file`], [`compile_virtual`], [`net::compile_step`], [`check`],
-//! [`check_file`], [`check_virtual`], [`scan_imports`], [`lint`], [`lint_file`], and
-//! [`lint_virtual`].
+//! [`check_file`], [`check_virtual`], [`scan_imports`], [`lint`], [`lint_file`],
+//! [`lint_virtual`] and `read`. The class `Engine` reads live pages; see the `live` module.
 //!
 //! ## Design mirror
 //!
@@ -66,9 +66,10 @@ use mds::{json_type_name, parse_json_vars, AskChoices, Value, VarsError};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString, PyType};
+use pyo3::types::{PyDict, PyString, PyTuple, PyType};
 use pythonize::{depythonize, pythonize};
 
+mod live;
 pub mod net;
 
 // ── Resource limits ───────────────────────────────────────────────────────────
@@ -89,7 +90,7 @@ create_exception!(
     "Raised for every MDS compilation failure.\n\n\
      Carries structured attributes: `code` (str), `message` (str), `help` (str | None),\n\
      `file` (str | None), `span` (Span | None), and `questions` (list[AskQuestion] | None).\n\
-     Only `mds::ask` errors have questions. The list follows source order.\n\
+     Only `mds::ask` and `mds::needs_value` errors have questions, in source order.\n\
      `str(err) == err.message`."
 );
 
@@ -172,32 +173,88 @@ impl Span {
     }
 }
 
-/// One question attached to an `mds::ask` error.
+/// One place of a template that uses the answer of a question.
+#[pyclass(frozen, eq, skip_from_py_object, module = "markdown_script")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct AskUse {
+    #[pyo3(get)]
+    line: u32,
+    #[pyo3(get)]
+    text: String,
+}
+
+impl AskUse {
+    fn of(line: u32, text: String) -> Self {
+        AskUse { line, text }
+    }
+}
+
+#[pymethods]
+impl AskUse {
+    #[new]
+    fn new(line: u32, text: String) -> Self {
+        AskUse::of(line, text)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("AskUse(line={}, text={:?})", self.line, self.text)
+    }
+
+    /// Reconstruct on unpickle via `AskUse(line, text)`.
+    fn __reduce__<'py>(&self, py: Python<'py>) -> (Bound<'py, PyType>, (u32, String)) {
+        (py.get_type::<AskUse>(), (self.line, self.text.clone()))
+    }
+}
+
+/// One question of an `mds::ask` error, or of a live page that needs a value.
 ///
 /// `name` is the key in the answer map. `kind` is `text`, `list`, or `pending`.
 /// `pending` means the data entry needs another answer first. Only `list` has
-/// choices. The strings in `choices` are the exact values to use as answers.
+/// choices. The strings in `choices` are the exact values to use as answers. `uses`
+/// and `more_uses` are of a live page; an `mds::ask` error gives none.
 #[pyclass(frozen, eq, skip_from_py_object, module = "markdown_script")]
 #[derive(PartialEq, Eq)]
-pub struct AskQuestion(mds::AskQuestion);
-
-type AskQuestionArgs<'a> = (&'a str, &'static str, &'a [String]);
+pub struct AskQuestion {
+    question: mds::AskQuestion,
+    uses: Vec<AskUse>,
+    more_uses: usize,
+}
 
 impl AskQuestion {
+    /// A question of a compile, which names no use.
+    fn bare(question: mds::AskQuestion) -> Self {
+        AskQuestion {
+            question,
+            uses: Vec::new(),
+            more_uses: 0,
+        }
+    }
+
     fn choice_parts(&self) -> PyResult<(&'static str, &[String])> {
-        match &self.0.choices {
+        match &self.question.choices {
             AskChoices::FreeText => Ok(("text", &[])),
             AskChoices::List(choices) => Ok(("list", choices)),
             AskChoices::Pending => Ok(("pending", &[])),
             _ => Err(PyRuntimeError::new_err("Unsupported question kind.")),
         }
     }
+
+    fn has_uses(&self) -> bool {
+        !self.uses.is_empty() || self.more_uses > 0
+    }
 }
 
 #[pymethods]
 impl AskQuestion {
     #[new]
-    fn new(name: String, kind: &str, choices: Vec<String>) -> PyResult<Self> {
+    #[pyo3(signature = (name, kind, choices, uses=None, more_uses=0))]
+    fn new(
+        name: String,
+        kind: &str,
+        choices: Vec<String>,
+        uses: Option<Vec<Py<AskUse>>>,
+        more_uses: usize,
+    ) -> PyResult<Self> {
         let choices = match kind {
             "list" => AskChoices::List(choices),
             "text" if choices.is_empty() => AskChoices::FreeText,
@@ -207,12 +264,17 @@ impl AskQuestion {
             }
             _ => return Err(PyValueError::new_err("kind must be text, list, or pending")),
         };
-        Ok(Self(mds::AskQuestion::new(name, choices)))
+        let uses = uses.unwrap_or_default();
+        Ok(Self {
+            question: mds::AskQuestion::new(name, choices),
+            uses: uses.iter().map(|one| one.get().clone()).collect(),
+            more_uses,
+        })
     }
 
     #[getter]
     fn name(&self) -> &str {
-        &self.0.name
+        &self.question.name
     }
 
     #[getter]
@@ -225,21 +287,46 @@ impl AskQuestion {
         self.choice_parts().map(|(_, choices)| choices)
     }
 
+    /// The first places of the template that use the answer.
+    #[getter]
+    fn uses(&self) -> Vec<AskUse> {
+        self.uses.clone()
+    }
+
+    /// The number of places that `uses` leaves out.
+    #[getter]
+    fn more_uses(&self) -> usize {
+        self.more_uses
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         let (kind, choices) = self.choice_parts()?;
+        let uses = if self.has_uses() {
+            let uses: Vec<_> = self.uses.iter().map(AskUse::__repr__).collect();
+            format!(", uses=[{}], more_uses={}", uses.join(", "), self.more_uses)
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "AskQuestion(name={:?}, kind={kind:?}, choices={choices:?})",
+            "AskQuestion(name={:?}, kind={kind:?}, choices={choices:?}{uses})",
             self.name(),
         ))
     }
 
-    /// Reconstruct on unpickle via `AskQuestion(name, kind, choices)`.
+    /// Reconstruct on unpickle via `AskQuestion(name, kind, choices)`, and with
+    /// `uses, more_uses` for a question that has uses.
     fn __reduce__<'py>(
         &self,
         py: Python<'py>,
-    ) -> PyResult<(Bound<'py, PyType>, AskQuestionArgs<'_>)> {
+    ) -> PyResult<(Bound<'py, PyType>, Bound<'py, PyTuple>)> {
         let (kind, choices) = self.choice_parts()?;
-        Ok((py.get_type::<AskQuestion>(), (self.name(), kind, choices)))
+        let args = if self.has_uses() {
+            let uses = self.uses.clone();
+            (self.name(), kind, choices, uses, self.more_uses).into_pyobject(py)?
+        } else {
+            (self.name(), kind, choices).into_pyobject(py)?
+        };
+        Ok((py.get_type::<AskQuestion>(), args))
     }
 }
 
@@ -1103,7 +1190,7 @@ fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
             questions
                 .iter()
                 .cloned()
-                .map(AskQuestion)
+                .map(AskQuestion::bare)
                 .collect::<Vec<_>>(),
         ),
         _ => None,
@@ -1116,7 +1203,12 @@ fn mds_err_to_py(py: Python<'_>, err: &mds::MdsError) -> PyErr {
 
 /// Build an [`MdsError`] carrying a synthesised (binding-only) `code`.
 fn coded_error(py: Python<'_>, code: &str, message: &str) -> PyErr {
-    let pyerr = MdsError::new_err(message.to_owned());
+    set_code(py, MdsError::new_err(message.to_owned()), code, message)
+}
+
+/// Give `pyerr`, an [`MdsError`] or one of its subclasses, the attributes of an error
+/// with no source.
+fn set_code(py: Python<'_>, pyerr: PyErr, code: &str, message: &str) -> PyErr {
     let inst = pyerr.value(py);
     let _ = inst.setattr("code", code);
     let _ = inst.setattr("message", message);
@@ -1205,43 +1297,55 @@ fn opt_repr(v: Option<usize>) -> String {
 
 // ── Panic guard (GIL released around the core) ──────────────────────────────────
 
-/// The result of running a core call under `detach` + `catch_unwind`.
+/// The result of running a core call, or a read of a live page, under `detach` +
+/// `catch_unwind`.
 ///
 /// Deliberately Ungil (no `Py`/`Python` values) so it can cross the
 /// `detach` boundary; the panic payload is reduced to an `Option<String>`
 /// inside the closure rather than escaping as a `Box<dyn Any>`.
-enum Outcome<T> {
+enum Outcome<T, E> {
     Ok(T),
-    Mds(mds::MdsError),
+    Err(E),
     Panic(Option<String>),
 }
 
-/// Run a fallible core closure, trapping panics. Call this **inside**
+/// An error of a call as the exception that Python gets.
+trait Raise {
+    fn raise(self, py: Python<'_>) -> PyErr;
+}
+
+impl Raise for mds::MdsError {
+    fn raise(self, py: Python<'_>) -> PyErr {
+        mds_err_to_py(py, &self)
+    }
+}
+
+/// Run a fallible closure, trapping panics. Call this **inside**
 /// `Python::detach` so the GIL is released for the duration.
-fn guard<T>(f: impl FnOnce() -> Result<T, mds::MdsError>) -> Outcome<T> {
+fn guard<T, E>(f: impl FnOnce() -> Result<T, E>) -> Outcome<T, E> {
     match mds::host_panic::catching(AssertUnwindSafe(f)) {
         Ok(Ok(v)) => Outcome::Ok(v),
-        Ok(Err(e)) => Outcome::Mds(e),
+        Ok(Err(e)) => Outcome::Err(e),
         Err(payload) => Outcome::Panic(panic_detail(&*payload)),
     }
 }
 
 /// Map an [`Outcome`] back to a `PyResult` after the GIL is re-acquired.
-fn map_outcome<T>(py: Python<'_>, outcome: Outcome<T>) -> PyResult<T> {
+fn map_outcome<T, E: Raise>(py: Python<'_>, outcome: Outcome<T, E>) -> PyResult<T> {
     match outcome {
         Outcome::Ok(v) => Ok(v),
-        Outcome::Mds(e) => Err(mds_err_to_py(py, &e)),
+        Outcome::Err(e) => Err(e.raise(py)),
         Outcome::Panic(detail) => Err(internal_error(py, detail)),
     }
 }
 
-/// Release the GIL, run a fallible core closure while trapping panics, then
+/// Release the GIL, run a fallible closure while trapping panics, then
 /// re-acquire the GIL to map any failure to a raised `PyErr`. The single entry
 /// point for every public function's core call; mirrors `run_catching` in
 /// `crates/mds-napi`.
-fn run_catching<T: Send>(
+fn run_catching<T: Send, E: Raise + Send>(
     py: Python<'_>,
-    f: impl FnOnce() -> Result<T, mds::MdsError> + Send,
+    f: impl FnOnce() -> Result<T, E> + Send,
 ) -> PyResult<T> {
     let outcome = py.detach(|| guard(f));
     map_outcome(py, outcome)
@@ -1415,21 +1519,29 @@ fn extract_rules(
     Ok((lint_config, lint_warnings))
 }
 
-fn extract_answers(py: Python<'_>, ask: &Bound<'_, PyAny>) -> PyResult<HashMap<String, String>> {
-    let map = ask
-        .cast::<PyDict>()
-        .map_err(|_| options_error(py, "ask must be a dict of question names and text answers"))?;
+/// The answers of the option `what`: a dict of question names and text answers.
+fn extract_answers(
+    py: Python<'_>,
+    ask: &Bound<'_, PyAny>,
+    what: &str,
+) -> PyResult<HashMap<String, String>> {
+    let map = ask.cast::<PyDict>().map_err(|_| {
+        options_error(
+            py,
+            &format!("{what} must be a dict of question names and text answers"),
+        )
+    })?;
     let mut answers = HashMap::new();
     for (key, value) in map.iter().take(1_000_001) {
         if answers.len() == 1_000_000 {
-            return Err(options_error(py, "ask has too many answers"));
+            return Err(options_error(py, &format!("{what} has too many answers")));
         }
         let key = key
             .extract::<String>()
-            .map_err(|_| options_error(py, "ask question names must be text"))?;
+            .map_err(|_| options_error(py, &format!("{what} question names must be text")))?;
         let value = value.extract::<String>().map_err(|_| {
             let key = mds::sanitize_control_chars_wire(&key);
-            options_error(py, &format!("ask[{key:?}] must be text"))
+            options_error(py, &format!("{what}[{key:?}] must be text"))
         })?;
         answers.insert(key, value);
     }
@@ -1459,7 +1571,7 @@ fn extract_compile_options(
         )
     })?;
     if let Some(ask) = ask {
-        opts = opts.with_answers(extract_answers(py, ask)?);
+        opts = opts.with_answers(extract_answers(py, ask, "ask")?);
     }
     if let Some(today) = today {
         let day = today
@@ -1840,7 +1952,17 @@ fn lint_virtual(
 #[pymodule(gil_used = false)]
 fn _markdown_script(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MdsError", m.py().get_type::<MdsError>())?;
+    m.add("NoAnswerError", m.py().get_type::<live::NoAnswerError>())?;
+    m.add("NeedsYesError", m.py().get_type::<live::NeedsYesError>())?;
+    m.add(
+        "NeedsValueError",
+        m.py().get_type::<live::NeedsValueError>(),
+    )?;
+    m.add_class::<AskUse>()?;
     m.add_class::<AskQuestion>()?;
+    m.add_class::<live::Reading>()?;
+    m.add_class::<live::Engine>()?;
+    m.add_function(wrap_pyfunction!(live::read, m)?)?;
     m.add_class::<Span>()?;
     m.add_class::<Message>()?;
     m.add_class::<CheckResult>()?;

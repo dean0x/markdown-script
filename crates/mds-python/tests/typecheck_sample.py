@@ -13,13 +13,16 @@ from typing import Any, Literal, assert_type
 import markdown_script
 from markdown_script import (
     AskQuestion,
+    AskUse,
     CheckResult,
     CompileResult,
+    Engine,
     LintDiagnostic,
     LintFileReport,
     LintResult,
     MdsError,
     Message,
+    Reading,
     Request,
     RequestHeader,
     Span,
@@ -233,3 +236,39 @@ def resume_step(source: str, state: dict[str, Any], run_key: str) -> Step:
         source_map=True,
         sources_content=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Live pages
+# ---------------------------------------------------------------------------
+
+
+def read_live(path: pathlib.Path) -> str:
+    """One read of a live page, with each error that has its own type."""
+    try:
+        reading: Reading = markdown_script.read(path, team="operations")
+    except markdown_script.NeedsValueError as err:
+        asked = assert_type(err.questions, list[AskQuestion])
+        uses: list[AskUse] = [use for question in asked for use in question.uses]
+        more: int = sum(question.more_uses for question in asked)
+        title: str = err.title
+        listed: str | None = err.list
+        _ = (uses, more, title, listed, err.why, err.text, err.version)
+        return ""
+    except markdown_script.NeedsYesError as err:
+        reason = assert_type(err.reason, Literal["yes", "start"])
+        return reason + err.version
+    except markdown_script.NoAnswerError as err:
+        return assert_type(err.text, str | None) or ""
+    assert_type(reading.state, Literal["now", "old"])
+    assert_type(reading.end, str | None)
+    return reading.text
+
+
+def wait_live(folder: str) -> str:
+    """Reads and a wait of one engine."""
+    with Engine.open(folder) as engine:
+        first = engine.read("ops/deploy.md", env="prod")
+        next_ = engine.wait("ops/deploy.md", {"env": "prod"}, seen=first.version, timeout=60)
+        engine.close()
+    return first.text if next_ is None else next_.text

@@ -154,8 +154,75 @@ except markdown_script.MdsError as e:
     if e.span:
         print(e.span.line, e.span.column)   # 1-indexed
     print(e.file)          # the file that the span points into, or None
-    print(e.questions)     # list of AskQuestion for "mds::ask", or None
+    print(e.questions)     # list of AskQuestion for "mds::ask" and "mds::needs_value", or None
 ```
+
+## Read a live page
+
+A live folder holds templates in `_templates/`, and MDS keeps one page current for each
+([Live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md)).
+`read` gives one page. `Engine` reads many times and waits for the next version.
+
+```python
+import markdown_script as m
+
+page = m.read("notes/escalate.md", team="operations")
+print(page.text)
+
+with m.Engine.open("notes") as engine:
+    first = engine.read("escalate.md", team="operations")
+    later = engine.wait("escalate.md", {"team": "operations"}, seen=first.version, timeout=60)
+```
+
+- A result has `text`, `state`, `end` and `version`. When `state` is `"old"`, the page shows
+  values from before, and its text says so. `end` is the time until which the text is good,
+  or `None`.
+- Each keyword of `read` is the name of a question. `wait` takes the answers as one dict.
+- `wait` gives `None` when nothing changed in `timeout` seconds (60 if you give none).
+  `timeout` is a finite number, 0 or more.
+- If `mds start` runs for the folder, its pages come from that program. If no program runs,
+  your process makes the page, with the stored yes of the folder (`mds allow`). Then each
+  `read` call reads its addresses again. For many reads, use `Engine.open` or `mds start`.
+
+### A page that you can not use
+
+A read raises an error, and gives no text to use, in these cases:
+
+| Error | The page | Attributes |
+|---|---|---|
+| `NoAnswerError` | has no answer now. Read it again later | `text`, `version` (each can be `None`) |
+| `NeedsYesError` | waits for a person: `mds allow`, or a new start of the folder | `reason` (`"yes"` or `"start"`), `why`, `text`, `version` |
+| `NeedsValueError` | needs an answer to a question | `title`, `questions`, `why`, `list`, `text`, `version` |
+
+```python
+try:
+    page = m.read("notes/escalate.md")
+except m.NeedsValueError as e:
+    for question in e.questions:
+        print(question.name, question.choices)
+except m.NeedsYesError as e:
+    print("A person must permit this page:", e.reason)
+except m.NoAnswerError as e:
+    print("Read it again later:", e)
+```
+
+Each of the three is an `MdsError`, and each other fault is an `MdsError` with its code, for
+example `mds::no_such_page` or `mds::live_template`. The `text` of an error is the reason
+that the page shows. It is not a page to use. `version` is the next `seen` of `wait`.
+
+With no program, a question with no answer raises `NeedsValueError`. With a program, the
+same read gives the page that lists the answers.
+
+### Threads, signals and `asyncio`
+
+- `read` and `wait` release the GIL, and threads can share one `Engine`.
+- Ctrl-C ends `read`, `wait` and `close` in about 2 seconds.
+- `close` waits for a request that runs, at most until its time limit. After `close`, each
+  call raises `mds::engine_closed`.
+- After `os.fork`, an engine of the parent does not work in the child
+  (`mds::engine_forked`). Open a new one.
+- For `asyncio`, write `await asyncio.to_thread(engine.wait, "escalate.md", seen=first.version)`.
+  A cancelled task does not end the thread, but `engine.close()` does.
 
 ## Concurrency
 
