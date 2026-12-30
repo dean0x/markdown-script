@@ -7,7 +7,7 @@ mod live_support;
 mod net_listener;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,15 @@ fn changes(home: &Home, args: &[&str]) -> String {
     let (code, out, errors) = outputs(home.mds(&[&["changes"], args].concat()));
     assert_eq!((code, errors.as_str()), (Some(0), ""), "{args:?}: {out}");
     out
+}
+
+/// `file` of `folder` as typed, as a message shows it.
+fn shown_in(folder: &str, file: &str) -> String {
+    Path::new(folder).join(file).display().to_string()
+}
+
+fn shown(file: &str) -> String {
+    shown_in("notes", file)
 }
 
 /// A server whose `id` the test sets. The answer of the path `/s` may be in no store.
@@ -72,14 +81,15 @@ fn a_change_is_shown_newest_first_with_no_program_too() {
     });
     stopped(&home, start);
 
-    let shown = changes(&home, &["notes"]);
+    let all = changes(&home, &["notes"]);
     let origin = format!("http://127.0.0.1:{}", server.port);
-    let deploy = format!(" deploy.md: g from {origin}\n  id: \"seven\" -> \"eight\"\n");
-    assert!(shown.contains(&deploy), "{shown}");
-    let quiet = format!(" quiet.md: g from {origin}\n  changed\n");
-    assert!(shown.contains(&quiet), "{shown}");
-    assert_eq!(shown.lines().count(), 4, "{shown}");
-    let when = shown.split(' ').next().unwrap();
+    let block = format!("g from {origin}\n  id: \"seven\" -> \"eight\"\n");
+    let deploy = format!(" {}: {block}", shown("deploy.md"));
+    assert!(all.contains(&deploy), "{all}");
+    let quiet = format!(" {}: g from {origin}\n  changed\n", shown("quiet.md"));
+    assert!(all.contains(&quiet), "{all}");
+    assert_eq!(all.lines().count(), 4, "{all}");
+    let when = all.split(' ').next().unwrap();
     assert!(when.len() == 20 && when.ends_with('Z'), "{when}");
 
     // The page file, its template, and a folder that is not named.
@@ -89,10 +99,13 @@ fn a_change_is_shown_newest_first_with_no_program_too() {
     assert_eq!(changes(&home, &["notes/_templates/deploy.mds"]), one);
     let mut here = home.mds(&["changes"]);
     here.current_dir(home.notes());
-    assert_eq!(outputs(here), (Some(0), shown, String::new()));
+    let from_inside = all
+        .replace(&shown("deploy.md"), &shown_in(".", "deploy.md"))
+        .replace(&shown("quiet.md"), &shown_in(".", "quiet.md"));
+    assert_eq!(outputs(here), (Some(0), from_inside, String::new()));
     assert_eq!(
         changes(&home, &["notes/other.md"]),
-        "No change is recorded for other.md.\n"
+        format!("No change is recorded for {}.\n", shown("other.md"))
     );
 }
 

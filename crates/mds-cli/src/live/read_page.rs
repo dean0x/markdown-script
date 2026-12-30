@@ -42,7 +42,7 @@ pub(crate) fn run_read(page: &Path, answers: Vec<String>, quiet: bool) -> miette
 }
 
 /// The live folder of `page`, as typed when a part of the typed path is that folder.
-fn folder_of_page(page: &Path) -> Folder {
+pub(super) fn folder_of_page(page: &Path) -> Folder {
     let Some(live) = holding_folder(environment, page) else {
         return Folder {
             typed: PathBuf::from("."),

@@ -10,6 +10,7 @@ use mds_runtime::history::{self, Change};
 use mds_runtime::notice::utc;
 use mds_runtime::state::LiveFolder;
 
+use super::read_page::folder_of_page;
 use super::status::Report;
 use super::{environment, failed, recorded_state, Folder};
 use crate::output::{ewriteln, safe_inline, safe_path};
@@ -45,6 +46,7 @@ fn of_folder(folder: &Folder) -> Result<i32, MdsError> {
         return Ok(0);
     };
     tell(
+        folder,
         &changes(&live)?,
         format_args!("the pages of {}", folder.name()),
     )
@@ -60,31 +62,33 @@ fn of_page(path: &Path) -> Result<i32, MdsError> {
     };
     let mut found = changes(&live)?;
     found.retain(|change| change.page == page);
-    tell(&found, format_args!("{page}.md"))
+    let folder = folder_of_page(path);
+    let of = folder.file(&format!("{page}.md"));
+    tell(&folder, &found, format_args!("{of}"))
 }
 
 fn changes(live: &LiveFolder) -> Result<Vec<Change>, MdsError> {
     history::changes_of(live, SystemTime::now()).map_err(failed)
 }
 
-/// Print one block for each change, or one sentence that names `of`.
-fn tell(changes: &[Change], of: std::fmt::Arguments<'_>) -> Result<i32, MdsError> {
+/// Print one block for each change of `folder`, or one sentence that names `of`.
+fn tell(folder: &Folder, changes: &[Change], of: std::fmt::Arguments<'_>) -> Result<i32, MdsError> {
     let mut report = Report::default();
     if changes.is_empty() {
         report.line(format_args!("No change is recorded for {of}."));
     }
     for change in changes {
-        block(&mut report, change);
+        block(&mut report, folder, change);
     }
     report.print()?;
     Ok(0)
 }
 
-fn block(report: &mut Report, change: &Change) {
+fn block(report: &mut Report, folder: &Folder, change: &Change) {
     report.line(format_args!(
-        "{} {}.md: {} from {}",
+        "{} {}: {} from {}",
         utc(change.at),
-        change.page,
+        folder.file(&format!("{}.md", change.page)),
         change.entry,
         change.origin
     ));
