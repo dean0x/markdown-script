@@ -1030,6 +1030,13 @@ const MESSAGE_FIELD: &str = "message";
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
+        "binding.rs",
+        "message",
+        1,
+        "The text of a ReadError: a fixed text, or a state or start cause that keeps no path. \
+         The function escapes the whole message with its template reason.",
+    ),
+    (
         "live.rs",
         "safe_inline(reason)",
         1,
