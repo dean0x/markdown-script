@@ -436,7 +436,7 @@ enum Commands {
     /// A program must keep the folder of the page: see `mds start`. The text goes to
     /// standard output only when it is good, so a script never takes a bad text.
     #[command(
-        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes or a new start, 8 needs a value.\n\nExamples:\n  mds read ./notes/deploy.md                           Print the page deploy.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
+        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes, a secret or a new start, 8 needs a value.\n\nExamples:\n  mds read ./notes/deploy.md                           Print the page deploy.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
     )]
     Read {
         /// The page file or its template

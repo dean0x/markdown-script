@@ -332,6 +332,52 @@ A live page follows a redirect only on the same address. Write the final address
 If the page has no answer because of such a redirect, `mds status` names the address that the server sends the reader to.
 A page that still shows an old value says only that its source gives no answer.
 
+## Use a secret
+
+A template can send a secret of yours in a header:
+
+```yaml
+data:
+  u:
+    url: 'https://api.example/v1/me'
+    headers: {Authorization: {secret: KEY, prefix: 'Bearer '}}
+```
+
+You set the secret in a terminal, and these are the three commands:
+
+```bash
+mds secret set KEY --for https://api.example   # asks for the value and shows nothing
+mds secret list                                # KEY  https://api.example
+mds secret remove KEY
+```
+
+- The value is never an argument. `mds secret set` asks for it, or reads it from a pipe.
+- A secret is yours. It does not belong to one folder. A folder can use it only after a [yes](#the-yes) that names it.
+  A run with `--allow-net` can use it for an origin that you name there.
+- `mds` sends it only to its one `https` origin. A redirect to another origin gets no value.
+- A new or changed secret counts with no new start. After `mds secret remove`, `mds` sends it no more.
+- Without your yes at a terminal, `mds` does not replace a secret.
+
+With no secret for the origin of its request, a page waits. `mds status` and `mds read` give the command
+that sets it, and `mds read` ends with exit code 7.
+
+A page with an answer that a secret opened has more rules:
+
+- `mds` keeps the answer in memory only. Its text is in the page that prints it, in what a reader
+  of that page gets, and in a kept edit of that page.
+- The page keeps no earlier text. When it waits and when the program stops, it shows no value.
+- An error of its template shows the code and the line only.
+- If a secret opened a list of choices, the list has no answer files. Read an answer with
+  `mds read ./notes/deploy.md --ask service=billing`.
+
+The limits of a secret:
+
+- `mds` keeps it in the file `secrets.json` of your state folder. On macOS and Linux, only your
+  account can read the file. A program that runs as you can read it, and the value is not encrypted.
+- `mds` sends it only to a server with a certificate from its built-in list.
+- A server can send a value back in another form. `mds` finds the exact value only.
+- `mds build` does not read these secrets. It has `--secret`.
+
 ## What a page says
 
 The line near the top is the state of the page.
@@ -344,6 +390,7 @@ The line near the top is the state of the page.
 | has no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
 | reads an address and does not decide | `Values were at most <time> old at the last check.`, before the day |
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
+| waits for a secret | `This page waits for a secret of the owner of this computer. Do not set it for them.` |
 | waits for a new start | `This page waits for a new start of its live folder by the owner of this computer. Do not start it for them.` |
 | has a template with an error | `No answer now. The template of this page has an error` |
 | needs an answer before it can hold one | ``This page has the question `<name>`. This file holds no answer.`` |
@@ -373,7 +420,8 @@ A page that decides has an exact end time. The earliest of these ends counts:
 A page that waits for a yes keeps its last good values, with their time, under this line:
 `OLD: The value below is from <time>. It gets no new value before the yes.`
 A page that decides, has a question or has `on_fault: no_answer` shows only that it waits.
-A page that waits for a new start does the same.
+A page that waits for a new start or for a secret does the same.
+A page that sends a secret shows no earlier value, also while it waits.
 
 A template with an error gives its error line after 1 second. Until then the last good page stays.
 `mds read` of the page shows the error.
@@ -512,7 +560,7 @@ $ git config core.worktree "$PWD"
 - A larger edit stays in the page file, and `mds` does not write the page. `mds status` says why.
 - An edit at the same moment as a write of `mds` can be lost.
 - A live page can not read a value from Git, from an environment variable or from the system.
-- A live page can not use a secret (`--secret` of `mds build`). The page then says that its template has an error, and `mds` sends no request that needs one.
+- A live page sends the secrets of [`mds secret`](#use-a-secret), not those of `--secret` of `mds build`.
 - A program that runs as you can change the state folder, and so the yes.
 - On Windows, wait 15 seconds before you make a new folder with the name of a live folder that you deleted, or the old yes stays.
 
