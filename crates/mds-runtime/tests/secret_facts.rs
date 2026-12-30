@@ -13,12 +13,14 @@ use std::time::{Duration, Instant};
 
 use mds::{list_sends_virtual_fs, AllowItem, EntrySends, NetworkPolicy, Origin, SecretValue};
 use mds_fetch::{Fetcher, SetupError};
+use mds_runtime::address::{Address, Limits, Sources};
+use mds_runtime::changes::Watching;
 use mds_runtime::client::AskLimits;
-use mds_runtime::folder::{Running, Setup};
+use mds_runtime::folder::{Running, Setup, Status};
 use mds_runtime::history::{changes_of, Change};
 use mds_runtime::policy::folder_policy;
 use mds_runtime::publisher::{Host, Permits, Publisher};
-use mds_runtime::read::{read_from, ReadError, ReadLimits, Reading};
+use mds_runtime::read::{ask_reading, read_from, ReadError, ReadLimits, Reading};
 use mds_runtime::refresh::{Clock as _, SystemClock, ValueError, Values};
 use mds_runtime::secrets::{https_origin, SecretError, SecretStore, MAX_SECRETS};
 use mds_runtime::snapshot::Files;
@@ -29,7 +31,7 @@ use rustls::pki_types::CertificateDer;
 mod support;
 use support::live::{Hands, Live};
 use support::running::Folder;
-use support::site::{pass, settle, specs, Site, LIMIT};
+use support::site::{pass, settle, specs, Checks, Site, LIMIT};
 use support::{reply, Gate, Server, World};
 
 const VALUE: &str = "invented-value-one-7Qx";
@@ -914,6 +916,77 @@ fn an_error_of_a_secret_page_is_its_code_and_line() {
                     "{body}: {said}"
                 );
             }
+        }
+    }
+}
+
+/// A reader that asks the program at its address, as `mds mcp` does, gets of a secret
+/// page the code and the line of an error, and no text of the answer. Control: a page with
+/// no secret says the whole message.
+#[test]
+fn a_reader_at_the_address_gets_the_code_and_line_of_a_secret_page() {
+    for secret in [true, false] {
+        let (world, server) = (World::new(), Api::scripted(|_| answer(&failing_answer())));
+        let site = Site::new(&world, "notes");
+        let url = format!("{}/a", server.origin());
+        let header = if secret {
+            ", headers: {authorization: {secret: KEY, prefix: 'Bearer '}}"
+        } else {
+            ""
+        };
+        site.template(
+            "page",
+            &format!("---\ndata:\n  u: {{url: '{url}'{header}}}\n---\n{{{{u.x}}}}\n"),
+        );
+        site.allow(&["page"]);
+        set_for(&world, &server.origin(), VALUE);
+        let publisher = Arc::new(publisher(&site, &server, Grant::stored(&site.folder)));
+        wait_until("no error", || {
+            let snapshot = publisher.published().snapshot();
+            snapshot
+                .page("page")
+                .is_some_and(|view| view.error.is_some())
+        });
+        settle(&publisher);
+        let own = site.folder.claim(Starter::Window).unwrap();
+        let asks = Arc::clone(&publisher);
+        let sources = Sources {
+            published: publisher.published(),
+            status: Box::new(|| Status {
+                pages: Vec::new(),
+                refused: Vec::new(),
+                limit: None,
+                kept: Vec::new(),
+                add_to_ignore: Vec::new(),
+                faults: Vec::new(),
+                watching: Watching::On,
+                gone: false,
+                allow_net: false,
+            }),
+            answers: Box::new(move |page, answers, until| asks.ask_answer(page, answers, until)),
+            guard: Arc::new(Checks::default()),
+        };
+        let served = Address::open(&site.folder, &own)
+            .unwrap()
+            .serve(sources, Limits::default())
+            .unwrap();
+
+        let read = ask_reading(&site.folder, "page", &[], None, Duration::ZERO);
+
+        served.stop();
+        let Err(ReadError::Template { why, text, .. }) = read else {
+            panic!("no error of the template");
+        };
+        let why = why.expect("no reason");
+        if secret {
+            assert!(!why.contains(MARKER), "the error repeats the answer");
+            assert!(!text.contains(MARKER), "the notice repeats the answer");
+            assert!(is_code_and_line(&why), "more than the code and line: {why}");
+        } else {
+            assert!(
+                !why.starts_with("the template has an error: mds::"),
+                "{why}"
+            );
         }
     }
 }
