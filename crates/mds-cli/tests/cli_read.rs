@@ -193,7 +193,8 @@ fn a_page_that_needs_a_secret_exits_7_with_the_command() {
     );
     let (code, status, _) = outputs(home.mds(&["status", "notes"]));
     assert_eq!(code, Some(0), "{status}");
-    let line = format!("  notes/keyed.md: needs a secret: {WHY}\n");
+    let shown = Path::new("notes").join("keyed.md");
+    let line = format!("  {}: needs a secret: {WHY}\n", shown.display());
     assert!(status.contains(&line), "{status}");
     stopped(&home, start);
 }
