@@ -368,26 +368,71 @@ fn compare<'a>(
     }
 }
 
+/// Where the clock of the computer went, when it and the steady clock went apart since
+/// `clocks`, which get the time of now.
+pub(crate) fn jumped(clock: &dyn Clock, clocks: &mut (SystemTime, Instant)) -> Option<Jump> {
+    let (wall, mono) = (clock.wall(), clock.mono());
+    let (then, since) = std::mem::replace(clocks, (wall, mono));
+    let steady = mono.saturating_duration_since(since);
+    let (apart, jump) = match wall.duration_since(then) {
+        Ok(passed) if passed > steady => (passed.saturating_sub(steady), Jump::Forward),
+        Ok(passed) => (steady.saturating_sub(passed), Jump::Back),
+        Err(back) => (back.duration().saturating_add(steady), Jump::Back),
+    };
+    (apart > JUMP).then_some(jump)
+}
+
+/// What a scan and the reads of the compiles show as changed.
+pub(crate) struct Differs {
+    pub(crate) changed: BTreeSet<PathBuf>,
+    /// A file that was not empty is empty or gone.
+    pub(crate) emptied: bool,
+    /// A file below `_templates` is new, gone or another one.
+    pub(crate) templates: bool,
+}
+
+/// What differs in the scan `found` from the templates of `then`, and in the files that
+/// the compiles read from what `watched` says of them.
+pub(crate) fn differs(
+    found: &Scan,
+    then: &HashMap<PathBuf, FileStamp>,
+    watched: &Watched,
+) -> Differs {
+    let now = |path: &Path| {
+        let scanned = found.files.get(path).cloned();
+        scanned.unwrap_or_else(|| FileStamp::of(path))
+    };
+    // The scan has the stamp of a link itself, and a compile that of its target.
+    let as_read = |path: &Path| {
+        if found.links.contains(path) {
+            FileStamp::of(path)
+        } else {
+            now(path)
+        }
+    };
+    let (mut changed, mut emptied) = (BTreeSet::new(), false);
+    let known = then.iter().map(|(path, then)| (path, Some(then)));
+    compare(known, now, &mut changed, &mut emptied);
+    let new = found.files.keys().filter(|path| !then.contains_key(*path));
+    changed.extend(new.cloned());
+    let templates = !changed.is_empty();
+    let read = watched.list();
+    let read_then = read.iter().map(|(path, then)| (path, then.as_ref()));
+    compare(read_then, as_read, &mut changed, &mut emptied);
+    Differs {
+        changed,
+        emptied,
+        templates,
+    }
+}
+
 impl Looker {
     fn tell(&self, tally: &Tally) {
         tally.told.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Where the clock of the computer went, when it and the steady clock went apart.
-    fn jumped(&self, memory: &mut Memory) -> Option<Jump> {
-        let (wall, mono) = (self.clock.wall(), self.clock.mono());
-        let (then, since) = std::mem::replace(&mut memory.clocks, (wall, mono));
-        let steady = mono.saturating_duration_since(since);
-        let (apart, jump) = match wall.duration_since(then) {
-            Ok(passed) if passed > steady => (passed.saturating_sub(steady), Jump::Forward),
-            Ok(passed) => (steady.saturating_sub(passed), Jump::Back),
-            Err(back) => (back.duration().saturating_add(steady), Jump::Back),
-        };
-        (apart > JUMP).then_some(jump)
-    }
-
     fn look(&mut self, memory: &mut Memory, watcher: &mut Watcher, tally: &Tally) {
-        if let Some(jump) = self.jumped(memory) {
+        if let Some(jump) = jumped(self.clock.as_ref(), &mut memory.clocks) {
             self.publisher.recheck(jump);
             self.tell(tally);
         }
@@ -407,34 +452,15 @@ impl Looker {
 
         let known = self.pages.iter().map(|page| page.name.clone()).collect();
         let found = scan(&self.root.path, &known);
-        let now = |path: &Path| {
-            let scanned = found.files.get(path).cloned();
-            scanned.unwrap_or_else(|| FileStamp::of(path))
-        };
-        // The scan has the stamp of a link itself, and a compile that of its target.
-        let as_read = |path: &Path| {
-            if found.links.contains(path) {
-                FileStamp::of(path)
-            } else {
-                now(path)
-            }
-        };
-        let (mut changed, mut emptied) = (BTreeSet::new(), false);
-        let templates = self.files.iter().map(|(path, then)| (path, Some(then)));
-        compare(templates, now, &mut changed, &mut emptied);
-        let new = found
-            .files
-            .keys()
-            .filter(|path| !self.files.contains_key(*path));
-        changed.extend(new.cloned());
-        let template_changed = !changed.is_empty();
-        let read = memory.watched.list();
-        let read_then = read.iter().map(|(path, then)| (path, then.as_ref()));
-        compare(read_then, as_read, &mut changed, &mut emptied);
+        let Differs {
+            changed,
+            emptied,
+            templates,
+        } = differs(&found, &self.files, &memory.watched);
 
         // A held change was told of when its hold began.
         let held_before = memory.hold.deadline().is_some();
-        watcher.heard(template_changed && !held_before);
+        watcher.heard(templates && !held_before);
         if memory.hold.on_rebuild(emptied, self.clock.mono()) == HoldVerdict::Hold {
             return;
         }
@@ -531,7 +557,7 @@ impl Looker {
 
 /// The yes to work under from now on, when its file is not as it was. The stamp is noted
 /// only with a read that works, so a look that can not read tries again.
-fn other_yes(
+pub(crate) fn other_yes(
     then: &mut Option<FileStamp>,
     now: FileStamp,
     read: impl FnOnce() -> io::Result<Grant>,
