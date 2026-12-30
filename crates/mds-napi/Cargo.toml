@@ -26,7 +26,9 @@ crate-type = ["cdylib"]
 [dependencies]
 mds = { package = "mds-core", path = "../mds-core", version = "0.15.0" }
 mds-fetch = { path = "../mds-fetch", version = "0.15.0" }
-napi = { workspace = true }
+mds-runtime = { path = "../mds-runtime", version = "0.15.0" }
+# napi5: a JS function from a Rust closure, the `cancel` of a live call.
+napi = { workspace = true, features = ["napi5"] }
 napi-derive = { workspace = true }
 serde_json = { workspace = true }
 

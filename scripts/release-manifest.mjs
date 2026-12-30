@@ -33,6 +33,7 @@ export const FETCH_DEP_PATHS = Object.freeze([
 // Workspace crates with a path and version dependency on mds-runtime.
 export const RUNTIME_DEP_PATHS = Object.freeze([
   'crates/mds-cli/Cargo.toml',
+  'crates/mds-napi/Cargo.toml',
   'crates/mds-python/Cargo.toml',
 ]);
 

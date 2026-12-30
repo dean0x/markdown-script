@@ -3206,7 +3206,7 @@ and I/O failures are described below the table.
 | `mds::not_live_folder` | The path is in no live folder | read of a live page (`mds-runtime`) | n/a | Rust, Python |
 | `mds::program_version` | The program that keeps the live folder gives no answer that can be used, and it has another version than the library | read of a live page (`mds-runtime`) | n/a | Rust, Python |
 | `mds::program_silent` | The program that keeps the live folder gives no answer that can be used | read of a live page (`mds-runtime`) | n/a | Rust, Python |
-| `mds::too_many_readers` | The program that keeps the live folder has no place for one more reader that waits | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::too_many_readers` | No place for one more reader that waits: the program that keeps the live folder takes no more, or 64 reads and waits already run in one Node.js process | read of a live page (`mds-runtime`) | n/a | Rust, Python |
 | `mds::live_state` | The live folder or its state can not be used. The message says why | read of a live page (`mds-runtime`) | n/a | Rust, Python |
 | `mds::engine_closed` | A call on a closed engine | read of a live page (`mds-runtime`) | n/a | Rust, Python |
 | `mds::engine_forked` | A call in a fork of the process that opened the engine | read of a live page (`mds-runtime`) | n/a | Rust, Python |

@@ -9,6 +9,8 @@
 //! The sync exports take no `network` option, so a URL entry fails there with
 //! `mds::network_denied`.
 //!
+//! Live pages are in the `live` module: `read` and the class `Engine`.
+//!
 //! ## Canonical result object
 //!
 //! `compile` and `compileFile` return a discriminated union object:
@@ -63,6 +65,7 @@ use napi::bindgen_prelude::*;
 use napi::{sys, Env, Property};
 use napi_derive::napi;
 
+pub mod live;
 pub mod net;
 mod pool;
 

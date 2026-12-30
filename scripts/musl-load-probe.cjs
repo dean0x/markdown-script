@@ -107,11 +107,12 @@ if (!resolved.endsWith(expectedSuffix)) {
 }
 process.stdout.write('resolved ' + pkg + ' -> ' + resolved + '\n');
 
-// Step 6: Verify exports are exactly the 13 required keys: the compile, check and lint
+// Step 6: Verify exports are exactly the 15 required keys: the compile, check and lint
 // functions, the step API (compileStep, compileFileStep, send, checkNetwork, netLimits)
-// and the request class NetRequest. Object.keys sorts the upper-case class name first.
+// the request class NetRequest, and the live exports Engine and read. Object.keys sorts
+// the upper-case class names first.
 const EXPECTED_EXPORTS =
-  'NetRequest,check,checkFile,checkNetwork,compile,compileFile,compileFileStep,compileStep,lint,lintFile,lintVirtual,netLimits,send';
+  'Engine,NetRequest,check,checkFile,checkNetwork,compile,compileFile,compileFileStep,compileStep,lint,lintFile,lintVirtual,netLimits,read,send';
 const actualExports = Object.keys(b).sort().join(',');
 if (actualExports !== EXPECTED_EXPORTS) {
   process.stderr.write(
