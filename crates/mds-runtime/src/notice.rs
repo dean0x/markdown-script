@@ -213,11 +213,18 @@ fn not_asked(reason: &Reason) -> Option<String> {
 
 fn no_answer(cause: &Cause) -> String {
     format!(
-        "No answer now. {}: {}, since {}. Do not use an earlier copy.",
-        named(cause),
-        reason(cause.reason()),
+        "No answer now. {}, since {}. Do not use an earlier copy.",
+        cause.why(),
         utc(cause.since())
     )
+}
+
+impl Cause {
+    /// The source and the reason, as a notice says them.
+    #[must_use]
+    pub fn why(&self) -> String {
+        format!("{}: {}", named(self), reason(self.reason()))
+    }
 }
 
 fn broken(template: &Broken) -> String {

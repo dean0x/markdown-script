@@ -8,6 +8,7 @@ mod net_listener;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use live_support::{address_file, outputs, remote, run, server, started, until, Home, Run, KEYED};
 use mds_runtime::state::{Owner, Starter};
@@ -309,6 +310,36 @@ fn a_redirect_to_another_address_is_named_in_the_window_and_in_the_status() {
     }
     stopped(&home, start);
     assert_eq!(elsewhere.connections(), 0);
+}
+
+/// A value that ends with no new one: the page has the reason, and no error of its own.
+#[test]
+fn the_window_says_why_a_page_that_was_live_has_no_answer_now() {
+    let count = AtomicUsize::new(0);
+    let source = Server::plain(move |_| {
+        Some(if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            let json = "Content-Type: application/json\r\n";
+            answer("200 OK", json, r#"{"id":"1"}"#)
+        } else {
+            answer("500 Internal Server Error", "", "")
+        })
+    });
+    let home = Home::new();
+    let template = format!(
+        "---\ndata:\n  g: {{url: 'http://127.0.0.1:{}/g', cache: 10s}}\n---\n\
+         @if g.id == \"1\":\nopen\n@end\n",
+        source.port
+    );
+    home.template("node", &template);
+    home.allow_all();
+    let start = started(&home);
+
+    start.wait(&format!(
+        "{}: no answer now: g (127.0.0.1:{}): the server answered with HTTP status 500\n",
+        shown("node.md"),
+        source.port
+    ));
+    stopped(&home, start);
 }
 
 #[test]
