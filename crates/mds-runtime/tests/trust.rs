@@ -544,6 +544,108 @@ fn a_yes_for_a_choice_list_is_none_for_free_text() {
     assert_eq!(needs(check(&folder, &free)), free);
 }
 
+// ── Where the choices of a question come from ───────────────────────────────
+
+/// A page whose entry `u` sends the answer of the question `q`, with the rule `rule` and
+/// the choices of the file entry `n`.
+fn picking(url: &str, rule: &str) -> [(&'static str, String); 3] {
+    let mut files = page(&format!(
+        "---\ndata:\n  n: ./cfg.json\n  u: {{url: '{url}/{{{{ask.q}}}}'}}\nask:\n  q: {rule}\n\
+         ---\n{{{{u.id}}}}\n"
+    ));
+    files[1].1 = r#"{"names":["a"],"others":["a"],"rows":[{"id":"a","key":"a"}]}"#.to_owned();
+    files
+}
+
+/// A change of where the choices come from sends nothing before a new yes, and the new
+/// yes replaces the old one.
+#[test]
+fn another_choice_source_after_the_yes_sends_nothing() {
+    let (world, server) = (World::new(), Server::start());
+    let url = server.url("/a");
+    let changes = [
+        ("path", "{from: n.names}", "{from: n.others}", true),
+        (
+            "each",
+            "{from: n.rows, each: id}",
+            "{from: n.rows, each: key}",
+            true,
+        ),
+        // The old yes has no source of choices: it has nothing that changed.
+        ("from-added", "[a]", "{from: n.others}", false),
+    ];
+    for (name, before, after, told) in changes {
+        let folder = world.folder(name);
+        let (before, after) = (picking(&url, before), picking(&url, after));
+        let send = |files: &Files| compile(&policy_of(&folder), files, &[("q", "a")]);
+        yes(&folder, &list(&before));
+        let sent = server.count();
+        send(&before).unwrap();
+        assert_eq!(server.count(), sent + 1, "{name}: control");
+        denied(send(&after));
+        assert_eq!(server.count(), sent + 1, "{name}: {:?}", server.heads());
+        let records = list(&after);
+        assert_eq!(needs(check(&folder, &records)), records, "{name}");
+        let since = Grant::stored(&folder).since_yes(&records[0]);
+        let expected = told.then(|| SinceYes::Text(vec![TextPart::Choices]));
+        assert_eq!(since, expected, "{name}");
+        yes(&folder, &records);
+        send(&after).unwrap();
+        assert_eq!(server.count(), sent + 2, "{name}: after the new yes");
+        assert_eq!(
+            needs(check(&folder, &list(&before))),
+            list(&before),
+            "{name}"
+        );
+    }
+}
+
+/// The yes file keeps the hash of the choice sources. A file with no such field stays good
+/// for a request with no question with `from:`, and asks for one that has it. A damaged
+/// hash makes the file no yes.
+#[test]
+fn a_yes_file_keeps_the_choice_sources_and_an_older_one_has_none() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let file = subfolder(&world).join("yes.json");
+    let written = || fs::read_to_string(&file).unwrap();
+    let plain = list(&one("https://a.example/a", ""));
+    yes(&folder, &plain);
+    assert!(!written().contains("choices"), "{}", written());
+
+    let mut asked = list(&picking("https://b.example", "{from: n.names}"));
+    asked[0].entry = "v".to_owned();
+    yes(&folder, &asked);
+    let good = written();
+    assert_eq!(check(&folder, &plain), Check::Allowed);
+    assert_eq!(check(&folder, &asked), Check::Allowed);
+
+    let start = good.find(",\"choices\":\"").expect("the hash is kept");
+    let end = start + ",\"choices\":\"".len() + 64 + 1;
+    let older = format!("{}{}", &good[..start], &good[end..]);
+    fs::write(&file, &older).unwrap();
+    assert_eq!(check(&folder, &plain), Check::Allowed);
+    assert_eq!(needs(check(&folder, &asked)), asked);
+    assert_eq!(Grant::stored(&folder).since_yes(&asked[0]), None);
+
+    let damaged = [
+        good.replacen("\"choices\":\"", "\"choices\":\"0", 1),
+        format!("{},\"choices\":\"\"{}", &good[..start], &good[end..]),
+        format!(
+            "{},\"choices\":\"{}\"{}",
+            &good[..start],
+            "z".repeat(64),
+            &good[end..]
+        ),
+    ];
+    for text in &damaged {
+        fs::write(&file, text).unwrap();
+        assert_eq!(needs(check(&folder, &plain)), plain, "{text}");
+    }
+    fs::write(&file, &good).unwrap();
+    assert_eq!(check(&folder, &plain), Check::Allowed, "control");
+}
+
 /// The page of two entries: `a` with the headers `a_more`, and `b`, whose URL takes a
 /// value of `a` and a free answer.
 fn two(a_more: &str) -> [(&'static str, String); 3] {

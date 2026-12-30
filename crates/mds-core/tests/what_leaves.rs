@@ -216,6 +216,137 @@ fn a_choice_list_record_does_not_cover_free_text() {
     assert!(!listed_record[0].covers(&free_record[0]));
 }
 
+/// A page that asks `q` with the rules `ask` and whose entry `e` puts the answer in its
+/// address. `u` gives the choices.
+fn picking(ask: &str) -> String {
+    format!(
+        "---\ndata:\n  u: https://a.example/u\n  e: https://b.example/e/{{{{ask.q}}}}\nask:\n  \
+         q: {ask}\n---\n{{{{e}}}}\n"
+    )
+}
+
+/// The hash of the choice sources of the entry `name` of `main`.
+fn choices(main: &str, name: &str) -> Option<[u8; 32]> {
+    let list = listed(main);
+    entry(&list, name)
+        .fixed_text
+        .expect("the list gives the hashes")
+        .choices
+}
+
+/// The `from:` path as it is written and `each:` are fixed text of the request that uses
+/// the answer: a change of them is covered by no earlier record. The other parts keep
+/// their hashes.
+#[test]
+fn the_choices_of_a_question_are_part_of_the_fixed_text() {
+    let changes = [
+        ("{from: u.names}", "{from: u.tokens}"),
+        ("{from: u.names}", "{from: u.names.more}"),
+        ("{from: u.names}", "{from: u}"),
+        ("{from: u.names}", "{from: u.names, each: id}"),
+        ("{from: u.names, each: id}", "{from: u.names, each: key}"),
+    ];
+    for (old, new) in changes {
+        let (old, new) = (picking(old), picking(new));
+        let (before, after) = (listed(&old), listed(&new));
+        let (one, two) = (entry(&before, "e"), entry(&after, "e"));
+        assert!(one.covers(one) && two.covers(two), "{new}");
+        assert!(!one.covers(two) && !two.covers(one), "{new}");
+        assert_ne!(choices(&old, "e"), choices(&new, "e"), "{new}");
+        let (one, two) = (one.fixed_text.unwrap(), two.fixed_text.unwrap());
+        assert_eq!(
+            [one.address, one.query, one.headers, one.body],
+            [two.address, two.query, two.headers, two.body],
+            "{new}"
+        );
+        assert_eq!(entry(&before, "u"), entry(&after, "u"), "{new}");
+    }
+}
+
+/// A change of the layout of the YAML keeps the hash. A request that uses no question with
+/// `from:` has none, so the content of a list of choices can change.
+#[test]
+fn only_a_question_with_from_that_the_request_uses_gives_a_hash() {
+    let form = picking("{from: u.names, each: id}");
+    let layout = change(
+        &form,
+        "  q: {from: u.names, each: id}\n",
+        "  q: # a comment\n\n    each:   'id'\n    from: \"u.names\"\n",
+    );
+    assert!(choices(&form, "e").is_some());
+    assert_eq!(choices(&form, "e"), choices(&layout, "e"));
+    assert_eq!(listed(&form), listed(&layout));
+
+    assert_eq!(choices(&form, "u"), None);
+    for ask in ["text", "[a, b]"] {
+        assert_eq!(choices(&picking(ask), "e"), None, "{ask}");
+    }
+    assert_eq!(listed(&picking("[a, b]")), listed(&picking("[c]")));
+    // A question that the page declares and the request does not use.
+    let unused = |ask: &str| {
+        format!(
+            "---\ndata:\n  u: https://a.example/u\n  e: https://b.example/e\nask:\n  q: {ask}\n\
+             ---\n{{{{e}}}}\n"
+        )
+    };
+    assert_eq!(choices(&unused("{from: u.names}"), "e"), None);
+    assert_eq!(
+        listed(&unused("{from: u.names}")),
+        listed(&unused("{from: u.tokens}"))
+    );
+}
+
+/// A request that takes a value from an entry with the answer has no hash of its own: the
+/// record of that entry has it, and asks.
+#[test]
+fn an_entry_that_takes_a_value_leaves_the_choices_to_the_entry_that_uses_them() {
+    let chain = |from: &str| {
+        format!(
+            "---\ndata:\n  u: https://a.example/u\n  v: https://b.example/v/{{{{ask.q}}}}\n  \
+             e: https://c.example/e/{{{{v.x}}}}\nask:\n  q: {{from: {from}}}\n---\n{{{{e}}}}\n"
+        )
+    };
+    let (before, after) = (listed(&chain("u.names")), listed(&chain("u.tokens")));
+    assert!(!entry(&before, "v").covers(entry(&after, "v")));
+    assert_eq!(entry(&before, "e"), entry(&after, "e"));
+    assert_eq!(choices(&chain("u.names"), "e"), None);
+}
+
+/// Each question that the request uses counts once, in the order of the names, and texts
+/// that join to the same string give other hashes.
+#[test]
+fn the_questions_of_a_request_are_hashed_by_name_each_once() {
+    let two = |url: &str, ask: &str| {
+        format!(
+            "---\ndata:\n  u: https://a.example/u\n  uu: https://a.example/uu\n  \
+             e: https://b.example/e/{url}\nask:\n  {ask}\n---\n{{{{e}}}}\n"
+        )
+    };
+    let both = "a: {from: u.x}\n  b: {from: u.y}";
+    let base = choices(&two("{{ask.a}}/{{ask.b}}", both), "e").unwrap();
+    for url in ["{{ask.b}}/{{ask.a}}", "{{ask.b}}/{{ask.a}}/{{ask.b}}"] {
+        assert_eq!(choices(&two(url, both), "e"), Some(base), "{url}");
+    }
+    assert_ne!(choices(&two("{{ask.a}}", both), "e"), Some(base));
+    let one = |name: &str, rule: &str| {
+        choices(
+            &two(&format!("{{{{ask.{name}}}}}"), &format!("{name}: {rule}")),
+            "e",
+        )
+    };
+    let pairs = [
+        (("qu", "{from: u}"), ("q", "{from: uu}")),
+        (("q", "{from: u.ab}"), ("q", "{from: u.a, each: b}")),
+        (
+            ("q", "{from: u.a, each: bc}"),
+            ("q", "{from: u.ab, each: c}"),
+        ),
+    ];
+    for ((name, rule), (other, form)) in pairs {
+        assert_ne!(one(name, rule), one(other, form), "{rule} {form}");
+    }
+}
+
 /// A reference that names no source gives no list.
 #[test]
 fn a_reference_to_no_source_gives_no_list() {

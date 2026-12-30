@@ -7,8 +7,10 @@ mod live_support;
 mod net_listener;
 
 use live_support::{remote, run, server, Home, KEYED};
+use mds::EntrySends;
 use mds_runtime::folder::{list_pages, scan};
 use mds_runtime::publisher::Guard;
+use mds_runtime::state::LiveFolder;
 use mds_runtime::trust::{give, PersonAtTerminal};
 
 const ALLOW: &str = "Allow this for this folder?";
@@ -658,6 +660,41 @@ mod at_a_terminal {
             stopped(&home, start.run);
         }
     }
+}
+
+/// Write `text` as the template `pass` and list what its requests send.
+fn listed_pass(home: &Home, text: &str) -> (LiveFolder, Vec<EntrySends>) {
+    home.template("pass", text);
+    let live = home.live();
+    let pages = scan(&home.notes(), &Default::default()).pages;
+    let mut listed = list_pages(live.path(), &pages, &Unguarded);
+    (live, listed.remove(0).sends.unwrap().records)
+}
+
+/// The choices of a question come from another place after the yes: the question shows
+/// the request that sends the answer, and says what changed.
+#[test]
+fn another_source_of_the_choices_is_shown_again() {
+    let home = Home::new();
+    let pages = |from: &str| {
+        format!(
+            "---\ndata:\n  u: {{url: 'https://a.test/u'}}\n  e: {{url: \
+             'https://b.test/{{{{ask.q}}}}'}}\nask:\n  q: {{from: {from}}}\n---\n{{{{e.id}}}}\n"
+        )
+    };
+    let (live, records) = listed_pass(&home, &pages("u.names"));
+    give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+    home.template("pass", &pages("u.others"));
+
+    let (code, text) = run(home.mds(&["allow", "notes"]));
+    assert_eq!(code, Some(2), "{text}");
+    assert!(
+        text.contains(
+            "\n      changed since your yes: where the choices of a question come from\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("entry `u`:"), "{text}");
 }
 
 /// A yes for a request that passes a value on, then a secret opens that value: the

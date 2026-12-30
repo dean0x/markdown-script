@@ -380,6 +380,7 @@ fn changed(since: &SinceYes, now: &Origin) -> String {
                     TextPart::Query => "the query",
                     TextPart::Headers => "the headers",
                     TextPart::Body => "the body",
+                    TextPart::Choices => "where the choices of a question come from",
                 })
                 .collect();
             format!("changed since your yes: {}", names.join(", "))
@@ -570,10 +571,12 @@ mod tests {
             TextPart::Query,
             TextPart::Headers,
             TextPart::Body,
+            TextPart::Choices,
         ]);
         assert_eq!(
             changed(&parts, &origin("new.test")),
-            "changed since your yes: the address, the query, the headers, the body"
+            "changed since your yes: the address, the query, the headers, the body, where the \
+             choices of a question come from"
         );
         assert_eq!(
             changed(&SinceYes::Origin(origin("old.test")), &origin("new.test")),
