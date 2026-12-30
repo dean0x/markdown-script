@@ -210,6 +210,10 @@ Each of the three is an `MdsError`, and each other fault is an `MdsError` with i
 example `mds::no_such_page` or `mds::live_template`. The `text` of an error is the reason
 that the page shows. It is not a page to use. `version` is the next `seen` of `wait`.
 
+The error of `mds::live_template` has `text` and `version` too. Give that `version` to
+`wait` as `seen`: the wait then holds until the page changes, for example when you repair
+the template.
+
 With no program, a question with no answer raises `NeedsValueError`. With a program, the
 same read can give the page that lists the answers instead.
 

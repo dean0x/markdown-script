@@ -298,7 +298,9 @@ fn attributes(error: &ReadError) -> Option<Option<Json>> {
             let questions = questions.iter().map(asked).collect::<Option<Vec<_>>>()?;
             json!({ "title": title, "questions": questions, "why": why, "list": list })
         }
-        ReadError::NoAnswer { .. } | ReadError::NoProgram { .. } => json!({}),
+        ReadError::NoAnswer { .. } | ReadError::NoProgram { .. } | ReadError::Template { .. } => {
+            json!({})
+        }
         _ => return Some(None),
     };
     all["text"] = json!(error.text());

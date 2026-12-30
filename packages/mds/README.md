@@ -126,6 +126,10 @@ try {
 for example `mds::no_such_page` or `mds::live_template`. The `text` of an error is the
 reason that the page shows. It is not a page to use.
 
+The error of `mds::live_template` has `text` and `version` too. Give that `version` to
+`wait` as `seen`: the wait then holds until the page changes, for example when you repair
+the template.
+
 Each question has `name`, `kind`, `choices`, `uses` and `moreUses`. `uses` holds the first
 lines of the template that use the question, each as `{ line, text }`. `moreUses` is the
 number of the others.

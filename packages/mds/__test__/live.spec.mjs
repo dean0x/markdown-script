@@ -473,6 +473,27 @@ describe('a live page from Node.js', () => {
     await engine.close();
   });
 
+  for (const [what, broken] of [
+    ['has an error', '{{nothing}}\n'],
+    ['can never give a text', '@message system:\nhi\n@end\n'],
+  ]) {
+    test(`a template that ${what} has a version, and a wait with it holds until the repair`, async () => {
+      template('note', broken);
+      const engine = await Engine.open(notes);
+
+      const error = await fails(Error, 'mds::live_template', engine.read('note'));
+      assert.ok(isVersion(error.version), String(error.version));
+      assert.equal(typeof error.text, 'string');
+      assert.equal(await engine.wait('note', { seen: error.version, timeoutMs: 1_200 }), null);
+
+      setTimeout(() => template('note', 'repaired\n'), 500);
+      const repaired = await engine.wait('note', { seen: error.version, timeoutMs: LIMIT });
+
+      assert.match(repaired.text, /^repaired$/m);
+      await engine.close();
+    });
+  }
+
   test('`seen` from a NeedsValueError waits for the next state', async () => {
     template('escalate', ASKS);
     const engine = await Engine.open(notes);

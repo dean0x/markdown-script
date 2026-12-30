@@ -655,6 +655,29 @@ def test_a_changed_template_ends_a_wait_with_a_new_version(notes: Path) -> None:
         assert next_.version != first.version
 
 
+@pytest.mark.parametrize(
+    "broken",
+    ["{{nothing}}\n", "@message system:\nhi\n@end\n"],
+    ids=["has an error", "can never give a text"],
+)
+def test_a_template_error_has_a_version_and_a_wait_with_it_holds_until_the_repair(
+    notes: Path, broken: str
+) -> None:
+    template(notes, "note", broken)
+    with m.Engine.open(notes) as engine:
+        error = fails(m.MdsError, "mds::live_template", lambda: engine.read("note"))
+        assert is_version(error.version)
+        assert error.text
+        assert_survives(error, "text", "version", "questions")
+        assert engine.wait("note", seen=error.version, timeout=1.2) is None
+
+        thread = later(0.5, lambda: template(notes, "note", "repaired\n"))
+        repaired = engine.wait("note", seen=error.version, timeout=LIMIT)
+        thread.join()
+
+        assert repaired is not None and "\nrepaired\n" in repaired.text
+
+
 def test_another_thread_goes_on_while_one_waits(notes: Path) -> None:
     template(notes, "note", "a note\n")
     turns = 0

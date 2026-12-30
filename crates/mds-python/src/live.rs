@@ -83,7 +83,8 @@ impl Raise for ReadError {
     }
 }
 
-/// The attributes that the three errors of a state have. Each holds the exact value.
+/// The attributes of an error of a state: the three classes, and a template error. Each
+/// holds the exact value.
 fn set_state(py: Python<'_>, pyerr: &PyErr, error: &ReadError) -> PyResult<()> {
     let inst = pyerr.value(py);
     match error {
@@ -115,7 +116,7 @@ fn set_state(py: Python<'_>, pyerr: &PyErr, error: &ReadError) -> PyResult<()> {
             inst.setattr("why", why.as_deref())?;
             inst.setattr("list", list.as_deref())?;
         }
-        ReadError::NoAnswer { .. } | ReadError::NoProgram { .. } => {}
+        ReadError::NoAnswer { .. } | ReadError::NoProgram { .. } | ReadError::Template { .. } => {}
         _ => return Ok(()),
     }
     inst.setattr("text", error.text())?;

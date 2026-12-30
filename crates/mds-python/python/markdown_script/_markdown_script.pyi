@@ -334,6 +334,9 @@ class MdsError(Exception):
     for a string source and for an error with no source. ``questions`` lists the
     questions in source order for ``mds::ask`` and ``mds::needs_value``, and is ``None``
     for other errors.
+
+    An error of ``mds::live_template`` from a live page also has ``text``, the reason that
+    the page shows, and ``version``, the next ``seen`` of :meth:`Engine.wait`.
     """
 
     code: str

@@ -741,6 +741,13 @@ export interface MdsError extends Error {
   /** Source location of the error, if available. */
   span?: MdsErrorSpan;
   /**
+   * On an error of a live page, as `mds::live_template`: the short text of the page that says
+   * why. It is not a page to use.
+   */
+  text?: string | null;
+  /** On an error of a live page: the version of this state, the next `seen`. */
+  version?: string | null;
+  /**
    * The file that `span` points into: the path below the project root, or the module key of
    * a virtual compile. For a fault in an imported file it is the imported file. Absent when
    * the source came as a string, or when the error names no source. An error can have a file
