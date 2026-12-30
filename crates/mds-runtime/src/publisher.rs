@@ -918,7 +918,6 @@ impl Core {
         });
         // With no new rights the old mark stays, and each value is stale.
         let Ok(rights) = rights else { return };
-        let other_secrets = self.rights.grant.taken() != rights.grant.taken();
         self.rights = rights;
         let now = self.now();
         let names: Vec<String> = self.pages.keys().cloned().collect();
@@ -942,12 +941,6 @@ impl Core {
             page.landed = self.revision;
             let secret = self.rights.grant.secret_page(&page.sends);
             let stops = page.take_secret(secret, &name, now, &*self.host.writer);
-            // Nothing that an old secret opened stays for the next compile.
-            if other_secrets && self.rights.grant.secret_page(&page.sends) {
-                (page.basis, page.asks) = (Basis::Nothing, None);
-                page.failed_with.clear();
-                page.missing.clear();
-            }
             let verdict = match self.rights.grant.check(&page.sends, port) {
                 Check::Allowed => match self.rights.grant.missing_secrets(&page.sends) {
                     Some(needed) if !needed.is_empty() => needs_secret(needed),

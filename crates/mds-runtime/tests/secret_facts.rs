@@ -5,7 +5,8 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use mds::{list_sends_virtual_fs, AllowItem, EntrySends, NetworkPolicy, Origin, SecretValue};
@@ -126,6 +127,43 @@ fn a_secret_is_set_listed_and_removed() {
         secrets.remove_secret("KEY"),
         Err(SecretError::Unknown)
     ));
+}
+
+/// Changes at the same time wait for each other: none is lost.
+#[test]
+fn changes_at_the_same_time_lose_no_secret() {
+    const AT_ONCE: usize = 12;
+    let world = World::new();
+    let wanted: Vec<String> = (0..AT_ONCE).map(|one| format!("KEY_{one:02}")).collect();
+    // The state folder is there before the changes start.
+    set(&store(&world), "FIRST", VALUE);
+    let start = Barrier::new(AT_ONCE);
+    let failed: Vec<&str> = std::thread::scope(|scope| {
+        let changes: Vec<_> = wanted
+            .iter()
+            .map(|name| {
+                let (secrets, start) = (store(&world), &start);
+                scope.spawn(move || {
+                    start.wait();
+                    secrets
+                        .set_secret(name, &origin("https://api.example"), value(VALUE), None)
+                        .err()
+                        .map(|_| name.as_str())
+                })
+            })
+            .collect();
+        changes
+            .into_iter()
+            .filter_map(|change| change.join().unwrap())
+            .collect()
+    });
+    assert_eq!(failed, [] as [&str; 0], "changes that failed");
+    let listed: Vec<String> = names(&store(&world))
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "FIRST")
+        .collect();
+    assert_eq!(listed, wanted);
 }
 
 /// A name that is there is replaced only when the caller says which origin the person
@@ -554,6 +592,47 @@ fn a_secret_removed_before_the_send_goes_is_not_sent() {
     }
 }
 
+/// The secrets are looked at again when an answer lands: the answer of a secret that was
+/// removed while the request was out goes nowhere.
+#[test]
+fn a_secret_removed_while_the_request_is_out_leaves_no_answer() {
+    for removed in [false, true] {
+        let gate = Gate::default();
+        let door = gate.clone();
+        let api = Api::scripted(move |_| {
+            door.pass();
+            answer(&format!("{{\"id\":\"{MARKER}\"}}"))
+        });
+        let world = World::new();
+        let clock = Hands::new();
+        let template = api.template("/a");
+        let mut live = Live::sending(&world, "notes", &clock, api.sender());
+        live.allow(&template);
+        set_for(&world, &api.origin(), VALUE);
+        let grant = Grant::stored(&live.folder).with_secrets(&live.folder);
+        let policy = folder_policy(&grant, 1).unwrap();
+        let rights = live.values.permit(grant, policy).unwrap();
+        (live.mark, live.driver) = (rights.mark, rights.driver);
+        let request = live.requests(&template).remove(0);
+
+        let asked = live.values.ask(live.mark, "page.mds", &request).unwrap();
+        let Err(pending) = asked else {
+            panic!("an answer with no send")
+        };
+        wait_until("no request went", || api.carried(VALUE) == 1);
+        if removed {
+            store(&world).remove_secret("KEY").unwrap();
+        }
+        gate.open();
+        let landed = pending.wait();
+        if removed {
+            assert!(matches!(landed, Err(ValueError::Stale)), "an answer landed");
+        } else {
+            assert!(landed.is_ok(), "the control has its answer");
+        }
+    }
+}
+
 #[test]
 fn a_look_sees_a_new_secret_and_keeps_no_answer_of_the_old_one() {
     let (world, api) = (World::new(), Api::new());
@@ -578,6 +657,59 @@ fn a_look_sees_a_new_secret_and_keeps_no_answer_of_the_old_one() {
     publisher.look_at_secrets();
     wait_until("no new request", || api.server.count() == 3);
     wait_until("no answer", || shows_the_answer(&site));
+}
+
+/// What an old secret opened goes with it: when the source gives no answer to the new
+/// value, the page shows nothing of the old answer.
+#[test]
+fn a_new_secret_shows_nothing_that_the_old_one_opened() {
+    let world = World::new();
+    let calls = AtomicUsize::new(0);
+    let api = Api::scripted(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => answer(&format!("{{\"id\":\"{MARKER}\"}}")),
+        _ => reply("500 Internal Server Error", &[], ""),
+    });
+    let site = allowed(&world, &api);
+    set_for(&world, &api.origin(), VALUE);
+    let publisher = publisher(&site, &api, Grant::stored(&site.folder));
+    wait_until("no answer", || shows_the_answer(&site));
+
+    set_for(&world, &api.origin(), OTHER);
+    publisher.look_at_secrets();
+    wait_until("the new value did not go", || api.carried(OTHER) == 1);
+    settle(&publisher);
+    assert!(!shows_the_answer(&site), "the page keeps the old answer");
+}
+
+/// While the source of the new value is silent, the page does not say that its text of the
+/// old value is current after its end.
+#[test]
+fn a_new_secret_with_a_silent_source_leaves_no_text_that_passes_as_current() {
+    let world = World::new();
+    let gate = Gate::default();
+    let door = gate.clone();
+    let calls = AtomicUsize::new(0);
+    let api = Api::scripted(move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            door.pass();
+        }
+        answer(&format!("{{\"id\":\"{MARKER}\"}}"))
+    });
+    let site = allowed(&world, &api);
+    set_for(&world, &api.origin(), VALUE);
+    let publisher = publisher(&site, &api, Grant::stored(&site.folder));
+    wait_until("no answer", || shows_the_answer(&site));
+
+    set_for(&world, &api.origin(), OTHER);
+    publisher.look_at_secrets();
+    wait_until("the new value did not go", || api.carried(OTHER) == 1);
+    settle(&publisher);
+    pass(&site, &publisher, 4000);
+    assert!(
+        shows(&site).starts_with("OLD: "),
+        "the page passes as current"
+    );
+    gate.open();
 }
 
 /// A run with a list of addresses uses a secret for a listed origin, and sees a change
@@ -904,11 +1036,13 @@ fn the_value_and_its_answer_are_in_no_other_place() {
         for place in places(&folder.world, VALUE) {
             assert!(place.ends_with("/secrets.json"), "the value is in {place}");
         }
+        // A stopped page keeps no text of the answer.
         let held = places(&folder.world, MARKER);
-        assert!(
-            held.iter().all(|place| place == "notes/good.md"),
-            "the answer is in {held:?}"
-        );
+        let shown: &[&str] = match program {
+            Some(_) => &["notes/good.md"],
+            None => &[],
+        };
+        assert_eq!(held, shown, "where the answer is");
         let Some(program) = program else { return };
         let mut said = status_text(program);
         for file in ["broken.md", "waits.md", "pick.md"] {
