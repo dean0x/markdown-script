@@ -352,6 +352,7 @@ mds secret remove KEY
 ```
 
 - The value is never an argument. `mds secret set` asks for it, or reads it from a pipe.
+- At a terminal the value is one line. If a paste has more lines, the command stores nothing.
 - A secret is yours. It does not belong to one folder. A folder can use it only after a [yes](#the-yes) that names it.
   A run with `--allow-net` can use it for an origin that you name there.
 - A request can send a value from an answer that a secret opened, also to another address.

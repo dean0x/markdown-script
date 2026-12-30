@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::{IsTerminal as _, Read as _};
+use std::time::Duration;
 
 use mds::{Origin, SecretValue, MAX_HEADER_VALUE_BYTES};
 use mds_runtime::secrets::{https_origin, is_name, SecretError, SecretStore};
@@ -230,18 +231,24 @@ fn remove_named_secret(name: &str, quiet: bool) -> Result<(), String> {
 }
 
 const NO_HIDING: &str = "the echo of this terminal can not be turned off, so nothing is read";
+const MORE_LINES: &str = "the value has more than one line, nothing is changed";
+/// The longest that the rest of a paste is read, also while more of it comes.
+const MAX_DRAIN: Duration = Duration::from_secs(5);
+/// How long no input must come until a paste is over.
+const QUIET: Duration = Duration::from_millis(200);
 
 #[cfg(unix)]
 mod terminal {
     use std::io;
     use std::os::fd::{AsFd as _, BorrowedFd};
     use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Instant;
 
     use rustix::termios::{
         tcgetattr, tcsetattr, LocalModes, OptionalActions, SpecialCodeIndex, Termios,
     };
 
-    use super::NO_HIDING;
+    use super::{MAX_DRAIN, MORE_LINES, NO_HIDING, QUIET};
     use crate::output::{ewrite, ewriteln, safe_inline};
 
     /// The exit code of a run that Ctrl-C, terminate or hang-up ended at the prompt.
@@ -256,6 +263,8 @@ mod terminal {
     pub(super) struct Hidden<'fd> {
         fd: BorrowedFd<'fd>,
         was: Termios,
+        /// The terminal as it is while the echo is off.
+        quiet: Termios,
         signals: [libc::sighandler_t; 2],
     }
 
@@ -271,8 +280,13 @@ mod terminal {
             // SAFETY: `SIG_IGN` is no function, so no code of this program runs at the
             // signal. The calls can not fail for these signals.
             let signals = IGNORED.map(|signal| unsafe { libc::signal(signal, libc::SIG_IGN) });
-            let hidden = Self { fd, was, signals };
-            tcsetattr(fd, OptionalActions::Flush, &quiet)?;
+            let hidden = Self {
+                fd,
+                was,
+                quiet,
+                signals,
+            };
+            tcsetattr(fd, OptionalActions::Flush, &hidden.quiet)?;
             if tcgetattr(fd)?.local_modes.contains(LocalModes::ECHO) {
                 return Err(io::ErrorKind::Unsupported.into());
             }
@@ -307,6 +321,33 @@ mod terminal {
             }
             Ok(line)
         }
+
+        /// After the line, with the echo still off: read and drop input until none comes
+        /// for [`QUIET`]. `true`: more than line ends came, or the input did not end in
+        /// the limits.
+        pub(super) fn drop_rest(&self) -> io::Result<bool> {
+            let mut waiting = self.quiet.clone();
+            // A read gives nothing when no byte comes for this time, in tenths of a second.
+            waiting.special_codes[SpecialCodeIndex::VMIN] = 0;
+            waiting.special_codes[SpecialCodeIndex::VTIME] =
+                u8::try_from(QUIET.as_millis() / 100).unwrap_or(u8::MAX);
+            tcsetattr(self.fd, OptionalActions::Now, &waiting)?;
+            let end = Instant::now() + MAX_DRAIN;
+            let (mut more, mut dropped) = (false, 0);
+            let mut chunk = [0_u8; 512];
+            while dropped < MAX_TYPED && Instant::now() < end {
+                match rustix::io::read(self.fd, &mut chunk) {
+                    Ok(0) => return Ok(more),
+                    Ok(read) => {
+                        more |= chunk.iter().take(read).any(|&b| b != b'\n' && b != b'\r');
+                        dropped += read;
+                    }
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(true)
+        }
     }
 
     impl Drop for Hidden<'_> {
@@ -319,8 +360,7 @@ mod terminal {
         }
     }
 
-    /// Put the terminal back, and drop what was typed and not read: the rest of a pasted
-    /// value must not reach the shell.
+    /// Put the terminal back, and drop what was typed and not read.
     fn echo_back(fd: BorrowedFd<'_>, was: &Termios) {
         // Nothing can be done when the terminal is gone.
         let _ = tcsetattr(fd, OptionalActions::Flush, was);
@@ -347,10 +387,17 @@ mod terminal {
             Hidden::hide(stdin.as_fd(), was).map_err(refused)?
         };
         ewrite!("{}", safe_inline(prompt));
-        let line = hidden.typed_line(limit);
+        // The rest of a paste must not reach the screen or the shell.
+        let typed = hidden
+            .typed_line(limit)
+            .and_then(|line| Ok((line, hidden.drop_rest()?)));
         drop(hidden);
         ewriteln!();
-        line.map_err(|error| format!("the value can not be read: {}", error.kind()))
+        match typed {
+            Ok((line, false)) => Ok(line),
+            Ok((_, true)) => Err(MORE_LINES.to_owned()),
+            Err(error) => Err(format!("the value can not be read: {}", error.kind())),
+        }
     }
 }
 
@@ -358,13 +405,15 @@ mod terminal {
 mod terminal {
     use std::io::{self, BufRead as _, Read as _};
     use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::Console::{
-        FlushConsoleInputBuffer, GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE,
-        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, STD_INPUT_HANDLE,
+        FlushConsoleInputBuffer, GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle,
+        ReadConsoleInputW, SetConsoleMode, CONSOLE_MODE, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+        ENABLE_PROCESSED_INPUT, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
     };
 
-    use super::{without_line_end, NO_HIDING};
+    use super::{without_line_end, MAX_DRAIN, MORE_LINES, NO_HIDING, QUIET};
     use crate::output::{ewrite, ewriteln, safe_inline};
 
     /// The exit code of a run that Ctrl-C or the close of its window ended at the prompt.
@@ -402,6 +451,56 @@ mod terminal {
         }
     }
 
+    /// After the line, with the echo still off: read and drop input until no key comes
+    /// for [`QUIET`]. Only the press of a key with a character counts: an Enter leaves its
+    /// release behind. `true`: a character that is no line end came, or the input did not
+    /// end in the limits.
+    fn drop_rest() -> bool {
+        // SAFETY: the handle of the standard input is a plain value.
+        let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let end = Instant::now() + MAX_DRAIN;
+        let (mut last, mut more, mut dropped) = (Instant::now(), false, 0_u64);
+        while dropped < MAX_TYPED && Instant::now() < end {
+            let mut waiting = 0;
+            // SAFETY: `waiting` is valid for the write.
+            if unsafe { GetNumberOfConsoleInputEvents(input, &mut waiting) } == 0 {
+                return true;
+            }
+            if waiting == 0 {
+                if last.elapsed() >= QUIET {
+                    return more;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            // SAFETY: a record of zeros is a valid record.
+            let mut records: [INPUT_RECORD; 64] = unsafe { std::mem::zeroed() };
+            let mut read = 0;
+            // SAFETY: `records` holds the 64 records that the call can write, and `read`
+            // is valid for the write.
+            if unsafe { ReadConsoleInputW(input, records.as_mut_ptr(), 64, &mut read) } == 0 {
+                return true;
+            }
+            for record in records.iter().take(read as usize) {
+                if u32::from(record.EventType) != KEY_EVENT {
+                    continue;
+                }
+                // SAFETY: the type of the record says that it holds a key, and each bit
+                // pattern of its character is a number.
+                let (pressed, typed) = unsafe {
+                    let key = record.Event.KeyEvent;
+                    (key.bKeyDown != 0, key.uChar.UnicodeChar)
+                };
+                if pressed && typed != 0 {
+                    more |= typed != u16::from(b'\r') && typed != u16::from(b'\n');
+                    last = Instant::now();
+                }
+            }
+            dropped += u64::from(read);
+        }
+        true
+    }
+
     /// Ask `prompt` and read one line of the console with its echo off.
     pub(super) fn hidden_line(prompt: &str, limit: usize) -> Result<Vec<u8>, String> {
         let was = console_mode().ok_or_else(|| NO_HIDING.to_owned())?;
@@ -433,9 +532,14 @@ mod terminal {
             .lock()
             .take(MAX_TYPED)
             .read_until(b'\n', &mut line);
+        // The rest of a paste must not reach the screen or the shell.
+        let more = read.is_ok() && drop_rest();
         drop(hidden);
         ewriteln!();
         read.map_err(|error| format!("the value can not be read: {}", error.kind()))?;
+        if more {
+            return Err(MORE_LINES.to_owned());
+        }
         let mut line = without_line_end(line);
         line.truncate(limit);
         Ok(line)

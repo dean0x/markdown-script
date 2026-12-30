@@ -205,10 +205,13 @@ fn a_name_that_is_there_is_not_replaced_without_a_terminal() {
 #[cfg(unix)]
 mod at_a_terminal {
     use std::fs::{self, File};
+    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::process::CommandExt as _;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use rustix::termios::{tcgetattr, LocalModes};
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions, SpecialCodeIndex};
 
     use super::*;
     use crate::live_support::{run, started, stopped, On, Terminal, KEYED};
@@ -262,6 +265,116 @@ mod at_a_terminal {
         let (code, text) = ended(terminal, held);
         assert_eq!(code, Some(0), "{}", text.len());
         assert!(stored(&home, &long), "the value is cut");
+    }
+
+    const MORE_LINES: &str = "the value has more than one line, nothing is changed";
+
+    /// Write `parts` from another thread, with `pause` after each: a terminal takes only
+    /// about a KiB that no program reads.
+    fn pasting(
+        terminal: &mut Terminal,
+        parts: Vec<Vec<u8>>,
+        pause: Duration,
+    ) -> thread::JoinHandle<()> {
+        let mut keys = terminal.keyboard();
+        thread::spawn(move || {
+            for part in parts {
+                if keys.write_all(&part).and_then(|()| keys.flush()).is_err() {
+                    break;
+                }
+                thread::sleep(pause);
+            }
+        })
+    }
+
+    /// What the next reader of the terminal gets, to the end of the paste. The terminal
+    /// is set as before at the end.
+    fn left_for_the_next(terminal: &File, paste: &thread::JoinHandle<()>) -> Vec<u8> {
+        let was = tcgetattr(terminal).unwrap();
+        let mut raw = was.clone();
+        raw.local_modes &= !LocalModes::ICANON;
+        raw.special_codes[SpecialCodeIndex::VMIN] = 0;
+        raw.special_codes[SpecialCodeIndex::VTIME] = 3;
+        tcsetattr(terminal, OptionalActions::Now, &raw).unwrap();
+        let (mut left, mut chunk) = (Vec::new(), [0_u8; 512]);
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
+            let done = paste.is_finished();
+            match rustix::io::read(terminal, &mut chunk).unwrap() {
+                0 if done => {
+                    tcsetattr(terminal, OptionalActions::Now, &was).unwrap();
+                    return left;
+                }
+                read => left.extend_from_slice(&chunk[..read]),
+            }
+        }
+        panic!("the input does not end");
+    }
+
+    /// A paste of more than one line stores nothing, and no line of it reaches the screen
+    /// or the next reader of the terminal; also after a line that is too long.
+    #[test]
+    fn a_paste_of_many_lines_stores_nothing_and_leaves_nothing() {
+        let line = |n: usize| format!("invented-paste-line-{n:02}-{}\n", "x".repeat(35));
+        let many: String = (0..60).map(line).collect();
+        assert!(many.len() >= 3_500);
+        let long = format!("{}\n{many}", "k".repeat(20_000));
+        for (paste, says) in [(&many, MORE_LINES), (&long, MORE_LINES)] {
+            let home = Home::new();
+            let (mut terminal, held) = setting(&home, On::Both);
+            terminal.run.wait(PROMPT);
+            let parts = paste.as_bytes().chunks(900).map(<[u8]>::to_vec).collect();
+            let pasted = pasting(&mut terminal, parts, Duration::from_millis(30));
+            crate::live_support::until("the echo stays off", || echoes(&held));
+            let left = left_for_the_next(&held, &pasted);
+            assert!(left.is_empty(), "{} bytes are left", left.len());
+            let (code, text) = ended(terminal, held);
+            assert_eq!(code, Some(1));
+            assert!(text.contains(says), "not said");
+            assert!(!text.contains("invented-paste-line"), "a line is shown");
+            assert_eq!(secrets_file(&home), None);
+        }
+    }
+
+    #[test]
+    fn a_value_with_more_line_ends_is_stored() {
+        for ends in ["\n\n", "\r\n"] {
+            let home = Home::new();
+            let (mut terminal, held) = setting(&home, On::Both);
+            terminal.run.wait(PROMPT);
+            terminal.type_now(&format!("{VALUE}{ends}"));
+            let (code, _) = ended(terminal, held);
+            assert_eq!(code, Some(0), "{ends:?}");
+            assert!(stored(&home, VALUE));
+        }
+    }
+
+    /// The rest of a paste is read for a limited time, and a signal stops the run in that
+    /// time as at the prompt.
+    #[test]
+    fn a_paste_that_does_not_end_is_bounded_and_can_be_stopped() {
+        for signal in [Some(libc::SIGINT), None] {
+            let home = Home::new();
+            let (mut terminal, held) = setting(&home, On::Both);
+            terminal.run.wait(PROMPT);
+            let mut parts = vec![b"first-invented\n".to_vec()];
+            // Without a signal, the paste goes on long after the limit of the program.
+            let count = if signal.is_some() { 40 } else { 200 };
+            parts.resize(count, b"y".to_vec());
+            let pasted = pasting(&mut terminal, parts, Duration::from_millis(50));
+            if let Some(signal) = signal {
+                thread::sleep(Duration::from_millis(500));
+                assert!(!echoes(&held), "the echo is on while the paste comes");
+                terminal.run.signal(signal);
+            }
+            crate::live_support::until("the echo stays off", || echoes(&held));
+            assert!(signal.is_some() || !pasted.is_finished(), "no time limit");
+            left_for_the_next(&held, &pasted);
+            let (code, text) = ended(terminal, held);
+            assert_eq!(text.contains(MORE_LINES), signal.is_none(), "{text}");
+            assert_eq!(code, Some(if signal.is_some() { 130 } else { 1 }));
+            assert_eq!(secrets_file(&home), None);
+        }
     }
 
     #[test]

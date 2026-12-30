@@ -258,7 +258,7 @@ pub enum On {
 #[cfg(unix)]
 pub struct Terminal {
     pub run: Run,
-    typed: Box<dyn std::io::Write>,
+    typed: Box<dyn std::io::Write + Send>,
 }
 
 #[cfg(unix)]
@@ -319,7 +319,7 @@ impl Terminal {
         } else {
             tap_reader(child.stderr.take().unwrap())
         };
-        let typed: Box<dyn std::io::Write> = match child.stdin.take() {
+        let typed: Box<dyn std::io::Write + Send> = match child.stdin.take() {
             Some(pipe) => Box::new(pipe),
             None => Box::new(master),
         };
@@ -338,6 +338,11 @@ impl Terminal {
     pub fn answer(&mut self, text: &str) {
         self.run.wait("[y/N]");
         self.type_now(text);
+    }
+
+    /// The keys of the terminal, for a thread that types while the run goes on.
+    pub fn keyboard(&mut self) -> Box<dyn std::io::Write + Send> {
+        std::mem::replace(&mut self.typed, Box::new(std::io::sink()))
     }
 
     pub fn type_now(&mut self, text: &str) {
