@@ -64,7 +64,7 @@ rcgen = { workspace = true }
 rustls = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
-# The pseudo console of `tests/console_close.rs`.
+# The pseudo console of `tests/pseudo_console/mod.rs`.
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",
