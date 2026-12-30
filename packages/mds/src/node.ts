@@ -456,4 +456,12 @@ export function getBackend(): BackendType {
 }
 
 export * from './public-types.js';
-export type { CheckFileOptions, CompileFileOptions } from './types.js';
+export { Engine, NeedsValueError, NeedsYesError, NoAnswerError, read } from './live.js';
+export type {
+  CheckFileOptions,
+  CompileFileOptions,
+  LiveQuestion,
+  Reading,
+  ReadOptions,
+  WaitOptions,
+} from './types.js';

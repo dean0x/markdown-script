@@ -151,6 +151,7 @@ const BINDING_ONLY_CODES: &[&str] = &[
     "mds::live_state",
     "mds::engine_closed",
     "mds::engine_forked",
+    "mds::no_addon",
 ];
 
 fn read_error_rs() -> String {

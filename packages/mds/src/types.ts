@@ -275,6 +275,45 @@ export interface CheckFileOptions {
 }
 
 // ---------------------------------------------------------------------------
+// Live pages (Node.js only)
+// ---------------------------------------------------------------------------
+
+/** The text of a live page that can be used. */
+export interface Reading {
+  text: string;
+  /** `old` means the page shows values from before, and its text says so. */
+  state: 'now' | 'old';
+  /** Until when the text is good, as `2026-12-28T12:05:00Z`, when the page says it. */
+  end: string | null;
+  /** Give it to `Engine.wait` as `seen` to wait for the next one. */
+  version: string;
+}
+
+/** A question of a live page, with the lines of its template that use it. */
+export interface LiveQuestion extends AskQuestion {
+  /** The first uses, in the order of the template. */
+  uses: { line: number; text: string }[];
+  /** How many more uses there are. */
+  moreUses: number;
+}
+
+/** Options of `read` and `Engine.read`. */
+export interface ReadOptions {
+  /** Text answers to the questions of the page. */
+  ask?: Record<string, string> | null | undefined;
+  /** An abort rejects the call with `signal.reason` and ends its work. */
+  signal?: AbortSignal | undefined;
+}
+
+/** Options of `Engine.wait`. */
+export interface WaitOptions extends ReadOptions {
+  /** A version that the caller already has: of a reading or of an error. */
+  seen?: string | null | undefined;
+  /** The longest time of the wait in milliseconds. Default: 60 000. */
+  timeoutMs?: number | undefined;
+}
+
+// ---------------------------------------------------------------------------
 // URL data entries: the network option, the step API and the request objects
 // ---------------------------------------------------------------------------
 
