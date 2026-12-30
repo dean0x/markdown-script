@@ -1224,3 +1224,88 @@ fn a_stop_while_a_page_loses_its_secret_keeps_no_text_that_the_secret_opened() {
     );
     gate.open();
 }
+
+// ── A page that can not be written ──────────────────────────────────────────
+
+/// What a reader of the program has of the page: its text and its error.
+fn of_a_reader(publisher: &Publisher) -> (String, String) {
+    let snapshot = publisher.published().snapshot();
+    let Some(view) = snapshot.page("page") else {
+        return Default::default();
+    };
+    let text = view.shown.as_ref().map(|shown| shown.text.to_string());
+    (
+        text.unwrap_or_default(),
+        view.error.clone().unwrap_or_default(),
+    )
+}
+
+/// Readers of a secret page get its new state also when the file can not take it: when it
+/// waits, has an error, stops, or is no secret page any more. The error stays.
+#[test]
+fn readers_of_a_secret_page_lose_its_text_when_it_can_not_be_written() {
+    for case in ["waits", "error", "stop", "plain"] {
+        let (world, api) = (World::new(), Api::new());
+        let site = allowed(&world, &api);
+        set_for(&world, &api.origin(), VALUE);
+        let publisher = publisher(&site, &api, Grant::stored(&site.folder));
+        wait_until("no answer", || of_a_reader(&publisher).0.contains(MARKER));
+        settle(&publisher);
+        site.writer.refuse("page");
+
+        let changed = vec![site.path("_templates/page.mds")];
+        let says = match case {
+            "waits" => {
+                store(&world).remove_secret("KEY").unwrap();
+                publisher.look_at_secrets();
+                "waits for a secret"
+            }
+            "error" => {
+                let broken = api.template("/a").replace("{{u.id}}", "{{number(u.id)}}");
+                site.template("page", &broken);
+                publisher.files_changed(changed);
+                // The last good text stays for a moment before the error is said.
+                settle(&publisher);
+                pass(&site, &publisher, 2);
+                "has an error"
+            }
+            "stop" => {
+                publisher.stop();
+                "engine stopped"
+            }
+            // No secret is in it any more, and its new address has no yes.
+            _ => {
+                let plain = "---\ndata:\n  p: {url: 'https://a.test/p'}\n---\n{{p}}\n";
+                site.template("page", plain);
+                publisher.files_changed(changed);
+                "no answer yet"
+            }
+        };
+        wait_until(case, || of_a_reader(&publisher).0.contains(says));
+        let (text, error) = of_a_reader(&publisher);
+        assert!(!text.contains(MARKER), "{case}: a reader gets the old text");
+        assert!(error.contains("not written"), "{case}: {error}");
+        assert!(shows_the_answer(&site), "control: the file is not written");
+    }
+}
+
+/// A page with no secret that can not be written keeps the text that it has.
+#[test]
+fn readers_of_a_plain_page_keep_its_text_when_it_can_not_be_written() {
+    let (world, api) = (World::new(), Api::new());
+    let site = Site::new(&world, "notes");
+    let url = format!("{}/a", api.origin());
+    site.template(
+        "page",
+        &format!("---\ndata:\n  u: {{url: '{url}'}}\n---\n{{{{u.id}}}}\n"),
+    );
+    site.allow(&["page"]);
+    let publisher = publisher(&site, &api, Grant::stored(&site.folder));
+    wait_until("no answer", || of_a_reader(&publisher).0.contains(MARKER));
+    settle(&publisher);
+    site.writer.refuse("page");
+    publisher.stop();
+    let (text, error) = of_a_reader(&publisher);
+    assert!(text.contains(MARKER), "the text of before stays");
+    assert!(error.contains("not written"), "{error}");
+}

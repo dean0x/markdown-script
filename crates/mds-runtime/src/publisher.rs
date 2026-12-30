@@ -350,6 +350,8 @@ struct Page {
     /// For a page with questions: what a reader that must answer is told.
     asks: Option<Arc<Asks>>,
     shown: Option<Shown>,
+    /// A secret opened a value of the shown text.
+    opened_shown: bool,
     error: Option<String>,
     unsaid: Option<Unsaid>,
     unstarted: Option<Unstarted>,
@@ -408,6 +410,7 @@ impl Page {
             state: None,
             asks: None,
             shown: None,
+            opened_shown: false,
             error: None,
             unsaid: None,
             unstarted: None,
@@ -492,6 +495,32 @@ impl Page {
         }
         self.secret = secret;
         stops
+    }
+
+    /// Give the readers `state` although the file does not take it now, when it holds no
+    /// value, and the page is a secret page or their text is one that a secret opened:
+    /// that text leaves them at once. The file is still to be written. `true`: they have
+    /// another text now.
+    fn withdraw(&mut self, state: &State, text: &str, revision: u64) -> bool {
+        let holds_a_value = matches!(state, State::Now { .. } | State::Old { .. });
+        let theirs = self.shown.as_ref();
+        if holds_a_value
+            || !(self.secret || self.opened_shown)
+            || theirs.is_some_and(|shown| *shown.text == *text)
+        {
+            return false;
+        }
+        self.shown = Some(Shown {
+            text: text.into(),
+            version: state.version(),
+            end: None,
+            state: state.clone(),
+            revision,
+        });
+        self.opened_shown = false;
+        // The file holds another text than the readers have.
+        self.unwritten = true;
+        true
     }
 
     /// Drop the rounds of the page and make it again: no result of an older round counts.
@@ -1771,15 +1800,21 @@ impl Core {
         };
         if self.paused {
             page.unwritten = true;
-            return;
         }
         let Some(state) = page.state.clone() else {
             return;
         };
+        let text = page_text(&state, &page.template);
+        if self.paused {
+            if page.withdraw(&state, &text, revision) {
+                self.show(name);
+            }
+            return;
+        }
         if page.retry.as_ref().is_some_and(|retry| retry.at > now) {
+            page.withdraw(&state, &text, revision);
             return self.show(name);
         }
-        let text = page_text(&state, &page.template);
         let on_demand = page.demand.is_some();
         let same_text = page
             .shown
@@ -1799,6 +1834,8 @@ impl Core {
                 Ok(()) => {
                     // A text that is written again is shown as it was.
                     if !same_text {
+                        page.opened_shown =
+                            page.secret && matches!(state, State::Now { .. } | State::Old { .. });
                         page.shown = Some(Shown {
                             text: text.into(),
                             version: state.version(),
@@ -1824,6 +1861,7 @@ impl Core {
                         .as_ref()
                         .map_or(Duration::ZERO, |retry| retry.delay);
                     page.retry = now.checked_add(LATER_AGAIN).map(|at| Retry { at, delay });
+                    page.withdraw(&state, &text, revision);
                 }
                 Err(WriteRefused::Failed(why)) => {
                     page.later = false;
@@ -1834,6 +1872,7 @@ impl Core {
                     );
                     page.retry = now.checked_add(delay).map(|at| Retry { at, delay });
                     page.refused = Some(format!("the page was not written: {}", safe_inline(why)));
+                    page.withdraw(&state, &text, revision);
                 }
             }
         }
