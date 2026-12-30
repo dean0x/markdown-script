@@ -661,3 +661,48 @@ pub fn page_of(
     let (folder, below) = live_folder(&state, &path).ok()?;
     Some((folder, page_name(&below)?))
 }
+
+#[cfg(test)]
+mod tests {
+    use mds::AllowItem;
+
+    use super::*;
+
+    /// The record of a secret page has no hash of its text, also when each value that the
+    /// page shows can be in it.
+    #[test]
+    fn the_record_of_a_secret_page_has_no_hash_of_its_text() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("base")).unwrap();
+        let base: OsString = temp.path().join("base").into();
+        let base = crate::state::user_base(|_| Some(base.clone())).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        let state = StateFolder::open(|_| Some(temp.path().join("base").into())).unwrap();
+        let mut history = History {
+            folder: state.child("history").unwrap(),
+            of: "folder".to_owned(),
+            seen: HashMap::new(),
+        };
+        let origin = AllowItem::parse("https://a.test").unwrap().origin();
+        let response = Response::http(200, Vec::new(), b"{}".to_vec());
+        let value = UsedValue {
+            entry: "u",
+            origin: &origin,
+            id: RequestId::parse_hex(&"a".repeat(64)).unwrap(),
+            form: Form::Body,
+            response: &response,
+            open: true,
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let values = std::slice::from_ref(&value);
+        for (page, secret) in [("plain", false), ("secret", true)] {
+            history.take_text(page, "the text of the page", secret, values, now);
+        }
+        let text_of = |page| {
+            let record = read_record(&history.folder, &record_name(page), &history.of);
+            record.expect("a record").basis.text
+        };
+        assert!(text_of("plain").is_some(), "the control");
+        assert_eq!(text_of("secret"), None);
+    }
+}
