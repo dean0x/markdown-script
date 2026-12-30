@@ -20,6 +20,7 @@ use mds_runtime::folder::{list_pages, scan, NotListed, Running, Setup};
 use mds_runtime::publish::{Fault, Point};
 use mds_runtime::repo::GitProgram;
 use mds_runtime::snapshot::Files;
+use mds_runtime::store::MAX_VALUES;
 use mds_runtime::trust::{give, PersonAtTerminal};
 
 use support::live::page;
@@ -1162,23 +1163,59 @@ fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |text| text.parse().expect("a number"))
 }
 
-/// Print what an idle folder costs. `MDS_PAGES` gives the number of pages and
+/// The first `count` pages of the folder also read one value each, and each second one
+/// of them decides. The yes is given for all of them in one change.
+fn templates_with_values(live: &Folder, server: &Server, pages: u64, count: u64) {
+    let mut sends = Vec::new();
+    let files = Files::new(live.folder.path(), live.clock.clone());
+    for page in 0..pages {
+        let (mut data, mut body) = ("  d: ../data.json\n".to_owned(), String::new());
+        if page < count {
+            let url = server.url(&format!("/v{page}"));
+            data.push_str(&format!("  v: {{url: '{url}', cache: 10m}}\n"));
+            body.push_str("{{v.id}}\n");
+            if page % 2 == 1 {
+                body.push_str("@if v.id != \"\":\nopen\n@end\n");
+            }
+        }
+        let text = format!(
+            "---\ndata:\n{data}---\n@import \"../shared.mds\"\n\n\
+             {{{{word()}}}} {{{{d.n}}}} {page}\n{body}"
+        );
+        live.template(&format!("p{page}"), &text);
+        if page < count {
+            let entry = live.path(&format!("_templates/p{page}.mds"));
+            let seen =
+                list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
+            sends.extend(seen.unwrap());
+        }
+    }
+    if count > 0 {
+        let person = PersonAtTerminal::stated_by_the_caller();
+        give(&live.folder, person, &sends).unwrap();
+    }
+}
+
+/// Print what an idle folder costs. `MDS_PAGES` gives the number of pages, `MDS_VALUES`
+/// how many of them also read a value of their own, at most the values of one folder, and
 /// `MDS_LOOK_SECONDS` the time between two looks. Run it in a release build.
 #[test]
 #[ignore = "a measurement, which takes some minutes"]
 fn the_processor_time_of_an_idle_folder() {
     let pages = number("MDS_PAGES", 1000);
+    let values = number("MDS_VALUES", 0);
+    let most = pages.min(MAX_VALUES as u64);
+    assert!(values <= most, "MDS_VALUES is at most {most}");
     let look = Duration::from_secs(number("MDS_LOOK_SECONDS", 2));
+    let server = Server::scripted(|head| {
+        let path = head.split_whitespace().nth(1).unwrap_or("/");
+        let body = format!(r#"{{"id":"{}"}}"#, path.trim_start_matches('/'));
+        reply("200 OK", &[("content-type", "application/json")], &body)
+    });
     let live = Folder::in_repository();
     live.put("shared.mds", "@define word():\none\n@end\n\n@export word\n");
     live.put("data.json", r#"{"n": "two"}"#);
-    for page in 0..pages {
-        let text = format!(
-            "---\ndata:\n  d: ../data.json\n---\n@import \"../shared.mds\"\n\n\
-             {{{{word()}}}} {{{{d.n}}}} {page}\n"
-        );
-        live.template(&format!("p{page}"), &text);
-    }
+    templates_with_values(&live, &server, pages, values);
     let asked = Arc::new(AtomicUsize::new(0));
     let (home, count) = (live.home(), Arc::clone(&asked));
     let mut setup = live.setup();
@@ -1211,6 +1248,7 @@ fn the_processor_time_of_an_idle_folder() {
     thread::sleep(Duration::from_secs(20));
 
     let (before, git_before) = (running.counts(), asked.load(Ordering::SeqCst));
+    let asked_before = server.heads().len();
     let (cpu, wall) = (processor_time(), Instant::now());
     thread::sleep(Duration::from_secs(60));
     let (cpu, wall) = (processor_time() - cpu, wall.elapsed());
@@ -1232,6 +1270,10 @@ fn the_processor_time_of_an_idle_folder() {
         after.reads - before.reads,
         asked.load(Ordering::SeqCst) - git_before,
         after.watchers - before.watchers,
+    );
+    println!(
+        "requests {}, pages with a value {values}",
+        server.heads().len() - asked_before
     );
     println!("{}", output("uptime", &[]).trim());
 }
