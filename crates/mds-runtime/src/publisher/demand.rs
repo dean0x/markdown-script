@@ -11,10 +11,11 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mds::{AskQuestion, MdsError, RequestId};
+use mds::{inspect_runtime_header, AskQuestion, FileSystem as _, MdsError, RequestId};
 
 use super::{fixed, Basis, Core, Event, Page, CRASHED};
 use crate::answers::MAX_PAGES;
+use crate::jobs::{entry_of, entry_text};
 use crate::page::{Body, State, CRASH_CODE};
 use crate::refresh::Clock;
 use crate::snapshot::PageView;
@@ -124,6 +125,8 @@ enum Found {
     /// Nothing yet: the list of the page is not known.
     Wait,
     Page(String),
+    /// The page, which a publisher for a reader compiles from now on.
+    Asleep(String),
     Demand,
     NoSuchPage,
 }
@@ -151,6 +154,10 @@ impl Core {
                     continue;
                 }
                 Found::Page(name) => Ok(Answered { name, held: None }),
+                Found::Asleep(name) => {
+                    made |= self.wake_page(&name);
+                    Ok(Answered { name, held: None })
+                }
                 Found::NoSuchPage => Err(Unanswered::NoSuchPage),
                 Found::Demand => {
                     self.demand_for(&wanted.page, wanted.answers)
@@ -178,6 +185,15 @@ impl Core {
         let Some(page) = self.pages.get(name).filter(|page| page.demand.is_none()) else {
             return Found::NoSuchPage;
         };
+        // A publisher for a reader makes the answer that is asked for, and not the page
+        // of the list for it.
+        if self.asked_only {
+            return if !wanted.answers.is_empty() && self.header_asks(&page.template) {
+                Found::Demand
+            } else {
+                Found::Asleep(name.to_owned())
+            };
+        }
         // The page of one answer has that answer, and takes no other one.
         if let Some(answer) = &page.answer {
             return if wanted.answers == [answer.answer()] {
@@ -205,6 +221,24 @@ impl Core {
             }
         }
         Found::Demand
+    }
+
+    /// Whether the header of the template `template` has a question. No page is compiled
+    /// for it, and a template that can not be read has none.
+    fn header_asks(&self, template: &str) -> bool {
+        let entry = entry_of(self.folder.path(), template);
+        let header = self.files.page(&entry).and_then(|files| {
+            let file = files.resolve_entry(entry_text(&entry)?)?;
+            inspect_runtime_header(&files.read(&file)?)
+        });
+        header.is_ok_and(|header| header.has_ask)
+    }
+
+    /// Compile the page `name` from now on. `true`: it was only listed before.
+    fn wake_page(&mut self, name: &str) -> bool {
+        self.pages
+            .get_mut(name)
+            .is_some_and(|page| !std::mem::replace(&mut page.awake, true))
     }
 
     /// The key of the answer on demand of the page `of` with `answers`, with one reader

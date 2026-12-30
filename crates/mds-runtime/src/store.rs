@@ -264,7 +264,8 @@ impl Entry {
 
 /// The values of one live folder.
 pub struct Store {
-    folder: Dir,
+    /// `None`: the values stay in memory, and no file is read or written.
+    folder: Option<Dir>,
     values: HashMap<RequestId, Entry>,
     /// The values that each user uses.
     users: HashMap<String, Vec<RequestId>>,
@@ -291,17 +292,24 @@ impl Store {
     /// [`StateError`] when the folder of the values can not be made or read.
     pub fn open(folder: &LiveFolder) -> Result<Self, StateError> {
         let folder = folder.values_folder()?;
-        let mut store = Self {
+        let names = folder.names(MAX_NAMES)?;
+        let mut store = Self::in_memory();
+        store.folder = Some(folder);
+        for name in names {
+            store.load(&name);
+        }
+        Ok(store)
+    }
+
+    /// A store with no folder: it starts with no value, and nothing of it is written.
+    pub(crate) fn in_memory() -> Self {
+        Self {
+            folder: None,
             values: HashMap::new(),
             users: HashMap::new(),
             order: 0,
             bytes: 0,
-            folder,
-        };
-        for name in store.folder.names(MAX_NAMES)? {
-            store.load(&name);
         }
-        Ok(store)
     }
 
     /// Take the value of the file `name`, if it is one.
@@ -312,7 +320,10 @@ impl Store {
         if self.values.len() >= MAX_VALUES {
             return;
         }
-        let Some(file) = read_private(&self.folder.file(name), MAX_FILE_BYTES) else {
+        let Some(folder) = &self.folder else {
+            return;
+        };
+        let Some(file) = read_private(&folder.file(name), MAX_FILE_BYTES) else {
             return;
         };
         let Some((answer, lifetime)) = decode(name, &file) else {
@@ -537,7 +548,11 @@ impl Store {
         let end = entry
             .lifetime
             .and_then(|ttl| answer.checked.checked_add(ttl));
-        let on_disk = keep == Keep::Disk && write(&self.folder, id, &answer, end);
+        let on_disk = keep == Keep::Disk
+            && self
+                .folder
+                .as_ref()
+                .is_some_and(|folder| write(folder, id, &answer, end));
         entry.held = Some(Held {
             answer,
             bytes,
@@ -550,11 +565,14 @@ impl Store {
     }
 
     fn delete_entry(&self, id: RequestId) {
+        let Some(folder) = &self.folder else {
+            return;
+        };
         let name = id.as_hex();
         let start = start_of_file(&name);
         // A file that is not the value of this name stays. A removal that fails leaves a
         // private file, which the next start reads again.
-        let _ = remove_proven(&self.folder.file(&name), |file| {
+        let _ = remove_proven(&folder.file(&name), |file| {
             let mut head = vec![0; start.len()];
             file.read_exact(&mut head)?;
             Ok(head == start.as_bytes())

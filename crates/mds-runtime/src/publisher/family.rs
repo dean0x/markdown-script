@@ -405,7 +405,7 @@ impl Core {
         } = asked;
         let name = name.as_str();
         let list = match questions.as_slice() {
-            [question] => match &question.choices {
+            [question] if !self.asked_only => match &question.choices {
                 AskChoices::List(choices) => Some((question.name.clone(), choices.clone())),
                 AskChoices::FreeText => None,
                 // A list that is not known is not an empty list.

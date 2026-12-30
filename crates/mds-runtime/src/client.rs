@@ -129,6 +129,16 @@ pub fn wait_page(
     ask_page(folder, name, &[], seen, wait, limits)
 }
 
+/// Whether `answers` are at most [`MAX_ASKED`], each with a name, and each name one time.
+pub(crate) fn good_answers(answers: &[(&str, &str)]) -> bool {
+    let twice = |at: usize, name: &str| answers[..at].iter().any(|(known, _)| *known == name);
+    let named = answers
+        .iter()
+        .enumerate()
+        .all(|(at, (name, _))| !name.is_empty() && !twice(at, name));
+    named && answers.len() <= MAX_ASKED
+}
+
 /// [`wait_page`] for the page with `answers`, each the name of a question and its value.
 /// The program can make the page for these answers alone, and it then waits for the first
 /// text for up to [`FIRST_TEXT`], also with a shorter `wait`.
@@ -144,12 +154,7 @@ pub fn ask_page(
     wait: Duration,
     limits: &AskLimits,
 ) -> Result<PageAnswer, AskError> {
-    let twice = |at: usize, name: &str| answers[..at].iter().any(|(known, _)| *known == name);
-    let bad = answers
-        .iter()
-        .enumerate()
-        .any(|(at, (name, _))| name.is_empty() || twice(at, name));
-    if bad || answers.len() > MAX_ASKED {
+    if !good_answers(answers) {
         return Err(AskError::BadAnswers);
     }
     let wait = wait.min(MAX_WAIT);

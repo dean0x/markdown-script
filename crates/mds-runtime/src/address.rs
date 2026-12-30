@@ -974,7 +974,7 @@ fn answered_page(
     Answer::json(&answer)
 }
 
-fn of_view(view: &PageView) -> PageAnswer {
+pub(crate) fn of_view(view: &PageView) -> PageAnswer {
     let shown = view.shown.as_ref().map(|shown| ShownPage {
         state: Kind::of(&shown.state),
         version: shown.version.clone(),

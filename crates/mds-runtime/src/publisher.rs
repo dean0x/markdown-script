@@ -39,7 +39,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -378,6 +378,8 @@ struct Page {
     demand: Option<Demand>,
     /// The template had a question at its last compile; `None` before the first one.
     has_ask: Option<bool>,
+    /// The page is compiled. Without it, it is only listed until a reader asks for it.
+    awake: bool,
 }
 
 impl Page {
@@ -415,6 +417,7 @@ impl Page {
             family: None,
             demand: None,
             has_ask: None,
+            awake: true,
         }
     }
 
@@ -555,6 +558,9 @@ struct Core {
     paused: bool,
     /// The values need more requests than the folder may send, for the status.
     too_many: Arc<AtomicBool>,
+    /// Only the pages that readers ask for are compiled, and a page with a question gets
+    /// no page for each answer.
+    asked_only: bool,
 }
 
 impl Core {
@@ -692,6 +698,7 @@ impl Core {
                     landed: self.revision,
                     saved: kept.as_ref().map(|(_, from)| *from),
                     last: kept.map(|(text, from)| (Body(text), from)),
+                    awake: !self.asked_only,
                     ..Page::new(spec.template.clone())
                 };
                 self.pages.insert(spec.name.clone(), page);
@@ -868,7 +875,9 @@ impl Core {
         let mut due: Vec<(&String, &mut Page)> = self
             .pages
             .iter_mut()
-            .filter(|(_, page)| page.dirty && page.checks.is_empty() && page.blocked.is_none())
+            .filter(|(_, page)| {
+                page.awake && page.dirty && page.checks.is_empty() && page.blocked.is_none()
+            })
             .filter(|(_, page)| {
                 page.answer
                     .as_ref()
@@ -2225,8 +2234,14 @@ pub struct Publisher {
     published: Arc<Published>,
     watched: Arc<Watched>,
     too_many: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    compilers: Mutex<Vec<JoinHandle<()>>>,
     stopped: OnceLock<Stopped>,
+}
+
+/// What a lock holds, also after a panic of a thread that held it.
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl fmt::Debug for Publisher {
@@ -2248,6 +2263,32 @@ impl Publisher {
         grant: Grant,
         host: Host,
     ) -> Result<Self, StartError> {
+        let notes = Notes::of_folder(&folder).map_err(StartError::State)?;
+        let earlier = notes.earlier().map_err(StartError::State)?;
+        Self::launch_with(folder, values, grant, host, (notes, earlier), false)
+    }
+
+    /// [`Publisher::launch`] for a reader that writes nothing: it keeps no note, it
+    /// compiles only the pages that are asked for, and a page with a question gets no page
+    /// for each answer.
+    pub(crate) fn launch_asked(
+        folder: Arc<LiveFolder>,
+        values: Values,
+        grant: Grant,
+        host: Host,
+    ) -> Result<Self, StartError> {
+        let notes = Notes::in_memory(folder.path());
+        Self::launch_with(folder, values, grant, host, (notes, HashMap::new()), true)
+    }
+
+    fn launch_with(
+        folder: Arc<LiveFolder>,
+        values: Values,
+        grant: Grant,
+        host: Host,
+        (notes, earlier): (Notes, HashMap<String, Earlier>),
+        asked_only: bool,
+    ) -> Result<Self, StartError> {
         let (events, inbox) = channel();
         let landed = events.clone();
         values.on_landed(move |id, result| {
@@ -2260,8 +2301,7 @@ impl Publisher {
             let _ = again.send(Event::WriteAgain(names));
         }));
         let rights = permit(&values, grant, host.own_port)?;
-        let notes = Arc::new(Notes::of_folder(&folder).map_err(StartError::State)?);
-        let earlier = notes.earlier().map_err(StartError::State)?;
+        let notes = Arc::new(notes);
         let jobs = Arc::new(Jobs::default());
         let published = Arc::new(Published::new());
         let files = Files::new(folder.path(), Arc::clone(&host.clock));
@@ -2292,18 +2332,21 @@ impl Publisher {
             unshown: BTreeSet::new(),
             relive: false,
             shelf: Shelf::default(),
+            asked_only,
         };
+        let mut compilers = Vec::with_capacity(MAX_COMPILES_OF_FOLDER);
         for _ in 0..MAX_COMPILES_OF_FOLDER {
             let (jobs, done) = (Arc::clone(&jobs), events.clone());
             let notes = Arc::clone(&notes);
             let (permits, guard) = (Arc::clone(&core.host.permits), Arc::clone(&core.host.guard));
-            thread::Builder::new()
+            let compiler = thread::Builder::new()
                 .name("mds-compile".to_owned())
                 .spawn(move || jobs.work(&permits, guard.as_ref(), &notes, &done))
                 .map_err(|error| {
                     core.jobs.stop();
                     StartError::Thread(error)
                 })?;
+            compilers.push(compiler);
         }
         let thread = thread::Builder::new()
             .name("mds-publisher".to_owned())
@@ -2315,7 +2358,8 @@ impl Publisher {
         Ok(Self {
             events,
             published,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
+            compilers: Mutex::new(compilers),
             watched,
             too_many,
             stopped: OnceLock::new(),
@@ -2454,12 +2498,39 @@ impl Publisher {
     }
 }
 
-impl Drop for Publisher {
-    fn drop(&mut self) {
+impl Publisher {
+    /// Stop, and wait until each thread of the publisher and of its values ended: a send
+    /// and a compile that run are waited for.
+    pub(crate) fn end_threads(&self) {
         let _ = self.stop();
-        if let Some(thread) = self.thread.take() {
+        self.join_publisher();
+        let compilers = std::mem::take(&mut *held(&self.compilers));
+        for compiler in compilers {
+            // One that panicked has ended.
+            let _ = compiler.join();
+        }
+    }
+
+    /// Whether each thread of the publisher ended, so that a drop waits for none.
+    pub(crate) fn is_over(&self) -> bool {
+        held(&self.thread)
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+            && held(&self.compilers).iter().all(JoinHandle::is_finished)
+    }
+
+    fn join_publisher(&self) {
+        let thread = held(&self.thread).take();
+        if let Some(thread) = thread {
             // The thread drops the values, which waits for a send that runs.
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        self.join_publisher();
     }
 }

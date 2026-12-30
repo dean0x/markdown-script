@@ -1,0 +1,778 @@
+//! The public calls of the library: `read` and `Engine`, with a program that keeps the
+//! folder and with none.
+//!
+//! Each test gives its own state folder, never that of the user. A test of "no request"
+//! counts the requests of a server of its own.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use mds::list_sends_virtual_fs;
+use mds_runtime::client::AskLimits;
+use mds_runtime::engine::{read_path_from, Probe};
+use mds_runtime::folder::{Running, Setup};
+use mds_runtime::read::{read_from, ReadLimits};
+use mds_runtime::snapshot::Files;
+use mds_runtime::state::{LiveFolder, Starter};
+use mds_runtime::trust::{self, give, PersonAtTerminal};
+use mds_runtime::{Engine, Freshness, ReadError, Reading};
+use support::live::Hands;
+use support::running::{until, Folder};
+use support::site::LIMIT;
+use support::{reply, Gate, Server, World};
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A server that answers each request with the number of the request as `id`.
+fn counting() -> Server {
+    let count = AtomicUsize::new(0);
+    Server::scripted(move |_| {
+        let id = count.fetch_add(1, Ordering::SeqCst) + 1;
+        reply(
+            "200 OK",
+            &[("content-type", "application/json")],
+            &format!(r#"{{"id":"{id}"}}"#),
+        )
+    })
+}
+
+/// A page that shows the `id` of `url`.
+fn fetching(url: &str) -> String {
+    format!("---\ndata:\n  u: {{url: '{url}', cache: 1m}}\n---\nid {{{{u.id}}}}\n")
+}
+
+/// A page whose question gives the address that it reads.
+fn choosing(server: &Server) -> String {
+    format!(
+        "---\ndata:\n  v: {{url: '{}/{{{{ask.service}}}}'}}\nask:\n  service: [billing, search]\n\
+         ---\n{{{{ask.service}}}} has {{{{v.id}}}}.\n",
+        server.url("")
+    )
+}
+
+const TWO: &str = "---\nask:\n  service: [billing, search]\n  env: [prod, test]\n---\n\
+                   {{ask.service}} in {{ask.env}}.\n";
+
+/// The variables of the test: its own base, and never that of the user.
+fn variables(world: &World) -> impl FnMut(&str) -> Option<OsString> {
+    let base: OsString = world.temp.path().join("base").into();
+    move |name| matches!(name, "HOME" | "XDG_STATE_HOME" | "LOCALAPPDATA").then(|| base.clone())
+}
+
+#[track_caller]
+fn engine_at(world: &World, clock: &Arc<Hands>, folder: &Path) -> Engine {
+    let limits = ReadLimits::default();
+    Engine::open_from(variables(world), clock.clone(), folder, limits).unwrap()
+}
+
+#[track_caller]
+fn engine(live: &Folder) -> Engine {
+    engine_at(&live.world, &live.clock, live.folder.path())
+}
+
+fn open_error(world: &World, folder: &Path) -> Option<ReadError> {
+    let limits = ReadLimits::default();
+    Engine::open_from(variables(world), Hands::new(), folder, limits).err()
+}
+
+#[track_caller]
+fn reads(engine: &Engine, page: &str, answers: &[(&str, &str)]) -> Reading {
+    match engine.read(page, answers) {
+        Ok(reading) => reading,
+        Err(error) => panic!("{page}: {error:?}: {:?}", error.text()),
+    }
+}
+
+#[track_caller]
+fn fails(engine: &Engine, page: &str, answers: &[(&str, &str)]) -> ReadError {
+    match engine.read(page, answers) {
+        Ok(reading) => panic!("{page}: {}", reading.text),
+        Err(error) => error,
+    }
+}
+
+/// The page that the program of the folder gives.
+#[track_caller]
+fn from_program(live: &Folder, file: &str, answers: &[(&str, &str)]) -> Result<Reading, ReadError> {
+    let limits = ReadLimits {
+        first_text: LIMIT,
+        ask: AskLimits::default(),
+    };
+    let path = live.path(file);
+    read_from(
+        variables(&live.world),
+        &*live.clock,
+        &path,
+        answers,
+        &limits,
+    )
+}
+
+/// Give the yes for what the page `name` of `folder` sends.
+fn allow_in(folder: &LiveFolder, clock: &Arc<Hands>, name: &str) {
+    let files = Files::new(folder.path(), clock.clone());
+    let entry = folder.path().join(format!("_templates/{name}.mds"));
+    let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
+    let person = PersonAtTerminal::stated_by_the_caller();
+    give(folder, person, &seen.unwrap()).unwrap();
+}
+
+fn allow(live: &Folder, name: &str) {
+    allow_in(&live.folder, &live.clock, name);
+}
+
+fn still(live: &Folder) -> Setup {
+    let mut setup = live.setup();
+    setup.watchers = None;
+    setup.look_every = Duration::from_secs(3600);
+    setup
+}
+
+#[track_caller]
+fn running(live: &Folder) -> Running {
+    let running = live.start_with(still(live));
+    assert!(running.look_now(LIMIT), "the look did not end");
+    assert!(running.settle(LIMIT), "the publisher did not end");
+    running
+}
+
+/// A live folder with `templates`, and no program.
+fn folder(templates: &[(&str, &str)]) -> Folder {
+    let live = Folder::new();
+    for (name, text) in templates {
+        live.template(name, text);
+    }
+    live
+}
+
+/// Each file and folder below `roots`, with its time and its bytes.
+fn all_below(roots: &[PathBuf]) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
+    let mut found = BTreeMap::new();
+    let mut pending = roots.to_vec();
+    for _ in 0..4096 {
+        let Some(path) = pending.pop() else { break };
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let bytes = if meta.is_dir() {
+            let entries = fs::read_dir(&path).unwrap();
+            pending.extend(entries.map(|entry| entry.unwrap().path()));
+            Vec::new()
+        } else {
+            fs::read(&path).unwrap()
+        };
+        found.insert(path, (meta.modified().unwrap(), bytes));
+    }
+    assert!(pending.is_empty(), "too many files");
+    found
+}
+
+/// Wait, at most [`LIMIT`], until a read of `page` gives what `good` takes.
+#[track_caller]
+fn comes<T>(
+    engine: &Engine,
+    page: &str,
+    good: impl Fn(Result<Reading, ReadError>) -> Option<T>,
+) -> T {
+    until(&format!("{page} did not come"), || {
+        good(engine.read(page, &[]))
+    })
+}
+
+// ── With a program ──────────────────────────────────────────────────────────
+
+#[test]
+fn a_program_that_keeps_the_folder_gives_its_own_page() {
+    let server = counting();
+    let live = folder(&[("deploy", &fetching(&server.url("/d")))]);
+    allow(&live, "deploy");
+    let _running = running(&live);
+    live.holds("deploy.md", "id 1");
+    let library = engine(&live);
+
+    let got = reads(&library, "deploy.md", &[]);
+
+    assert_eq!(got, from_program(&live, "deploy.md", &[]).unwrap());
+    assert!(got.text.contains("id 1"), "{}", got.text);
+    assert_eq!(reads(&library, "deploy", &[]), got, "a name with no `.md`");
+    assert_eq!(server.count(), 1, "the engine sent a request of its own");
+}
+
+#[test]
+fn a_program_of_another_version_is_silent_and_both_versions_are_named() {
+    let live = folder(&[]);
+    let own = live.folder.claim(Starter::Window).unwrap();
+    drop(mds_runtime::address::Address::open(&live.folder, &own).unwrap());
+    let other = Server::replying(reply(
+        "200 OK",
+        &[("content-type", "application/json")],
+        r#"{"program":"9.0.0","new":1}"#,
+    ));
+    let file = live
+        .world
+        .state_files()
+        .into_iter()
+        .find(|file| file.ends_with("address.json"))
+        .unwrap();
+    let mut kept: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    kept["port"] = other.port.into();
+    fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
+    let library = engine(&live);
+
+    let error = fails(&library, "deploy", &[]);
+
+    assert!(matches!(error, ReadError::Silent { .. }), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("9.0.0"), "{text}");
+    assert!(text.contains(mds_runtime::client::PROGRAM), "{text}");
+}
+
+// ── With no program ─────────────────────────────────────────────────────────
+
+#[test]
+fn with_no_program_the_engine_makes_only_the_page_that_is_asked_for() {
+    let server = counting();
+    let live = folder(&[
+        ("deploy", &fetching(&server.url("/d"))),
+        ("other", &fetching(&server.url("/o"))),
+    ]);
+    allow(&live, "deploy");
+    allow(&live, "other");
+    let library = engine(&live);
+
+    let got = reads(&library, "deploy.md", &[]);
+
+    assert!(got.text.contains("id 1"), "{}", got.text);
+    assert_eq!(got.state, Freshness::Now);
+    assert_eq!(got.version.len(), 64);
+    assert_eq!(server.count(), 1, "{:?}", server.heads());
+    assert!(
+        server.heads()[0].starts_with("get /d "),
+        "{:?}",
+        server.heads()
+    );
+    let none = fails(&library, "absent", &[]);
+    assert!(matches!(none, ReadError::NoSuchPage), "{none:?}");
+}
+
+#[test]
+fn an_answer_sends_only_the_requests_of_that_answer() {
+    let server = counting();
+    let live = folder(&[("deploy", &choosing(&server))]);
+    allow(&live, "deploy");
+    let library = engine(&live);
+
+    let got = reads(&library, "deploy", &[("service", "search")]);
+
+    assert!(got.text.contains("search has 1."), "{}", got.text);
+    let heads = server.heads();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    assert!(heads[0].starts_with("get /search "), "{heads:?}");
+
+    // The file of one answer of the list is that answer.
+    let by_name = reads(&library, "deploy/service-search.md", &[]);
+    assert_eq!(by_name, got);
+    assert_eq!(server.count(), 1);
+
+    // The page of the list asks for an answer, and reads no address.
+    match fails(&library, "deploy", &[]) {
+        ReadError::NeedsValue { questions, .. } => assert_eq!(questions, ["service"]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.count(), 1);
+    let wrong = fails(&library, "deploy", &[("service", "mail")]);
+    assert!(matches!(wrong, ReadError::NeedsValue { .. }), "{wrong:?}");
+    let twice = fails(&library, "deploy", &[("service", "a"), ("service", "b")]);
+    assert!(matches!(twice, ReadError::BadAnswers), "{twice:?}");
+}
+
+#[test]
+fn the_engine_and_the_program_give_the_same_text_for_a_page() {
+    let server = Server::replying(reply(
+        "200 OK",
+        &[("content-type", "application/json")],
+        r#"{"id":"7"}"#,
+    ));
+    let live = folder(&[
+        ("deploy", &fetching(&server.url("/d"))),
+        ("ops/plain", "# Plain\n\ntext\n"),
+        ("two", TWO),
+        ("choice", &choosing(&server)),
+        ("broken", "@if nothing:\n"),
+    ]);
+    allow(&live, "deploy");
+    allow(&live, "choice");
+    let asked: [(&str, &[(&str, &str)]); 5] = [
+        ("deploy.md", &[]),
+        ("ops/plain.md", &[]),
+        ("two.md", &[("service", "search"), ("env", "test")]),
+        ("choice.md", &[("service", "billing")]),
+        ("broken.md", &[]),
+    ];
+    let library = engine(&live);
+    let text = |got: Result<Reading, ReadError>| match got {
+        Ok(reading) => (reading.text, Some(reading.version), reading.end),
+        Err(error) => (
+            error.text().unwrap_or_default().to_owned(),
+            error.version().map(str::to_owned),
+            None,
+        ),
+    };
+    let own: Vec<_> = asked
+        .iter()
+        .map(|(file, answers)| text(library.read(file, answers)))
+        .collect();
+    drop(library);
+
+    let _running = running(&live);
+    live.holds("choice/service-billing.md", "billing has 7.");
+    for ((file, answers), own) in asked.iter().zip(own) {
+        let kept = text(from_program(&live, file, answers));
+        assert!(own.0.contains("<!-- live page"), "{file}: {}", own.0);
+        assert_eq!(own, kept, "{file}");
+    }
+}
+
+#[test]
+fn open_read_wait_and_close_write_nothing_on_disk() {
+    let server = counting();
+    let live = folder(&[
+        ("deploy", &fetching(&server.url("/d"))),
+        ("unasked", &fetching(&server.url("/u"))),
+        ("choice", &choosing(&server)),
+        ("broken", "@if nothing:\n"),
+    ]);
+    allow(&live, "deploy");
+    allow(&live, "choice");
+    let roots = [
+        live.folder.path().to_owned(),
+        live.world.temp.path().join("base"),
+    ];
+    let before = all_below(&roots);
+
+    let library = engine(&live);
+    let got = reads(&library, "deploy", &[]);
+    reads(&library, "choice", &[("service", "search")]);
+    fails(&library, "unasked", &[]);
+    fails(&library, "broken", &[]);
+    let same = library.wait(
+        "deploy",
+        &[],
+        Some(&got.version),
+        Duration::from_millis(2500),
+    );
+    assert!(matches!(same, Ok(None)), "{same:?}");
+    library.close();
+
+    assert_eq!(server.count(), 2, "the values were read");
+    assert_eq!(all_below(&roots), before);
+
+    // The control: a program writes.
+    drop(running(&live));
+    assert_ne!(all_below(&roots), before);
+}
+
+// ── The yes ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_page_with_no_yes_sends_nothing_and_a_yes_counts_while_the_engine_is_open() {
+    let server = counting();
+    // A folder that no `mds` command saw: it has no record and no yes.
+    let world = World::new();
+    let notes = world.path("notes");
+    let template = notes.join("_templates/deploy.mds");
+    fs::create_dir_all(template.parent().unwrap()).unwrap();
+    fs::write(&template, fetching(&server.url("/d"))).unwrap();
+    let clock = Hands::new();
+    let library = engine_at(&world, &clock, &notes);
+
+    let waits = fails(&library, "deploy", &[]);
+
+    assert!(matches!(waits, ReadError::NeedsYes { .. }), "{waits:?}");
+    assert_eq!(server.count(), 0);
+    let seen = waits.version().unwrap().to_owned();
+    let same = library.wait("deploy", &[], Some(&seen), Duration::from_millis(300));
+    assert!(matches!(same, Ok(None)), "{same:?}");
+
+    let recorded = world.state().live(&notes).unwrap();
+    allow_in(&recorded, &clock, "deploy");
+    let got = library
+        .wait("deploy", &[], Some(&seen), Duration::from_secs(8))
+        .unwrap()
+        .expect("the yes did not count");
+    assert!(got.text.contains("id 1"), "{}", got.text);
+
+    // The yes goes while a reader waits.
+    let began = Instant::now();
+    let after = thread::scope(|scope| {
+        let waiting = scope.spawn(|| library.wait("deploy", &[], Some(&got.version), MINUTE));
+        thread::sleep(Duration::from_millis(300));
+        trust::remove(&recorded).unwrap();
+        waiting.join().unwrap()
+    });
+    assert!(
+        matches!(after, Err(ReadError::NeedsYes { .. })),
+        "{after:?}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(server.count(), 1);
+}
+
+// ── Which folder ────────────────────────────────────────────────────────────
+
+#[test]
+fn a_folder_of_templates_works_and_each_other_folder_is_refused() {
+    let world = World::new();
+    let notes = world.path("outer/notes");
+    fs::create_dir_all(notes.join("_templates")).unwrap();
+    fs::write(notes.join("_templates/plain.mds"), "plain\n").unwrap();
+    let clock = Hands::new();
+
+    let got = reads(&engine_at(&world, &clock, &notes), "plain", &[]);
+    assert!(got.text.contains("plain"), "{}", got.text);
+    let bare = world.path("bare");
+    let none = open_error(&world, &bare);
+    assert!(matches!(none, Some(ReadError::NotInLiveFolder)), "{none:?}");
+    let absent = open_error(&world, &world.temp.path().join("absent"));
+    assert!(
+        matches!(absent, Some(ReadError::NotInLiveFolder)),
+        "{absent:?}"
+    );
+
+    // A folder that holds the state folder could show its records in a page.
+    fs::create_dir_all(world.temp.path().join("_templates")).unwrap();
+    let over_state = open_error(&world, world.temp.path());
+    assert!(
+        matches!(over_state, Some(ReadError::State(_))),
+        "{over_state:?}"
+    );
+
+    let around = world.path("outer");
+    fs::create_dir_all(around.join("_templates")).unwrap();
+    let inner = world.path("outer/notes/sub");
+    fs::create_dir_all(inner.join("_templates")).unwrap();
+    let opened_before = engine_at(&world, &clock, &notes);
+    let kept = world.state().live(&notes).unwrap();
+    let _lock = kept.claim(Starter::Window).unwrap();
+    for folder in [&around, &inner] {
+        let refused = open_error(&world, folder);
+        let Some(ReadError::State(why)) = refused else {
+            panic!("{}: {refused:?}", folder.display());
+        };
+        assert!(why.contains("folder"), "{why}");
+    }
+    drop(opened_before);
+}
+
+#[test]
+fn read_takes_a_template_or_a_page_file_also_in_a_folder_with_no_record() {
+    let world = World::new();
+    let notes = world.path("notes");
+    fs::create_dir_all(notes.join("_templates/ops")).unwrap();
+    fs::write(notes.join("_templates/ops/deploy.mds"), "deploy now\n").unwrap();
+    let read = |path: PathBuf| {
+        let limits = ReadLimits::default();
+        read_path_from(variables(&world), Hands::new(), &path, &[], limits)
+    };
+
+    let by_template = read(notes.join("_templates/ops/deploy.mds")).unwrap();
+    let by_page = read(notes.join("ops/deploy.md")).unwrap();
+
+    assert!(
+        by_template.text.contains("deploy now"),
+        "{}",
+        by_template.text
+    );
+    assert_eq!(by_page, by_template);
+    assert!(!notes.join("ops").exists(), "a page file was written");
+    let outside = read(world.path("bare").join("a.md"));
+    assert!(
+        matches!(outside, Err(ReadError::NotInLiveFolder)),
+        "{outside:?}"
+    );
+}
+
+// ── Changes ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_changed_template_or_data_file_counts_at_the_next_look() {
+    let live = folder(&[("plain", "---\ndata:\n  d: ../d.json\n---\nfirst {{d.n}}\n")]);
+    live.put("d.json", r#"{"n":"one"}"#);
+    let library = engine(&live);
+    let first = reads(&library, "plain", &[]);
+    assert!(first.text.contains("first one"), "{}", first.text);
+
+    let next = |seen: &str| {
+        let got = library.wait("plain", &[], Some(seen), Duration::from_secs(10));
+        got.unwrap().expect("no new version")
+    };
+    live.put("d.json", r#"{"n":"two"}"#);
+    let second = next(&first.version);
+    assert!(second.text.contains("first two"), "{}", second.text);
+
+    live.template("plain", "---\ndata:\n  d: ../d.json\n---\nsecond {{d.n}}\n");
+    let third = next(&second.version);
+    assert!(third.text.contains("second two"), "{}", third.text);
+
+    live.template("later", "a later page\n");
+    let later = comes(&library, "later", |got| got.ok());
+    assert!(later.text.contains("a later page"), "{}", later.text);
+    fs::remove_file(live.path("_templates/later.mds")).unwrap();
+    comes(&library, "later", |got| {
+        matches!(got, Err(ReadError::NoSuchPage)).then_some(())
+    });
+}
+
+#[test]
+fn a_program_that_starts_takes_over_and_the_engine_takes_over_again() {
+    let server = counting();
+    let live = folder(&[("deploy", &fetching(&server.url("/d")))]);
+    allow(&live, "deploy");
+    // A clock of its own: only the engine sees the time pass.
+    let clock = Hands::new();
+    let library = engine_at(&live.world, &clock, live.folder.path());
+    let first = reads(&library, "deploy", &[]);
+    assert!(first.text.contains("id 1"), "{}", first.text);
+    // The control: alone, the engine reads the address again.
+    clock.pass(120);
+    server.wait_for(2);
+    let alone = comes(&library, "deploy", |got| {
+        got.ok().filter(|got| got.text.contains("id 2"))
+    });
+
+    let (waited, began, program) = thread::scope(|scope| {
+        let waiting = scope.spawn(|| library.wait("deploy", &[], Some(&alone.version), MINUTE));
+        thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        let program = running(&live);
+        (waiting.join().unwrap(), began, program)
+    });
+
+    let waited = waited.unwrap().expect("no new version");
+    assert!(waited.text.contains("id 3"), "{}", waited.text);
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(reads(&library, "deploy", &[]), waited);
+    let sent = server.count();
+    assert_eq!(sent, 3);
+    clock.pass(600);
+    // Time for a turn of the engine, if it still had pages.
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(server.count(), sent, "the engine sent a request");
+
+    program.stop();
+    drop(program);
+    let own = comes(&library, "deploy", |got| {
+        got.ok().filter(|got| got.text.contains("id 4"))
+    });
+    assert_ne!(own.version, waited.version);
+}
+
+#[test]
+fn a_wait_ends_at_its_limit_and_a_slice_is_at_most_one_second() {
+    let live = folder(&[("plain", "plain\n")]);
+    let library = engine(&live);
+    let got = library.wait("plain", &[], None, MINUTE).unwrap().unwrap();
+    assert!(got.text.contains("plain"), "{}", got.text);
+
+    let began = Instant::now();
+    let same = library.wait(
+        "plain",
+        &[],
+        Some(&got.version),
+        Duration::from_millis(1200),
+    );
+    assert!(matches!(same, Ok(None)), "{same:?}");
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(1200), "{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+
+    let began = Instant::now();
+    let same = library.wait_slice("plain", &[], Some(&got.version), MINUTE);
+    assert!(matches!(same, Ok(None)), "{same:?}");
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+#[test]
+fn some_threads_read_and_wait_at_one_time() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Engine>();
+    let live = folder(&[("a", "page a\n"), ("b", "page b\n"), ("two", TWO)]);
+    let library = engine(&live);
+
+    thread::scope(|scope| {
+        for (page, part) in [("a", "page a"), ("b", "page b"), ("a", "page a")] {
+            let library = &library;
+            scope.spawn(move || {
+                let got = reads(library, page, &[]);
+                assert!(got.text.contains(part), "{}", got.text);
+                let same = library.wait(page, &[], Some(&got.version), Duration::from_millis(500));
+                assert!(matches!(same, Ok(None)), "{same:?}");
+            });
+        }
+        scope.spawn(|| {
+            let got = reads(&library, "two", &[("service", "search"), ("env", "prod")]);
+            assert!(got.text.contains("search in prod."), "{}", got.text);
+        });
+    });
+}
+
+// ── A compile that panics, a close and a fork ───────────────────────────────
+
+#[test]
+fn a_compile_that_panics_is_an_error_of_its_page_only() {
+    let live = folder(&[("bad", "bad\n"), ("good", "good\n")]);
+    let probe: Probe = Arc::new(|page| assert_ne!(page, "bad", "a planted panic"));
+    let library = Engine::open_probed(
+        variables(&live.world),
+        live.clock.clone(),
+        live.folder.path(),
+        ReadLimits::default(),
+        probe,
+    )
+    .unwrap();
+
+    let bad = fails(&library, "bad", &[]);
+
+    let ReadError::Template { why: Some(why), .. } = &bad else {
+        panic!("{bad:?}");
+    };
+    assert!(why.contains("internal error"), "{why}");
+    assert!(reads(&library, "good", &[]).text.contains("good"));
+}
+
+/// A server that holds each request until the gate opens.
+fn hanging() -> (Server, Gate) {
+    let gate = Gate::default();
+    let held = gate.clone();
+    let server = Server::scripted(move |_| {
+        held.pass();
+        reply("200 OK", &[], "{}")
+    });
+    (server, gate)
+}
+
+/// A close with a request that hangs and a wait that goes on: the wait ends with an error,
+/// and no thread of the engine holds its clock or its probe after the close.
+fn close_with(end: impl FnOnce(Engine)) {
+    let (server, gate) = hanging();
+    let live = folder(&[("plain", "plain\n"), ("slow", &fetching(&server.url("/s")))]);
+    allow(&live, "slow");
+    let clock = Hands::new();
+    let probe: Probe = Arc::new(|_| {});
+    let library = Arc::new(
+        Engine::open_probed(
+            variables(&live.world),
+            clock.clone(),
+            live.folder.path(),
+            ReadLimits::default(),
+            probe.clone(),
+        )
+        .unwrap(),
+    );
+    let got = reads(&library, "plain", &[]);
+    let (slow, plain) = (Arc::clone(&library), Arc::clone(&library));
+    let slow = thread::spawn(move || slow.read("slow", &[]));
+    let waiting = thread::spawn(move || plain.wait("plain", &[], Some(&got.version), MINUTE));
+    server.wait_for(1);
+
+    library.shut();
+
+    let slow = slow.join().unwrap();
+    assert!(matches!(slow, Err(ReadError::Closed)), "{slow:?}");
+    let waiting = waiting.join().unwrap();
+    assert!(matches!(waiting, Err(ReadError::Closed)), "{waiting:?}");
+    let after = library.read("plain", &[]);
+    assert!(matches!(after, Err(ReadError::Closed)), "{after:?}");
+    end(Arc::into_inner(library).expect("a thread holds the engine"));
+    assert_eq!(Arc::strong_count(&clock), 1, "a thread still runs");
+    assert_eq!(Arc::strong_count(&probe), 1, "a thread still runs");
+    gate.open();
+}
+
+#[test]
+fn a_close_ends_each_thread_of_the_engine() {
+    close_with(Engine::close);
+}
+
+#[test]
+fn a_drop_ends_each_thread_of_the_engine() {
+    close_with(drop);
+    // With no call of `shut` before it.
+    let (server, gate) = hanging();
+    let live = folder(&[("slow", &fetching(&server.url("/s")))]);
+    allow(&live, "slow");
+    let clock = Hands::new();
+    let library = engine_at(&live.world, &clock, live.folder.path());
+    let slow = library.wait_slice("slow", &[], None, Duration::from_millis(100));
+    assert!(matches!(slow, Ok(None)), "{slow:?}");
+    server.wait_for(1);
+
+    drop(library);
+
+    assert_eq!(Arc::strong_count(&clock), 1, "a thread still runs");
+    gate.open();
+}
+
+/// The child of a fork has none of the threads of the engine: each call there gives an
+/// error at once, and a drop there waits for nothing.
+#[cfg(unix)]
+#[test]
+fn a_fork_gets_a_typed_error_at_once() {
+    let live = folder(&[("plain", "plain\n")]);
+    let library = engine(&live);
+    reads(&library, "plain", &[]);
+
+    // SAFETY: the child makes only calls that take no lock, and ends with `_exit`.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "no fork");
+    if child == 0 {
+        let read = matches!(library.read("plain", &[]), Err(ReadError::Forked));
+        let wait = matches!(
+            library.wait("plain", &[], Some("x"), MINUTE),
+            Err(ReadError::Forked)
+        );
+        library.shut();
+        drop(library);
+        // SAFETY: ends the child with no work of the parent's threads.
+        unsafe { libc::_exit(if read && wait { 0 } else { 1 }) };
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let mut status = 0;
+        // SAFETY: a look at the child that this test made.
+        let found = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        if found == child {
+            break status;
+        }
+        if Instant::now() >= end {
+            // SAFETY: the child that this test made, which it has not reaped.
+            unsafe { libc::kill(child, libc::SIGKILL) };
+            panic!("the child did not end");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(libc::WIFEXITED(status), "{status}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "the child got no typed error");
+    assert!(
+        reads(&library, "plain", &[]).text.contains("plain"),
+        "the parent goes on"
+    );
+}

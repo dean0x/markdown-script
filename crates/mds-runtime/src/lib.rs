@@ -22,6 +22,8 @@ pub mod changes;
 #[doc(hidden)]
 pub mod client;
 #[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
 pub mod exclude;
 #[doc(hidden)]
 pub mod folder;
@@ -41,8 +43,8 @@ pub mod publish;
 pub mod publisher;
 #[doc(hidden)]
 pub mod read;
-#[doc(hidden)]
-pub use read::read;
+pub use engine::{read, Engine};
+pub use read::{Freshness, ReadError, Reading};
 #[doc(hidden)]
 pub mod refresh;
 #[doc(hidden)]

@@ -266,7 +266,11 @@ impl StateFolder {
     ///
     /// As [`StateFolder::open`].
     pub fn look(var: impl FnMut(&str) -> Option<OsString>) -> Result<Option<Self>, StateError> {
-        let path = user_base(var)?.join("mds");
+        Self::look_at(user_base(var)?.join("mds"))
+    }
+
+    /// [`StateFolder::look`] for the state folder at `path`.
+    pub(crate) fn look_at(path: PathBuf) -> Result<Option<Self>, StateError> {
         let target = WriteTarget::new(path.clone(), PathBuf::from("state"));
         let Some(root) = Dir::found(&target, path)? else {
             return Ok(None);
@@ -476,6 +480,29 @@ impl fmt::Debug for LiveFolder {
 }
 
 impl LiveFolder {
+    /// The folder at the canonical path `path` that no start recorded, for a reader that
+    /// writes nothing: it has no yes. Its records would be below `state`.
+    pub(crate) fn unrecorded(path: PathBuf, state: &Path) -> Result<Self, StateError> {
+        let identity = DirIdentity::of(&path).ok_or_else(unidentified)?;
+        let record = identity.record_text().ok_or_else(unidentified)?;
+        // No file below is read: the identity is not that of a folder of the state.
+        let all = state.join("live");
+        let below = all.join(folder_name(&path));
+        Ok(Self {
+            path,
+            identity: record,
+            state: Dir {
+                path: below,
+                identity,
+            },
+            all: Dir {
+                path: all,
+                identity,
+            },
+            yes_reads: AtomicU64::new(0),
+        })
+    }
+
     /// The canonical path of the folder.
     pub fn path(&self) -> &Path {
         &self.path
@@ -867,6 +894,23 @@ pub(crate) fn try_read_private(target: &WriteTarget, cap: u64) -> io::Result<Opt
 
 fn unidentified() -> StateError {
     StateError::Folder("cannot identify the folder".to_owned())
+}
+
+/// Refuse the live folder `folder` when it is inside, around or equal to the state folder
+/// at `state`, which can be missing.
+pub(crate) fn apart_from_state(folder: &Path, state: &Path) -> Result<(), StateError> {
+    let (_, folder) = chain(folder)?;
+    // A missing state folder would be made below the nearest folder that is there.
+    let there = state
+        .ancestors()
+        .find(|above| above.is_dir())
+        .ok_or_else(missing)?;
+    let (_, above) = chain(there)?;
+    match relation(&above, &folder) {
+        None => Ok(()),
+        Some(Relation::Inside) if there != state => Ok(()),
+        Some(_) => Err(StateError::Overlap),
+    }
 }
 
 /// The canonical form of the folder `path`, and the mark of it and of each folder

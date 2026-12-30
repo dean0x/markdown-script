@@ -62,7 +62,8 @@ pub(crate) enum Earlier {
 }
 
 pub(crate) struct Notes {
-    folder: Dir,
+    /// `None`: no note is kept, and no file is read or written.
+    folder: Option<Dir>,
     root: PathBuf,
     /// The names of the notes of the compiles that run now.
     running: Mutex<HashSet<String>>,
@@ -71,10 +72,19 @@ pub(crate) struct Notes {
 impl Notes {
     pub(crate) fn of_folder(live: &LiveFolder) -> Result<Self, StateError> {
         Ok(Self {
-            folder: live.notes_folder()?,
+            folder: Some(live.notes_folder()?),
             root: live.path().to_owned(),
             running: Mutex::default(),
         })
+    }
+
+    /// Notes that are nowhere, for a publisher that writes nothing on disk.
+    pub(crate) fn in_memory(root: &Path) -> Self {
+        Self {
+            folder: None,
+            root: root.to_owned(),
+            running: Mutex::default(),
+        }
     }
 
     fn running(&self) -> MutexGuard<'_, HashSet<String>> {
@@ -83,6 +93,9 @@ impl Notes {
 
     /// Write the note of a compile of `page`, which reads `files`. Returns its name.
     pub(crate) fn begin(&self, page: &str, files: &[String]) -> Result<String, StateError> {
+        if self.folder.is_none() {
+            return Ok(String::new());
+        }
         let number = NOTES.fetch_add(1, Ordering::SeqCst);
         let name = format!("{}.{number}.json", key(page));
         // Named before it is written, so that a stop at this time removes it.
@@ -119,7 +132,11 @@ impl Notes {
         let mut earlier = HashMap::new();
         let mut ran: BTreeMap<String, Vec<Hashed>> = BTreeMap::new();
         let mut over = Vec::new();
-        for name in self.folder.names(MAX_NOTES)? {
+        let names = match &self.folder {
+            Some(folder) => folder.names(MAX_NOTES)?,
+            None => Vec::new(),
+        };
+        for name in names {
             let Some(note) = self.read(&name) else {
                 continue;
             };
@@ -188,7 +205,7 @@ impl Notes {
     }
 
     fn read(&self, name: &str) -> Option<Note> {
-        let bytes = read_private(&self.folder.file(name), MAX_NOTE_BYTES)?;
+        let bytes = read_private(&self.folder.as_ref()?.file(name), MAX_NOTE_BYTES)?;
         serde_json::from_slice::<Note>(&bytes)
             .ok()
             .filter(|note| note.version == VERSION)
@@ -212,12 +229,15 @@ impl Notes {
         if bytes.len() as u64 > MAX_NOTE_BYTES {
             return Err(failed());
         }
-        write::write_private(&self.folder.file(name), &bytes).map_err(|_| failed())
+        let folder = self.folder.as_ref().ok_or_else(failed)?;
+        write::write_private(&folder.file(name), &bytes).map_err(|_| failed())
     }
 
     /// A note that can not be removed is read by the next start, which then says less.
     fn remove(&self, name: &str) {
-        let _ = write::remove_proven(&self.folder.file(name), |_| Ok(true));
+        if let Some(folder) = &self.folder {
+            let _ = write::remove_proven(&folder.file(name), |_| Ok(true));
+        }
     }
 }
 

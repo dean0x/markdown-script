@@ -383,6 +383,24 @@ impl Values {
         fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
         let store = Store::open(&folder).map_err(StartError::State)?;
+        Self::with_store(store, folder, clock, fetcher)
+    }
+
+    /// [`Values::open`] with no value of the disk, and none that is written there.
+    pub(crate) fn in_memory(
+        folder: Arc<LiveFolder>,
+        clock: Arc<dyn Clock>,
+        fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
+    ) -> Result<Self, StartError> {
+        Self::with_store(Store::in_memory(), folder, clock, fetcher)
+    }
+
+    fn with_store(
+        store: Store,
+        folder: Arc<LiveFolder>,
+        clock: Arc<dyn Clock>,
+        fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
+    ) -> Result<Self, StartError> {
         // The core needs one source, and no name below `.invalid` exists.
         let nothing = AllowItem::parse("nothing.invalid")
             .and_then(|item| NetworkPolicy::new(vec![item]))

@@ -171,6 +171,7 @@ fn a_page_with_a_secret_waits_for_no_person_and_names_the_secret() {
             ReadError::Template {
                 why: Some(why),
                 text,
+                ..
             } => {
                 assert_eq!(
                     why,
@@ -272,11 +273,13 @@ fn each_state_of_a_page_without_an_answer_is_its_own_error_with_its_text() {
     holds(&live, &running, "unanswered.md", "No answer now");
 
     match fails(&live, "unasked.md", &[]) {
-        ReadError::NeedsYes { text } => assert!(text.contains("yes"), "{text}"),
+        ReadError::NeedsYes { text, .. } => assert!(text.contains("yes"), "{text}"),
         other => panic!("{other:?}"),
     }
     match fails(&live, "unanswered.md", &[]) {
-        ReadError::NoAnswer { text: Some(text) } => {
+        ReadError::NoAnswer {
+            text: Some(text), ..
+        } => {
             assert!(text.contains("No answer now"), "{text}")
         }
         other => panic!("{other:?}"),
@@ -285,6 +288,7 @@ fn each_state_of_a_page_without_an_answer_is_its_own_error_with_its_text() {
         ReadError::Template {
             why: Some(why),
             text,
+            ..
         } => {
             assert!(text.contains("has an error"), "{text}");
             assert!(!why.is_empty() && !why.contains('\n'), "{why:?}");
@@ -354,7 +358,7 @@ fn an_end_that_is_over_by_the_clock_of_the_reader_is_no_answer() {
     let error = read_with(&live.world, &late, &path, &[], FIRST_READ).unwrap_err();
 
     assert!(
-        matches!(error, ReadError::NoAnswer { text: None }),
+        matches!(error, ReadError::NoAnswer { text: None, .. }),
         "{error:?}"
     );
     // A clock before the end reads it.
@@ -394,7 +398,7 @@ fn a_page_that_was_never_written_is_waited_for_and_no_longer_than_its_time() {
     let late = read_with(&live.world, &live.clock, &path, &[], brief).unwrap_err();
 
     assert!(
-        matches!(late, ReadError::NoAnswer { text: None }),
+        matches!(late, ReadError::NoAnswer { text: None, .. }),
         "{late:?}"
     );
     until("a reader still waits", || {
@@ -446,7 +450,7 @@ fn a_stop_while_a_reader_waits_is_no_program() {
     });
 
     assert!(
-        matches!(error, ReadError::NoProgram { text: Some(_) }),
+        matches!(error, ReadError::NoProgram { text: Some(_), .. }),
         "{error:?}"
     );
 }
@@ -498,7 +502,7 @@ fn with_no_program_read_starts_nothing_and_makes_nothing() {
     let error = read_with(&world, &clock, &path, &[("a", "b")], FIRST_READ).unwrap_err();
 
     assert!(
-        matches!(error, ReadError::NoProgram { text: None }),
+        matches!(error, ReadError::NoProgram { text: None, .. }),
         "{error:?}"
     );
     assert_eq!(entries_below(world.temp.path()), before);

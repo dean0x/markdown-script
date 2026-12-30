@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use mds_runtime::client;
-use mds_runtime::read::{holding_folder, ReadError};
+use mds_runtime::read::{holding_folder, read_program, ReadError};
 use mds_runtime::text::{command_path, command_word};
 
 use super::{environment, tell_other_version, Folder};
@@ -31,7 +31,7 @@ pub(crate) fn run_read(page: &Path, answers: Vec<String>, quiet: bool) -> miette
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     answers.sort_unstable();
-    match mds_runtime::read(page, &answers) {
+    match read_program(page, &answers) {
         Ok(reading) => {
             write_stdout(reading.text.as_bytes()).into_batch_result()?;
             Ok(0)
@@ -87,7 +87,9 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             );
             NO_ANSWER_EXIT
         }
-        ReadError::NoAnswer { text: Some(text) } => {
+        ReadError::NoAnswer {
+            text: Some(text), ..
+        } => {
             ewriteln!(
                 "{}: {}",
                 safe_inline(&shown),
@@ -95,7 +97,7 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             );
             NO_ANSWER_EXIT
         }
-        ReadError::NoAnswer { text: None } => {
+        ReadError::NoAnswer { text: None, .. } => {
             ewriteln!(
                 "{}: no answer now. Read it again in a short time, or run {}.",
                 safe_inline(&shown),
@@ -162,7 +164,7 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             tell_questions(&asked, questions, why.as_deref(), answers);
             NEEDS_VALUE_EXIT
         }
-        ReadError::Template { why, text } => {
+        ReadError::Template { why, text, .. } => {
             ewriteln!(
                 "{}: {}",
                 safe_inline(&shown),
@@ -189,7 +191,8 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             );
             2
         }
-        ReadError::BadAnswers | ReadError::AnswersTooLarge | ReadError::State(_) => {
+        // Also an error of an engine, which this command does not open.
+        _ => {
             ewriteln!("{}: {}", safe_inline(&shown), safe_inline(error));
             2
         }
