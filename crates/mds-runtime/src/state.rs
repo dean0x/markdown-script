@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::base::absolute_base;
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
-    private_folder, read_capped, remove_proven, replace_private, replace_private_unsynced,
-    try_lock_private, CappedRead, DirIdentity, Locked, PrivateIo, TryLock, WriteTarget,
+    private_folder, read_capped, remove_proven, replace_private, try_lock_private, CappedRead,
+    DirIdentity, Locked, PrivateIo, TryLock, WriteTarget,
 };
 
 /// The format of the record of a live folder.
@@ -836,28 +836,12 @@ pub(crate) fn write_json(
     value: &impl Serialize,
     cap: u64,
 ) -> Result<(), StateError> {
-    let bytes = encoded(value, cap)?;
-    replace_private(target, &bytes).map_err(|failure| state_failure(&failure))
-}
-
-/// [`write_json`] with no sync, for what a crash may take. A JSON object that is cut or
-/// holds a zero byte does not parse, so its reader gets no part of it.
-pub(crate) fn write_json_unsynced(
-    target: &WriteTarget,
-    value: &impl Serialize,
-    cap: u64,
-) -> Result<(), StateError> {
-    let bytes = encoded(value, cap)?;
-    replace_private_unsynced(target, &bytes).map_err(|failure| state_failure(&failure))
-}
-
-fn encoded(value: &impl Serialize, cap: u64) -> Result<Vec<u8>, StateError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| StateError::State("cannot write a record".to_owned()))?;
     if bytes.len() as u64 > cap {
         return Err(StateError::State("a record is too large".to_owned()));
     }
-    Ok(bytes)
+    replace_private(target, &bytes).map_err(|failure| state_failure(&failure))
 }
 
 /// The bytes of a private file. `None` for each file that can not be trusted: not there,

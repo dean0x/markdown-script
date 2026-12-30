@@ -233,13 +233,13 @@ fn write_sites_are_funnelled() {
     );
 }
 
-/// The files that may call the write with no sync, and how often. What they write is
-/// asked for again when a crash takes it, and their reader takes a damaged file as no
-/// entry. Records, a yes and pages are synced.
-const UNSYNCED_CALLERS: &[(&str, usize)] = &[("store.rs", 1)];
+/// The files that may call the write with no sync, and how often. What they write may be
+/// lost in a crash, and their reader takes a damaged file as no entry: a value, which is
+/// asked for again, and the kept text of a page. Records, a yes and pages are synced.
+const UNSYNCED_CALLERS: &[(&str, usize)] = &[("publish.rs", 1), ("store.rs", 1)];
 
 #[test]
-fn only_what_is_asked_for_again_is_written_with_no_sync() {
+fn only_what_may_be_lost_is_written_with_no_sync() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let callers: Vec<(String, usize)> = rust_files(&src_dir)
         .iter()

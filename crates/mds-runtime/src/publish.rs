@@ -34,11 +34,12 @@ use crate::answers::parts_of;
 use crate::notice::{last_line_template, template_in_last_line};
 use crate::publisher::{PageSpec, PageWriter, Ready, WriteRefused};
 use crate::repo::{FileStamp, GitProgram};
-use crate::state::{read_private, write_json_unsynced, Dir, LiveFolder, StateError};
+use crate::state::{read_private, Dir, LiveFolder, StateError};
 use crate::text::{io_cause, safe_inline};
 use crate::write::{
-    read_capped, remove_proven, write_live_page, write_private, CappedRead, DirIdentity,
-    LiveNotWritten, LiveSteps, NotRemoved, PrivateIo, Removal, WriteTarget,
+    read_capped, remove_proven, replace_private_unsynced, write_live_page, write_private,
+    CappedRead, DirIdentity, LiveNotWritten, LiveSteps, NotRemoved, PrivateIo, Removal,
+    WriteTarget,
 };
 
 mod gate;
@@ -1028,7 +1029,12 @@ impl PageWriter for Writer {
                     .map_or(0, |since| since.as_secs()),
                 text: text.to_owned(),
             };
-            write_json_unsynced(&target, &kept, MAX_LOOK_BYTES).is_ok()
+            // No sync: a crash may take the text. A JSON object that is cut or holds
+            // a zero byte does not parse, so its reader gets no part of it.
+            serde_json::to_vec(&kept).is_ok_and(|bytes| {
+                bytes.len() as u64 <= MAX_LOOK_BYTES
+                    && replace_private_unsynced(&target, &bytes).is_ok()
+            })
         });
         // A text that is not the one of now must not come back.
         if !saved {
@@ -1114,16 +1120,17 @@ impl PageWriter for Writer {
     }
 }
 
-#[cfg(all(test, unix, debug_assertions))]
+#[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::state::StateFolder;
-    use crate::write::sync_probe::directory_syncs;
-
     /// A page can write its kept text at each change, and a text that a crash takes is
     /// only lost until the next one. So it has no sync, unlike a record.
+    #[cfg(all(unix, debug_assertions))]
     #[test]
     fn a_kept_text_is_written_with_no_sync() {
+        use super::*;
+        use crate::state::StateFolder;
+        use crate::write::sync_probe::directory_syncs;
+
         let temp = tempfile::tempdir().unwrap();
         let (base, notes) = (temp.path().join("base"), temp.path().join("notes"));
         fs::create_dir(&base).unwrap();
