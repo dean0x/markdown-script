@@ -137,8 +137,8 @@ pub enum TextPart {
     Query,
     Headers,
     Body,
-    /// Where the choices of a question come from.
-    Choices,
+    /// Which source a value comes from.
+    ValueSources,
 }
 
 /// How a record differs from the stored yes of its entry.
@@ -148,6 +148,9 @@ pub enum SinceYes {
     Origin(Origin),
     /// The yes was for this origin, with other text in these parts.
     Text(Vec<TextPart>),
+    /// The yes was for this origin and the same text, and does not name which source
+    /// each value comes from.
+    SourcesNotNamed,
 }
 
 /// Why a yes was not changed.
@@ -280,13 +283,21 @@ impl Grant {
             .peekable();
         let other = of_entry.peek()?.origin.clone();
         // Of several yes of the origin, the one that is nearest says what changed.
-        let parts = of_entry
+        let nearest = of_entry
             .filter(|yes| yes.origin == record.origin)
-            .map(|yes| other_parts(yes.fixed_text, record.fixed_text))
-            .min_by_key(Vec::len);
-        match parts {
+            .map(|yes| {
+                (
+                    other_parts(yes.fixed_text, record.fixed_text),
+                    names_no_source(yes.fixed_text, record.fixed_text),
+                )
+            })
+            .min_by_key(|(parts, not_named)| (parts.len(), *not_named));
+        match nearest {
             None => Some(SinceYes::Origin(other)),
-            Some(parts) => (!parts.is_empty()).then_some(SinceYes::Text(parts)),
+            Some((parts, not_named)) if parts.is_empty() => {
+                not_named.then_some(SinceYes::SourcesNotNamed)
+            }
+            Some((parts, _)) => Some(SinceYes::Text(parts)),
         }
     }
 
@@ -497,16 +508,20 @@ fn other_parts(yes: Option<FixedText>, record: Option<FixedText>) -> Vec<TextPar
         (TextPart::Headers, yes.headers != record.headers),
         (TextPart::Body, yes.body != record.body),
         (
-            TextPart::Choices,
-            // A yes with none had no such question: nothing changed since it.
-            yes.choices
-                .zip(record.choices)
-                .is_some_and(|(yes, record)| yes != record),
+            TextPart::ValueSources,
+            // A yes with none names no source: see `names_no_source`.
+            yes.value_sources.is_some() && yes.value_sources != record.value_sources,
         ),
     ]
     .into_iter()
     .filter_map(|(part, other)| other.then_some(part))
     .collect()
+}
+
+/// The yes names no value source and the record has some.
+fn names_no_source(yes: Option<FixedText>, record: Option<FixedText>) -> bool {
+    yes.zip(record)
+        .is_some_and(|(yes, record)| yes.value_sources.is_none() && record.value_sources.is_some())
 }
 
 /// The question whose free answer `record` takes.
@@ -580,9 +595,9 @@ struct StoredText {
     query: String,
     headers: String,
     body: String,
-    /// Not written for a request with no question with `from:`.
+    /// Not written for a request with no value sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    choices: Option<String>,
+    value_sources: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -725,7 +740,7 @@ fn stored(record: &EntrySends) -> Option<StoredRecord> {
             query: hex(&fixed.query),
             headers: hex(&fixed.headers),
             body: hex(&fixed.body),
-            choices: fixed.choices.as_ref().map(hex),
+            value_sources: fixed.value_sources.as_ref().map(hex),
         },
     })
 }
@@ -764,8 +779,8 @@ fn loaded(record: StoredRecord) -> Option<EntrySends> {
         unhex(&text.headers)?,
         unhex(&text.body)?,
     );
-    if let Some(choices) = &text.choices {
-        fixed = fixed.with_choices(unhex(choices)?);
+    if let Some(value_sources) = &text.value_sources {
+        fixed = fixed.with_value_sources(unhex(value_sources)?);
     }
     Some(
         EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)

@@ -357,10 +357,13 @@ fn changed(since: &SinceYes, now: &Origin) -> String {
                     TextPart::Query => "the query",
                     TextPart::Headers => "the headers",
                     TextPart::Body => "the body",
-                    TextPart::Choices => "where the choices of a question come from",
+                    TextPart::ValueSources => "which source a value comes from",
                 })
                 .collect();
             format!("changed since your yes: {}", names.join(", "))
+        }
+        SinceYes::SourcesNotNamed => {
+            "not in your yes: which source each value comes from".to_owned()
         }
     }
 }
@@ -507,12 +510,16 @@ mod tests {
             TextPart::Query,
             TextPart::Headers,
             TextPart::Body,
-            TextPart::Choices,
+            TextPart::ValueSources,
         ]);
         assert_eq!(
             changed(&parts, &origin("new.test")),
-            "changed since your yes: the address, the query, the headers, the body, where the \
-             choices of a question come from"
+            "changed since your yes: the address, the query, the headers, the body, which \
+             source a value comes from"
+        );
+        assert_eq!(
+            changed(&SinceYes::SourcesNotNamed, &origin("new.test")),
+            "not in your yes: which source each value comes from"
         );
         assert_eq!(
             changed(&SinceYes::Origin(origin("old.test")), &origin("new.test")),

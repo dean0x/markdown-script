@@ -629,9 +629,7 @@ fn another_source_of_the_choices_is_shown_again() {
     let (code, text) = run(home.mds(&["allow", "notes"]));
     assert_eq!(code, Some(2), "{text}");
     assert!(
-        text.contains(
-            "\n      changed since your yes: where the choices of a question come from\n"
-        ),
+        text.contains("\n      changed since your yes: which source a value comes from\n"),
         "{text}"
     );
     assert!(!text.contains("entry `u`:"), "{text}");

@@ -543,7 +543,7 @@ fn a_yes_for_a_choice_list_is_none_for_free_text() {
     assert_eq!(needs(check(&folder, &free)), free);
 }
 
-// ── Where the choices of a question come from ───────────────────────────────
+// ── Which source each value comes from ──────────────────────────────────────
 
 /// A page whose entry `u` sends the answer of the question `q`, with the rule `rule` and
 /// the choices of the file entry `n`.
@@ -570,8 +570,8 @@ fn another_choice_source_after_the_yes_sends_nothing() {
             "{from: n.rows, each: key}",
             true,
         ),
-        // The old yes has no source of choices: it has nothing that changed.
-        ("from-added", "[a]", "{from: n.others}", false),
+        ("from-added", "[a]", "{from: n.others}", true),
+        ("list-written", "{from: n.names}", "[a]", true),
     ];
     for (name, before, after, told) in changes {
         let folder = world.folder(name);
@@ -586,7 +586,7 @@ fn another_choice_source_after_the_yes_sends_nothing() {
         let records = list(&after);
         assert_eq!(needs(check(&folder, &records)), records, "{name}");
         let since = Grant::stored(&folder).since_yes(&records[0]);
-        let expected = told.then(|| SinceYes::Text(vec![TextPart::Choices]));
+        let expected = told.then(|| SinceYes::Text(vec![TextPart::ValueSources]));
         assert_eq!(since, expected, "{name}");
         yes(&folder, &records);
         send(&after).unwrap();
@@ -599,9 +599,9 @@ fn another_choice_source_after_the_yes_sends_nothing() {
     }
 }
 
-/// The yes file keeps the hash of the choice sources. A file with no such field stays good
-/// for a request with no question with `from:`, and asks for one that has it. A damaged
-/// hash makes the file no yes.
+/// The yes file keeps the hash of the value sources. A file with no such field stays good
+/// for a request that has none, and asks for one that has it. A damaged hash makes the
+/// file no yes.
 #[test]
 fn a_yes_file_keeps_the_choice_sources_and_an_older_one_has_none() {
     let world = World::new();
@@ -610,7 +610,7 @@ fn a_yes_file_keeps_the_choice_sources_and_an_older_one_has_none() {
     let written = || fs::read_to_string(&file).unwrap();
     let plain = list(&one("https://a.example/a", ""));
     yes(&folder, &plain);
-    assert!(!written().contains("choices"), "{}", written());
+    assert!(!written().contains("value_sources"), "{}", written());
 
     let mut asked = list(&picking("https://b.example", "{from: n.names}"));
     asked[0].entry = "v".to_owned();
@@ -619,19 +619,24 @@ fn a_yes_file_keeps_the_choice_sources_and_an_older_one_has_none() {
     assert_eq!(check(&folder, &plain), Check::Allowed);
     assert_eq!(check(&folder, &asked), Check::Allowed);
 
-    let start = good.find(",\"choices\":\"").expect("the hash is kept");
-    let end = start + ",\"choices\":\"".len() + 64 + 1;
+    let start = good
+        .find(",\"value_sources\":\"")
+        .expect("the hash is kept");
+    let end = start + ",\"value_sources\":\"".len() + 64 + 1;
     let older = format!("{}{}", &good[..start], &good[end..]);
     fs::write(&file, &older).unwrap();
     assert_eq!(check(&folder, &plain), Check::Allowed);
     assert_eq!(needs(check(&folder, &asked)), asked);
-    assert_eq!(Grant::stored(&folder).since_yes(&asked[0]), None);
+    assert_eq!(
+        Grant::stored(&folder).since_yes(&asked[0]),
+        Some(SinceYes::SourcesNotNamed)
+    );
 
     let damaged = [
-        good.replacen("\"choices\":\"", "\"choices\":\"0", 1),
-        format!("{},\"choices\":\"\"{}", &good[..start], &good[end..]),
+        good.replacen("\"value_sources\":\"", "\"value_sources\":\"0", 1),
+        format!("{},\"value_sources\":\"\"{}", &good[..start], &good[end..]),
         format!(
-            "{},\"choices\":\"{}\"{}",
+            "{},\"value_sources\":\"{}\"{}",
             &good[..start],
             "z".repeat(64),
             &good[end..]
@@ -643,6 +648,132 @@ fn a_yes_file_keeps_the_choice_sources_and_an_older_one_has_none() {
     }
     fs::write(&file, &good).unwrap();
     assert_eq!(check(&folder, &plain), Check::Allowed, "control");
+}
+
+/// Two data files, `n` and `m` with these names, and the entry `u` with the address
+/// `url`. `more` is the rest of the frontmatter.
+fn reading(n: &str, m: &str, url: &str, more: &str) -> Vec<(&'static str, String)> {
+    let mut files = page(&format!(
+        "---\ndata:\n  n: ./{n}.json\n  m: ./{m}.json\n  u: 'https://a.example/{url}'\n{more}---\n\
+         {{{{u.id}}}}\n"
+    ))
+    .to_vec();
+    let data = r#"{"id":"1","names":["a"]}"#;
+    files.push(("a.json", data.to_owned()));
+    files.push(("b.json", data.to_owned()));
+    files
+}
+
+/// The yes file of `folder`, written again as a version with no value sources wrote it.
+fn without_value_sources(world: &World) {
+    let file = subfolder(world).join("yes.json");
+    let mut text = fs::read_to_string(&file).unwrap();
+    // At most one field of 64 hex digits for each record of this test.
+    for _ in 0..8 {
+        let Some(start) = text.find(",\"value_sources\":\"") else {
+            break;
+        };
+        let end = start + ",\"value_sources\":\"".len() + 64 + 1;
+        text.replace_range(start..end, "");
+    }
+    assert!(!text.contains("value_sources"), "{text}");
+    fs::write(&file, text).unwrap();
+}
+
+/// A yes with no value sources covers a request with one data file and no question. Each
+/// request that takes values of two files, or asks a question with a list, asks one time
+/// more, before and after an edit of its page.
+#[test]
+fn a_yes_with_no_value_sources_covers_only_a_request_that_needs_none() {
+    let world = World::new();
+    let one_file =
+        page("---\ndata:\n  k: ./cfg.json\n  u: 'https://a.example/{{k.id}}'\n---\n{{u.id}}\n");
+    let folder = world.folder("one-file");
+    yes(&folder, &list(&one_file));
+    let written = fs::read_to_string(subfolder(&world).join("yes.json")).unwrap();
+    assert!(!written.contains("value_sources"), "{written}");
+    assert_eq!(check(&folder, &list(&one_file)), Check::Allowed);
+
+    let two = "{{n.id}}/{{m.id}}";
+    let chain = "  v: 'https://b.example/{{m.id}}'\n";
+    let from = "ask:\n  q: {from: n.names}\n";
+    let cases = [
+        (
+            "swap",
+            reading("a", "b", two, ""),
+            reading("b", "a", two, ""),
+        ),
+        (
+            "one",
+            reading("a", "b", two, ""),
+            reading("a", "a", two, ""),
+        ),
+        (
+            "chain",
+            reading("a", "b", "{{n.id}}/{{v.id}}", chain),
+            reading("b", "b", "{{n.id}}/{{v.id}}", chain),
+        ),
+        (
+            "from",
+            reading("a", "b", "{{ask.q}}/{{m.id}}", from),
+            reading("b", "a", "{{ask.q}}/{{m.id}}", from),
+        ),
+        (
+            "list",
+            reading("a", "b", "{{ask.q}}", "ask:\n  q: [a]\n"),
+            reading("a", "b", "{{ask.q}}", "ask:\n  q: {from: n.names}\n"),
+        ),
+        (
+            "written",
+            reading("a", "b", "{{ask.q}}", from),
+            reading("a", "b", "{{ask.q}}", "ask:\n  q: [a]\n"),
+        ),
+    ];
+    let of_u = |files: &Files| -> Vec<EntrySends> {
+        let records = list(files).into_iter();
+        records.filter(|record| record.entry == "u").collect()
+    };
+    for (name, before, after) in cases {
+        let world = World::new();
+        let folder = world.folder(name);
+        yes(&folder, &list(&before));
+        assert_eq!(check(&folder, &list(&before)), Check::Allowed, "{name}");
+        without_value_sources(&world);
+        for files in [&before, &after] {
+            let records = of_u(files);
+            assert_eq!(needs(check(&folder, &records)), records, "{name}");
+            assert!(
+                Grant::stored(&folder).since_yes(&records[0]).is_some(),
+                "{name}: the question gives no reason"
+            );
+        }
+        let since = Grant::stored(&folder).since_yes(&of_u(&before)[0]);
+        assert_eq!(since, Some(SinceYes::SourcesNotNamed), "{name}");
+    }
+}
+
+/// An entry that was a file is a URL entry now, so the request takes values of one data
+/// file and has no value sources: the question still says what changed.
+#[test]
+fn a_record_with_no_value_sources_says_what_changed() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let url = "{{n.id}}/{{m.id}}";
+    yes(&folder, &list(&reading("a", "b", url, "")));
+    let mut files = reading("a", "b", url, "");
+    files[0].1 = files[0]
+        .1
+        .replace("  m: ./b.json\n", "  m: 'https://b.example/m'\n");
+    let records: Vec<EntrySends> = list(&files)
+        .into_iter()
+        .filter(|record| record.entry == "u")
+        .collect();
+    assert_eq!(records[0].fixed_text.unwrap().value_sources, None);
+    assert_eq!(needs(check(&folder, &records)), records);
+    assert_eq!(
+        Grant::stored(&folder).since_yes(&records[0]),
+        Some(SinceYes::Text(vec![TextPart::ValueSources]))
+    );
 }
 
 /// The page of two entries: `a` with the headers `a_more`, and `b`, whose URL takes a
