@@ -1050,6 +1050,12 @@ const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
         "service.rs",
         "safe_inline(error)",
+        3,
+        "An AutostartError names a path only where a person must repair it, through `safe_path`.",
+    ),
+    (
+        "system.rs",
+        "error",
         1,
         "An AutostartError names a path only where a person must repair it, through `safe_path`.",
     ),

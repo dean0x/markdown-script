@@ -90,7 +90,7 @@ pub enum AutostartError {
     /// The system refused the start. `after`: how the folders that started by themselves
     /// before stand now.
     Refused {
-        why: Box<AutostartError>,
+        error: Box<AutostartError>,
         after: After,
     },
 }
@@ -167,7 +167,7 @@ impl fmt::Display for AutostartError {
                 "the task that starts mds is gone, and its program still runs. Sign out of \
                  Windows, sign in again, then run this command again",
             ),
-            Self::Refused { why, .. } => why.fmt(f),
+            Self::Refused { error, .. } => error.fmt(f),
         }
     }
 }
@@ -618,7 +618,7 @@ pub fn turn_on(
     } else {
         Ok(())
     };
-    if let Err(why) = written.and_then(|()| system.load(changed, &record.path)) {
+    if let Err(error) = written.and_then(|()| system.load(changed, &record.path)) {
         let restored = if before.is_empty() {
             write_list(&change.dir, &before)?;
             // The failure of the start is what the person gets.
@@ -644,7 +644,7 @@ pub fn turn_on(
             After::Stopped(stopped.map(|(live, _)| live.path().to_owned()).collect())
         };
         return Err(AutostartError::Refused {
-            why: Box::new(why),
+            error: Box::new(error),
             after,
         });
     }

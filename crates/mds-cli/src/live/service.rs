@@ -86,12 +86,12 @@ fn kept_already(folder: &Folder, state: &StateFolder) -> Option<i32> {
             Some(0)
         }
         Ok(false) => None,
-        Err(why) => {
+        Err(error) => {
             ewriteln!(
                 "The program keeps {}, but `mds` can not check the entry that starts it after a \
                  restart: {}.",
                 safe_inline(folder.name()),
-                safe_inline(why)
+                safe_inline(error)
             );
             Some(2)
         }
@@ -163,14 +163,14 @@ pub(super) fn turn_on(folder: &Folder, quiet: bool) -> Result<i32, MdsError> {
 /// `held`: a program keeps the folder now. `listed`: the folder is in the list.
 #[must_use]
 fn not_started(folder: &Folder, error: AutostartError, held: bool, listed: bool) -> Vec<String> {
-    let (why, restored, stopped) = match error {
-        AutostartError::Refused { why, after } => match after {
-            After::Restored => (*why, true, Vec::new()),
-            After::Stopped(stopped) => (*why, false, stopped),
+    let (error, restored, stopped) = match error {
+        AutostartError::Refused { error, after } => match after {
+            After::Restored => (*error, true, Vec::new()),
+            After::Stopped(stopped) => (*error, false, stopped),
         },
         other => (other, false, Vec::new()),
     };
-    let mut first = format!("{}.", safe_inline(why));
+    let mut first = format!("{}.", safe_inline(error));
     if restored {
         first.push_str(" The earlier version of `mds` keeps its folders again.");
     }
@@ -471,8 +471,9 @@ pub(super) fn status_words(state: &StateFolder, starts: &SelfStarts, folder: &Fo
                  repair this, run {}.",
                 folder.command("start", " --autostart")
             )),
-            Err(why) => words.push_str(&format!(
-                " `mds` can not check the entry that starts it after a restart: {why}."
+            Err(error) => words.push_str(&format!(
+                " `mds` can not check the entry that starts it after a restart: {}.",
+                safe_inline(error)
             )),
         }
     }
@@ -580,7 +581,7 @@ mod tests {
     fn refused(after: After) -> AutostartError {
         let why = "`launchctl bootstrap` failed: no".to_owned();
         AutostartError::Refused {
-            why: Box::new(AutostartError::System(why)),
+            error: Box::new(AutostartError::System(why)),
             after,
         }
     }
