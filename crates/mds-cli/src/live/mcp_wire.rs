@@ -112,6 +112,9 @@ pub(super) enum Message {
     Answer(Value),
     /// A tool call, which can take long.
     Call { id: Value, era: Era, call: Call },
+    /// A tool call with wrong arguments, and why. A model can repair them, so the answer
+    /// is a result of the tool.
+    WrongArguments { id: Value, era: Era, why: String },
 }
 
 /// An error of the protocol.
@@ -209,7 +212,8 @@ impl Session {
         }
         match self.read_request(&method, params) {
             Ok(Asked::Result(era, result)) => Message::Answer(result_message(&id, era, result)),
-            Ok(Asked::Call(era, call)) => Message::Call { id, era, call },
+            Ok(Asked::Call(era, Ok(call))) => Message::Call { id, era, call },
+            Ok(Asked::Call(era, Err(why))) => Message::WrongArguments { id, era, why },
             Err(said) => Message::Answer(error_message(&id, said)),
         }
     }
@@ -237,7 +241,10 @@ impl Session {
                 }),
             )),
             (_, "tools/list") => listed_tools(era, &params),
-            (_, "tools/call") => Ok(Asked::Call(era, parsed_call(params)?)),
+            (_, "tools/call") => {
+                let (tool, arguments) = called_tool(params)?;
+                Ok(Asked::Call(era, call_of_arguments(tool, arguments)))
+            }
             _ => Err(protocol_refusal(
                 METHOD_NOT_FOUND,
                 format!("Method not found: {}", short_text(method)),
@@ -301,7 +308,8 @@ impl Session {
 /// What a good request asks for.
 enum Asked {
     Result(Era, Value),
-    Call(Era, Call),
+    /// A call, or why its arguments are wrong.
+    Call(Era, Result<Call, String>),
 }
 
 fn is_id(id: &Value) -> bool {
@@ -402,20 +410,36 @@ fn tool_schemas() -> Value {
     ])
 }
 
-/// The call that `params` asks for, checked against the schema of its tool.
-fn parsed_call(mut params: Map<String, Value>) -> Result<Call, Refusal> {
+/// The two tools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    ReadPage,
+    WaitPage,
+}
+
+/// The tool that `params` names, and its arguments.
+fn called_tool(mut params: Map<String, Value>) -> Result<(Tool, Map<String, Value>), Refusal> {
     let Some(Value::String(name)) = params.remove("name") else {
         return Err(wrong_params("`name` must be a text."));
     };
-    let waits = match name.as_str() {
-        "read_page" => false,
-        "wait_page" => true,
+    let tool = match name.as_str() {
+        "read_page" => Tool::ReadPage,
+        "wait_page" => Tool::WaitPage,
         _ => return Err(wrong_params(format!("Unknown tool: {}", short_text(&name)))),
     };
     let arguments = match params.remove("arguments") {
         None => Map::new(),
         Some(Value::Object(arguments)) => arguments,
         Some(_) => return Err(wrong_params("`arguments` must be an object.")),
+    };
+    Ok((tool, arguments))
+}
+
+/// The call of `tool`, with `arguments` checked against its schema, or why they are wrong.
+fn call_of_arguments(tool: Tool, arguments: Map<String, Value>) -> Result<Call, String> {
+    let (name, waits) = match tool {
+        Tool::ReadPage => ("read_page", false),
+        Tool::WaitPage => ("wait_page", true),
     };
     let mut page = None;
     let mut answers = BTreeMap::new();
@@ -427,7 +451,7 @@ fn parsed_call(mut params: Map<String, Value>) -> Result<Call, Refusal> {
             ("answers", Value::Object(given)) => {
                 for (question, value) in given {
                     let Value::String(value) = value else {
-                        return Err(wrong_params("Each value of `answers` must be a text."));
+                        return Err("Each value of `answers` must be a text.".to_owned());
                     };
                     answers.insert(question, value);
                 }
@@ -436,23 +460,18 @@ fn parsed_call(mut params: Map<String, Value>) -> Result<Call, Refusal> {
             ("seconds", Value::Number(number)) if waits => {
                 let whole = number.as_u64().filter(|seconds| *seconds > 0);
                 let Some(whole) = whole else {
-                    return Err(wrong_params("`seconds` must be a whole number from 1."));
+                    return Err("`seconds` must be a whole number from 1.".to_owned());
                 };
                 seconds = whole.min(MAX_SECONDS);
             }
-            _ => {
-                return Err(wrong_params(format!(
-                    "Wrong argument of {name}: {}",
-                    short_text(&key)
-                )))
-            }
+            _ => return Err(format!("Wrong argument of {name}: {}", short_text(&key))),
         }
     }
     let Some(page) = page else {
-        return Err(wrong_params(format!("{name} needs `page`.")));
+        return Err(format!("{name} needs `page`."));
     };
     if waits && seen.is_none() {
-        return Err(wrong_params("wait_page needs `seen`."));
+        return Err("wait_page needs `seen`.".to_owned());
     }
     Ok(Call {
         page,

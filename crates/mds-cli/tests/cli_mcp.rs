@@ -625,51 +625,69 @@ fn a_wrong_message_gets_the_error_code_of_the_protocol() {
         ),
         (call(&long, json!({})), -32602),
         (call("read_page", json!("hello.md")), -32602),
-        (call("read_page", json!({})), -32602),
-        (call("read_page", json!({"page": 1})), -32602),
-        (
-            call("read_page", json!({"page": "hello.md", long.as_str(): 1})),
-            -32602,
-        ),
-        (
-            call("read_page", json!({"page": "hello.md", "seen": "1"})),
-            -32602,
-        ),
-        (
-            call(
-                "read_page",
-                json!({"page": "hello.md", "answers": {"a": 1}}),
-            ),
-            -32602,
-        ),
-        (
-            call("read_page", json!({"page": "hello.md", "answers": []})),
-            -32602,
-        ),
-        (call("wait_page", json!({"page": "hello.md"})), -32602),
-        (
-            call("wait_page", json!({"page": "hello.md", "seen": 1})),
-            -32602,
-        ),
-        (
-            call(
-                "wait_page",
-                json!({"page": "hello.md", "seen": "1", "seconds": 0}),
-            ),
-            -32602,
-        ),
-        (
-            call(
-                "wait_page",
-                json!({"page": "hello.md", "seen": "1", "seconds": "2"}),
-            ),
-            -32602,
-        ),
     ];
     for (message, code) in cases {
         agent.send(message.clone());
         let got = agent.line();
         assert_eq!(got["error"]["code"], code, "{message}: {got}");
+        assert!(!got.to_string().contains(&"x".repeat(81)), "{got}");
+    }
+
+    // A model can repair wrong arguments, so they give a result of the tool that says why.
+    let page = "hello.md";
+    let cases = [
+        ("read_page", json!({}), "read_page needs `page`."),
+        (
+            "read_page",
+            json!({"page": 1}),
+            "Wrong argument of read_page: page",
+        ),
+        (
+            "read_page",
+            json!({"page": page, long.as_str(): 1}),
+            "Wrong argument of read_page: xxx",
+        ),
+        (
+            "read_page",
+            json!({"page": page, "seen": "1"}),
+            "Wrong argument of read_page: seen",
+        ),
+        (
+            "read_page",
+            json!({"page": page, "answers": {"a": 1}}),
+            "Each value of `answers` must be a text.",
+        ),
+        (
+            "read_page",
+            json!({"page": page, "answers": []}),
+            "Wrong argument of read_page: answers",
+        ),
+        (
+            "wait_page",
+            json!({"page": page}),
+            "wait_page needs `seen`.",
+        ),
+        (
+            "wait_page",
+            json!({"page": page, "seen": 1}),
+            "Wrong argument of wait_page: seen",
+        ),
+        (
+            "wait_page",
+            json!({"page": page, "seen": "1", "seconds": 0}),
+            "`seconds` must be a whole number from 1.",
+        ),
+        (
+            "wait_page",
+            json!({"page": page, "seen": "1", "seconds": "2"}),
+            "Wrong argument of wait_page: seconds",
+        ),
+    ];
+    for (tool, arguments, why) in cases {
+        let got = agent.call(tool, arguments.clone());
+        assert!(is_error(&got), "{arguments}: {got}");
+        assert!(text(&got).starts_with(why), "{arguments}: {got}");
+        assert_eq!(shape(&got), &json!({"state": "none"}), "{got}");
         assert!(!got.to_string().contains(&"x".repeat(81)), "{got}");
     }
 

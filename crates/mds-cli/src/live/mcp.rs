@@ -85,12 +85,17 @@ pub(crate) fn run_mcp(folder: PathBuf) -> Result<i32, MdsError> {
         match line {
             Line::End => break,
             Line::TooLong => server.write_message(&line_too_long()),
-            Line::Text(text) => match session.read_message(&text) {
-                Message::Nothing => {}
-                Message::Cancel(key) => server.cancel_call(&key),
-                Message::Answer(message) => server.write_message(&message),
-                Message::Call { id, era, call } => server.begin_call(id, era, call),
-            },
+            Line::Text(text) => {
+                match session.read_message(&text) {
+                    Message::Nothing => {}
+                    Message::Cancel(key) => server.cancel_call(&key),
+                    Message::Answer(message) => server.write_message(&message),
+                    Message::Call { id, era, call } => server.begin_call(id, era, call),
+                    Message::WrongArguments { id, era, why } => server.write_message(
+                        &result_message(&id, era, wrong_arguments(why).protocol_result()),
+                    ),
+                }
+            }
         }
     }
     server.end_of_calls()
@@ -425,6 +430,18 @@ impl ToolResult {
             "structuredContent": shape,
             "isError": self.error,
         })
+    }
+}
+
+fn wrong_arguments(why: String) -> ToolResult {
+    ToolResult {
+        text: why,
+        state: "none",
+        end: None,
+        version: None,
+        code: None,
+        changed: None,
+        error: true,
     }
 }
 
