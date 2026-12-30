@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use mds::list_sends_virtual_fs;
+use mds::{list_sends_virtual_fs, AllowItem};
 use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
 use mds_runtime::read::{
@@ -21,7 +21,7 @@ use mds_runtime::read::{
 use mds_runtime::refresh::Clock as _;
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
-use mds_runtime::trust::{give, PersonAtTerminal};
+use mds_runtime::trust::{give, Grant, PersonAtTerminal};
 use support::live::Hands;
 use support::running::{until, Folder};
 use support::site::LIMIT;
@@ -113,6 +113,38 @@ fn allow(live: &Folder, name: &str) {
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
     give(&live.folder, person, &seen.unwrap()).unwrap();
+}
+
+/// A run with a list that does not name the address: a new start is its own error, with
+/// the address. Control: a run with an empty list stands for a yes that can not be used,
+/// and its page still waits for a yes.
+#[test]
+fn only_a_run_with_a_list_that_names_an_address_needs_a_new_start() {
+    let server = Server::replying(reply("200 OK", &[], "{}"));
+    let template = format!(
+        "---\ndata:\n  u: {{url: '{}'}}\n---\n{{{{u.id}}}}\n",
+        server.url("/a")
+    );
+    let other = AllowItem::parse("http://127.0.0.1:1").unwrap();
+    for items in [vec![other], Vec::new()] {
+        let listed = !items.is_empty();
+        let live = Folder::new();
+        live.template("deploy", &template);
+        let mut setup = still(&live);
+        setup.grant = Some(Grant::for_run(&items, &[]).unwrap());
+        let running = live.start_with(setup);
+        looked(&running);
+
+        assert_eq!(running.status().allow_net, listed);
+        match fails(&live, "deploy.md", &[]) {
+            ReadError::NeedsStart { why: Some(why), .. } if listed => {
+                assert!(why.ends_with(&server.url("")), "{why}");
+            }
+            ReadError::NeedsYes { .. } if !listed => {}
+            other => panic!("{listed}: {other:?}"),
+        }
+    }
+    assert_eq!(server.count(), 0);
 }
 
 #[test]

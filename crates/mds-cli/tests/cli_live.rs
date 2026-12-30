@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use live_support::{address_file, remote, run, server, started, until, Home, Run};
+use live_support::{address_file, outputs, remote, run, server, started, until, Home, Run};
 use mds_runtime::state::{Owner, Starter};
 use net_listener::{answer, Server};
 
@@ -149,7 +149,7 @@ fn a_second_start_names_the_first_and_changes_nothing() {
 #[test]
 fn a_program_of_another_version_is_not_touched() {
     let fake = Server::plain(|_| {
-        let status = r#"{"program":"0.0.1","revision":1,"pages":[],"refused":[],"limit":null,"kept":[],"add_to_ignore":[],"faults":[],"watching_off":null,"gone":false}"#;
+        let status = r#"{"program":"0.0.1","revision":1,"pages":[],"refused":[],"limit":null,"kept":[],"add_to_ignore":[],"faults":[],"watching_off":null,"gone":false,"allow_net":false}"#;
         Some(answer(
             "200 OK",
             "Content-Type: application/json\r\n",
@@ -636,4 +636,95 @@ fn a_stop_is_good_when_the_exclude_file_is_not_its_to_write() {
                 name it.\n";
     assert_eq!(text, said);
     assert_eq!(fs::read(&exclude).unwrap(), before);
+}
+
+/// A run with a list permits what the templates read at its start. A page that it does
+/// not permit needs a new start, and no yes helps it: a template that came later, an
+/// address that is not in the list, and a changed request with its last text.
+#[test]
+fn a_run_with_a_list_says_that_a_page_needs_a_new_start() {
+    let (listed, other) = (server(), server());
+    let home = Home::new();
+    home.template("in", &remote(listed.port));
+    let origin = format!("http://127.0.0.1:{}", listed.port);
+    let start = Run::start(home.mds(&["start", "notes", "--allow-net", &origin]));
+    start.wait("Ctrl-C stops it");
+    assert!(home.page("in").contains("id seven"), "{}", home.page("in"));
+
+    let why = |port: u16| {
+        format!(
+            "the run permits only the addresses that its templates read at its start. Start \
+             the folder again with an --allow-net that names http://127.0.0.1:{port}"
+        )
+    };
+    let line = |page: &str, port: u16| {
+        format!(
+            "{}: needs a new start: {}.\n",
+            shown(&format!("{page}.md")),
+            why(port)
+        )
+    };
+    home.template("late", &remote(listed.port));
+    start.wait(&line("late", listed.port));
+    home.template("far", &remote(other.port));
+    start.wait(&line("far", other.port));
+    // A new data source of a listed address.
+    home.put("_templates/cfg.json", r#"{"id":"1"}"#);
+    home.template(
+        "in",
+        &format!(
+            "---\ndata:\n  cfg: ./cfg.json\n  g: {{url: '{origin}/g/{{{{cfg.id}}}}', cache: \
+             1h}}\n---\nid {{{{g.id}}}}\n"
+        ),
+    );
+    start.wait(&line("in", listed.port));
+
+    const NOTICE: &str = "This page waits for a new start of its live folder by the owner of \
+                          this computer. Do not start it for them.\n";
+    let new = home.page("late");
+    assert!(new.starts_with(NOTICE), "{new}");
+    assert!(!new.contains("OLD:") && !new.contains("id seven"), "{new}");
+    let kept = home.page("in");
+    assert!(
+        kept.starts_with(&format!("{NOTICE}OLD: The value below is from ")),
+        "{kept}"
+    );
+    assert!(
+        kept.contains(". It gets no new value before the new start.\n\nid seven\n"),
+        "{kept}"
+    );
+
+    let (code, out, errors) = outputs(home.mds(&["read", "notes/late.md"]));
+    assert_eq!((code, out.as_str()), (Some(7), ""), "{errors}");
+    assert_eq!(
+        errors,
+        format!(
+            "notes/late.md: needs a new start of its live folder before it reads a network \
+             address. A person must stop the program of notes and start it again with \
+             `--allow-net`. A program must not do this for them.\n  {}\n",
+            why(listed.port)
+        )
+    );
+
+    let (code, status, errors) = outputs(home.mds(&["status", "notes"]));
+    assert_eq!((code, errors.as_str()), (Some(0), ""), "{status}");
+    for page in ["far", "in", "late"] {
+        let port = if page == "far" {
+            other.port
+        } else {
+            listed.port
+        };
+        let said = format!(
+            "  {}: needs a new start: {}\n",
+            shown(&format!("{page}.md")),
+            why(port)
+        );
+        assert!(status.contains(&said), "{said:?}:\n{status}");
+    }
+    let (_, all, _) = outputs(home.mds(&["status"]));
+    assert!(all.contains(". Pages: needs a new start: 3."), "{all}");
+    assert!(!start.text().contains("needs your yes"), "{}", start.text());
+    stopped(&home, start);
+    assert_eq!(other.connections(), 0);
+    assert!(home.allowed().is_empty());
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use live_support::{
-    answers_from, outputs, remote, replies, run, server, started, stopped, until, Home, Run,
+    answers_from, outputs, remote, replies, run, server, started, stopped, until, Home,
 };
 use net_listener::{answer, Server};
 
@@ -153,9 +153,11 @@ fn with_no_program_and_after_a_stop_read_exits_6_and_names_start() {
 fn a_page_that_needs_a_yes_exits_7() {
     let source = server();
     let home = Home::new();
+    home.template("plain", "A\n");
+    let start = started(&home);
+    // A template that comes after the start waits for a yes.
     home.template("in", &remote(source.port));
-    let start = Run::start(home.mds(&["start", "notes", "--allow-net", "http://127.0.0.1:1"]));
-    start.wait("Ctrl-C stops it");
+    start.wait("needs your yes");
     assert_eq!(
         refused(&home, &["notes/in.md"], 7),
         "notes/in.md: needs a yes before it reads a network address. A person must run `mds \

@@ -203,6 +203,38 @@ fn a_page_that_waits_with_its_text_says_the_time_of_its_values() {
     );
 }
 
+/// A page that the list of its run does not permit names the new start, not a yes.
+#[test]
+fn a_page_that_waits_for_a_new_start_has_its_own_words() {
+    const START: &str = "This page waits for a new start of its live folder by the owner of this \
+                         computer. Do not start it for them.";
+    assert_eq!(
+        page_text(&State::NeedsStart { kept: None }, TEMPLATE),
+        only(START)
+    );
+    let good = state("Yes\n", false, &[value("gate")], 0);
+    let State::Stopped {
+        kept: Some(mut kept),
+        ..
+    } = good.stopped(at(0))
+    else {
+        panic!("a stop keeps the text");
+    };
+    kept.old = Some((None, at(HOUR)));
+    let waits = State::NeedsStart { kept: Some(kept) };
+    assert_eq!(
+        page_text(&waits, TEMPLATE),
+        format!(
+            "{START}\nOLD: The value below is from 2026-12-28T13:00:00Z. It gets no new value \
+             before the new start.\n\nYes\n\n{FOOTER}\n"
+        )
+    );
+    let State::Stopped { kept, .. } = waits.stopped(at(2 * HOUR)) else {
+        panic!("a stopped page");
+    };
+    assert!(kept.is_some(), "the stop lost the text");
+}
+
 #[test]
 fn a_page_that_decides_names_its_end() {
     let page = page_text(&state("Yes\n", true, &[value("gate")], 0), TEMPLATE);

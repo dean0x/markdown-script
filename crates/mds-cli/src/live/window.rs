@@ -85,6 +85,8 @@ pub(super) enum Standing {
     /// The page holds a value: a new one, or one that it says is old.
     Live,
     NeedsYes,
+    /// The list of the run does not permit the page; why.
+    NeedsStart(String),
     NeedsValue,
     NoAnswer(String),
     Broken(String),
@@ -102,6 +104,7 @@ fn standing(view: Option<&PageView>, not_written: Option<&String>) -> Standing {
     match view.shown.as_ref().map(|shown| &shown.state) {
         Some(State::Now { .. } | State::Old { .. }) => Standing::Live,
         Some(State::NeedsYes { .. }) => Standing::NeedsYes,
+        Some(State::NeedsStart { .. }) => Standing::NeedsStart(why()),
         Some(State::NeedsAnswers { .. }) => Standing::NeedsValue,
         Some(State::NoAnswer { .. }) => Standing::NoAnswer(why()),
         Some(State::Broken(_)) => Standing::Broken(why()),
@@ -133,7 +136,7 @@ fn standings(running: &Running, status: Status) -> BTreeMap<String, Standing> {
 /// What the lines of a run are printed with.
 pub(super) struct Lines<'a> {
     pub(super) folder: &'a Folder,
-    /// A run with a list of addresses: no `mds allow` helps it.
+    /// A run with a list of addresses.
     pub(super) listed: bool,
     pub(super) quiet: bool,
 }
@@ -153,14 +156,15 @@ impl Lines<'_> {
                 }
             }
             Standing::Pending => ewriteln!("{}: no answer yet.", safe_inline(&page)),
-            Standing::NeedsYes if self.listed => ewriteln!(
-                "{}: needs an address that is not in --allow-net.",
-                safe_inline(&page)
-            ),
             Standing::NeedsYes => ewriteln!(
                 "{}: needs your yes. Run {}.",
                 safe_inline(&page),
                 safe_inline(self.folder.command("allow", ""))
+            ),
+            Standing::NeedsStart(why) => ewriteln!(
+                "{}: needs a new start: {}.",
+                safe_inline(&page),
+                safe_inline(why)
             ),
             Standing::NeedsValue => ewriteln!(
                 "{}: needs a value for a question. The page holds no answer.",

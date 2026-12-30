@@ -134,6 +134,19 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             );
             NEEDS_YES_EXIT
         }
+        ReadError::NeedsStart { why, .. } => {
+            ewriteln!(
+                "{}: needs a new start of its live folder before it reads a network address. A \
+                 person must stop the program of {} and start it again with `--allow-net`. A \
+                 program must not do this for them.",
+                safe_inline(&shown),
+                safe_inline(folder().name())
+            );
+            if let Some(why) = why {
+                ewriteln!("  {}", safe_inline(why));
+            }
+            NEEDS_YES_EXIT
+        }
         ReadError::NeedsValue {
             questions,
             why,

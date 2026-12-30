@@ -1122,6 +1122,7 @@ fn a_publisher_that_hangs_gives_an_answer_in_time() {
             faults: Vec::new(),
             watching: Watching::On,
             gone: false,
+            allow_net: false,
         }),
         answers: Box::new(move |page, answers, until| asks.ask_answer(page, answers, until)),
         guard: Arc::new(Checks::default()),

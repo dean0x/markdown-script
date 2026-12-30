@@ -21,10 +21,11 @@ use crate::output::{safe_inline, safe_path, write_stdout};
 /// The longest wait for the answer of one folder of the list.
 const LIST_ANSWER: Duration = Duration::from_secs(2);
 /// The states of a page, in the order of the counts of the list.
-const STATES: [Option<Kind>; 9] = [
+const STATES: [Option<Kind>; 10] = [
     Some(Kind::Now),
     Some(Kind::Old),
     Some(Kind::NeedsYes),
+    Some(Kind::NeedsStart),
     Some(Kind::NeedsValue),
     Some(Kind::NoAnswer),
     Some(Kind::Error),
@@ -77,6 +78,7 @@ fn state_words(state: Option<Kind>) -> &'static str {
         Some(Kind::Old) => "live but old",
         Some(Kind::NoAnswer) => "no answer now",
         Some(Kind::NeedsYes) => "needs a yes",
+        Some(Kind::NeedsStart) => "needs a new start",
         Some(Kind::NeedsValue) => "needs a value",
         Some(Kind::Error) => "has an error",
         Some(Kind::Stopped) => "stopped",
@@ -108,12 +110,17 @@ fn one_folder(folder: &Folder) -> Result<i32, MdsError> {
     let owner = live.owner_now().map_err(failed)?;
     let asked = owner.map(|owner| (owner, client::status(&live, &AskLimits::default())));
     let mut code = 0;
+    // A program with a list of addresses does not use the stored yes.
+    let mut allow_net = false;
     match asked {
         None | Some((_, Err(AskError::NoProgram))) => report.line(format_args!(
             "{}: no program keeps it. Run {start} in a window of its own.",
             folder.name()
         )),
-        Some((owner, Ok(answer))) => running(&mut report, folder, owner, &answer),
+        Some((owner, Ok(answer))) => {
+            allow_net = answer.allow_net;
+            running(&mut report, folder, owner, &answer);
+        }
         Some((owner, Err(error))) => {
             code = 2;
             match &error {
@@ -133,7 +140,7 @@ fn one_folder(folder: &Folder) -> Result<i32, MdsError> {
         }
     }
     by_itself(&mut report, folder)?;
-    kept_and_allowed(&mut report, folder, &live)?;
+    kept_and_allowed(&mut report, folder, &live, allow_net)?;
     report.print()?;
     Ok(code)
 }
@@ -228,6 +235,7 @@ fn kept_and_allowed(
     report: &mut Report,
     folder: &Folder,
     live: &LiveFolder,
+    allow_net: bool,
 ) -> Result<(), MdsError> {
     let kept = kept_edits(live).map_err(failed)?;
     if !kept.is_empty() {
@@ -244,10 +252,15 @@ fn kept_and_allowed(
     }
     // The stored yes: a run with `--allow-net` has a list of its own, which no file holds.
     let origins = Grant::stored(live).origins();
-    if origins.is_empty() {
-        report.line("Addresses of the stored yes: none");
+    let unused = if allow_net {
+        " (this run uses its --allow-net and not the stored yes)"
     } else {
-        report.line("Addresses of the stored yes:");
+        ""
+    };
+    if origins.is_empty() {
+        report.line(format_args!("Addresses of the stored yes{unused}: none"));
+    } else {
+        report.line(format_args!("Addresses of the stored yes{unused}:"));
         report.lines(origins.iter().map(|origin| format!("  {origin}")));
     }
     Ok(())

@@ -77,6 +77,12 @@ pub enum ReadError {
     NeedsYes {
         text: String,
     },
+    /// The run of the folder has a list of addresses, and it does not permit the page.
+    NeedsStart {
+        /// Why, with the addresses that a new start must name.
+        why: Option<String>,
+        text: String,
+    },
     NeedsValue {
         questions: Vec<String>,
         /// Which answer is missing, wrong or not known.
@@ -113,9 +119,10 @@ impl ReadError {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::NoAnswer { text } | Self::NoProgram { text } => text.as_deref(),
-            Self::NeedsYes { text } | Self::NeedsValue { text, .. } | Self::Template { text } => {
-                Some(text)
-            }
+            Self::NeedsYes { text }
+            | Self::NeedsStart { text, .. }
+            | Self::NeedsValue { text, .. }
+            | Self::Template { text } => Some(text),
             _ => None,
         }
     }
@@ -126,6 +133,7 @@ impl fmt::Display for ReadError {
         match self {
             Self::NoAnswer { .. } => f.write_str("the page has no answer now"),
             Self::NeedsYes { .. } => f.write_str("the page needs a yes"),
+            Self::NeedsStart { .. } => f.write_str("the page needs a new start of its folder"),
             Self::NeedsValue { questions, why, .. } => {
                 write!(f, "the page needs a value for: {}", questions.join(", "))?;
                 why.as_ref().map_or(Ok(()), |why| write!(f, " ({why})"))
@@ -149,6 +157,7 @@ impl fmt::Debug for ReadError {
         let kind = match self {
             Self::NoAnswer { .. } => "NoAnswer",
             Self::NeedsYes { .. } => "NeedsYes",
+            Self::NeedsStart { .. } => "NeedsStart",
             Self::NeedsValue { .. } => "NeedsValue",
             Self::Template { .. } => "Template",
             Self::NoSuchPage => "NoSuchPage",
@@ -323,6 +332,7 @@ fn no_text(kind: Kind, name: &str, shown: ShownPage, why: Option<String>) -> Rea
     let text = shown.text;
     match kind {
         Kind::NeedsYes => ReadError::NeedsYes { text },
+        Kind::NeedsStart => ReadError::NeedsStart { why, text },
         Kind::NeedsValue => ReadError::NeedsValue {
             questions: shown.questions,
             why,

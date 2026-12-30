@@ -638,6 +638,8 @@ pub struct Status {
     pub watching: Watching,
     /// The live folder is not there, or is another folder: no page is made now.
     pub gone: bool,
+    /// The run has a list of addresses, so it does not use the stored yes.
+    pub allow_net: bool,
 }
 
 /// What a status says besides the writer.
@@ -672,6 +674,8 @@ struct Report {
     notes: Arc<Mutex<Notes>>,
     watching: Arc<Mutex<Watching>>,
     publisher: Arc<Publisher>,
+    /// The run has a list of addresses; it holds for the whole run.
+    allow_net: bool,
 }
 
 impl Report {
@@ -701,6 +705,7 @@ impl Report {
             faults,
             watching: held(&self.watching).clone(),
             gone: notes.gone,
+            allow_net: self.allow_net,
         }
     }
 }
@@ -818,6 +823,7 @@ impl Running {
                 Err(_) => (Grant::nothing(), Some(None)),
             },
         };
+        let allow_net = grant.has_run_list();
         let mut notes = Notes::default();
         let ignored = named_pages(&scan.pages, &writer);
         notes.ignore(write_ignore(&root, &folder, &ignored));
@@ -870,6 +876,7 @@ impl Running {
             notes,
             watching: changes.watching_now(),
             publisher: Arc::clone(&publisher),
+            allow_net,
         };
         let status = report.clone();
         let asked = Arc::clone(&publisher);

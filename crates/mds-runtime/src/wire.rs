@@ -21,6 +21,7 @@ pub enum Kind {
     Old,
     NoAnswer,
     NeedsYes,
+    NeedsStart,
     NeedsValue,
     Error,
     Stopped,
@@ -34,6 +35,7 @@ impl Kind {
             State::Old { .. } => Self::Old,
             State::NoAnswer { .. } => Self::NoAnswer,
             State::NeedsYes { .. } => Self::NeedsYes,
+            State::NeedsStart { .. } => Self::NeedsStart,
             State::NeedsAnswers { .. } => Self::NeedsValue,
             State::Broken(_) => Self::Error,
             State::Stopped { .. } => Self::Stopped,
@@ -116,6 +118,8 @@ pub struct FolderAnswer {
     #[serde(deserialize_with = "Option::deserialize")]
     pub watching_off: Option<String>,
     pub gone: bool,
+    /// The program runs with a list of addresses, so it does not use the stored yes.
+    pub allow_net: bool,
 }
 
 impl fmt::Debug for FolderAnswer {

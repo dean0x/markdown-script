@@ -15,7 +15,7 @@ use mds_runtime::state::{LiveFolder, Relation, Starter, StateError, StateFolder}
 use mds_runtime::text::command_path;
 
 use super::window::{Lines, Standing};
-use super::{ask_to_start, environment, failed, other_version, stop_owner, Asked, Folder};
+use super::{ask_to_start, environment, failed, program_of, stop_owner, Asked, Folder};
 use crate::output::{ewriteln, safe_inline, safe_path};
 
 /// The longest wait for the pages of the program that the system starts.
@@ -60,7 +60,7 @@ fn held_by_another_run(folder: &Folder) -> Result<Option<i32>, MdsError> {
         }
         Starter::Autostart => {
             let live = state.recorded(&folder.path).map_err(failed)?;
-            let same = live.is_some_and(|live| other_version(&live).is_none());
+            let same = live.is_some_and(|live| program_of(&live).is_ok());
             if same && is_listed(&state, &folder.path)? {
                 return Ok(kept_already(folder, &state));
             }
@@ -252,6 +252,7 @@ fn standing(page: &PageStatus, refused: &[RefusedPage]) -> Standing {
     match page.state {
         Some(Kind::Now | Kind::Old) => Standing::Live,
         Some(Kind::NeedsYes) => Standing::NeedsYes,
+        Some(Kind::NeedsStart) => Standing::NeedsStart(why()),
         Some(Kind::NeedsValue) => Standing::NeedsValue,
         Some(Kind::NoAnswer) => Standing::NoAnswer(why()),
         Some(Kind::Error) => Standing::Broken(why()),
@@ -521,6 +522,7 @@ mod tests {
             faults: Vec::new(),
             watching_off: None,
             gone: false,
+            allow_net: false,
         }
     }
 

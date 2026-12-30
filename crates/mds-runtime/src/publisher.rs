@@ -848,7 +848,7 @@ impl Core {
             page.landed = self.revision;
             let verdict = match self.rights.grant.check(&page.sends, port) {
                 Check::Allowed => continue,
-                Check::Needs(needs) => needs_yes(&needs),
+                Check::Needs(needs) => uncovered(&self.rights.grant, &needs),
                 Check::Refused(refused) => not_sendable(&refused, now),
             };
             (page.basis, page.error) = (Basis::Fixed(verdict.0), Some(verdict.1));
@@ -1105,7 +1105,7 @@ impl Core {
                 if let Err(ValueError::Stale) = self.values.set_uses(mark, name, &[]) {
                     self.stale = true;
                 }
-                needs_yes(&needs)
+                uncovered(&self.rights.grant, &needs)
             }
             Round::Refused(refused) => not_sendable(&refused, now),
             Round::Failed(ref error @ MdsError::Ask { ref questions, .. })
@@ -1435,10 +1435,10 @@ impl Core {
             Basis::Nothing => return None,
             Basis::List(listing) => return Some(self.list_state(name, listing, now)),
             Basis::Fixed(State::NeedsYes { .. }) => Ok(State::NeedsYes {
-                kept: page.last.as_ref().map(|(body, from)| OldText {
-                    body: body.clone(),
-                    old: Some((None, *from)),
-                }),
+                kept: waiting_text(page),
+            }),
+            Basis::Fixed(State::NeedsStart { .. }) => Ok(State::NeedsStart {
+                kept: waiting_text(page),
             }),
             Basis::Fixed(state) => Ok(state.clone()),
             Basis::Missing(absent, header) => {
@@ -1491,14 +1491,16 @@ impl Core {
         Some(state.map(|state| self.with_left(name, state)))
     }
 
-    /// Note the text that the page keeps when it has to wait for a yes: the text that a
-    /// stop would keep, of a template that does not ask for no answer.
+    /// Note the text that the page keeps when it has to wait for a person: the text that
+    /// a stop would keep, of a template that does not ask for no answer.
     fn note_text(&mut self, name: &str, now: SystemTime) {
         let Some(page) = self.pages.get(name) else {
             return;
         };
         match page.state {
-            Some(State::NeedsYes { .. }) => return self.save_newer_text(name),
+            Some(State::NeedsYes { .. } | State::NeedsStart { .. }) => {
+                return self.save_newer_text(name)
+            }
             // A page that stopped shows the text of before.
             Some(State::Stopped { .. }) | None => return,
             _ => {}
@@ -2097,19 +2099,36 @@ fn fixed(code: &str, since: SystemTime) -> State {
     })
 }
 
-/// Whether a page of this header can show its earlier text while it waits for a yes. A
+/// The earlier text of a page that waits, with the time of its values.
+fn waiting_text(page: &Page) -> Option<OldText> {
+    page.last.as_ref().map(|(body, from)| OldText {
+        body: body.clone(),
+        old: Some((None, *from)),
+    })
+}
+
+/// Whether a page of this header can show its earlier text while it waits for a person. A
 /// question or `on_fault: no_answer` asks for no old text.
 fn may_wait_with_text(header: RuntimeHeader) -> bool {
     !header.has_ask && header.on_fault != Some(OnFault::NoAnswer)
 }
 
-fn needs_yes(needs: &[EntrySends]) -> (State, String) {
+/// The state of a page whose records `needs` the grant `grant` does not cover, and why.
+fn uncovered(grant: &Grant, needs: &[EntrySends]) -> (State, String) {
     let mut origins: Vec<String> = needs
         .iter()
         .map(|record| safe_inline(&record.origin))
         .collect();
     origins.dedup();
-    let error = format!("the page needs a yes for {}", origins.join(", "));
+    let origins = origins.join(", ");
+    if grant.has_run_list() {
+        let error = format!(
+            "the run permits only the addresses that its templates read at its start. Start \
+             the folder again with an --allow-net that names {origins}"
+        );
+        return (State::NeedsStart { kept: None }, error);
+    }
+    let error = format!("the page needs a yes for {origins}");
     (State::NeedsYes { kept: None }, error)
 }
 

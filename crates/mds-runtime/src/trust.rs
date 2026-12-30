@@ -366,6 +366,12 @@ impl Grant {
     pub(crate) fn listed(&self) -> Option<&[AllowItem]> {
         self.run.as_deref()
     }
+
+    /// Whether the grant is that of a run with a list that names an address. A run with
+    /// an empty list stands for a yes that can not be used.
+    pub(crate) fn has_run_list(&self) -> bool {
+        self.listed().is_some_and(|list| !list.is_empty())
+    }
 }
 
 /// Add the records `seen`, those that the person saw, to the yes of `folder`. `seen`

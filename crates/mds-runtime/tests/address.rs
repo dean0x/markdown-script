@@ -254,6 +254,7 @@ fn no_status(fails: &Arc<AtomicBool>) -> Box<dyn Fn() -> Status + Send + Sync> {
             faults: Vec::new(),
             watching: Watching::On,
             gone: false,
+            allow_net: false,
         }
     })
 }

@@ -35,6 +35,7 @@ fn answer(over: serde_json::Value) -> String {
     let mut answer = serde_json::json!({
         "program": VERSION, "revision": 1, "pages": [], "refused": [], "limit": null,
         "kept": [], "add_to_ignore": [], "faults": [], "watching_off": null, "gone": false,
+        "allow_net": false,
     });
     for (name, value) in over.as_object().unwrap() {
         answer[name] = value.clone();
@@ -205,7 +206,9 @@ fn a_running_program_is_named_with_its_pages_and_what_it_does_not_write() {
     let out = status(&home, &["notes"]);
     let head = format!(
         "notes is kept by a window (process {pid}), mds {VERSION}.\n\
-         Pages:\n  {}: needs a yes: the page needs a yes for http://127.0.0.1:{}\n  {}: live\n\
+         Pages:\n  {}: needs a new start: the run permits only the addresses that its templates \
+         read at its start. Start the folder again with an --allow-net that names \
+         http://127.0.0.1:{}\n  {}: live\n\
          Not a page, or not written:\n  .hidden: a part of the name begins with `.`\n",
         shown("in.md"),
         source.port,
@@ -219,7 +222,10 @@ fn a_running_program_is_named_with_its_pages_and_what_it_does_not_write() {
     assert!(out.contains(&ignore), "{out}");
     assert!(out.contains("\n/_templates/\n"), "{out}");
     assert!(
-        out.ends_with("\nAddresses of the stored yes: none\n"),
+        out.ends_with(
+            "\nAddresses of the stored yes (this run uses its --allow-net and not the stored \
+             yes): none\n"
+        ),
         "{out}"
     );
     // The watch can begin between two looks, so only the lines of the pages are compared.
@@ -246,6 +252,7 @@ fn each_state_of_a_page_and_each_note_of_a_folder_has_its_line() {
             page("g", Some("stopped"), None, None),
             page("h", Some("left"), None, None),
             page("i", None, None, None),
+            page("j", Some("needs_start"), None, Some("the run permits no more")),
         ],
         "refused": [{"name": "x.y", "why": "why one"}, {"name": "", "why": "and 3 more"}],
         "limit": "the folder has too many templates",
@@ -256,8 +263,8 @@ fn each_state_of_a_page_and_each_note_of_a_folder_has_its_line() {
     }));
     let (code, out, errors) = with_answer(&home, body);
     assert_eq!((code, errors.as_str()), (Some(0), ""), "{out}");
-    let [a, b, c, d, e, f, g, h, i] =
-        ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(|name| shown(&format!("{name}.md")));
+    let [a, b, c, d, e, f, g, h, i, j] =
+        ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].map(|name| shown(&format!("{name}.md")));
     assert_eq!(
         out,
         format!(
@@ -272,7 +279,8 @@ fn each_state_of_a_page_and_each_note_of_a_folder_has_its_line() {
              {f}: has an error: a `@if` has no end\n  \
              {g}: stopped\n  \
              {h}: no longer in its list\n  \
-             {i}: not written yet\n\
+             {i}: not written yet\n  \
+             {j}: needs a new start: the run permits no more\n\
              Not a page, or not written:\n  x.y: why one\n  and 3 more\n\
              the folder has too many templates\n\
              a fault of the folder\n\
@@ -431,7 +439,7 @@ fn with_no_folder_each_known_folder_has_one_line_by_path() {
     };
     assert_eq!(
         status(&home, &[]),
-        list(". Pages: live: 1; needs a yes: 1; has an error: 1.")
+        list(". Pages: live: 1; needs a new start: 1; has an error: 1.")
     );
 
     // A program that gives no answer does not stop the others.

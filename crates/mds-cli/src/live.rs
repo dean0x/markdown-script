@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mds::{AllowItem, MdsError};
-use mds_runtime::client::{self, AskError, AskLimits};
+use mds_runtime::client::{self, AskError, AskLimits, FolderAnswer};
 use mds_runtime::folder::{list_pages, scan};
 use mds_runtime::publisher::Guard;
 use mds_runtime::repo::{self, GitProgram};
@@ -105,27 +105,26 @@ fn recorded_state(folder: &Folder) -> Result<Option<LiveFolder>, MdsError> {
     }
 }
 
-/// The version of the program that keeps the folder, when it is not this one.
-fn other_version(live: &LiveFolder) -> Option<String> {
-    let version = match client::status(live, &AskLimits::default()) {
-        Ok(answer) => answer.program,
+/// What the program that keeps the folder answers, `None` with no answer. The error is
+/// the version of a program that is not this one.
+fn program_of(live: &LiveFolder) -> Result<Option<FolderAnswer>, String> {
+    match client::status(live, &AskLimits::default()) {
+        Ok(answer) if answer.program == client::PROGRAM => Ok(Some(answer)),
+        Ok(answer) => Err(answer.program),
         Err(AskError::NoAnswer {
             program: Some(version),
             ..
-        }) => version,
-        Err(_) => return None,
-    };
-    (version != client::PROGRAM).then_some(version)
+        }) if version != client::PROGRAM => Err(version),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether a program of another version keeps the folder. If so, say what to do: a command
 /// of this version changes nothing of that program.
 fn kept_by_another_version(live: &LiveFolder, folder: &Folder) -> bool {
-    let Some(version) = other_version(live) else {
-        return false;
-    };
-    tell_other_version(&version, folder);
-    true
+    program_of(live)
+        .map_err(|version| tell_other_version(&version, folder))
+        .is_err()
 }
 
 fn tell_other_version(version: &str, folder: &Folder) {
@@ -288,23 +287,34 @@ pub(crate) fn run_allow(
 ) -> Result<i32, MdsError> {
     let folder = Folder::open(folder)?;
     let live = recorded_state(&folder)?;
-    if live
-        .as_ref()
-        .is_some_and(|live| kept_by_another_version(live, &folder))
-    {
-        return Ok(2);
-    }
+    let program = match live.as_ref().map(program_of).transpose() {
+        Ok(answer) => answer.flatten(),
+        Err(version) => {
+            tell_other_version(&version, &folder);
+            return Ok(2);
+        }
+    };
+    // A run with a list does not read the stored yes, so a change of it does nothing
+    // there. These lines are no status lines: `--quiet` keeps them.
+    let run_has_list = program.is_some_and(|answer| answer.allow_net);
     let stored = live.as_ref().map_or_else(Grant::nothing, Grant::stored);
     if remove {
         if let Some(live) = &live {
             trust::remove(live).map_err(failed)?;
         }
+        let had_a_yes = !stored.origins().is_empty();
         if !quiet {
-            if stored.origins().is_empty() {
-                ewriteln!("No address is allowed for {}.", safe_inline(folder.name()));
-            } else {
+            if had_a_yes {
                 ewriteln!("Removed the yes of {}.", safe_inline(folder.name()));
+            } else {
+                ewriteln!("No address is allowed for {}.", safe_inline(folder.name()));
             }
+        }
+        if had_a_yes && run_has_list {
+            ewriteln!(
+                "The program that runs now uses the addresses of its `--allow-net` and not \
+                 the stored yes. The removal counts from the next start without `--allow-net`."
+            );
         }
         return Ok(0);
     }
@@ -320,15 +330,28 @@ pub(crate) fn run_allow(
     let mut review = Review::against(listed, &stored);
     review.tell_errors();
     review.tell_left_out(&folder);
+    let tell_later = || {
+        if run_has_list {
+            ewriteln!(
+                "The program that runs now uses the addresses of its `--allow-net` and not \
+                 this yes. The yes counts from the next start without `--allow-net`."
+            );
+        }
+    };
     if !review.asks() {
         if !quiet {
             tell_allowed(&folder, &stored);
         }
+        tell_later();
         return Ok(0);
     }
     review.show(&folder, &stored);
     match ask_person::ask(Question::Folder) {
-        Answer::Yes => allow(&folder, &review, quiet).map(|()| 0),
+        Answer::Yes => {
+            allow(&folder, &review, quiet)?;
+            tell_later();
+            Ok(0)
+        }
         Answer::No => {
             tell_nothing_stored(quiet);
             Ok(1)

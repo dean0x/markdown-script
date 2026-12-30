@@ -1039,6 +1039,7 @@ fn folder_answer(shared: &Shared) -> FolderAnswer {
             Watching::Off(why) => Some(why),
         },
         gone: status.gone,
+        allow_net: status.allow_net,
     }
 }
 

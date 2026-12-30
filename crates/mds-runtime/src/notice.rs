@@ -18,6 +18,8 @@ use crate::text::safe_inline;
 
 const NEEDS_YES: &str =
     "This page waits for a yes of the owner of this computer. Do not give it for them.";
+const NEEDS_START: &str = "This page waits for a new start of its live folder by the owner of \
+                           this computer. Do not start it for them.";
 const START: &str = "LIVE.md says how a person starts it.";
 
 /// The text of the file of a page in `state`, made from the template `template`.
@@ -35,18 +37,8 @@ pub(crate) fn notice(state: &State) -> (String, Option<&Body>) {
             body, cause, from, ..
         } => (old(cause, *from), Some(body)),
         State::NoAnswer { cause } => (no_answer(cause), None),
-        State::NeedsYes { kept: None } => (NEEDS_YES.to_owned(), None),
-        State::NeedsYes { kept: Some(kept) } => {
-            let mut notice = NEEDS_YES.to_owned();
-            if let Some((_, from)) = kept.old {
-                notice = format!(
-                    "{notice}\nOLD: The value below is from {}. It gets no new value before \
-                     the yes.",
-                    utc(from)
-                );
-            }
-            (notice, Some(&kept.body))
-        }
+        State::NeedsYes { kept } => waiting(NEEDS_YES, "the yes", kept.as_ref()),
+        State::NeedsStart { kept } => waiting(NEEDS_START, "the new start", kept.as_ref()),
         State::Broken(error) => (broken(error), None),
         State::Stopped { since, kept } => match kept {
             Some(Kept { body, old: fault }) => {
@@ -82,6 +74,18 @@ pub(crate) fn notice(state: &State) -> (String, Option<&Body>) {
         ),
         State::Left(left) => (no_longer_listed(left), None),
     }
+}
+
+/// The notice of a page that waits for a person: `before` names what it waits for.
+fn waiting<'a>(notice: &str, before: &str, kept: Option<&'a Kept>) -> (String, Option<&'a Body>) {
+    let mut notice = notice.to_owned();
+    if let Some((_, from)) = kept.and_then(|kept| kept.old.as_ref()) {
+        notice = format!(
+            "{notice}\nOLD: The value below is from {}. It gets no new value before {before}.",
+            utc(*from)
+        );
+    }
+    (notice, kept.map(|kept| &kept.body))
 }
 
 fn needs_answers(page: &str, questions: &[String]) -> String {

@@ -299,6 +299,11 @@ pub enum State {
     NeedsYes {
         kept: Option<Kept>,
     },
+    /// The run has a list of addresses, and it does not permit the request of the page:
+    /// only a new start of the folder can. The text is kept as for [`State::NeedsYes`].
+    NeedsStart {
+        kept: Option<Kept>,
+    },
     Broken(Broken),
     Stopped {
         since: SystemTime,
@@ -344,6 +349,7 @@ impl State {
                 8,
                 Cow::Owned(format!("{}\0{}", left.question, left.choice).into_bytes()),
             ),
+            Self::NeedsStart { kept } => (9, kept_text(kept)),
         };
         mds::sha256_hex(&[b"mds page 1\0", &[kind], &content])
     }
@@ -383,7 +389,7 @@ impl State {
                 body,
                 old: Some((Some(cause), from)),
             }),
-            Self::NeedsYes { kept } => kept,
+            Self::NeedsYes { kept } | Self::NeedsStart { kept } => kept,
             stopped @ Self::Stopped { .. } => return stopped,
             _ => None,
         };

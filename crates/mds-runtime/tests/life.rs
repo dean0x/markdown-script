@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mds::list_sends_virtual_fs;
+use mds::{list_sends_virtual_fs, AllowItem};
 use mds_runtime::changes::{Heard, Watch, Watchers, Watching};
 use mds_runtime::folder::{list_pages, scan, NotListed, Running, Setup};
 use mds_runtime::publish::{Fault, Point};
 use mds_runtime::repo::GitProgram;
 use mds_runtime::snapshot::Files;
 use mds_runtime::store::MAX_VALUES;
-use mds_runtime::trust::{give, PersonAtTerminal};
+use mds_runtime::trust::{give, Grant, PersonAtTerminal};
 
 use support::live::page;
 use support::running::{until, Folder};
@@ -580,6 +580,35 @@ fn a_change_while_nothing_runs_keeps_the_last_text() {
         live.gone("node.md");
         assert_eq!(copies(), 0);
     }
+}
+
+/// A run with a list that does not name the address keeps the text of the run before, and
+/// so does the run after it.
+#[test]
+fn a_page_that_waits_for_a_new_start_keeps_its_last_text() {
+    let server = by_query();
+    let live = Folder::new();
+    live.template("node", &queried(&server, "one", ""));
+    allow(&live, "node");
+    let running = live.start_with(still(&live));
+    live.holds("node.md", "id kept");
+    looked(&running);
+    drop(running);
+
+    let items = [AllowItem::parse("http://127.0.0.1:1").unwrap()];
+    for run in 0..2 {
+        let mut setup = still(&live);
+        setup.grant = Some(Grant::for_run(&items, &[]).unwrap());
+        let running = live.start_with(setup);
+        looked(&running);
+        let waits = live.holds("node.md", "waits for a new start");
+        assert!(waits.contains("\nid kept\n"), "{run}: {waits}");
+        assert!(
+            waits.contains(" It gets no new value before the new start.\n"),
+            "{run}: {waits}"
+        );
+    }
+    assert_eq!(server.count(), 1, "{:?}", server.heads());
 }
 
 /// The files of the kept texts of `live`.

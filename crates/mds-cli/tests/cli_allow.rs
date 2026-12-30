@@ -482,4 +482,69 @@ mod at_a_terminal {
         let (code, text) = terminal.run.finish();
         assert_eq!(code, Some(0), "{text}");
     }
+
+    /// A run with a list does not read the stored yes. `mds allow` says so after each
+    /// change that it reports, also with `--quiet`. Control: a run with no list reads
+    /// the yes, so there is no such line.
+    #[test]
+    fn during_a_run_with_a_list_allow_says_that_the_yes_counts_later() {
+        const COUNTS_LATER: &str = "The program that runs now uses the addresses of its \
+                                    `--allow-net` and not this yes. The yes counts from the \
+                                    next start without `--allow-net`.\n";
+        const REMOVED_LATER: &str = "The program that runs now uses the addresses of its \
+                                     `--allow-net` and not the stored yes. The removal counts \
+                                     from the next start without `--allow-net`.\n";
+        const STORED: &str = "Addresses of the stored yes";
+        for listed in [true, false] {
+            let server = server();
+            let home = one_remote(server.port);
+            let origin = format!("http://127.0.0.1:{}", server.port);
+            let start = if listed {
+                let start = home.mds(&["start", "notes", "--allow-net", "http://127.0.0.1:1"]);
+                let start = Terminal::start(start, On::Both);
+                start.run.wait("Ctrl-C stops it");
+                start
+            } else {
+                let mut start = Terminal::start(home.mds(&["start", "notes"]), On::Both);
+                start.answer("n\n");
+                start.run.wait("Ctrl-C stops it");
+                start
+            };
+            let later = if listed { COUNTS_LATER } else { "" };
+            let removed = if listed { REMOVED_LATER } else { "" };
+            let allowed =
+                format!("Nothing new to allow.\nAllowed addresses of notes:\n  {origin}\n{later}");
+
+            let mut allow = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+            allow.answer("y\n");
+            let (code, text) = allow.run.finish();
+            let text = text.replace("\r\n", "\n");
+            assert_eq!(code, Some(0), "{text}");
+            assert!(text.ends_with(&format!("Allowed.\n{later}")), "{text}");
+
+            let (code, text) = live_support::run(home.mds(&["allow", "notes"]));
+            assert_eq!((code, text), (Some(0), allowed));
+            let (code, text) = live_support::run(home.mds(&["allow", "notes", "--quiet"]));
+            assert_eq!((code, text.as_str()), (Some(0), later));
+            let (code, status, errors) = outputs(home.mds(&["status", "notes"]));
+            assert_eq!(code, Some(0), "{status}{errors}");
+            let stored = if listed {
+                format!("{STORED} (this run uses its --allow-net and not the stored yes):\n")
+            } else {
+                format!("{STORED}:\n")
+            };
+            assert!(
+                status.ends_with(&format!("{stored}  {origin}\n")),
+                "{status}"
+            );
+
+            let (code, text) = live_support::run(home.mds(&["allow", "notes", "--remove"]));
+            let said = format!("Removed the yes of notes.\n{removed}");
+            assert_eq!((code, text), (Some(0), said));
+            // With no yes to remove, nothing changed, and `--quiet` stays silent.
+            let (code, text) = live_support::run(home.mds(&["allow", "notes", "-q", "--remove"]));
+            assert_eq!((code, text.as_str()), (Some(0), ""));
+            stopped(&home, start.run);
+        }
+    }
 }
