@@ -5011,8 +5011,8 @@ removal, counts from the next start without `--allow-net`
 
 **Redirects.** A live page follows a redirect only on the same address (origin)
 (`a_redirect_that_turns_back_never_shows_the_old_target`). Each other redirect is a fault of the
-source. The status, and the window of the program, name the origin of its target and say to write
-the final address in the template. No page file names it
+source. For a page with no answer, the status and the window of the program name the origin of its
+target and say to write the final address in the template. No page file names it
 (`a_redirect_to_another_address_names_its_origin_in_the_status_alone`,
 `a_redirect_to_another_address_is_named_in_the_window_and_in_the_status`).
 

@@ -288,7 +288,8 @@ Until then, the page says that it waits for a new start.
 Such a run does not read the stored yes, so `mds allow` counts from the next start without `--allow-net`.
 
 A live page follows a redirect only on the same address. Write the final address in the template.
-`mds status` names the address that the server sends the reader to.
+If the page has no answer because of such a redirect, `mds status` names the address that the server sends the reader to.
+A page that still shows an old value says only that its source gives no answer.
 
 ## What a page says
 

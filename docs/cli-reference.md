@@ -643,7 +643,7 @@ and why its last start failed. It only reads. `--quiet` hides nothing of it.
 
 It does not name answer pages, because a name holds a value. The line of a list page says how
 many of its answer pages have an error, and `mds read` of such a page shows the error. For a
-redirect to another address, it names that address.
+page with no answer because of a redirect to another address, it names that address.
 
 For a folder that is in the list of the start by itself, it says one of these:
 
