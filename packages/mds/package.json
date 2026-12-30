@@ -1,6 +1,6 @@
 {
   "name": "@mdscript/mds",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Universal JavaScript/TypeScript bindings for the MDS (Markdown Script) compiler — native addon with WASM fallback",
   "license": "MIT",
   "repository": {
@@ -51,10 +51,10 @@
     "test:perf": "node --test __test__/perf.spec.mjs"
   },
   "dependencies": {
-    "@mdscript/mds-wasm": "^0.15.0"
+    "@mdscript/mds-wasm": "^0.15.1"
   },
   "optionalDependencies": {
-    "@mdscript/mds-napi": "^0.15.0"
+    "@mdscript/mds-napi": "^0.15.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
