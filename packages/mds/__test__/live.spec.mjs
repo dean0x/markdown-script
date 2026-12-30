@@ -714,6 +714,56 @@ describe('a live page from Node.js', () => {
     assert.equal(server.paths.length, 1, 'the call did not send its request');
   });
 
+  // These two have no address, so they run on Windows too.
+  test('process.exit() during a wait for a change ends at once', async () => {
+    template('note', 'a note\n');
+    const child = node(`
+      import { Engine } from ${JSON.stringify(PACKAGE)};
+      const engine = await Engine.open(process.argv[2]);
+      const { version } = await engine.read('note');
+      engine.wait('note', { seen: version }).catch(() => {});
+      setTimeout(() => {
+        process.stdout.write(String(Date.now()));
+        process.exit(7);
+      }, 500);
+    `, { args: [notes] });
+
+    const end = await ended(child);
+
+    assert.deepEqual([end.code, end.signal], [7, null], end.stderr);
+    assert.ok(end.at - Number(end.stdout) < 3_000, `${end.at - Number(end.stdout)} ms`);
+  });
+
+  test('worker.terminate() during a wait for a change ends the worker with no crash', async () => {
+    template('note', 'a note\n');
+    // Only the worker loads the addon, so its library must stay while threads run.
+    const worker = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      import { Engine } from ${JSON.stringify(PACKAGE)};
+      const engine = await Engine.open(workerData);
+      const { version } = await engine.read('note');
+      const waiting = engine.wait('note', { seen: version });
+      parentPort.postMessage('waiting');
+      await waiting;
+    `;
+    const child = node(`
+      import { Worker } from 'node:worker_threads';
+      const worker = new Worker(new URL('./worker.mjs', import.meta.url), { workerData: process.argv[2] });
+      worker.once('message', () => setTimeout(async () => {
+        const began = Date.now();
+        await worker.terminate();
+        const took = Date.now() - began;
+        setTimeout(() => process.stdout.write(String(took)), 2500);
+      }, 500));
+    `, { args: [notes], files: { 'worker.mjs': worker } });
+
+    const end = await ended(child);
+
+    assert.deepEqual([end.code, end.signal], [0, null], end.stderr);
+    assert.match(end.stdout, /^\d+$/);
+    assert.ok(Number(end.stdout) < 3_000, end.stdout);
+  });
+
   // ── Without the addon ──────────────────────────────────────────────────────
 
   const WITHOUT = `
