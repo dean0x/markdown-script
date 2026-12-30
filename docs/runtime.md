@@ -267,7 +267,7 @@ A yes is for the requests that the question shows. It covers these four things:
 | The address | The origin: the scheme, the host and the port. | Another origin. |
 | The fixed text of a request | The address up to the first `?`, the query after it, the headers and the body, as the template has them. | A change of this text. |
 | The entry that sends | The file that declares the `data:` entry, the name of the entry, its method, and the names of the sources of its values. | Another name of the file or the entry, another method, or a new source. A question that goes from a list of choices to free text. |
-| Which source each value comes from | The file of each data entry that the request names, when it takes values of two or more data entries, also through other entries. For each question: a written list, or the `from:` path and `each:`. The content of a list or a file can change. | Another file for an entry. Another `from:` path or `each:`, or a change between a written list and `from:`. |
+| Which source each value comes from | For each `data:` entry that reads a local file and that the request names: the file. For each question: a written list, or the `from:` path and `each:`. The content of a list or a file can change. | Another file for an entry, or a file in place of an address. Another `from:` path or `each:`, or a change between a written list and `from:`. |
 
 When one of these changes, the request needs a new yes, and nothing of the new request leaves before it.
 The reason: a program that can edit a template must not be able to send other text with an old yes.

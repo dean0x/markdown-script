@@ -67,9 +67,8 @@ pub struct FixedText {
     /// The body.
     pub body: [u8; 32],
     /// Which source each value comes from: for each question that the request itself uses
-    /// and that is not free text, a written list or the `from:` path and `each:`; and, when
-    /// the request takes values of two or more data entries, also through other entries,
-    /// the file or pages of each one that it refers to. `None` when there is neither.
+    /// and that is not free text, a written list or the `from:` path and `each:`; and the
+    /// file or pages of each data entry that it refers to. `None` when there is neither.
     pub value_sources: Option<[u8; 32]>,
 }
 
@@ -316,9 +315,9 @@ pub(crate) struct Scope<'a, 'g> {
     pub(crate) fs: &'a dyn FileSystem,
 }
 
-/// Each data file and page collection entry that a request takes a value from, by name.
-/// One that the request itself refers to has its file, or its declaring file and pages.
-type DataEntries<'g> = BTreeMap<&'g str, Option<(Option<&'g str>, String)>>;
+/// Each data file and page collection entry that a request itself refers to, by name, with
+/// its file, or its declaring file and pages.
+type DataEntries<'g> = BTreeMap<&'g str, (Option<&'g str>, String)>;
 
 /// What the URL entry of `node` sends. `None` when the source of a value is not known.
 /// The bytes of the record are charged as temporaries.
@@ -408,8 +407,10 @@ pub(crate) fn entry_sends<'g>(
                     };
                     let (key, _) = resolve::canonical_file(scope.fs, other.dir, written, label)?;
                     let path = crate::source_path::display_path_for(scope.fs, &key);
-                    let own = (next == 1).then_some((None, path.as_str()));
-                    note(&mut data, &other.entry.name, own, mem)?;
+                    // An entry that the request takes a value from has its own record.
+                    if next == 1 {
+                        note(&mut data, &other.entry.name, None, &path, mem)?;
+                    }
                     let bytes = path.len();
                     push(
                         &mut sends.sources,
@@ -419,8 +420,9 @@ pub(crate) fn entry_sends<'g>(
                     )?;
                 }
                 Source::Collection { pages, .. } => {
-                    let own = (next == 1).then_some((Some(other.module), pages.as_str()));
-                    note(&mut data, &other.entry.name, own, mem)?;
+                    if next == 1 {
+                        note(&mut data, &other.entry.name, Some(other.module), pages, mem)?;
+                    }
                     let bytes = other.module.len() + pages.len();
                     let value = SentSource::Pages {
                         module: other.module.into(),
@@ -453,35 +455,28 @@ pub(crate) fn entry_sends<'g>(
     Ok(Some(sends))
 }
 
-/// Count the data entry `name` once, with its source when the request itself refers to it.
-/// The request is read before the entries that it takes values from, so that one stays.
+/// Note the data entry `name` once, with its file, or its declaring file and pages.
 fn note<'g>(
     data: &mut DataEntries<'g>,
     name: &'g str,
-    own: Option<(Option<&'g str>, &str)>,
+    module: Option<&'g str>,
+    text: &str,
     mem: &mut MemBudget,
 ) -> Result<(), MdsError> {
     if let Entry::Vacant(slot) = data.entry(name) {
-        let text = own.map_or(0, |(_, text)| text.len());
-        charge(mem, size_of::<Option<(Option<&str>, String)>>() + text)?;
-        slot.insert(own.map(|(module, text)| (module, text.to_owned())));
+        charge(mem, size_of::<(&str, Option<&str>, String)>() + text.len())?;
+        slot.insert((module, text.to_owned()));
     }
     Ok(())
 }
 
-/// The hash of the kind of source of each question of `chosen` and, with two or more
-/// entries in `data`, of the source of each one that the request itself refers to. `None`
-/// when there is neither.
+/// The hash of the kind of source of each question of `chosen` and of the source of each
+/// entry of `data`. `None` when there is neither.
 fn value_sources_hash(
     chosen: &BTreeMap<&str, ChoiceSource<'_>>,
     data: &DataEntries<'_>,
 ) -> Option<[u8; 32]> {
-    let own = || {
-        data.iter()
-            .filter_map(|(name, own)| Some((name, own.as_ref()?)))
-    };
-    let entries = if data.len() > 1 { own().count() } else { 0 };
-    if chosen.is_empty() && entries == 0 {
+    if chosen.is_empty() && data.is_empty() {
         return None;
     }
     let mut hashed = Hashed::part(b"mds fixed value sources 1\0").count(chosen.len());
@@ -496,8 +491,8 @@ fn value_sources_hash(
             } => hashed.tag(1).text(path).tag(1).text(each),
         };
     }
-    hashed = hashed.count(entries);
-    for (name, (module, text)) in own().take(entries) {
+    hashed = hashed.count(data.len());
+    for (name, (module, text)) in data {
         hashed = hashed.text(name);
         hashed = match module {
             None => hashed.tag(0),

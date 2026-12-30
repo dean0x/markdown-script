@@ -1785,11 +1785,11 @@ host secrets. The core checks each request against it before the request leaves 
   request (`FixedText`): the address (the URL up to the first `?`), the query, the headers and
   the body, as the template declares them. The record can also hold a hash of which source each
   value comes from (`FixedText::value_sources`). It holds each question of the request that is
-  not free text: a written list, or the `from:` path and `each:`. When the request takes values
-  of two or more data entries, also through other entries, it holds the file of each such entry
-  that the request itself refers to. The content of a list or a file is not part of it. A
-  question or a file that only another URL entry uses counts in the record of that entry. Such a
-  record covers only a request with the same hashes. A record with no hashes (`EntrySends::new`) covers each fixed text.
+  not free text: a written list, or the `from:` path and `each:`. It also holds the file of each
+  data file entry that the request itself refers to. The content of a list or a file is not part
+  of it. A question or a file that only another URL entry uses counts in the record of that
+  entry. Such a record covers only a request with the same hashes. A record with no hashes
+  (`EntrySends::new`) covers each fixed text.
   A list only narrows the policy. A policy with no closed list does not change. The commands
   of live pages (`mds start`) use a closed list. The other commands, Node and Python have
   none. Tests:

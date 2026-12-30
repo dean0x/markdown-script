@@ -466,13 +466,13 @@ The yes:
   needs a new yes, and nothing of the new request leaves before it. The reason: a program that
   can edit a template must not be able to send other text with an old yes.
 - A yes also names which source each value comes from: a written list or the `from:` path and
-  `each:` of each question and, when a request takes values of two or more data entries, the
-  file of each one that it names. Another source needs a new yes.
+  `each:` of each question, and the file of each `data:` entry that reads a local file and that
+  the request names. Another source needs a new yes.
 - A change of the text of the page, of `cache`, `accept` or `envelope`, or of spaces and
   comments in the frontmatter needs no new yes.
 - A yes names each value that a request takes from a file, from the frontmatter or from a
   question. The content of these values can change with no new question.
-- When a request needs a new yes, the question says what changed:
+- When a request needs a new yes, the question can say what changed:
   `was: https://old.example, now: https://new.example` for another origin, or for example
   `changed since your yes: the query`. It does not print the text, which can hold a key. Look
   at the template that the question names. It also names each request that you allowed before

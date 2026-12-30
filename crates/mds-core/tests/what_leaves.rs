@@ -366,8 +366,8 @@ fn pair(n: &str, m: &str) -> String {
 const CFG: &str = "./cfg.json";
 const OWN: &str = "./private.json";
 
-/// Which source each value comes from is fixed text of a request that takes values of two
-/// data entries: the same sources in another place ask again.
+/// Which file each value comes from is fixed text of a request: the same files in another
+/// place ask again.
 #[test]
 fn another_source_of_one_value_is_covered_by_no_earlier_record() {
     let url = "{{n.id}}/{{m.id}}";
@@ -383,6 +383,22 @@ fn another_source_of_one_value_is_covered_by_no_earlier_record() {
         reading(&data, "{{n.id}}/{{v.id}}")
     };
     each_asks(&chain(CFG), &chain(OWN));
+}
+
+/// An address entry that becomes a file gives another value, also when the request took a
+/// value of that file before, through the address entry.
+#[test]
+fn an_address_entry_that_becomes_a_file_is_another_source() {
+    let through = "https://b.example/{{n.id}}";
+    let direct = |v: &str| reading(&format!("  n: {CFG}\n  v: '{v}'\n"), "{{v.id}}");
+    each_asks(&direct(through), &direct(CFG));
+    let chosen = |v: &str| {
+        format!(
+            "---\ndata:\n  n: {CFG}\n  v: '{v}'\n  u: 'https://a.example/{{{{ask.q}}}}'\nask:\n  \
+             q: {{from: v.id}}\n---\n{{{{u}}}}\n"
+        )
+    };
+    each_asks(&chosen(through), &chosen(CFG));
 }
 
 /// A question with `from:` uses its data entry, so the source of that entry counts too.
@@ -411,17 +427,17 @@ fn a_written_list_is_a_source_and_its_content_is_not() {
     assert_eq!(value_sources(&picking("text"), "e"), None);
 }
 
-/// One data entry leaves no doubt, also when its values are used two times or when the
-/// other entry is used by another request. A comment or a space changes no hash.
+/// A request that refers to no file itself has no hash: the entry that it takes a value
+/// from has its own record. One file counts once. A comment or a space changes no hash.
 #[test]
-fn one_data_entry_gives_no_hash() {
-    let one = format!("  n: {CFG}\n");
-    assert_eq!(
-        value_sources(&reading(&one, "{{n.id}}/{{n.id}}"), "u"),
-        None
-    );
-    let through = format!("{one}  v: 'https://b.example/{{{{n.id}}}}'\n");
-    assert_eq!(value_sources(&reading(&through, "{{v.id}}"), "u"), None);
+fn only_a_file_that_the_request_refers_to_is_a_source() {
+    let through = format!("  n: {CFG}\n  v: 'https://b.example/{{{{n.id}}}}'\n");
+    let through = reading(&through, "{{v.id}}");
+    assert_eq!(value_sources(&through, "u"), None);
+    let one = |url: &str| value_sources(&reading(&format!("  n: {CFG}\n"), url), "u");
+    assert!(one("{{n.id}}").is_some());
+    assert_eq!(one("{{n.id}}"), one("{{n.id}}/{{n.id}}"));
+    assert_eq!(one("{{n.id}}"), value_sources(&through, "v"));
 
     let url = "{{n.id}}/{{m.id}}";
     let form = reading(&pair(CFG, OWN), url);
@@ -840,7 +856,8 @@ fn a_record_with_hashes_covers_only_its_own_text() {
     assert!(!one.covers(&any), "a record with hashes needs hashes");
     let kept = one.fixed_text.unwrap();
     let again = EntrySends::new("main.mds", "u", one.origin.clone(), Method::Post).with_fixed_text(
-        FixedText::new(kept.address, kept.query, kept.headers, kept.body),
+        FixedText::new(kept.address, kept.query, kept.headers, kept.body)
+            .with_value_sources(kept.value_sources.unwrap()),
     );
     assert_eq!(again.fixed_text, one.fixed_text);
     assert!(!format!("{one:?}").contains("q=fixed"), "{one:?}");

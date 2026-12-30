@@ -680,24 +680,38 @@ fn without_value_sources(world: &World) {
     fs::write(&file, text).unwrap();
 }
 
-/// A yes with no value sources covers a request with one data file and no question. Each
-/// request that takes values of two files, or asks a question with a list, asks one time
-/// more, before and after an edit of its page.
+/// A yes with no value sources covers a request that refers to no file and has no question.
+/// Each request that refers to a file, or asks a question with a list, asks one time more,
+/// before and after an edit of its page.
 #[test]
 fn a_yes_with_no_value_sources_covers_only_a_request_that_needs_none() {
     let world = World::new();
-    let one_file =
-        page("---\ndata:\n  k: ./cfg.json\n  u: 'https://a.example/{{k.id}}'\n---\n{{u.id}}\n");
-    let folder = world.folder("one-file");
-    yes(&folder, &list(&one_file));
+    let no_file = page("---\ndata:\n  u: 'https://a.example/u'\n---\n{{u.id}}\n");
+    let folder = world.folder("no-file");
+    yes(&folder, &list(&no_file));
     let written = fs::read_to_string(subfolder(&world).join("yes.json")).unwrap();
     assert!(!written.contains("value_sources"), "{written}");
-    assert_eq!(check(&folder, &list(&one_file)), Check::Allowed);
+    assert_eq!(check(&folder, &list(&no_file)), Check::Allowed);
 
     let two = "{{n.id}}/{{m.id}}";
     let chain = "  v: 'https://b.example/{{m.id}}'\n";
     let from = "ask:\n  q: {from: n.names}\n";
     let cases = [
+        (
+            "file",
+            reading("a", "b", "{{n.id}}", ""),
+            reading("b", "b", "{{n.id}}", ""),
+        ),
+        (
+            "address",
+            reading("a", "b", "{{n.id}}/{{v.id}}", chain),
+            reading(
+                "b",
+                "b",
+                "{{n.id}}/{{v.id}}",
+                "  v: 'https://b.example/v'\n",
+            ),
+        ),
         (
             "swap",
             reading("a", "b", two, ""),
@@ -752,13 +766,13 @@ fn a_yes_with_no_value_sources_covers_only_a_request_that_needs_none() {
     }
 }
 
-/// An entry that was a file is a URL entry now, so the request takes values of one data
-/// file and has no value sources: the question still says what changed.
+/// An entry that was a file is a URL entry now, so the request refers to no file and has
+/// no value sources: the question still says what changed.
 #[test]
 fn a_record_with_no_value_sources_says_what_changed() {
     let world = World::new();
     let folder = world.folder("notes");
-    let url = "{{n.id}}/{{m.id}}";
+    let url = "{{m.id}}";
     yes(&folder, &list(&reading("a", "b", url, "")));
     let mut files = reading("a", "b", url, "");
     files[0].1 = files[0]

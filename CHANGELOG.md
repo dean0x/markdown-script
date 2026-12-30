@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A folder asks for its yes one time more after the update when a request uses a question with a list or with `from:`, or takes values of two or more `data:` entries that read local files. The yes now names which source each value comes from.
+- A folder asks for its yes one time more after the update when a request uses a question with a list or with `from:`, or takes a value of a `data:` entry that reads a local file. The yes now names which source each value comes from.
 - For Rust hosts: `FixedText` has the field `value_sources` and the builder `with_value_sources`. A host that keeps the hashes of its records must keep this one too.
 
 ### Fixed
