@@ -128,7 +128,7 @@ pub(super) fn turn_on(folder: &Folder, quiet: bool) -> Result<i32, MdsError> {
             // With no answer, a program counts as there: no window is named then.
             let held = !matches!(live.owner_now(), Ok(None));
             let listed = is_listed(&state, &folder.path).unwrap_or(false);
-            for line in not_started(folder, error, held, listed) {
+            for line in refused_start_lines(folder, error, held, listed) {
                 ewriteln!("{}", safe_inline(line));
             }
             return Ok(2);
@@ -162,7 +162,12 @@ pub(super) fn turn_on(folder: &Folder, quiet: bool) -> Result<i32, MdsError> {
 /// The lines that say why the folder does not start by itself, and how the folders stand.
 /// `held`: a program keeps the folder now. `listed`: the folder is in the list.
 #[must_use]
-fn not_started(folder: &Folder, error: AutostartError, held: bool, listed: bool) -> Vec<String> {
+fn refused_start_lines(
+    folder: &Folder,
+    error: AutostartError,
+    held: bool,
+    listed: bool,
+) -> Vec<String> {
     let (error, restored, stopped) = match error {
         AutostartError::Refused { error, after } => match after {
             After::Restored => (*error, true, Vec::new()),
@@ -597,10 +602,10 @@ mod tests {
         let window = "To keep the pages in a window, run `mds start notes`.";
 
         // A new folder: the earlier version keeps the others again.
-        let lines = not_started(&folder, refused(After::Restored), false, false);
+        let lines = refused_start_lines(&folder, refused(After::Restored), false, false);
         assert_eq!(lines, [format!("{why} {back} {window}")]);
         // The folder of the command is one of them, so a program keeps it.
-        let lines = not_started(&folder, refused(After::Restored), false, true);
+        let lines = refused_start_lines(&folder, refused(After::Restored), false, true);
         assert_eq!(lines, [format!("{why} {back}")]);
 
         let stopped = After::Stopped(vec!["two".into(), "notes".into()]);
@@ -610,14 +615,14 @@ mod tests {
                  --autostart` again."
             )
         };
-        let lines = not_started(&folder, refused(stopped), false, true);
+        let lines = refused_start_lines(&folder, refused(stopped), false, true);
         assert_eq!(lines, [format!("{why} {window}"), one("two"), one("notes")]);
 
         // A program keeps the folder: no line names a window.
         let kept = refused(After::Stopped(Vec::new()));
-        assert_eq!(not_started(&folder, kept, true, true), [why]);
+        assert_eq!(refused_start_lines(&folder, kept, true, true), [why]);
         // Before the start, an error is said as it is.
-        let lines = not_started(&folder, AutostartError::NoManager, false, false);
+        let lines = refused_start_lines(&folder, AutostartError::NoManager, false, false);
         assert!(
             lines[0].ends_with(&format!("account. {window}")),
             "{lines:?}"
