@@ -641,7 +641,7 @@ fn other_parts(yes: Option<FixedText>, record: Option<FixedText>) -> Vec<TextPar
         (TextPart::Body, yes.body != record.body),
         (
             TextPart::Choices,
-            // A yes with none had no such question: nothing changed since it.
+            // A yes with none can be from before this part: it tells of no change.
             yes.choices
                 .zip(record.choices)
                 .is_some_and(|(yes, record)| yes != record),

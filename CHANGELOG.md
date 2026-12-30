@@ -21,7 +21,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - Secrets for live pages: `mds secret set | list | remove`. A secret goes only to its one `https` origin, and a folder sends it only after a yes that names it. With no secret, the page waits, and `mds read` gives exit code 7. See [use a secret](docs/runtime.md#use-a-secret).
 - `mds changes [PAGE or FOLDER]` shows how the values from addresses changed. See [see what changed](docs/runtime.md#see-what-changed).
 - `mds mcp <FOLDER>` gives the live pages of one folder to an agent through MCP, with two tools that only read. See [give the pages to an agent](docs/runtime.md#give-the-pages-to-an-agent-mcp).
-- For Rust hosts: an `EntrySends` record names each entry and secret that open a value of its request (`EntrySends::opened_by`), and `MAX_HEADER_VALUE_BYTES` is the largest header value. `FixedText::choices` and `TextPart::Choices` stand for where the choices of a question come from.
+- For Rust hosts: an `EntrySends` record names each entry and secret that open a value of its request (`EntrySends::opened_by`), and `MAX_HEADER_VALUE_BYTES` is the largest header value. `FixedText::choices` is the hash of where the choices of its questions come from.
 
 ### Changed
 
