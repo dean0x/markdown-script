@@ -1,6 +1,7 @@
 //! A live folder that runs, as `mds start` runs it: its writer, publisher and state, with
 //! the clock and the guard of a test.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,10 +9,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mds_fetch::Fetcher;
+use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{FolderError, Running, Setup};
 use mds_runtime::publish::Options;
 use mds_runtime::publisher::Permits;
+use mds_runtime::read::{read_from, ReadLimits};
 use mds_runtime::state::{LiveFolder, Starter};
+use mds_runtime::{ReadError, Reading};
 
 use super::git;
 use super::live::Hands;
@@ -147,4 +151,33 @@ pub fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < end, "{what}");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The variables of the test: its own base, and never that of the user.
+pub fn variables(world: &World) -> impl FnMut(&str) -> Option<OsString> {
+    let base: OsString = world.temp.path().join("base").into();
+    move |name| matches!(name, "HOME" | "XDG_STATE_HOME" | "LOCALAPPDATA").then(|| base.clone())
+}
+
+/// The page that the program of the folder gives.
+// The error of a read is large by its fields; a test returns it as it is.
+#[allow(clippy::result_large_err)]
+#[track_caller]
+pub fn from_program(
+    live: &Folder,
+    file: &str,
+    answers: &[(&str, &str)],
+) -> Result<Reading, ReadError> {
+    let limits = ReadLimits {
+        first_text: LIMIT,
+        ask: AskLimits::default(),
+    };
+    let path = live.path(file);
+    read_from(
+        variables(&live.world),
+        &*live.clock,
+        &path,
+        answers,
+        &limits,
+    )
 }

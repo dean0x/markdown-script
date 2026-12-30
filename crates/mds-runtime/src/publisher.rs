@@ -54,8 +54,8 @@ use crate::jobs::{entry_of, Finished, Jobs, Round, Work};
 use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
 use crate::page::{
-    local_files_end, new_day_at, Body, Broken, Cause, Compiled, Good, Held, Kept as OldText,
-    PageValue, Refused, Source, State, CRASH_CODE,
+    has_ended, local_files_end, new_day_at, Body, Broken, Cause, Compiled, Good, Held,
+    Kept as OldText, PageValue, Refused, Source, State, CRASH_CODE,
 };
 use crate::policy::folder_policy;
 use crate::question::asks_of;
@@ -88,8 +88,8 @@ const MAX_BATCH: usize = 4096;
 /// The longest sleep of the publisher: a computer that slept shows it at its next wake.
 const NAP: Duration = Duration::from_secs(1);
 const SHORTEST_NAP: Duration = Duration::from_millis(10);
-/// A check older than this is made again when another value of a page that decides
-/// changes.
+/// A check older than this is made again before a page that decides shows it beside a
+/// value that changed.
 const CHECK_AGE: Duration = Duration::from_secs(10);
 /// The end that the local files give a page, and when they are read again: 80 percent
 /// of it.
@@ -234,6 +234,9 @@ struct Used {
     id: RequestId,
     source: Source,
     given: Given,
+    /// The source gave another value before the end of this one, so it is not late: at
+    /// that end the text waits for the sources of the new text.
+    replaced: bool,
 }
 
 /// The last good compile of a page.
@@ -285,6 +288,27 @@ enum Basis {
     List(Box<Listing>),
 }
 
+impl Basis {
+    /// The values that the text was made of.
+    fn used(&self) -> &[Used] {
+        match self {
+            Self::Compiled(kept) => &kept.used,
+            Self::List(listing) => &listing.used,
+            Self::Nothing | Self::Missing(..) | Self::Fixed(_) => &[],
+        }
+    }
+}
+
+/// Another value of a page that decides changed, so its next text shows no older value
+/// beside it.
+struct Recheck {
+    /// A value that was checked before this moment is checked again first.
+    before: SystemTime,
+    /// But not the values that changed: their answer is the new one, also when its request
+    /// started long ago.
+    changed: HashSet<RequestId>,
+}
+
 /// The rounds of one compile.
 struct Drive {
     revision: u64,
@@ -298,9 +322,26 @@ struct Drive {
     values: HashMap<RequestId, (Source, Given)>,
     /// The values whose send this page waits for.
     waiting: HashSet<RequestId>,
+    /// The older values that this drive checked again, each one at most one time.
+    rechecked: HashSet<RequestId>,
     /// The paths that changed since the drive started: what a round that still runs reads
     /// is known at its end.
     changed: BTreeSet<PathBuf>,
+}
+
+impl Drive {
+    /// The sources that the drive waits for, each one time.
+    fn waited(&self) -> Vec<Source> {
+        let mut sources: Vec<Source> = Vec::new();
+        let requests = self.requests.iter();
+        for request in requests.filter(|request| self.waiting.contains(&request.id())) {
+            let source = source_of(request);
+            if !sources.iter().any(|known| same_source(known, &source)) {
+                sources.push(source);
+            }
+        }
+        sources
+    }
 }
 
 /// An error that the page does not say yet: its last good text stays until `at`.
@@ -343,8 +384,8 @@ struct Page {
     /// The revision of the newest result.
     landed: u64,
     drive: Option<Drive>,
-    /// The checks that the next compile waits for.
-    checks: HashSet<RequestId>,
+    /// The values that the next compile checks again before its text.
+    recheck: Option<Recheck>,
     basis: Basis,
     /// What the page says now, written or not.
     state: Option<State>,
@@ -408,7 +449,7 @@ impl Page {
             any_change_helps: false,
             landed: 0,
             drive: None,
-            checks: HashSet::new(),
+            recheck: None,
             basis: Basis::Nothing,
             state: None,
             asks: None,
@@ -549,9 +590,23 @@ impl Page {
         matches!(self.basis, Basis::Compiled(_) | Basis::List(_))
     }
 
+    /// The values `changed` of a page that decides have a new answer at `now`.
+    fn check_others(&mut self, changed: &[RequestId], now: SystemTime) {
+        let Some(before) = now.checked_sub(CHECK_AGE) else {
+            return;
+        };
+        let mut all = self.recheck.take().map_or_else(HashSet::new, |r| r.changed);
+        all.extend(changed);
+        self.recheck = Some(Recheck {
+            before,
+            changed: all,
+        });
+    }
+
     /// Take the result of `revision` as the newest one.
     fn take_result(&mut self, revision: u64) {
         self.drive.take_if(|drive| drive.revision == revision);
+        self.recheck = None;
         self.checked.clear();
         self.failed_with.clear();
         self.unsaid = None;
@@ -764,7 +819,6 @@ impl Core {
         for page in self.pages.values_mut() {
             page.drive = None;
             page.unsaid = None;
-            page.checks.clear();
             page.checked.clear();
             page.dirty = true;
             page.landed = self.revision;
@@ -945,7 +999,6 @@ impl Core {
             }
             page.drive = None;
             page.unsaid = None;
-            page.checks.clear();
             page.checked.clear();
             page.dirty = true;
             page.landed = self.revision;
@@ -980,9 +1033,7 @@ impl Core {
         let mut due: Vec<(&String, &mut Page)> = self
             .pages
             .iter_mut()
-            .filter(|(_, page)| {
-                page.awake && page.dirty && page.checks.is_empty() && page.blocked.is_none()
-            })
+            .filter(|(_, page)| page.awake && page.dirty && page.blocked.is_none())
             .filter(|(_, page)| {
                 page.answer
                     .as_ref()
@@ -1009,6 +1060,7 @@ impl Core {
                 caches: HashMap::new(),
                 values: HashMap::new(),
                 waiting: HashSet::new(),
+                rechecked: HashSet::new(),
                 changed: BTreeSet::new(),
             };
             let work = work_of(
@@ -1042,13 +1094,7 @@ impl Core {
             if drive.values.contains_key(&id) {
                 continue;
             }
-            let source = Source {
-                name: request
-                    .sends()
-                    .first()
-                    .map_or_else(String::new, |sends| sends.entry.clone()),
-                origin: request.url().origin(),
-            };
+            let source = source_of(request);
             match self.values.ask(self.rights.mark, name, request) {
                 Ok(Ok(given)) => {
                     // The first text waits for a check of a value past its end.
@@ -1056,7 +1102,14 @@ impl Core {
                         && given.past_end
                         && given.fault.is_none()
                         && page.checked.insert(id);
-                    if unchecked && self.values.start_refresh(self.rights.mark, id).is_ok() {
+                    // A page that decides never shows one new value beside older ones.
+                    let older = page.recheck.as_ref().is_some_and(|recheck| {
+                        given.checked < recheck.before && !recheck.changed.contains(&id)
+                    }) && drive.rechecked.insert(id);
+                    // A value that can not be sent now keeps the end that it has.
+                    if (unchecked || older)
+                        && self.values.start_refresh(self.rights.mark, id).is_ok()
+                    {
                         drive.waiting.insert(id);
                         continue;
                     }
@@ -1085,6 +1138,10 @@ impl Core {
             }
         }
         if !drive.waiting.is_empty() {
+            // An end that passed before this request names its source from now on.
+            if page.basis.used().iter().any(|used| used.replaced) {
+                self.render(name);
+            }
             return;
         }
         let (revision, header) = (drive.revision, drive.header);
@@ -1411,6 +1468,7 @@ impl Core {
                     id: used.id,
                     source: source.clone(),
                     given: given.clone(),
+                    replaced: false,
                 })
             })
             .collect();
@@ -1418,7 +1476,7 @@ impl Core {
         // The template is good again, also if its text waits for a check.
         page.unsaid = None;
         // A compile that read a value it did not get is made again.
-        let Some(used) = used else {
+        let Some(mut used) = used else {
             page.dirty = true;
             return;
         };
@@ -1427,6 +1485,9 @@ impl Core {
             .filter(|used| has_changed(&self.values, self.rights.mark, used.id, &used.given))
             .map(|used| used.id)
             .collect();
+        for used in used.iter_mut().filter(|used| changed.contains(&used.id)) {
+            used.replaced = used.given.end.is_some_and(|end| now < end);
+        }
         let files = std::iter::once(&done.template).chain(&done.result.dependencies);
         let local_read = files
             .clone()
@@ -1445,14 +1506,7 @@ impl Core {
         if kept.result.decides && !changed.is_empty() {
             page.drive = None;
             page.dirty = true;
-            check_others(
-                &self.values,
-                self.rights.mark,
-                page,
-                &kept.used,
-                &changed,
-                now,
-            );
+            page.check_others(&changed, now);
             return;
         }
         // A value or the day of `today` changed while the compile ran.
@@ -1500,7 +1554,6 @@ impl Core {
             let Some(page) = self.pages.get_mut(&name) else {
                 continue;
             };
-            page.checks.remove(&id);
             page.dirty |= new && page.failed_with.contains(&id);
             if let Some(answer) = &mut page.answer {
                 answer.asked_again = false;
@@ -1518,9 +1571,12 @@ impl Core {
             };
             for used in used.filter(|used| used.id == id) {
                 if let Some(given) = same_value(&self.values, self.rights.mark, used) {
-                    used.given = given;
+                    (used.given, used.replaced) = (given, false);
+                } else if has_changed(&self.values, self.rights.mark, id, &used.given) {
+                    used.replaced |= used.given.end.is_some_and(|end| now < end);
                 }
             }
+            let mut decided = false;
             let uses = match &page.basis {
                 Basis::Missing(absent, _) => {
                     let missing = absent.iter().any(|value| value.id == id);
@@ -1534,16 +1590,7 @@ impl Core {
                         if other {
                             page.dirty = true;
                             page.drive = None;
-                            if kept.result.decides {
-                                let Basis::Compiled(kept) =
-                                    std::mem::replace(&mut page.basis, Basis::Nothing)
-                                else {
-                                    continue;
-                                };
-                                let mark = self.rights.mark;
-                                check_others(&self.values, mark, page, &kept.used, &[id], now);
-                                page.basis = Basis::Compiled(kept);
-                            }
+                            decided = kept.result.decides;
                         }
                         true
                     }
@@ -1560,6 +1607,9 @@ impl Core {
                 },
                 Basis::Nothing | Basis::Fixed(_) => false,
             };
+            if decided {
+                page.check_others(&[id], now);
+            }
             if waited {
                 self.ask(&name);
             }
@@ -1586,6 +1636,51 @@ impl Core {
         }
     }
 
+    /// The values of the text that `used` made, as the page judges them at `now`. At the
+    /// end of a value that its source replaced in time, the sources that the new text
+    /// waits for are the ones with no answer, and not that source.
+    fn judged(&self, page: &Page, used: &[Used], now: SystemTime) -> Vec<PageValue> {
+        let values: Vec<(bool, PageValue)> = used
+            .iter()
+            .map(|used| {
+                let value = page_value(used.source.clone(), &self.shows(used));
+                (used.replaced, value)
+            })
+            .collect();
+        let waited = page.drive.as_ref().map(Drive::waited).unwrap_or_default();
+        let overtaken =
+            |(replaced, value): &(bool, PageValue)| *replaced && is_past_end(value, now);
+        let first = values
+            .iter()
+            .filter(|value| overtaken(value))
+            .filter_map(|(_, value)| match value.held {
+                Held::Answer { end, .. } => Some((end, value.held.clone())),
+                Held::Missing { .. } => None,
+            })
+            .min_by_key(|(end, _)| *end);
+        let Some((_, held)) = first.filter(|_| !waited.is_empty()) else {
+            return values.into_iter().map(|(_, value)| value).collect();
+        };
+        let mut judged: Vec<PageValue> = values
+            .into_iter()
+            .filter(|value| !overtaken(value))
+            .map(|(_, value)| value)
+            .collect();
+        for source in waited {
+            // A source with an end of its own that passed is named for that one.
+            let late = judged
+                .iter()
+                .any(|value| is_past_end(value, now) && same_source(&value.source, &source));
+            if !late {
+                judged.push(PageValue {
+                    source,
+                    held: held.clone(),
+                });
+            }
+        }
+        judged
+    }
+
     /// What the page says at `now`, from what it is made of.
     fn state_of(&self, name: &str, now: SystemTime) -> Option<Result<State, Refused>> {
         let today = self.today()?;
@@ -1593,7 +1688,7 @@ impl Core {
         let shown_day = page.shown_day();
         let state = match &page.basis {
             Basis::Nothing => return None,
-            Basis::List(listing) => return Some(self.list_state(name, listing, now)),
+            Basis::List(listing) => return Some(self.list_state(name, page, listing, now)),
             Basis::Fixed(State::NeedsYes { .. }) => Ok(State::NeedsYes {
                 kept: waiting_text(page),
             }),
@@ -1628,11 +1723,7 @@ impl Core {
                 .state(now)
             }
             Basis::Compiled(kept) => {
-                let values: Vec<PageValue> = kept
-                    .used
-                    .iter()
-                    .map(|used| page_value(used.source.clone(), &self.shows(used)))
-                    .collect();
+                let values = self.judged(page, &kept.used, now);
                 Compiled {
                     output: &kept.result.output,
                     decides: kept.result.decides,
@@ -2278,26 +2369,25 @@ fn has_changed(values: &Values, mark: Mark, id: RequestId, given: &Given) -> boo
     )
 }
 
-/// Check again each value of `used`, but those of `changed`, whose check is old.
-fn check_others(
-    values: &Values,
-    mark: Mark,
-    page: &mut Page,
-    used: &[Used],
-    changed: &[RequestId],
-    now: SystemTime,
-) {
-    for value in used.iter().filter(|value| !changed.contains(&value.id)) {
-        let checked = match values.peek(mark, value.id, value.given.form) {
-            Ok(Some(given)) => given.checked,
-            _ => value.given.checked,
-        };
-        let old = now.duration_since(checked).is_ok_and(|age| age > CHECK_AGE);
-        // A value that can not be sent now keeps the end that it has.
-        if old && values.start_refresh(mark, value.id).is_ok() {
-            page.checks.insert(value.id);
-        }
+/// The source of the value that `request` asks for.
+fn source_of(request: &Request) -> Source {
+    Source {
+        name: request
+            .sends()
+            .first()
+            .map_or_else(String::new, |sends| sends.entry.clone()),
+        origin: request.url().origin(),
     }
+}
+
+/// Whether a notice names `one` and `other` as the same source.
+fn same_source(one: &Source, other: &Source) -> bool {
+    one.name == other.name && one.origin == other.origin
+}
+
+/// The value was there, and its end is past.
+fn is_past_end(value: &PageValue, now: SystemTime) -> bool {
+    matches!(value.held, Held::Answer { end, past_end, .. } if has_ended(end, past_end, now))
 }
 
 fn page_value(source: Source, given: &Given) -> PageValue {

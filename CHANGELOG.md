@@ -34,6 +34,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - A read of a large live page no longer stops in the middle of the answer when the system has no memory for the network for a moment. The answer comes later.
 - `mds read` of a page that can never have a text, such as a template with an `@message` block, now says why at once. Before, it waited 30 seconds and then said that there was no answer.
 - `mds read` with a very large number of `--ask` answers now refuses them with no delay.
+- When a source gives a new value and a source that uses it is slow, a live page no longer says that the first source gives no answer. The slow source now gets one request for each change, not two.
 
 ## [0.15.1] — 2026-12-31
 

@@ -9,12 +9,12 @@ use std::time::{Duration, SystemTime};
 
 use mds::{AskChoices, AskQuestion, CompiledOutput, Date, DeclaredCache, RequestId};
 
-use super::{fixed, page_value, Basis, Core, Page, Used, LOCAL_LIFETIME};
+use super::{fixed, Basis, Core, Page, Used, LOCAL_LIFETIME};
 use crate::answers::{
     answer_page, answer_text, line, link, list_text, no_page, one_line, parts_of, NoPage,
     MAX_PAGES, SEE_THE_PAGE,
 };
-use crate::page::{local_files_end, Body, Compiled, Good, Left, PageValue, Refused, Source, State};
+use crate::page::{local_files_end, Body, Compiled, Good, Left, Refused, Source, State};
 use crate::refresh::{Given, ValueError};
 use crate::snapshot::Files;
 use crate::text::safe_inline;
@@ -314,7 +314,6 @@ impl Core {
             since: now,
         };
         (page.drive, page.dirty, page.landed) = (None, false, revision);
-        page.checks.clear();
         page.missing.clear();
         page.failed_with.clear();
         page.unsaid = None;
@@ -466,7 +465,12 @@ impl Core {
             .any(|(&id, (_, given))| super::has_changed(&self.values, self.rights.mark, id, given));
         let used: Vec<Used> = values
             .into_iter()
-            .map(|(id, (source, given))| Used { id, source, given })
+            .map(|(id, (source, given))| Used {
+                id,
+                source,
+                given,
+                replaced: false,
+            })
             .collect();
         // A list from the template or from a local file has the lifetime of local files.
         let lifetime = used
@@ -619,15 +623,12 @@ impl Core {
     pub(super) fn list_state(
         &self,
         name: &str,
+        page: &Page,
         listing: &Listing,
         now: SystemTime,
     ) -> Result<State, Refused> {
         let (text, first) = self.list_of(name, now);
-        let values: Vec<PageValue> = listing
-            .used
-            .iter()
-            .map(|used| page_value(used.source.clone(), &self.shows(used)))
-            .collect();
+        let values = self.judged(page, &listing.used, now);
         // The list page decides: a reader acts on what it shows.
         let state = Compiled {
             output: &CompiledOutput::Markdown(text),

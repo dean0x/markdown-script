@@ -430,7 +430,7 @@ struct Failed {
     from: Option<SystemTime>,
 }
 
-fn has_ended(end: Option<SystemTime>, past_end: bool, now: SystemTime) -> bool {
+pub(crate) fn has_ended(end: Option<SystemTime>, past_end: bool, now: SystemTime) -> bool {
     past_end || end.is_some_and(|end| now >= end)
 }
 

@@ -10,7 +10,6 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +21,7 @@ use mds::{list_sends_virtual_fs, SecretValue};
 use mds_runtime::client::AskLimits;
 use mds_runtime::engine::{read_path_from, Probe};
 use mds_runtime::folder::{Running, Setup};
-use mds_runtime::read::{read_from, ReadLimits};
+use mds_runtime::read::ReadLimits;
 use mds_runtime::refresh::Clock;
 use mds_runtime::secrets::SecretStore;
 use mds_runtime::snapshot::Files;
@@ -30,7 +29,7 @@ use mds_runtime::state::{LiveFolder, Starter};
 use mds_runtime::trust::{self, give, PersonAtTerminal};
 use mds_runtime::{Engine, Freshness, Question, QuestionKind, ReadError, Reading};
 use support::live::Hands;
-use support::running::{until, Folder};
+use support::running::{from_program, until, variables, Folder};
 use support::site::LIMIT;
 use support::{reply, Gate, Server, World};
 
@@ -66,12 +65,6 @@ fn choosing(server: &Server) -> String {
 const TWO: &str = "---\nask:\n  service: [billing, search]\n  env: [prod, test]\n---\n\
                    {{ask.service}} in {{ask.env}}.\n";
 
-/// The variables of the test: its own base, and never that of the user.
-fn variables(world: &World) -> impl FnMut(&str) -> Option<OsString> {
-    let base: OsString = world.temp.path().join("base").into();
-    move |name| matches!(name, "HOME" | "XDG_STATE_HOME" | "LOCALAPPDATA").then(|| base.clone())
-}
-
 #[track_caller]
 fn engine_at(world: &World, clock: &Arc<Hands>, folder: &Path) -> Engine {
     let limits = ReadLimits::default();
@@ -102,23 +95,6 @@ fn fails(engine: &Engine, page: &str, answers: &[(&str, &str)]) -> ReadError {
         Ok(reading) => panic!("{page}: {}", reading.text),
         Err(error) => error,
     }
-}
-
-/// The page that the program of the folder gives.
-#[track_caller]
-fn from_program(live: &Folder, file: &str, answers: &[(&str, &str)]) -> Result<Reading, ReadError> {
-    let limits = ReadLimits {
-        first_text: LIMIT,
-        ask: AskLimits::default(),
-    };
-    let path = live.path(file);
-    read_from(
-        variables(&live.world),
-        &*live.clock,
-        &path,
-        answers,
-        &limits,
-    )
 }
 
 /// Give the yes for what the page `name` of `folder` sends.
