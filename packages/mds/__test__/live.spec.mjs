@@ -852,7 +852,8 @@ describe('a live page from Node.js', () => {
   // ── The documents ──────────────────────────────────────────────────────────
 
   test('the first example of the README section runs against a started folder', WITH_CLI, async () => {
-    const readme = readFileSync(path.join(HERE, '..', 'README.md'), 'utf8');
+    // A checkout on Windows can have CRLF line ends.
+    const readme = readFileSync(path.join(HERE, '..', 'README.md'), 'utf8').replaceAll('\r\n', '\n');
     const section = readme.split('\n## Read a live page\n')[1];
     assert.ok(section, 'the README has no section "Read a live page"');
     const example = section.split('```js\n')[1].split('\n```')[0];

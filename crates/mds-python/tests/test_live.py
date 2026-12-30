@@ -622,7 +622,9 @@ def test_a_changed_template_ends_a_wait_with_a_new_version(notes: Path) -> None:
         first = engine.read("note")
         began = time.monotonic()
         assert engine.wait("note", seen=first.version, timeout=1.2) is None
-        assert 1.2 <= time.monotonic() - began < 4
+        # The engine waits by its own exact clock. Before Python 3.13 the clock of Python
+        # on Windows moves in steps of about 16 ms, so it can show one step less.
+        assert 1.2 - 0.016 <= time.monotonic() - began < 4
 
         thread = later(0.5, lambda: template(notes, "note", "after\n"))
         next_ = engine.wait("note", seen=first.version, timeout=LIMIT)
@@ -652,7 +654,8 @@ def test_another_thread_goes_on_while_one_waits(notes: Path) -> None:
         finally:
             stop.set()
             thread.join()
-    assert counted > 20, counted
+    # With a held interpreter lock the count is 0 or 1. A slow machine turns less often.
+    assert counted > 5, counted
 
 
 def test_eight_threads_use_one_engine(notes: Path) -> None:
