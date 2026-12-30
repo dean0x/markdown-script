@@ -853,3 +853,37 @@ fn a_wait_that_saw_the_end_of_a_text_gets_the_same_text_with_a_new_end() {
     assert_eq!(agent.close().0, Some(0));
     stopped(&home, start);
 }
+
+/// A program that does not answer holds a wait, and the end of the server, for a short
+/// time only.
+#[test]
+fn a_program_that_does_not_answer_holds_a_wait_for_a_short_time() {
+    let home = Home::new();
+    home.template("plain", "A\n");
+    let start = started(&home);
+    // It takes each connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (file, real) = answers_from(&home, silent.local_addr().unwrap().port());
+    let mut agent = Client::start(&home, "notes");
+    let short = Duration::from_secs(4);
+
+    let began = Instant::now();
+    let waited = agent.call(
+        "wait_page",
+        json!({"page": "plain.md", "seen": "a", "seconds": 1}),
+    );
+    assert!(began.elapsed() < short, "{:?}", began.elapsed());
+    assert_eq!(shape(&waited)["code"], "mds::program_silent", "{waited}");
+
+    // The end of the input during a wait.
+    agent.begin(
+        "wait_page",
+        json!({"page": "plain.md", "seen": "a", "seconds": 30}),
+    );
+    thread::sleep(Duration::from_millis(300));
+    let began = Instant::now();
+    assert_eq!(agent.close().0, Some(0));
+    assert!(began.elapsed() < short, "{:?}", began.elapsed());
+    std::fs::write(file, real).unwrap();
+    stopped(&home, start);
+}

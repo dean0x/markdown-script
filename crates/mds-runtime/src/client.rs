@@ -28,6 +28,9 @@ pub use crate::wire::{
 pub const STEP_TIME: Duration = Duration::from_secs(2);
 /// The time for the whole answer, without the time of a wait.
 pub const READ_TIME: Duration = Duration::from_secs(10);
+/// The time for an answer, beside its wait, of a call that waits in slices: a program
+/// that does not answer holds such a call for a short time only.
+pub(crate) const SLICE_ANSWER: Duration = Duration::from_secs(2);
 /// The most bytes of an answer: each byte of the largest page file can take six in JSON,
 /// and the rest of the answer fits beside it.
 pub const MAX_ANSWER_BYTES: u64 = 6 * MAX_LOOK_BYTES + 1024 * 1024;
@@ -39,7 +42,7 @@ const MAX_VERSION_BYTES: usize = 64;
 pub struct AskLimits {
     pub connect: Duration,
     pub write: Duration,
-    /// A wait gets its own time on top.
+    /// The time of the whole call. A wait gets its own time on top.
     pub read: Duration,
     pub answer_bytes: u64,
 }
@@ -266,8 +269,10 @@ fn ask<T: DeserializeOwned>(
     wait: Duration,
     limits: &AskLimits,
 ) -> Result<T, AskError> {
+    // One end for the whole call, also when it asks a second time.
+    let deadline = Instant::now() + limits.read + wait;
     let file = address_now(folder)?;
-    let first = call(&file, path, wait, limits);
+    let first = call(&file, path, deadline, limits);
     if !matches!(first, Err(AskError::NoAnswer { .. })) {
         return first;
     }
@@ -275,7 +280,7 @@ fn ask<T: DeserializeOwned>(
     if next == file {
         return first;
     }
-    call(&next, path, wait, limits)
+    call(&next, path, deadline, limits)
 }
 
 /// The version of a program, read from an answer of each form.
@@ -288,7 +293,7 @@ struct Named {
 fn call<T: DeserializeOwned>(
     file: &AddressFile,
     path: &str,
-    wait: Duration,
+    deadline: Instant,
     limits: &AskLimits,
 ) -> Result<T, AskError> {
     let request = format!(
@@ -300,13 +305,14 @@ fn call<T: DeserializeOwned>(
         return Err(AskError::AnswersTooLarge);
     }
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, file.port));
-    let mut stream = TcpStream::connect_timeout(&address, limits.connect)
+    let left = |step: Duration| step.min(deadline.saturating_duration_since(Instant::now()));
+    let mut stream = TcpStream::connect_timeout(&address, left(limits.connect))
         .map_err(|_| silent("it takes no connection"))?;
     stream
-        .set_write_timeout(Some(limits.write))
+        .set_write_timeout(Some(left(limits.write)))
         .and_then(|()| stream.write_all(request.as_bytes()))
         .map_err(|_| silent("it does not take the request"))?;
-    let (status, body) = read_answer(&mut stream, Instant::now() + limits.read + wait, limits)?;
+    let (status, body) = read_answer(&mut stream, deadline, limits)?;
     match status {
         200 => serde_json::from_slice(&body).map_err(|_| AskError::NoAnswer {
             why: "its answer has another form",

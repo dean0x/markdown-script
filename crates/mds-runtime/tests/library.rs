@@ -1372,3 +1372,71 @@ fn a_slow_first_answer_is_waited_for() {
         assert!(got.unwrap().text.contains("id 1"), "{with_program}");
     }
 }
+
+/// Put `port` into the address of the program of `live`.
+fn ask_at(live: &Folder, port: u16) {
+    let file = live
+        .world
+        .state_files()
+        .into_iter()
+        .find(|file| file.ends_with("address.json"))
+        .unwrap();
+    let mut kept: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    kept["port"] = port.into();
+    fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
+}
+
+#[test]
+fn a_program_that_does_not_answer_holds_a_call_for_a_short_time() {
+    let live = folder(&[]);
+    let own = live.folder.claim(Starter::Window).unwrap();
+    drop(mds_runtime::address::Address::open(&live.folder, &own).unwrap());
+    // It takes each connection and never answers.
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    ask_at(&live, silent.local_addr().unwrap().port());
+    let (second, short) = (Duration::from_secs(1), Duration::from_secs(4));
+
+    let library = engine(&live);
+    let began = Instant::now();
+    let got = library.wait("deploy", &[], None, second);
+    assert!(began.elapsed() < short, "{:?}", began.elapsed());
+    assert_eq!(got.unwrap(), None);
+
+    // A close during a wait.
+    let library = engine(&live);
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let began = Instant::now();
+            let got = library.wait("deploy", &[], None, second);
+            (began.elapsed(), got)
+        });
+        thread::sleep(Duration::from_millis(300));
+        library.shut();
+        let (took, got) = waiting.join().unwrap();
+        assert!(took < short, "{took:?}");
+        assert!(matches!(got, Err(ReadError::Closed)), "{got:?}");
+    });
+
+    // A read hears of it after the grace of a program that starts or ends.
+    let library = engine(&live);
+    let began = Instant::now();
+    let error = fails(&library, "deploy", &[]);
+    assert!(matches!(error, ReadError::Silent { .. }), "{error:?}");
+    assert!(began.elapsed() < short * 2, "{:?}", began.elapsed());
+
+    // The control: a program that needs 1.5 s for an answer still gives the text.
+    let answer = serde_json::json!({
+        "program": mds_runtime::client::PROGRAM,
+        "page": "deploy",
+        "shown": {"state": "now", "version": "a".repeat(64), "revision": 1,
+                  "end": null, "text": "slow-value", "title": null, "questions": []},
+        "error": null,
+    })
+    .to_string();
+    let slow = Server::scripted(move |_| {
+        thread::sleep(Duration::from_millis(1500));
+        reply("200 OK", &[("content-type", "application/json")], &answer)
+    });
+    ask_at(&live, slow.port);
+    assert_eq!(reads(&engine(&live), "deploy", &[]).text, "slow-value");
+}

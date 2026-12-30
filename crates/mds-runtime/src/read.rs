@@ -380,7 +380,10 @@ pub fn ask_reading(
     seen: Option<&str>,
     wait: Duration,
 ) -> Result<Option<Reading>, ReadError> {
-    let limits = AskLimits::default();
+    let limits = AskLimits {
+        read: client::SLICE_ANSWER,
+        ..AskLimits::default()
+    };
     let answer = client::ask_page(folder, name, answers, seen, Some(wait), &limits)?;
     let now = SystemClock.wall();
     let shown = answer.shown;
