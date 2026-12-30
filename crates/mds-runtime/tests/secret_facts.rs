@@ -677,8 +677,10 @@ fn a_new_secret_shows_nothing_that_the_old_one_opened() {
     set_for(&world, &api.origin(), OTHER);
     publisher.look_at_secrets();
     wait_until("the new value did not go", || api.carried(OTHER) == 1);
+    // The refusal lands some time after its request went.
+    wait_until("the page keeps the old answer", || !shows_the_answer(&site));
     settle(&publisher);
-    assert!(!shows_the_answer(&site), "the page keeps the old answer");
+    assert!(!shows_the_answer(&site), "the old answer comes back");
 }
 
 /// While the source of the new value is silent, the page does not say that its text of the
