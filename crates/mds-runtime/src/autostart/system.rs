@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::entry_text::{self, Named, LABEL, UNIT};
 use super::AutostartError;
 use crate::text::{io_cause, safe_inline};
-use crate::write::{self, CappedRead, Removal, WriteTarget};
+use crate::write::{self, CappedRead, WriteTarget};
 
 /// The longest time of one call.
 const CALL_TIME: Duration = Duration::from_secs(30);
@@ -471,32 +471,14 @@ impl<'a> System<'a> {
     ///
     /// # Errors
     ///
-    /// [`AutostartError::System`]. The file of the entry is removed all the same, so that
-    /// the system does not load it again; on Windows the private copy of a task that was
-    /// not deleted stays, so that a later command tries again.
+    /// [`AutostartError::System`]. While the system refuses to stop the program, the entry
+    /// stays (on Windows the private copy of the task), so that a later command tries
+    /// again.
     pub fn take_out(&self, record: &WriteTarget) -> Result<(), AutostartError> {
-        let stopped = match self.os {
-            Os::Macos => {
-                let agent = format!("gui/{}/{LABEL}", self.uid);
-                let out = self.must(&["bootout", &agent]);
-                // A failure for an agent that was not loaded is no failure.
-                match out {
-                    Err(error) if self.call_tool(&["print", &agent])?.ok => Err(error),
-                    _ => Ok(()),
-                }
-            }
-            Os::Linux => self.must(&["--user", "disable", "--now", UNIT]),
-            Os::Windows => {
-                let name = self.task_name();
-                let _ = self.call_tool(&["/End", "/TN", &name])?;
-                self.must(&["/Delete", "/TN", &name, "/F"])
-            }
-        };
-        let file = self.entry_file();
-        if file.is_none() && stopped.is_err() {
-            return stopped;
-        }
-        let target = file.map(|file| WriteTarget::new(file.clone(), file));
+        self.stop_program().map_err(entry_stays)?;
+        let target = self
+            .entry_file()
+            .map(|file| WriteTarget::new(file.clone(), file));
         let removed = write::remove_proven(target.as_ref().unwrap_or(record), |_| Ok(true))
             .map_err(|_| {
                 AutostartError::System("the file of the entry can not be removed".to_owned())
@@ -504,10 +486,38 @@ impl<'a> System<'a> {
         if self.os == Os::Linux {
             self.must(&["--user", "daemon-reload"])?;
         }
-        match removed? {
-            Removal::Removed | Removal::Missing | Removal::Kept => stopped,
+        removed.map(drop)
+    }
+
+    /// Stop the program of the entry, and take it out of the register of the system.
+    fn stop_program(&self) -> Result<(), AutostartError> {
+        match self.os {
+            Os::Macos => {
+                let agent = format!("gui/{}/{LABEL}", self.uid);
+                self.must(&["bootout", &agent]).or_else(|refused| {
+                    // A failure for an agent that is not loaded is no failure. With no
+                    // answer, it counts as loaded.
+                    match self.call_tool(&["print", &agent]) {
+                        Ok(ran) if !ran.ok => Ok(()),
+                        _ => Err(refused),
+                    }
+                })
+            }
+            Os::Linux => self.must(&["--user", "disable", "--now", UNIT]),
+            Os::Windows => {
+                let name = self.task_name();
+                let _ = self.call_tool(&["/End", "/TN", &name])?;
+                self.must(&["/Delete", "/TN", &name, "/F"])
+            }
         }
     }
+}
+
+/// `error`, the reason why the entry was not taken away.
+pub(super) fn entry_stays(error: AutostartError) -> AutostartError {
+    AutostartError::System(format!(
+        "{error}. The entry stays, and the next `mds stop` tries again"
+    ))
 }
 
 /// The first line of what a call said, as one safe line.

@@ -33,7 +33,8 @@ const BYTES: &[u8] = b"not a program";
 
 // ── A fake runner ───────────────────────────────────────────────────────────
 
-/// Keeps each call. A call fails when one of `failing` is its first or second word.
+/// Keeps each call. A call fails when one of `failing` is its first or second word. A good
+/// `schtasks /Create` or `/Delete` changes the task that `/Query` prints.
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<String>>,
@@ -47,6 +48,28 @@ impl Fake {
     fn taken(&self) -> Vec<String> {
         std::mem::take(&mut *self.calls.lock().unwrap())
     }
+
+    /// A fake that refuses `failing`, with the task that this one has.
+    fn refusing(&self, failing: &[&'static str]) -> Self {
+        Self {
+            failing: failing.to_vec(),
+            task: Mutex::new(self.task.lock().unwrap().clone()),
+            ..Self::default()
+        }
+    }
+}
+
+/// The text of the file of a task: UTF-16 with its byte order mark.
+fn task_text(file: &Path) -> String {
+    let bytes = fs::read(file).unwrap();
+    assert_eq!(&bytes[..2], [0xff, 0xfe], "UTF-16 with its mark");
+    let units: Vec<u16> = bytes[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|two| u16::from_le_bytes(*two))
+        .collect();
+    String::from_utf16(&units).unwrap()
 }
 
 impl Runner for Fake {
@@ -78,11 +101,15 @@ impl Runner for Fake {
                 Vec::new()
             },
         };
-        if args.first().is_some_and(|arg| arg == "/Query") {
-            match &*self.task.lock().unwrap() {
+        let mut task = self.task.lock().unwrap();
+        match args.first().map(String::as_str) {
+            Some("/Query") => match &*task {
                 Some(xml) => ran.out = xml.clone().into_bytes(),
                 None => ran.ok = false,
-            }
+            },
+            Some("/Create") if ran.ok => *task = Some(task_text(Path::new(&args[4]))),
+            Some("/Delete") if ran.ok => *task = None,
+            _ => {}
         }
         Ok(ran)
     }
@@ -98,6 +125,19 @@ fn system<'a>(os: Os, fake: &'a Fake, home: &Home) -> System<'a> {
         uid: 501,
         account: "PC\\sam".to_owned(),
         pause: Duration::ZERO,
+    }
+}
+
+/// The system of this computer, with its entry where a command of a test looks for it.
+fn here<'a>(fake: &'a Fake, home: &Home) -> System<'a> {
+    let entries = if cfg!(target_os = "macos") {
+        "home/Library/LaunchAgents"
+    } else {
+        "home/config/systemd/user"
+    };
+    System {
+        entries: home.temp.path().join(entries),
+        ..system(Os::this(), fake, home)
     }
 }
 
@@ -402,26 +442,13 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
         );
         let written = match system.entry_file() {
             Some(file) => fs::read_to_string(file).unwrap(),
-            None => {
-                let bytes = fs::read(&task).unwrap();
-                assert_eq!(&bytes[..2], [0xff, 0xfe], "UTF-16 with its mark");
-                let units: Vec<u16> = bytes[2..]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|two| u16::from_le_bytes(*two))
-                    .collect();
-                String::from_utf16(&units).unwrap()
-            }
+            None => task_text(&task),
         };
         assert!(written.contains(&copy_name(VERSION)), "{written}");
         assert!(
             !written.contains("notes"),
             "a live folder is named:\n{written}"
         );
-        if os == Os::Windows {
-            *fake.task.lock().unwrap() = Some(written);
-        }
 
         // A second folder: the entry is the same, so nothing is replaced.
         autostart::turn_on(&system, &state, &two, BYTES, VERSION).unwrap();
@@ -504,6 +531,166 @@ fn a_start_that_the_system_refuses_leaves_no_folder_entry_or_copy() {
         assert!(copies(&home).is_empty(), "{os:?}");
         assert!(!system.entry_file().is_some_and(|file| file.exists()));
     }
+}
+
+// ── A removal that the system refuses ───────────────────────────────────────
+
+/// The file of the entry, or the private copy of the task.
+fn entry_at(home: &Home, system: &System<'_>) -> PathBuf {
+    system
+        .entry_file()
+        .unwrap_or_else(|| root(home).join("autostart").join("task.xml"))
+}
+
+const AGENT: &str = "gui/501/io.github.dean0x.mdscript.autostart";
+
+/// The calls of a removal, the one that is refused in the middle of them.
+fn removal(os: Os) -> (&'static str, Vec<String>, Vec<String>) {
+    let owned = |calls: &[&str]| calls.iter().map(|call| (*call).to_owned()).collect();
+    match os {
+        Os::Macos => (
+            "bootout",
+            vec![format!("bootout {AGENT}"), format!("print {AGENT}")],
+            vec![format!("bootout {AGENT}")],
+        ),
+        Os::Linux => (
+            "disable",
+            owned(&["--user disable --now mds-autostart.service"]),
+            owned(&[
+                "--user disable --now mds-autostart.service",
+                "--user daemon-reload",
+            ]),
+        ),
+        Os::Windows => {
+            let calls = [
+                "/Query /TN mds-autostart-sam /XML",
+                "/End /TN mds-autostart-sam",
+                "/Delete /TN mds-autostart-sam /F",
+            ];
+            ("/Delete", owned(&calls), owned(&calls))
+        }
+    }
+}
+
+#[test]
+fn a_refused_removal_keeps_the_entry_and_the_copy_and_the_next_one_tries_again() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let good = system(os, &fake, &home);
+        autostart::turn_on(&good, &state, &notes(&home), BYTES, VERSION).unwrap();
+        autostart::unlist(&state, &notes(&home)).unwrap();
+        let entry = entry_at(&home, &good);
+        let written = fs::read(&entry).unwrap();
+        let (word, refused, removed) = removal(os);
+
+        let refusing = fake.refusing(&[word]);
+        let error = autostart::tear_down(&system(os, &refusing, &home), &state, VERSION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed: refused"), "{os:?}: {error}");
+        assert!(
+            error.ends_with(". The entry stays, and the next `mds stop` tries again"),
+            "{os:?}: {error}"
+        );
+        assert_eq!(refusing.taken(), refused, "{os:?}");
+        assert_eq!(fs::read(&entry).unwrap(), written, "{os:?}");
+        assert_eq!(copies(&home), [copy_name(VERSION)], "{os:?}");
+
+        fake.taken();
+        let torn = autostart::tear_down(&good, &state, VERSION).unwrap();
+        assert!(matches!(torn.entry, Found::Ours { .. }), "{os:?}: {torn:?}");
+        assert_eq!(fake.taken(), removed, "{os:?}");
+        assert!(!entry.exists(), "{os:?}");
+        assert!(copies(&home).is_empty(), "{os:?}");
+    }
+}
+
+#[test]
+fn an_agent_that_is_not_loaded_is_removed_with_no_error() {
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    on(&home, &notes(&home), &fake, BYTES);
+    autostart::unlist(&state, &notes(&home)).unwrap();
+
+    let not_loaded = fake.refusing(&["bootout", "print"]);
+    let system = system(Os::Macos, &not_loaded, &home);
+    autostart::tear_down(&system, &state, VERSION).unwrap();
+    assert!(!system.entry_file().unwrap().exists());
+    assert!(copies(&home).is_empty());
+}
+
+#[test]
+fn with_an_empty_list_an_entry_that_can_not_be_removed_keeps_its_copy() {
+    for os in systems() {
+        let failing: &[&'static str] = match os {
+            Os::Macos => &["bootstrap", "bootout"],
+            Os::Linux => &["restart", "disable"],
+            Os::Windows => &["/Run", "/Delete"],
+        };
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default().refusing(failing);
+        let system = system(os, &fake, &home);
+        let error = autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed: refused"), "{os:?}: {error}");
+        assert!(listed(&state).is_empty(), "{os:?}");
+        assert!(entry_at(&home, &system).exists(), "{os:?}");
+        assert_eq!(copies(&home), [copy_name(VERSION)], "{os:?}");
+    }
+}
+
+/// The unit is disabled and goes; only the reload of systemd fails after it.
+#[test]
+fn a_refused_reload_alone_takes_the_unit_and_says_so() {
+    if cfg!(windows) {
+        return;
+    }
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    let good = system(Os::Linux, &fake, &home);
+    autostart::turn_on(&good, &state, &notes(&home), BYTES, VERSION).unwrap();
+    autostart::unlist(&state, &notes(&home)).unwrap();
+
+    let refusing = fake.refusing(&["daemon-reload"]);
+    let system = system(Os::Linux, &refusing, &home);
+    let error = autostart::tear_down(&system, &state, VERSION)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("`systemctl daemon-reload` failed: refused"),
+        "{error}"
+    );
+    assert!(!error.contains("stays"), "{error}");
+    assert!(!system.entry_file().unwrap().exists());
+
+    // In a start that fails, the unit is gone, so its copy goes too.
+    let error = autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION).unwrap_err();
+    assert!(error.to_string().contains("daemon-reload"), "{error}");
+    assert!(!system.entry_file().unwrap().exists());
+    assert!(copies(&home).is_empty(), "{:?}", copies(&home));
+}
+
+/// A stop with nothing to turn off still tries the removal that an earlier one could not
+/// do, and the real runner of a test run may call nothing.
+#[test]
+fn a_later_stop_tries_the_removal_again_and_does_not_hide_a_refusal() {
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    autostart::turn_on(&here(&fake, &home), &state, &notes(&home), BYTES, VERSION).unwrap();
+    autostart::unlist(&state, &notes(&home)).unwrap();
+
+    let (code, text) = run(mds(&home, &["stop", "notes"]));
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("did not run"), "{text}");
+    assert!(text.contains("The entry stays"), "{text}");
+    assert_eq!(copies(&home), [copy_name(VERSION)]);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mds::MdsError;
-use mds_runtime::autostart::{self, Found, Listed, Removed, System, SystemRunner};
+use mds_runtime::autostart::{self, AutostartError, Found, Listed, Removed, System, SystemRunner};
 use mds_runtime::client::{self, AskLimits, FolderAnswer, Kind, PageStatus, RefusedPage};
 use mds_runtime::state::{LiveFolder, Relation, Starter, StateError, StateFolder};
 use mds_runtime::text::command_path;
@@ -277,21 +277,19 @@ pub(super) fn take_down(state: &StateFolder, removed: Removed, tell: bool) -> Re
         return Ok(());
     }
     let runner = SystemRunner::for_environment(environment);
-    let torn = System::of_this_computer(&runner, environment).and_then(|system| {
-        let torn = autostart::tear_down(&system, state, client::PROGRAM)?;
-        Ok((torn, system.entry_file()))
-    });
-    let (torn, entry) = match torn {
-        Ok(torn) => torn,
-        // With nothing turned off now, a computer that can not do this has nothing left.
-        Err(_) if !tell => return Ok(()),
-        Err(error) => return Err(failed(error)),
+    let system = System::of_this_computer(&runner, environment);
+    let Some(system) = for_a_stop(system, tell)? else {
+        return Ok(());
     };
+    // Also with nothing turned off now: an earlier stop can have left the entry.
+    let torn = autostart::tear_down(&system, state, client::PROGRAM).map_err(failed)?;
     if !tell {
         return Ok(());
     }
     if torn.entry == Found::Foreign {
-        let what = entry.map_or_else(|| "the task".to_owned(), |file| safe_path(&file));
+        let what = system
+            .entry_file()
+            .map_or_else(|| "the task".to_owned(), |file| safe_path(&file));
         ewriteln!(
             "{} is not the entry that mds wrote, so it stays.",
             safe_inline(what)
@@ -304,6 +302,17 @@ pub(super) fn take_down(state: &StateFolder, removed: Removed, tell: bool) -> Re
         );
     }
     Ok(())
+}
+
+/// `system`, what this computer has for a start by itself, for a stop. `tell`: a folder
+/// was turned off now. With nothing turned off, a computer that can not do this has nothing
+/// left to take away.
+fn for_a_stop<T>(system: Result<T, AutostartError>, tell: bool) -> Result<Option<T>, MdsError> {
+    match system {
+        Ok(system) => Ok(Some(system)),
+        Err(_) if !tell => Ok(None),
+        Err(error) => Err(failed(error)),
+    }
 }
 
 /// The folder `typed` that is gone and still starts by itself, so that it can be turned
@@ -459,6 +468,15 @@ mod tests {
             forms_of_gone(&temp.path().join("gone/notes"), None).len(),
             2
         );
+    }
+
+    #[test]
+    fn a_stop_with_nothing_turned_off_is_silent_on_a_computer_that_can_not_do_this() {
+        let none = || Err::<(), _>(AutostartError::NoManager);
+        assert!(matches!(for_a_stop(none(), false), Ok(None)));
+        // Controls: with a folder turned off now it is news, and a system is passed on.
+        assert!(for_a_stop(none(), true).is_err());
+        assert!(matches!(for_a_stop(Ok(()), false), Ok(Some(()))));
     }
 
     #[test]

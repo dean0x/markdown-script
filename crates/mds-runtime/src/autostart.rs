@@ -20,6 +20,7 @@ pub mod windows;
 
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use self::entry_text::Named;
+use self::system::entry_stays;
 pub use self::system::{Call, Found, Os, Ran, Runner, System, SystemRunner};
 use crate::state::{folder_name, wait_for_lock, write_json, Dir, Starter, StateError, StateFolder};
 use crate::text::{command_path, io_cause, safe_inline, safe_path};
@@ -527,7 +529,10 @@ pub fn turn_on(
         if list.is_empty() {
             // The failure of the start is what the person gets.
             let _ = remove_entry(system, &named, copy_of, &record);
-            let _ = remove_programs(&bin, None);
+            // An entry that stays keeps its copy: the next `mds stop` removes both.
+            if entry_went(system, &record) {
+                let _ = remove_programs(&bin, None);
+            }
         }
         return Err(error);
     }
@@ -553,12 +558,20 @@ fn remove_entry(
     {
         return Ok(Found::Nothing);
     }
-    let found = system.standing_entry(named, copy_of, record)?;
+    let found = system
+        .standing_entry(named, copy_of, record)
+        .map_err(entry_stays)?;
     if let Found::Ours { .. } = found {
         system.take_out(record)?;
     }
     let _ = write::remove_proven(record, |_| Ok(true));
     Ok(found)
+}
+
+/// Whether the file of the entry, or the private copy of the task, is not there now.
+fn entry_went(system: &System<'_>, record: &write::WriteTarget) -> bool {
+    let entry = system.entry_file().unwrap_or_else(|| record.path.clone());
+    fs::symlink_metadata(entry).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 /// What [`tear_down`] did.
