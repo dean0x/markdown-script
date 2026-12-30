@@ -51,9 +51,11 @@ pub const HEADER_TIME: Duration = Duration::from_secs(5);
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
 /// The time for a whole answer to a reader that takes it slowly.
 pub const ANSWER_TIME: Duration = Duration::from_secs(10);
-/// How long a request with answers waits for the first text of its page, when its `wait`
-/// is shorter.
+/// How long a request with answers and no `wait` waits for the first text of its page.
 pub const FIRST_TEXT: Duration = Duration::from_secs(8);
+/// The least time that the publisher has to take a request with answers. That is local
+/// work, so a `wait` of 0 must not end it before the publisher saw it.
+const ASK_TIME: Duration = Duration::from_millis(500);
 /// The most answers of one request.
 pub const MAX_ASKED: usize = 8;
 /// The error of an answer whose page has no text yet.
@@ -518,7 +520,8 @@ enum Route {
         /// Each the name of a question and its value.
         answers: Vec<(String, String)>,
         seen: Option<String>,
-        wait: Duration,
+        /// `None`: the request names no wait.
+        wait: Option<Duration>,
     },
     Status,
 }
@@ -667,7 +670,7 @@ fn route(after: &[u8], limits: &Limits) -> Result<Route, Refused> {
         name: decoded(name)?,
         answers,
         seen,
-        wait: Duration::from_secs(wait.unwrap_or(0)).min(limits.wait),
+        wait: wait.map(|seconds| Duration::from_secs(seconds).min(limits.wait)),
     })
 }
 
@@ -762,7 +765,7 @@ fn connection(shared: &Shared, mut stream: TcpStream) {
                 }) => {
                     let seen = seen.as_deref();
                     if answers.is_empty() {
-                        page_answer(shared, &mut stream, &name, seen, wait)
+                        page_answer(shared, &mut stream, &name, seen, wait.unwrap_or_default())
                     } else {
                         answered_page(shared, &mut stream, &name, &answers, seen, wait)
                     }
@@ -917,15 +920,16 @@ fn wait_until(
 }
 
 /// The answer for the page `name` with `answers`: the page itself, the page of that answer
-/// or an answer on demand. No text yet is no change: the first text is waited for, at most
-/// the longer of `wait` and [`Limits::first_text`]. `None`: the client went away.
+/// or an answer on demand. No text yet is no change. A `wait` that the request names is the
+/// longest time for the first text too; with none, that time is [`Limits::first_text`].
+/// `None`: the client went away.
 fn answered_page(
     shared: &Shared,
     stream: &mut TcpStream,
     name: &str,
     answers: &[(String, String)],
     seen: Option<&str>,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Option<Answer> {
     let published = listed(shared);
     if published.snapshot().page(name).is_none() {
@@ -937,8 +941,10 @@ fn answered_page(
         return Some(Answer::empty("503 Service Unavailable"));
     };
     let start = Instant::now();
-    let first = start + wait.max(shared.limits.first_text);
-    let answered = match (shared.sources.answers)(name, answers, first) {
+    let first = start + wait.unwrap_or(shared.limits.first_text);
+    let wait = wait.unwrap_or_default();
+    let asked_by = first.max(start + ASK_TIME);
+    let answered = match (shared.sources.answers)(name, answers, asked_by) {
         Ok(answered) => answered,
         Err(Unanswered::NoSuchPage) => return Some(Answer::no_such_page()),
         Err(Unanswered::NoPlace) => return Some(Answer::empty("503 Service Unavailable")),

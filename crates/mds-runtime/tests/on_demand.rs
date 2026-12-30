@@ -98,6 +98,7 @@ fn asked(
     wait: Duration,
 ) -> Result<PageAnswer, AskError> {
     let limits = AskLimits::default();
+    let wait = (!wait.is_zero()).then_some(wait);
     client::ask_page(&live.folder, page, answers, seen, wait, &limits)
 }
 
@@ -1104,6 +1105,40 @@ fn no_text_yet_is_no_change_and_is_said_after_the_time_of_a_first_text() {
     assert!(running.settle(LIMIT));
 }
 
+/// A `wait` that the request names, also zero, is the longest time for the first text too.
+#[test]
+fn a_named_wait_is_the_longest_time_for_the_first_text() {
+    let live = folder_of(&[("deploy", Q)]);
+    let mut setup = still(&live);
+    setup.address.first_text = Duration::from_secs(6);
+    let running = started(&live, setup);
+    live.holds("deploy.md", "mds read");
+    let held = live.checks.hold("deploy");
+    let within = Duration::from_secs(3);
+
+    for wait in [Duration::ZERO, Duration::from_secs(1)] {
+        let (limits, answers) = (AskLimits::default(), [("q", "a")]);
+        let began = Instant::now();
+        let late = client::ask_page(&live.folder, "deploy", &answers, None, Some(wait), &limits);
+        let took = began.elapsed();
+
+        assert!(
+            took >= wait && took < wait + within,
+            "{wait:?} took {took:?}"
+        );
+        let late = late.unwrap();
+        assert_eq!(late.shown, None);
+        let error = late.error.unwrap();
+        assert!(error.contains("the answer is not ready"), "{error}");
+        // A wait of zero makes the answer on demand too: its compile starts.
+        if wait.is_zero() {
+            held.entered();
+        }
+    }
+    held.open();
+    assert!(running.settle(LIMIT));
+}
+
 #[test]
 fn a_publisher_that_hangs_gives_an_answer_in_time() {
     let world = World::new();
@@ -1145,15 +1180,8 @@ fn a_publisher_that_hangs_gives_an_answer_in_time() {
     hung.entered();
 
     let limits = AskLimits::default();
-    let late = client::ask_page(
-        &site.folder,
-        "deploy",
-        &[("q", "a")],
-        None,
-        Duration::ZERO,
-        &limits,
-    )
-    .unwrap();
+    let late =
+        client::ask_page(&site.folder, "deploy", &[("q", "a")], None, None, &limits).unwrap();
 
     assert_eq!(late.shown, None);
     assert!(late.error.unwrap().contains("the answer is not ready"));

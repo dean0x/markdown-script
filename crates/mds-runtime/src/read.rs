@@ -388,7 +388,7 @@ fn first_text(
     let mut left = limits.first_text;
     // Each pass takes a pause at least, so the time ends the loop.
     loop {
-        let answer = client::ask_page(folder, name, answers, None, left, &limits.ask)?;
+        let answer = client::ask_page(folder, name, answers, None, Some(left), &limits.ask)?;
         if let Some(shown) = answer.shown {
             return Ok((shown, answer.error));
         }

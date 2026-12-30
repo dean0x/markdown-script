@@ -1667,7 +1667,7 @@ fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
         .map(|name| (*name, "v"))
         .collect();
     let ask = |answers: &[(&str, &str)]| {
-        client::ask_page(&held.folder, "a", answers, None, Duration::ZERO, &limits).unwrap_err()
+        client::ask_page(&held.folder, "a", answers, None, None, &limits).unwrap_err()
     };
 
     let error = ask(&large);

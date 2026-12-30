@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -779,4 +779,82 @@ fn a_fork_gets_a_typed_error_at_once() {
         reads(&library, "plain", &[]).text.contains("plain"),
         "the parent goes on"
     );
+}
+
+/// A source that holds each request until the gate opens, and then answers with `1`.
+fn held_source() -> (Server, Gate) {
+    let gate = Gate::default();
+    let held = gate.clone();
+    let server = Server::scripted(move |_| {
+        held.pass();
+        reply(
+            "200 OK",
+            &[("content-type", "application/json")],
+            r#"{"id":"1"}"#,
+        )
+    });
+    (server, gate)
+}
+
+#[test]
+fn a_slice_ends_in_its_time_while_the_first_text_is_not_there() {
+    for with_program in [false, true] {
+        let (server, gate) = held_source();
+        // Two questions, so the page of these answers is made on demand.
+        let template = format!(
+            "---\ndata:\n  v: {{url: '{}/{{{{ask.service}}}}/{{{{ask.env}}}}'}}\nask:\n  \
+             service: [billing, search]\n  env: [prod, test]\n---\nid {{{{v.id}}}}\n",
+            server.url("")
+        );
+        let live = folder(&[("deploy", &template)]);
+        allow(&live, "deploy");
+        let program = with_program.then(|| running(&live));
+        let compiled = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&compiled);
+        let probe: Probe = Arc::new(move |page| seen.lock().unwrap().push(page.to_owned()));
+        let (var, limits) = (variables(&live.world), ReadLimits::default());
+        let clock = live.clock.clone();
+        let library = Engine::open_probed(var, clock, live.folder.path(), limits, probe).unwrap();
+        // The compile of an answer has the name of its page.
+        let of_page = || {
+            let mine = compiled.lock().unwrap().len();
+            (mine, live.checks.of("deploy"))
+        };
+        let before = of_page();
+        let answers = [("service", "billing"), ("env", "prod")];
+        let within = Duration::from_secs(2);
+
+        for slice in [1000, 200, 1000, 200].map(Duration::from_millis) {
+            let began = Instant::now();
+            let got = library.wait_slice("deploy", &answers, None, slice);
+            let took = began.elapsed();
+            assert!(matches!(got, Ok(None)), "program: {with_program}: {got:?}");
+            assert!(
+                took < within,
+                "program: {with_program}: {slice:?} took {took:?}"
+            );
+        }
+        let began = Instant::now();
+        let got = library.wait("deploy", &answers, None, Duration::from_millis(1200));
+        let took = began.elapsed();
+        assert!(matches!(got, Ok(None)), "program: {with_program}: {got:?}");
+        assert!(
+            took < within,
+            "program: {with_program}: the wait took {took:?}"
+        );
+
+        // One answer on demand lived through all slices: one compile and one request.
+        let after = of_page();
+        assert_eq!(
+            (after.0 - before.0, after.1 - before.1),
+            if with_program { (0, 1) } else { (1, 0) },
+            "program: {with_program}"
+        );
+        assert_eq!(server.count(), 1, "program: {with_program}");
+        gate.open();
+        let got = reads(&library, "deploy", &answers);
+        assert!(got.text.contains("id 1"), "{}", got.text);
+        assert_eq!(server.count(), 1, "program: {with_program}");
+        drop(program);
+    }
 }

@@ -126,7 +126,7 @@ pub fn wait_page(
     wait: Duration,
     limits: &AskLimits,
 ) -> Result<PageAnswer, AskError> {
-    ask_page(folder, name, &[], seen, wait, limits)
+    ask_page(folder, name, &[], seen, Some(wait), limits)
 }
 
 /// Whether `answers` are at most [`MAX_ASKED`], each with a name, and each name one time.
@@ -140,8 +140,9 @@ pub(crate) fn good_answers(answers: &[(&str, &str)]) -> bool {
 }
 
 /// [`wait_page`] for the page with `answers`, each the name of a question and its value.
-/// The program can make the page for these answers alone, and it then waits for the first
-/// text for up to [`FIRST_TEXT`], also with a shorter `wait`.
+/// The program can make the page for these answers alone. A `wait` is then the longest
+/// time for the first text too, also a `wait` of zero; with `None`, the program waits for it
+/// for up to [`FIRST_TEXT`].
 ///
 /// # Errors
 ///
@@ -151,21 +152,22 @@ pub fn ask_page(
     name: &str,
     answers: &[(&str, &str)],
     seen: Option<&str>,
-    wait: Duration,
+    wait: Option<Duration>,
     limits: &AskLimits,
 ) -> Result<PageAnswer, AskError> {
     if !good_answers(answers) {
         return Err(AskError::BadAnswers);
     }
-    let wait = wait.min(MAX_WAIT);
+    let named = wait.map(|wait| wait.min(MAX_WAIT));
+    let wait = named.unwrap_or_default();
     let mut query: Vec<String> = answers
         .iter()
         .map(|(name, value)| format!("ask.{}={}", encoded(name), encoded(value)))
         .collect();
-    if !wait.is_zero() {
+    if let Some(wait) = named {
         let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
         query.push(format!("wait={seconds}"));
-        if let Some(seen) = seen {
+        if let Some(seen) = seen.filter(|_| !wait.is_zero()) {
             query.push(format!("seen={}", encoded(seen)));
         }
     }
@@ -173,10 +175,9 @@ pub fn ask_page(
     if !query.is_empty() {
         path = format!("{path}?{}", query.join("&"));
     }
-    let longest = if answers.is_empty() {
-        wait
-    } else {
-        wait.max(FIRST_TEXT)
+    let longest = match named {
+        None if !answers.is_empty() => FIRST_TEXT,
+        _ => wait,
     };
     let answer: PageAnswer = ask(folder, &path, longest, limits)?;
     if answer.page != name || !is_right(&answer) {

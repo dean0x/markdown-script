@@ -685,7 +685,7 @@ impl Shared {
     ) -> Given {
         // The protocol counts a wait in whole seconds: less than one is a look.
         let wait = if slice < SLICE { Duration::ZERO } else { slice };
-        let asked = client::ask_page(folder, name, answers, seen, wait, &self.limits.ask);
+        let asked = client::ask_page(folder, name, answers, seen, Some(wait), &self.limits.ask);
         match asked {
             Ok(answer) => {
                 *held(&self.silent) = None;
