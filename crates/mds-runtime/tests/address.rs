@@ -1533,7 +1533,12 @@ fn the_largest_page_fits_into_the_answer() {
     let largest = 64 * 1024 * 1024;
     let text = "\u{1}".repeat(largest);
     assert!(MAX_ANSWER_BYTES > 6 * largest as u64);
-    let alone = alone(Limits::default(), vec![view("a", &text)]);
+    // The size is the rule here, not the time: a busy machine gets more of it on both sides.
+    let limits = Limits {
+        answer_time: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let alone = alone(limits, vec![view("a", &text)]);
     let folder = alone.world.folder("notes");
     let limits = AskLimits {
         read: Duration::from_secs(60),
