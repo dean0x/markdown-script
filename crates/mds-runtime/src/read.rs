@@ -173,6 +173,36 @@ pub enum ReadError {
 }
 
 impl ReadError {
+    /// The code of the error, which each binding gives too: `mds::needs_value`, for
+    /// example. The specification lists the codes under "Error Codes".
+    ///
+    /// ```
+    /// use mds_runtime::ReadError;
+    ///
+    /// assert_eq!(ReadError::NoSuchPage.code(), "mds::no_such_page");
+    /// ```
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoAnswer { .. } | Self::NoProgram { .. } => "mds::no_answer",
+            Self::NeedsYes { .. } | Self::NeedsStart { .. } => "mds::needs_yes",
+            Self::NeedsValue { .. } => "mds::needs_value",
+            Self::Template { .. } => "mds::live_template",
+            Self::NoSuchPage => "mds::no_such_page",
+            Self::NotInLiveFolder => "mds::not_live_folder",
+            Self::Silent { program, .. } => match program {
+                Some(other) if other != PROGRAM => "mds::program_version",
+                _ => "mds::program_silent",
+            },
+            Self::BadAnswers => "mds::invalid_options",
+            Self::AnswersTooLarge => "mds::resource_limit",
+            Self::TooManyReaders => "mds::too_many_readers",
+            Self::State(_) => "mds::live_state",
+            Self::Closed => "mds::engine_closed",
+            Self::Forked => "mds::engine_forked",
+        }
+    }
+
     /// The version of the state that the page shows, when the error is one of a state.
     #[must_use]
     pub fn version(&self) -> Option<&str> {

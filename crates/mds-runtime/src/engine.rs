@@ -97,16 +97,8 @@ pub fn read_path_from(
     answers: &[(&str, &str)],
     limits: ReadLimits,
 ) -> Result<Reading, ReadError> {
-    let path = std::path::absolute(path).map_err(|_| ReadError::NotInLiveFolder)?;
-    let state = state_path(var)?;
-    let (folder, below) = folder_of(&state, &path)?;
-    let name = page_name(&below).ok_or(ReadError::NoSuchPage)?;
-    let engine = Engine::open_at(state, clock, &folder, limits, None)?;
-    let limit = engine.shared.limits.first_text;
-    engine
-        .shared
-        .wait_for(&name, answers, None, limit)?
-        .ok_or_else(no_text_in_time)
+    let (engine, page) = Engine::open_page_from(var, clock, path, limits)?;
+    engine.read(&page, answers)
 }
 
 fn no_text_in_time() -> ReadError {
@@ -237,6 +229,41 @@ impl Engine {
         Self::open_at(state, clock, folder.as_ref(), limits, Some(probe))
     }
 
+    /// The engine of the live folder that holds `path`, a template or a page file as for
+    /// [`read()`], and the page of `path` as [`Engine::read`] takes it. So a caller of
+    /// another language can read one page in slices, as [`read()`] does in one go.
+    ///
+    /// # Errors
+    ///
+    /// As [`read()`].
+    #[doc(hidden)]
+    pub fn open_page(path: impl AsRef<Path>) -> Result<(Self, String), ReadError> {
+        let var = |name: &str| std::env::var_os(name);
+        let limits = ReadLimits::default();
+        Self::open_page_from(var, Arc::new(SystemClock), path, limits)
+    }
+
+    /// [`Engine::open_page`] with the variables of `var`, the clock and `limits`.
+    ///
+    /// # Errors
+    ///
+    /// As [`read()`].
+    #[doc(hidden)]
+    pub fn open_page_from(
+        var: impl FnMut(&str) -> Option<OsString>,
+        clock: Arc<dyn Clock>,
+        path: impl AsRef<Path>,
+        limits: ReadLimits,
+    ) -> Result<(Self, String), ReadError> {
+        let path = std::path::absolute(path).map_err(|_| ReadError::NotInLiveFolder)?;
+        let state = state_path(var)?;
+        let (folder, below) = folder_of(&state, &path)?;
+        let name = page_name(&below).ok_or(ReadError::NoSuchPage)?;
+        let engine = Self::open_at(state, clock, &folder, limits, None)?;
+        // As a page file: a name can itself end as one does.
+        Ok((engine, format!("{name}.md")))
+    }
+
     fn open_at(
         state: PathBuf,
         clock: Arc<dyn Clock>,
@@ -357,7 +384,18 @@ impl Engine {
     ) -> Result<Option<Reading>, ReadError> {
         self.shared.ready()?;
         let slice = slice.min(SLICE);
-        self.shared.turn(&named(page)?, answers, seen, slice)
+        self.shared.slice(&named(page)?, answers, seen, slice)
+    }
+
+    /// Whether a call can go on: not after a close, and not in a child of a fork. It
+    /// takes no lock.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Closed`] and [`ReadError::Forked`].
+    #[doc(hidden)]
+    pub fn ready(&self) -> Result<(), ReadError> {
+        self.shared.ready()
     }
 
     /// [`Engine::close`] while other threads can still hold the engine: their calls end
@@ -631,19 +669,32 @@ impl Shared {
         let began = Instant::now();
         // Each pass takes a slice or a pause at least, so the limit ends the loop.
         loop {
-            let turn = Instant::now();
             let left = limit.saturating_sub(began.elapsed());
-            if let Some(reading) = self.turn(name, answers, seen, left.min(SLICE))? {
+            if let Some(reading) = self.slice(name, answers, seen, left.min(SLICE))? {
                 return Ok(Some(reading));
             }
-            let left = limit.saturating_sub(began.elapsed());
-            if left.is_zero() {
+            if began.elapsed() >= limit {
                 return Ok(None);
             }
-            if turn.elapsed() < PAUSE {
-                thread::sleep(PAUSE.min(left));
-            }
         }
+    }
+
+    /// One turn of at most `slice`. A turn that ends early with nothing, as while a
+    /// program ends, rests, so a loop of slices never runs hot.
+    fn slice(
+        &self,
+        name: &str,
+        answers: &[(&str, &str)],
+        seen: Option<&str>,
+        slice: Duration,
+    ) -> Result<Option<Reading>, ReadError> {
+        let began = Instant::now();
+        let got = self.turn(name, answers, seen, slice)?;
+        let took = began.elapsed();
+        if got.is_none() && took < PAUSE {
+            thread::sleep(PAUSE.min(slice.saturating_sub(took)));
+        }
+        Ok(got)
     }
 
     /// What a reader of the page `name` gets within `slice`: `None` while there is nothing
@@ -694,9 +745,6 @@ impl Shared {
                 let shown = answer.shown.filter(|shown| {
                     shown.state != Kind::Stopped && Some(shown.version.as_str()) != seen
                 });
-                if shown.is_none() && wait.is_zero() {
-                    thread::sleep(PAUSE.min(slice));
-                }
                 Ok(shown.map(|shown| (shown, why)))
             }
             // It ended meanwhile.

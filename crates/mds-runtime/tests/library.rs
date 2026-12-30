@@ -1039,3 +1039,127 @@ fn a_list_that_waits_for_another_answer_says_so_and_the_data_entry_is_named() {
     assert_eq!(uses(host), [(8, "{{ask.host}}")]);
     assert_eq!(server.count(), 0, "a request with no answer");
 }
+
+// ── For a binding ───────────────────────────────────────────────────────────
+
+#[test]
+fn each_error_has_the_code_of_its_fault() {
+    let (text, version) = (String::new(), String::new());
+    let silent = |program: Option<&str>| ReadError::Silent {
+        why: "no answer in time",
+        program: program.map(str::to_owned),
+    };
+    let none = (None, None);
+    let cases = [
+        (
+            ReadError::NoAnswer {
+                text: none.0.clone(),
+                version: none.1.clone(),
+            },
+            "mds::no_answer",
+        ),
+        (
+            ReadError::NoProgram {
+                text: none.0,
+                version: none.1,
+            },
+            "mds::no_answer",
+        ),
+        (
+            ReadError::NeedsYes {
+                text: text.clone(),
+                version: version.clone(),
+            },
+            "mds::needs_yes",
+        ),
+        (
+            ReadError::NeedsStart {
+                why: None,
+                text: text.clone(),
+                version: version.clone(),
+            },
+            "mds::needs_yes",
+        ),
+        (
+            ReadError::NeedsValue {
+                title: String::new(),
+                questions: Vec::new(),
+                why: None,
+                list: None,
+                text: text.clone(),
+                version: version.clone(),
+            },
+            "mds::needs_value",
+        ),
+        (
+            ReadError::Template {
+                why: None,
+                text,
+                version,
+            },
+            "mds::live_template",
+        ),
+        (ReadError::NoSuchPage, "mds::no_such_page"),
+        (ReadError::NotInLiveFolder, "mds::not_live_folder"),
+        (silent(None), "mds::program_silent"),
+        (
+            silent(Some(mds_runtime::client::PROGRAM)),
+            "mds::program_silent",
+        ),
+        (silent(Some("9.0.0")), "mds::program_version"),
+        (ReadError::BadAnswers, "mds::invalid_options"),
+        (ReadError::AnswersTooLarge, "mds::resource_limit"),
+        (ReadError::TooManyReaders, "mds::too_many_readers"),
+        (ReadError::State(String::new()), "mds::live_state"),
+        (ReadError::Closed, "mds::engine_closed"),
+        (ReadError::Forked, "mds::engine_forked"),
+    ];
+    for (error, code) in cases {
+        assert_eq!(error.code(), code, "{error:?}");
+    }
+}
+
+#[test]
+fn a_slice_that_ends_early_with_nothing_rests_but_not_past_its_time() {
+    let live = folder(&[("plain", "plain\n")]);
+    // A program holds the folder and has no address yet, as one that starts or ends.
+    let _held = live.folder.claim(Starter::Window).unwrap();
+    let library = engine(&live);
+    let second = Duration::from_secs(1);
+    let began = Instant::now();
+    let mut turns = 0;
+    while began.elapsed() < second {
+        let got = library.wait_slice("plain", &[], None, second);
+        assert!(matches!(got, Ok(None)), "{got:?}");
+        turns += 1;
+    }
+    assert!(turns <= 11, "{turns} turns in one second");
+
+    // The rest is not longer than the slice: 10 rests of 100 ms each take 1 s.
+    let library = engine(&live);
+    let began = Instant::now();
+    for _ in 0..10 {
+        let got = library.wait_slice("plain", &[], None, Duration::from_millis(1));
+        assert!(matches!(got, Ok(None)), "{got:?}");
+    }
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(600), "{took:?}");
+}
+
+#[test]
+fn the_opener_of_a_path_gives_the_engine_and_the_name_of_the_page() {
+    let live = folder(&[("ops/deploy", "deploy\n"), ("note.md", "a note\n")]);
+    for (file, part) in [
+        ("_templates/ops/deploy.mds", "deploy"),
+        ("ops/deploy.md", "deploy"),
+        // A name that ends as a page file does is the name of its page still.
+        ("_templates/note.md.mds", "a note"),
+    ] {
+        let (var, limits) = (variables(&live.world), ReadLimits::default());
+        let opened = Engine::open_page_from(var, live.clock.clone(), live.path(file), limits);
+        let (library, page) = opened.unwrap_or_else(|error| panic!("{file}: {error:?}"));
+        let got = library.wait(&page, &[], None, MINUTE).unwrap().unwrap();
+        assert!(got.text.contains(part), "{file}: {}", got.text);
+        assert!(library.ready().is_ok());
+    }
+}

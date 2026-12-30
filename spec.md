@@ -3198,6 +3198,18 @@ and I/O failures are described below the table.
 | `mds::token_budget` | The output estimate exceeds `build.token_budget` (§7.8): `<output>: token estimate of <estimate> exceeds the budget of <budget>`. See `budget_breach_keeps_old_output_and_does_not_write_a_sidecar_or_manifest`. | `mds build` | 5 / n/a | CLI |
 | `mds::filename_collision` | `options.modules` already contains the entry `filename` | WASM (surfaced through `@mdscript/mds`) | n/a | WASM, `@mdscript/mds` |
 | `mds::invalid_backend_result` | The selected backend returned a result of an unexpected shape | `@mdscript/mds` | n/a | `@mdscript/mds` |
+| `mds::no_answer` | A live page has no answer now, or its first text did not come in time | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::needs_yes` | A live page waits for a person: the owner of the computer gave no yes for what it sends, or the run of its folder does not permit it | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::needs_value` | A question of a live page has no answer, or a wrong one | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::live_template` | The template of a live page has an error. The message gives the reason | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::no_such_page` | The live folder has no page of this name | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::not_live_folder` | The path is in no live folder | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::program_version` | The program that keeps the live folder gives no answer that can be used, and it has another version than the library | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::program_silent` | The program that keeps the live folder gives no answer that can be used | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::too_many_readers` | The program that keeps the live folder has no place for one more reader that waits | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::live_state` | The live folder or its state can not be used. The message says why | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::engine_closed` | A call on a closed engine | read of a live page (`mds-runtime`) | n/a | Rust, Python |
+| `mds::engine_forked` | A call in a fork of the process that opened the engine | read of a live page (`mds-runtime`) | n/a | Rust, Python |
 
 CLI-authored errors that are not `MdsError`s — an unreadable, oversized or malformed
 `mds.json`, `mds init` refusing a `..` path — carry no `mds::` code, and they exit 1
