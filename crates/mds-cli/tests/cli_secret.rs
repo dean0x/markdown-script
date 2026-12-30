@@ -86,7 +86,11 @@ fn a_value_is_never_an_argument() {
     let joined = format!("KEY={VALUE}");
     let option = format!("--value={VALUE}");
     let v = VALUE;
-    let forms: [&[&str]; 14] = [
+    // Also with the value before the word `secret`.
+    let before = format!("KEY={VALUE}");
+    let forms: [&[&str]; 16] = [
+        &[&before, "secret", "set"],
+        &["help", v, "secret"],
         &["secret", "set", "KEY", v, "--for", API],
         &["secret", "set", "KEY", v],
         &["secret", "set", v],
@@ -111,11 +115,17 @@ fn a_value_is_never_an_argument() {
         assert!(errors.contains(HISTORY), "form {at}: {errors}");
         assert_eq!(secrets_file(&home), None, "form {at}");
     }
-    // Control: another command repeats the word that it does not take.
-    let home = Home::new();
-    let (code, _, errors) = piped(&home, &["build", "--nonsense-word"], b"");
-    assert_eq!(code, Some(2));
-    assert!(errors.contains("--nonsense-word"), "{errors}");
+    // Control: another command repeats the word that it does not take, also when a word
+    // of it is `secret`.
+    for args in [
+        &["build", "--nonsense-word"][..],
+        &["build", "secret", "--nonsense-word"],
+    ] {
+        let home = Home::new();
+        let (code, _, errors) = piped(&home, args, b"");
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(errors.contains("--nonsense-word"), "{errors}");
+    }
 }
 
 #[test]

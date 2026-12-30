@@ -34,17 +34,30 @@ pub(crate) enum SecretCommand {
     },
 }
 
-/// Whether the arguments `args` of this program ask for `mds secret` or for its help.
-pub(crate) fn is_asked(args: impl IntoIterator<Item = OsString>) -> bool {
+/// Whether an error about the arguments `args` of `program` can repeat a value of a
+/// secret: `secret` is one of them, and the first word that is no flag, or the word after
+/// `help`, is no other command. A value can stand before the word `secret`.
+pub(crate) fn can_repeat_a_value(
+    args: impl IntoIterator<Item = OsString>,
+    program: &clap::Command,
+) -> bool {
+    let args: Vec<OsString> = args.into_iter().collect();
     let mut words = args
-        .into_iter()
+        .iter()
         .filter(|word| !word.as_encoded_bytes().starts_with(b"-"));
-    let first = words.next();
-    let command = match first {
+    let first = match words.next() {
         Some(help) if help == "help" => words.next(),
         other => other,
     };
-    command.is_some_and(|command| command == "secret")
+    let of_another_command = first.is_some_and(|first| {
+        program
+            .get_subcommands()
+            .filter(|command| command.get_name() != "secret")
+            .any(|command| {
+                first == command.get_name() || command.get_all_aliases().any(|alias| first == alias)
+            })
+    });
+    !of_another_command && args.iter().any(|word| word == "secret")
 }
 
 /// Say that the arguments are wrong. It repeats none of them, since one may be a value.
@@ -551,15 +564,31 @@ mod tests {
     use super::*;
 
     fn asked(args: &[&str]) -> bool {
-        is_asked(args.iter().map(OsString::from))
+        let program = clap::Command::new("mds")
+            .subcommand(clap::Command::new("build").alias("compile"))
+            .subcommand(clap::Command::new("secret"));
+        can_repeat_a_value(args.iter().map(OsString::from), &program)
     }
 
     #[test]
-    fn the_command_is_the_first_word() {
-        assert!(asked(&["secret", "set"]));
-        assert!(asked(&["-q", "secret", "nonsense"]));
-        assert!(!asked(&["build", "secret"]));
-        assert!(!asked(&["--quiet"]));
+    fn only_another_command_keeps_the_words_of_an_error() {
+        for args in [
+            &["secret", "set"][..],
+            &["-q", "secret", "nonsense"],
+            &["typed", "secret"],
+            &["help", "typed", "secret"],
+            &["help", "secret"],
+        ] {
+            assert!(asked(args), "{args:?}");
+        }
+        for args in [
+            &["build", "secret"][..],
+            &["compile", "secret"],
+            &["help", "build", "secret"],
+            &["typed", "--quiet"],
+        ] {
+            assert!(!asked(args), "{args:?}");
+        }
     }
 
     #[test]

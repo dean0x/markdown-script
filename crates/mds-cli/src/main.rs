@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use miette::Result;
 
 mod build;
@@ -484,7 +484,7 @@ fn main() {
     output::exit(verdict)
 }
 
-/// Whether clap's error about these arguments can repeat a word of `mds secret`. A help
+/// Whether clap's error about these arguments can repeat a value of a secret. A help
 /// text repeats none.
 fn repeats_a_secret_word(err: &clap::Error) -> bool {
     use clap::error::ErrorKind;
@@ -494,7 +494,7 @@ fn repeats_a_secret_word(err: &clap::Error) -> bool {
             | ErrorKind::DisplayVersion
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
     );
-    !help && secret::is_asked(std::env::args_os().skip(1))
+    !help && secret::can_repeat_a_value(std::env::args_os().skip(1), &Cli::command())
 }
 
 /// The exit code of a command's result, its error reported first when it has one.
