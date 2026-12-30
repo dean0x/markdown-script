@@ -871,12 +871,22 @@ describe('a live page from Node.js', () => {
 
   // ── The documents ──────────────────────────────────────────────────────────
 
-  test('the first example of the README section runs against a started folder', WITH_CLI, async () => {
-    // A checkout on Windows can have CRLF line ends.
-    const readme = readFileSync(path.join(HERE, '..', 'README.md'), 'utf8').replaceAll('\r\n', '\n');
-    const section = readme.split('\n## Read a live page\n')[1];
+  // A checkout on Windows can have CRLF line ends.
+  const document = (...file) => readFileSync(path.join(HERE, ...file), 'utf8').replaceAll('\r\n', '\n');
+
+  function firstExample() {
+    const section = document('..', 'README.md').split('\n## Read a live page\n')[1];
     assert.ok(section, 'the README has no section "Read a live page"');
-    const example = section.split('```js\n')[1].split('\n```')[0];
+    return section.split('```js\n')[1].split('\n```')[0];
+  }
+
+  test('the document of the libraries holds the first example of the README', () => {
+    const libraries = document('..', '..', '..', 'docs', 'libraries.md');
+    assert.ok(libraries.includes(`\`\`\`js\n${firstExample()}\n\`\`\``), 'docs/libraries.md differs');
+  });
+
+  test('the first example of the README section runs against a started folder', WITH_CLI, async () => {
+    const example = firstExample();
     assert.ok(example.includes("from '@mdscript/mds';"), example);
     // The child has no package folder of its own: it takes the built entry.
     const script = example.replace("'@mdscript/mds'", JSON.stringify(PACKAGE));

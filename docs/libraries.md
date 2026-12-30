@@ -7,6 +7,7 @@ MDS runs in your app: as a plugin of a bundler, or as a library for JavaScript, 
 - [JavaScript and TypeScript](#javascript-and-typescript)
 - [Python](#python)
 - [Rust](#rust)
+- [Live pages](#live-pages)
 - [URL data entries in the libraries](#url-data-entries-in-the-libraries)
 
 | Library | Install | Needs |
@@ -190,6 +191,98 @@ match mds::compile_str_with_deps_opts(source, None, None, opts) {
 
 Each `AskQuestion` has `name` and `choices`. There is no `kind` field.
 `AskChoices` is `FreeText`, `List(Vec<String>)`, or `Pending` when the choice source needs an answer first.
+
+## Live pages
+
+A program in Python, Node.js or Rust can read a [live page](runtime.md) with no command.
+`read` gives one page. `Engine` reads many times and waits for the next version.
+Each example reads a page of the folder `notes` that has the question `team`.
+
+Python:
+
+```python
+import markdown_script as m
+
+page = m.read("notes/escalate.md", team="operations")
+print(page.text)
+
+with m.Engine.open("notes") as engine:
+    first = engine.read("escalate.md", team="operations")
+    later = engine.wait("escalate.md", {"team": "operations"}, seen=first.version, timeout=60)
+```
+
+Node.js:
+
+```js
+import { read, Engine } from '@mdscript/mds';
+
+const page = await read('notes/escalate.md', { ask: { team: 'operations' } });
+console.log(page.text);
+
+const engine = await Engine.open('notes');
+try {
+  const ask = { team: 'operations' };
+  const first = await engine.read('escalate.md', { ask });
+  const later = await engine.wait('escalate.md', { ask, seen: first.version, timeoutMs: 60_000 });
+  if (later) console.log(later.text);
+} finally {
+  await engine.close();
+}
+```
+
+Rust, with the crate `mds-runtime`:
+
+```rust
+use std::time::Duration;
+
+fn main() -> Result<(), mds_runtime::ReadError> {
+    let answers = [("team", "operations")];
+    let page = mds_runtime::read("notes/escalate.md", &answers)?;
+    println!("{}", page.text);
+
+    let engine = mds_runtime::Engine::open("notes")?;
+    let first = engine.read("escalate.md", &answers)?;
+    let minute = Duration::from_secs(60);
+    if let Some(later) = engine.wait("escalate.md", &answers, Some(&first.version), minute)? {
+        println!("{}", later.text);
+    }
+    engine.close();
+    Ok(())
+}
+```
+
+| What | Python | Node.js | Rust |
+|---|---|---|---|
+| Install | `pip install markdown-script` | `npm install @mdscript/mds` | `cargo add mds-runtime` |
+| One read | `read(path, team=...)` | `read(path, { ask })` | `read(path, &answers)` |
+| An engine of a folder | `Engine.open(folder)` | `Engine.open(folder)` | `Engine::open(folder)` |
+| Read a page | `engine.read(page, team=...)` | `engine.read(page, { ask })` | `engine.read(page, &answers)` |
+| Wait for a new version | `engine.wait(page, answers, seen=..., timeout=...)` | `engine.wait(page, { ask, seen, timeoutMs })` | `engine.wait(page, &answers, seen, limit)` |
+| Close | `engine.close()`, or `with` | `engine.close()` | `engine.close()`, or drop |
+| A page that you can use | `Reading` | `Reading` | `Reading` |
+| No answer now | `NoAnswerError` | `NoAnswerError` | `ReadError::NoAnswer` |
+| A person must act | `NeedsYesError` | `NeedsYesError` | `ReadError::NeedsYes`, `NeedsStart`, `NeedsSecret` |
+| A question needs a value | `NeedsValueError` | `NeedsValueError` | `ReadError::NeedsValue` |
+
+Each error has a code, for example `mds::no_such_page`. The [error codes](../spec.md#error-codes) list them.
+
+Use:
+
+- `read` for one read. With no program that keeps the folder, each call reads each address again.
+- `Engine` for many reads in one program of yours.
+- `mds start` for a program that runs all day, or for more than one reader. It keeps the folder,
+  and each library then asks it.
+
+With no program:
+
+- A question with no answer gives the error for a value that is needed. With a program, the same
+  read can give the page that lists the answers.
+- One engine holds at most 32 answers at one time and 100 values for them. It sends at most
+  200 requests for answers in 10 minutes.
+
+The limits of Node.js calls are in the [package README](../packages/mds/README.md#calls-signals-and-the-end-of-the-process).
+For the rest of each library, see [Python](../crates/mds-python/README.md#read-a-live-page) and
+[Node.js](../packages/mds/README.md#read-a-live-page).
 
 ## URL data entries in the libraries
 

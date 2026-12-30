@@ -995,6 +995,11 @@ def first_example() -> str:
     return section.split("```python\n", 1)[1].split("\n```", 1)[0]
 
 
+def test_the_document_of_the_libraries_holds_the_first_example_of_the_readme() -> None:
+    libraries = README.parents[2] / "docs" / "libraries.md"
+    assert f"```python\n{first_example()}\n```" in libraries.read_text(encoding="utf-8")
+
+
 def test_the_first_example_of_the_readme_runs_against_a_started_folder(
     mds_cli: Path, notes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
