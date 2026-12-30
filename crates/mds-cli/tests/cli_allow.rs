@@ -697,6 +697,149 @@ fn another_source_of_the_choices_is_shown_again() {
     assert!(!text.contains("entry `u`:"), "{text}");
 }
 
+/// Give a yes for all that the templates of the folder send now.
+fn yes_for_all(home: &Home) {
+    let live = home.live();
+    let pages = scan(&home.notes(), &Default::default()).pages;
+    let records: Vec<EntrySends> = list_pages(live.path(), &pages, &Unguarded)
+        .into_iter()
+        .flat_map(|page| page.sends.unwrap().records)
+        .collect();
+    give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+}
+
+/// The text of the question of `command`, which nothing can answer here.
+#[track_caller]
+fn question_of(home: &Home, command: &str) -> String {
+    let (code, text) = run(home.mds(&[command, "notes"]));
+    assert_eq!(code, Some(2), "{command}: {text}");
+    text
+}
+
+/// The start of each line about a value that goes on.
+const ALSO: &str = "A value of its answer also goes to";
+
+/// A request with a secret changes its path, and another one that was allowed sends a
+/// value of its answer: the question names the address that gets the new answer.
+#[test]
+fn the_question_names_each_allowed_address_that_gets_the_new_answer() {
+    let home = Home::new();
+    let pages = |path: &str| {
+        format!(
+            "---\ndata:\n  u: {{url: 'https://a.test/{path}', headers: {{x-key: {{secret: KEY, \
+             prefix: ''}}}}}}\n  e: {{url: 'https://c.test/{{{{u.id}}}}'}}\n---\n{{{{e.id}}}}\n"
+        )
+    };
+    home.template("pass", &pages("me"));
+    yes_for_all(&home);
+    home.template("pass", &pages("other"));
+
+    for command in ["allow", "start"] {
+        let text = question_of(&home, command);
+        assert!(
+            text.contains(
+                "\n      changed since your yes: the address\n      A value of its answer also \
+                 goes to https://c.test (entry `e`), which you allowed before.\n"
+            ),
+            "{command}: {text}"
+        );
+        assert!(!text.contains("entry `e`:"), "{command}: {text}");
+        assert_eq!(text.matches(ALSO).count(), 1, "{command}: {text}");
+    }
+}
+
+/// An address that gets the value through another entry is named too. A request that the
+/// question asks itself has no such line.
+#[test]
+fn the_question_names_an_address_that_gets_the_value_through_another_entry() {
+    let home = Home::new();
+    let pages = |path: &str, last: &str| {
+        format!(
+            "---\ndata:\n  u: {{url: 'https://a.test/{path}'}}\n  v: {{url: \
+             'https://b.test/{{{{u.id}}}}'}}\n  e: {{url: 'https://c.test/{last}{{{{v.id}}}}'}}\n\
+             ---\n{{{{e.id}}}}\n"
+        )
+    };
+    home.template("pass", &pages("me", ""));
+    yes_for_all(&home);
+    home.template("pass", &pages("other", ""));
+    let text = question_of(&home, "allow");
+    let line = |to: &str, entry: &str| {
+        format!("      {ALSO} https://{to} (entry `{entry}`), which you allowed before.\n")
+    };
+    let both = format!("{}{}", line("b.test", "v"), line("c.test", "e"));
+    assert!(text.contains(&both), "{text}");
+    assert_eq!(text.matches(ALSO).count(), 2, "{text}");
+
+    home.template("pass", &pages("other", "new/"));
+    let text = question_of(&home, "allow");
+    assert!(text.contains("entry `e`:"), "{text}");
+    assert!(text.contains(&line("b.test", "v")), "{text}");
+    assert_eq!(text.matches(ALSO).count(), 1, "{text}");
+}
+
+/// The request that takes the value is on other pages, in another file than the one that
+/// changed: the line names that file, one time. A page that is left out gives no line.
+#[test]
+fn the_question_names_a_request_of_another_page_that_takes_the_value() {
+    let home = Home::new();
+    let base = |path: &str| {
+        format!(
+            "---\ndata:\n  u: {{url: 'https://a.test/{path}'}}\n---\n@block body:\n{{{{u.id}}}}\n\
+             @end\n"
+        )
+    };
+    let child = |more: &str| {
+        format!(
+            "---\ndata:\n  e: {{url: 'https://c.test/{{{{u.id}}}}'}}\n{more}---\n@extends \
+             \"./_base.mds\"\n"
+        )
+    };
+    home.put("_templates/_base.mds", &base("me"));
+    home.template("one", "@extends \"./_base.mds\"\n");
+    home.template("two", &child(""));
+    home.put("_templates/three.mds", &child(""));
+    yes_for_all(&home);
+    home.put("_templates/_base.mds", &base("other"));
+
+    let text = question_of(&home, "allow");
+    let line = |file: &str| {
+        format!(
+            "      {ALSO} https://c.test (entry `e` from `_templates/{file}`), which you \
+             allowed before.\n"
+        )
+    };
+    assert!(text.contains(&line("two.mds")), "{text}");
+    assert!(text.contains(&line("three.mds")), "{text}");
+    assert!(!text.contains("entry `e`:"), "{text}");
+
+    // A page with a request that can get no yes is left out.
+    let post = "  p: {url: 'https://a.test/p', method: POST}\n";
+    home.template("two", &child(post));
+    home.put("_templates/three.mds", &child(post));
+    let text = question_of(&home, "allow");
+    assert!(text.contains("entry `u`"), "{text}");
+    assert!(!text.contains(ALSO), "{text}");
+}
+
+/// A request that takes no value of the one that changed has no line.
+#[test]
+fn a_request_that_takes_no_value_of_the_answer_is_not_named() {
+    let home = Home::new();
+    let pages = |path: &str| {
+        format!(
+            "---\ndata:\n  u: {{url: 'https://a.test/{path}'}}\n  w: {{url: 'https://b.test/w'}}\n  \
+             e: {{url: 'https://c.test/{{{{w.id}}}}'}}\n---\n{{{{u.id}}}} {{{{e.id}}}}\n"
+        )
+    };
+    home.template("pass", &pages("me"));
+    yes_for_all(&home);
+    home.template("pass", &pages("other"));
+    let text = question_of(&home, "allow");
+    assert!(text.contains("entry `u`:"), "{text}");
+    assert!(!text.contains(ALSO), "{text}");
+}
+
 /// A yes for a request that passes a value on, then a secret opens that value: the
 /// question shows the request again and says why, also after the yes to the secret.
 #[test]
