@@ -466,6 +466,16 @@ enum Head {
     Gone,
 }
 
+/// The most bytes of one write.
+const WRITE_BYTES: usize = 16 * 1024;
+
+/// The code of the system for "no memory for the network now". It has no `ErrorKind`.
+#[cfg(unix)]
+const NO_MEMORY: i32 = libc::ENOBUFS;
+/// `WSAENOBUFS`.
+#[cfg(windows)]
+const NO_MEMORY: i32 = 10055;
+
 /// Do `io` on a connection that does not block until it is done, its time ends, or the
 /// stop cuts the connection. No call waits in the system: on Windows a shutdown does not
 /// end a call that waits on another thread.
@@ -479,7 +489,10 @@ fn within<T>(
     while !cut.load(Ordering::SeqCst) && Instant::now() < deadline {
         match io() {
             Ok(done) => return Some(done),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(NO_MEMORY) =>
+            {
                 thread::sleep(pause);
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
@@ -789,10 +802,15 @@ fn connection(shared: &Shared, mut stream: TcpStream) {
 }
 
 /// Write `bytes` before `deadline`. `false`: the reader did not take them.
-fn send(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant, cut: &AtomicBool) -> bool {
+///
+/// A system with no memory for the network can refuse a write of which it took a part, and
+/// it does not say so. A small write makes that rare. The repeated bytes then push the end
+/// of the JSON out of the stated length, so no reader takes such an answer for a whole one.
+fn send(stream: &mut impl Write, mut bytes: &[u8], deadline: Instant, cut: &AtomicBool) -> bool {
     // Each pass writes a byte or ends.
     while !bytes.is_empty() {
-        match within(deadline, cut, || stream.write(bytes)) {
+        let next = &bytes[..bytes.len().min(WRITE_BYTES)];
+        match within(deadline, cut, || stream.write(next)) {
             Some(0) | None => return false,
             Some(written) => bytes = &bytes[written..],
         }
@@ -1078,6 +1096,52 @@ fn folder_answer(shared: &Shared) -> FolderAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection that takes at most `most` bytes of a write, and gives `error` for each
+    /// second write.
+    struct Busy {
+        taken: Vec<u8>,
+        calls: usize,
+        most: usize,
+        error: i32,
+    }
+
+    impl Write for Busy {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls % 2 == 1 {
+                return Err(std::io::Error::from_raw_os_error(self.error));
+            }
+            let taken = bytes.len().min(self.most);
+            self.taken.extend_from_slice(&bytes[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_system_with_no_memory_for_the_network_only_delays_an_answer() {
+        let body: Vec<u8> = (0..=250).cycle().take(40_000).collect();
+        let sent = |error, time| {
+            let mut busy = Busy {
+                taken: Vec::new(),
+                calls: 0,
+                most: 10_000,
+                error,
+            };
+            let deadline = Instant::now() + time;
+            let whole = send(&mut busy, &body, deadline, &AtomicBool::new(false));
+            (whole, busy.taken == body)
+        };
+
+        assert_eq!(sent(NO_MEMORY, Duration::from_secs(10)), (true, true));
+        // The controls: the time still ends it, and another error ends it at once.
+        assert_eq!(sent(NO_MEMORY, Duration::ZERO), (false, false));
+        assert_eq!(sent(9, Duration::from_secs(10)), (false, false));
+    }
 
     #[test]
     fn each_failed_accept_is_followed_by_a_pause() {
