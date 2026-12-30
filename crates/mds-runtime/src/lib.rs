@@ -1,11 +1,12 @@
-//! MDS (Markdown Script) compiler — safe file writes and private state for the command
+//! MDS (Markdown Script) compiler — live pages, and the safe file writes of the command
 //! line.
 //!
-//! This crate is the file writer of the `mds` program, and the private state that the
-//! program keeps for a folder, with the values of a live folder, the address that gives its
-//! pages to other programs of this computer, the client of that address and the call
-//! [`read()`] on top of it. It has no public API: each module is hidden, and it can change in
-//! any release. It writes to no standard stream.
+//! A Rust program reads a live page with [`read()`], and reads and waits many times with an
+//! [`Engine`]. Both give a [`Reading`] or a [`ReadError`]. These items are the public API.
+//!
+//! The crate also is the file writer of the `mds` program, and the private state that the
+//! program keeps for a folder. Each module is hidden, and it can change in any release. The
+//! crate writes to no standard stream.
 
 #[doc(hidden)]
 pub mod address;
