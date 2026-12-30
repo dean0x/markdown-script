@@ -351,7 +351,11 @@ fn the_line_of_a_list_counts_its_answer_pages_with_an_error() {
     for (bad, part) in [
         (&[][..], ""),
         (&["support"], "; 1 answer page has an error"),
-        (&["support", "sales"], "; 2 answer pages have an error"),
+        // `con` has no page, so its error is of an answer on demand: it is not counted.
+        (
+            &["support", "sales", "con"],
+            "; 2 answer pages have an error",
+        ),
     ] {
         let branches: String = bad
             .iter()
@@ -362,7 +366,7 @@ fn the_line_of_a_list_counts_its_answer_pages_with_an_error() {
         home.template(
             "escalate",
             &format!(
-                "---\nask:\n  team: [support, sales, ops]\ndata:\n  rota: ./rota.json\n---\n\
+                "---\nask:\n  team: [support, sales, ops, con]\ndata:\n  rota: ./rota.json\n---\n\
                  {branches}Call {{{{rota.name}}}}.\n"
             ),
         );
@@ -384,7 +388,12 @@ fn the_line_of_a_list_counts_its_answer_pages_with_an_error() {
 
         for team in bad {
             let page = format!("notes/escalate/team-{team}.md");
-            let (code, text, errors) = outputs(home.mds(&["read", &page]));
+            let ask = format!("team={team}");
+            let args: &[&str] = match *team {
+                "con" => &["read", "notes/escalate.md", "--ask", &ask],
+                _ => &["read", &page],
+            };
+            let (code, text, errors) = outputs(home.mds(args));
             assert_eq!((code, text.as_str()), (Some(1), ""), "{errors}");
             let lines: Vec<&str> = errors.lines().collect();
             assert_eq!(lines.len(), 2, "{errors}");
@@ -393,7 +402,9 @@ fn the_line_of_a_list_counts_its_answer_pages_with_an_error() {
                 "{errors}"
             );
             assert!(lines[1].starts_with("  "), "{errors}");
-            assert!(lines[1].contains("nmae"), "{errors}");
+            // Of an answer on demand, the error is its code alone.
+            let said = if *team == "con" { "mds::" } else { "nmae" };
+            assert!(lines[1].contains(said), "{errors}");
         }
         stopped(&home, start);
     }
