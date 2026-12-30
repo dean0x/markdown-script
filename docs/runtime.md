@@ -394,6 +394,8 @@ The program starts when you sign in to the computer, also after a restart. Befor
 If the program is killed, systemd on Linux and the Task Scheduler on Windows start it again.
 The program never asks a question. A new address or a changed request waits for `mds allow`.
 It is a copy of `mds` in the state folder. After an update of `mds`, run the command again.
+If the system refuses that start, the earlier version keeps its folders, or the command names each folder that is stopped.
+`mds status` says if the entry is missing or off, and the same command repairs this.
 `mds stop ./notes` stops the folder and turns this off.
 
 For the entry that `mds` adds to the system, and for the cases in which it adds none, see [start by itself](cli-reference.md#start-by-itself-after-a-restart).

@@ -533,11 +533,23 @@ the computer. Before that, it does not run. This is off for each folder until yo
   a changed request waits for `mds allow`.
 - The program is a copy of `mds` in the state folder of `mds`. An update or a removal of `mds`
   does not change it. After an update, run the command with `--autostart` again.
+- For a folder that starts by itself already, the command switches the entry on again, also
+  after `systemctl --user disable` or `launchctl disable`. If the entry is gone or old, the
+  command makes it again.
 - `mds stop` stops a folder and turns this off, also when no program runs. With the last folder,
   it removes the entry and the copy.
-- `mds status` shows which folders start by themselves, and why the last start of one failed.
+- `mds status` shows which folders start by themselves, if the entry is still there, and why the
+  last start of one failed.
 - If a window keeps the folder, stop that window first. `--autostart` does not go with
   `--allow-net`, which is for one run.
+
+If the system refuses the start, the folders that started by themselves before stay in the list:
+
+- After an update of `mds`, the command puts the earlier entry back. The earlier version keeps
+  its folders again, and the command says so.
+- If that fails too, the command names each folder that is stopped now. For each one, run
+  `mds start <folder> --autostart` again.
+- On macOS, the command can wait up to 25 seconds for the earlier program to end.
 
 `mds` adds one entry for your account and no other thing to the system:
 
@@ -557,12 +569,14 @@ The command registers nothing and says why in these cases:
 - `HOME` (on Windows `LOCALAPPDATA`) is not the folder of your account.
 - A path holds a character that the entry can not keep, for example `%` on Windows.
 - An entry with this name is there, and this state folder did not write it. It stays.
+- On Windows, the task is gone and its program still runs. Sign out of Windows, sign in again,
+  then run the command again.
 
 These are not tested: a sign-out, a restart of a real computer, a folder in Documents on macOS,
 and a Windows account that is not an administrator.
 
 Exit codes with `--autostart`: `0` when the folder starts by itself, also when it did before; `2`
-when it does not.
+when it does not, or when `mds` can not check the entry of a folder that it keeps already.
 
 ### `mds allow [FOLDER]`
 
@@ -586,15 +600,21 @@ Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed
 ### `mds stop [FOLDER]`
 
 Asks the program that keeps the folder to stop, and waits until it did. It also turns off the
-[start by itself](#start-by-itself-after-a-restart) of the folder, also when no program runs or
-the folder is gone. `-q`, `--quiet` hides the status line.
+[start by itself](#start-by-itself-after-a-restart) of the folder, also when no program runs, or
+the folder or a folder above it is gone. For a folder that is gone, type its path as before, or
+as `mds status` shows it. `-q`, `--quiet` hides the status line.
+
+With the last folder that starts by itself, it also removes the entry and the copy of the
+program. If the system refuses that, both stay and the command says why. Run `mds stop` again,
+for any folder that is there, to try once more.
 
 When no program keeps the folder any more, it also brings the exclude file of Git up to date:
 Git then reports each file again that is [not a live page now](runtime.md#make-a-live-page-ordinary-again).
 If that fails, the command prints why, and the exit code stays.
 
 Exit codes: `0` when the program stopped, or no program keeps the folder; `2` when it did not
-stop in 30 seconds, is another version of `mds`, or for a fault.
+stop in 30 seconds, is another version of `mds`, when the system refuses to remove the entry, or
+for a fault.
 
 ### `mds status [FOLDER]`
 
@@ -602,6 +622,16 @@ With a folder, shows the program that keeps it, each page with its state, what i
 the edits that were kept, and the addresses of the stored yes. With no folder, shows one line for
 each live folder that this computer knows. In both forms, it says if a folder starts by itself,
 and why its last start failed. It only reads. `--quiet` hides nothing of it.
+
+For a folder that is in the list of the start by itself, it says one of these:
+
+- It starts by itself after you restart the computer.
+- It does not start by itself now, because the entry of the system is missing or off. The line
+  names the command that repairs this.
+- `mds` can not check the entry, with the reason.
+
+On macOS and Linux, `mds status` reads files only. On macOS it does not see an agent that
+`launchctl disable` switched off. On Windows it asks the Task Scheduler for the task.
 
 Exit codes: `0` when the status was read, also if a page has an error or no program runs; `2`
 when it could not be read, for example when the program of the folder gives no answer.
