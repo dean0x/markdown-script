@@ -385,7 +385,8 @@ enum Commands {
     /// Keep the pages of a folder current in this window until Ctrl-C
     ///
     /// The folder holds templates in `_templates/`, and `mds` keeps one page for each.
-    /// A person must say yes, at a terminal, before a template reads a network address.
+    /// Before a template reads a network address, a person must say yes at a terminal, or
+    /// `--allow-net` must name the address for this run.
     #[command(
         after_help = "Examples:\n  mds start                                Keep the pages of the current folder\n  mds start notes                          Keep the pages of notes/\n  mds start notes --allow-net api.example  Allow one address for this run; ask and store nothing\n  mds start notes --autostart              Start notes/ by itself after you restart the computer"
     )]

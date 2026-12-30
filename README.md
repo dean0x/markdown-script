@@ -172,7 +172,7 @@ A live page is a Markdown file that `mds` keeps current. Your agents read it as 
 npx @mdscript/mds start ./notes
 ```
 
-In a folder with no template, `mds` offers an example page with the Node.js versions that get security fixes. It asks before it reads the network. Then `notes/node.md` stays current while the command runs. Each page says until when it is good, or on which day it was confirmed, so an old page does not look new. See [live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md).
+In a folder with no template, `mds` offers an example page with the Node.js versions that get security fixes. It asks before it reads the network. Then `notes/node.md` stays current while the command runs. A current page says until when it is good, or on which day it was confirmed. So a reader can see an old page, also after a crash. A page with no answer says so. See [live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md).
 
 ## Go deeper
 

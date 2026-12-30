@@ -30,11 +30,11 @@ debug-panics = []
 
 [dependencies]
 base64 = "=0.23.1"
-mds = { package = "mds-core", path = "../mds-core", version = "0.14.0" }
+mds = { package = "mds-core", path = "../mds-core", version = "0.15.0" }
 # The sender of URL data entries for `mds build --allow-net`.
-mds-fetch = { path = "../mds-fetch", version = "0.14.0" }
+mds-fetch = { path = "../mds-fetch", version = "0.15.0" }
 # The file writer, and the escapes of a line of text.
-mds-runtime = { path = "../mds-runtime", version = "0.14.0" }
+mds-runtime = { path = "../mds-runtime", version = "0.15.0" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
