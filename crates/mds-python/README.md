@@ -191,7 +191,7 @@ A read raises an error, and gives no text to use, in these cases:
 | Error | The page | Attributes |
 |---|---|---|
 | `NoAnswerError` | has no answer now. Read it again later | `text`, `version` (each can be `None`) |
-| `NeedsYesError` | waits for a person: `mds allow`, or a new start of the folder | `reason` (`"yes"` or `"start"`), `why`, `text`, `version` |
+| `NeedsYesError` | waits for a person: `mds allow`, a new start of the folder, or `mds secret set` | `reason` (`"yes"`, `"start"` or `"secret"`), `why`, `text`, `version` |
 | `NeedsValueError` | needs an answer to a question | `title`, `questions`, `why`, `list`, `text`, `version` |
 
 ```python

@@ -267,6 +267,7 @@ fn allow(folder: &Folder, review: &Review, quiet: bool) -> Result<(), MdsError> 
     if !quiet {
         ewriteln!("Allowed.");
     }
+    review.tell_missing_secrets(&live);
     Ok(())
 }
 

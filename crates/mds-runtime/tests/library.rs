@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use mds::list_sends_virtual_fs;
+use mds::{list_sends_virtual_fs, SecretValue};
 use mds_runtime::client::AskLimits;
 use mds_runtime::engine::{read_path_from, Probe};
 use mds_runtime::folder::{Running, Setup};
 use mds_runtime::read::{read_from, ReadLimits};
+use mds_runtime::secrets::SecretStore;
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::{LiveFolder, Starter};
 use mds_runtime::trust::{self, give, PersonAtTerminal};
@@ -1162,4 +1163,40 @@ fn the_opener_of_a_path_gives_the_engine_and_the_name_of_the_page() {
         assert!(got.text.contains(part), "{file}: {}", got.text);
         assert!(library.ready().is_ok());
     }
+}
+
+/// An engine that keeps its folder itself waits for the secret of a page, and sees it
+/// with no new open. The sender of an engine does not know the certificate of the server
+/// of this test, so no request with the value goes.
+#[test]
+fn an_engine_sees_a_secret_that_is_set_after_its_open() {
+    let (server, _) = Server::secure(|_| reply("200 OK", &[], "{}"));
+    let url = format!("https://127.0.0.1:{}", server.port);
+    let live = folder(&[(
+        "keyed",
+        &format!(
+            "---\ndata:\n  k:\n    url: '{url}/k'\n    headers: {{authorization: {{secret: KEY, \
+             prefix: ''}}}}\n---\n{{{{k.id}}}}\n"
+        ),
+    )]);
+    allow(&live, "keyed");
+    let library = engine(&live);
+    comes(&library, "keyed.md", |read| {
+        matches!(read, Err(ReadError::NeedsSecret { .. })).then_some(())
+    });
+
+    let to = mds_runtime::secrets::https_origin(&url).unwrap();
+    let value = SecretValue::new("invented".to_owned()).unwrap();
+    SecretStore::beside(&live.folder)
+        .set_secret("KEY", &to, value, None)
+        .unwrap();
+    live.clock.pass(3);
+    comes(&library, "keyed.md", |read| {
+        matches!(read, Err(ReadError::NoAnswer { .. })).then_some(())
+    });
+    let heads = server.heads();
+    assert!(
+        heads.iter().all(|head| !head.contains("authorization")),
+        "a request went"
+    );
 }

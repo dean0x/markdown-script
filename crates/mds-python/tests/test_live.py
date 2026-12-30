@@ -405,6 +405,27 @@ def test_a_page_with_an_address_and_no_yes_sends_nothing(notes: Path, server: Se
     assert server.paths == []
 
 
+def test_a_page_that_needs_a_secret_gives_the_command_that_a_person_runs(
+    mds_cli: Path, notes: Path, tmp_path: Path
+) -> None:
+    keyed = (
+        "---\ndata:\n  k:\n    url: 'https://a.test/k'\n"
+        "    headers: {authorization: {secret: KEY, prefix: 'Bearer '}}\n---\n{{k.id}}\n"
+    )
+    template(notes, "keyed", keyed)
+    allow(mds_cli, notes, tmp_path)
+
+    with m.Engine.open(notes) as engine:
+        error = fails(m.NeedsYesError, "mds::needs_yes", lambda: engine.read("keyed"))
+
+    assert error.reason == "secret"
+    assert error.why == (
+        "The secret `KEY` is not set. A person must run "
+        "`mds secret set KEY --for https://a.test` in a terminal."
+    )
+    assert error.text and error.why in error.text and is_version(error.version)
+
+
 def test_an_address_that_the_run_does_not_list_needs_a_new_start(
     mds_cli: Path, notes: Path, tmp_path: Path, server: Server, other: Server
 ) -> None:

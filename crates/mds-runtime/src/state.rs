@@ -333,6 +333,7 @@ impl StateFolder {
                 state,
                 all: self.live.clone(),
                 yes_reads: AtomicU64::new(0),
+                secret_reads: AtomicU64::new(0),
             }),
         )
     }
@@ -418,6 +419,7 @@ impl StateFolder {
             state,
             all: self.live.clone(),
             yes_reads: AtomicU64::new(0),
+            secret_reads: AtomicU64::new(0),
         })
     }
 
@@ -444,6 +446,7 @@ impl StateFolder {
             state,
             all: self.live.clone(),
             yes_reads: AtomicU64::new(0),
+            secret_reads: AtomicU64::new(0),
         })
     }
 }
@@ -477,6 +480,7 @@ pub struct LiveFolder {
     all: Dir,
     /// The reads of the yes file, which the tests count.
     yes_reads: AtomicU64,
+    secret_reads: AtomicU64,
 }
 
 impl fmt::Debug for LiveFolder {
@@ -506,6 +510,7 @@ impl LiveFolder {
                 identity,
             },
             yes_reads: AtomicU64::new(0),
+            secret_reads: AtomicU64::new(0),
         })
     }
 
@@ -529,6 +534,17 @@ impl LiveFolder {
     #[must_use]
     pub fn yes_reads(&self) -> u64 {
         self.yes_reads.load(Ordering::SeqCst)
+    }
+
+    /// How often the secrets were read from the disk for this folder.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn secret_reads(&self) -> u64 {
+        self.secret_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn count_secret_read(&self) {
+        self.secret_reads.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn count_yes_read(&self) {

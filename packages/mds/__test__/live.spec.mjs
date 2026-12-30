@@ -369,6 +369,26 @@ describe('a live page from Node.js', () => {
     assert.deepEqual(server.paths, []);
   });
 
+  test('a page that needs a secret gives the command that a person runs', WITH_YES, async () => {
+    template(
+      'keyed',
+      "---\ndata:\n  k:\n    url: 'https://a.test/k'\n    headers: {authorization: {secret: KEY, prefix: 'Bearer '}}\n---\n{{k.id}}\n",
+    );
+    await allow();
+    const engine = await Engine.open(notes);
+
+    const error = await fails(NeedsYesError, 'mds::needs_yes', engine.read('keyed'));
+    await engine.close();
+
+    assert.equal(error.reason, 'secret');
+    assert.equal(
+      error.why,
+      'The secret `KEY` is not set. A person must run `mds secret set KEY --for https://a.test` in a terminal.',
+    );
+    assert.ok(error.text.includes(error.why), error.text);
+    assert.ok(isVersion(error.version), error.version);
+  });
+
   test('an address that the run does not list needs a new start', WITH_CLI, async () => {
     const server = await serve();
     const other = await serve();

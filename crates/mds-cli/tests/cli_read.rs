@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use live_support::{
-    answers_from, outputs, remote, replies, run, server, started, stopped, until, Home,
+    answers_from, outputs, remote, replies, run, server, started, stopped, until, Home, KEYED,
 };
 use net_listener::{answer, Server};
 
@@ -171,6 +171,30 @@ fn a_page_that_needs_a_yes_exits_7() {
     let (code, out, _) = read(&home, &["notes/in.md"]);
     assert_eq!(code, Some(0));
     assert!(out.contains("id seven"), "{out}");
+    stopped(&home, start);
+}
+
+/// A page that waits for a secret exits 7 too, with the command that a person runs. The
+/// status says it as well.
+#[test]
+fn a_page_that_needs_a_secret_exits_7_with_the_command() {
+    const WHY: &str = "The secret `KEY` is not set. A person must run `mds secret set KEY \
+                       --for https://a.test` in a terminal.";
+    let home = Home::new();
+    home.template("keyed", KEYED);
+    home.allow_all();
+    let start = started(&home);
+    assert_eq!(
+        refused(&home, &["notes/keyed.md"], 7),
+        format!(
+            "notes/keyed.md: needs a secret before it reads a network address. A program must \
+             not set it for a person.\n  {WHY}\n"
+        )
+    );
+    let (code, status, _) = outputs(home.mds(&["status", "notes"]));
+    assert_eq!(code, Some(0), "{status}");
+    let line = format!("  notes/keyed.md: needs a secret: {WHY}\n");
+    assert!(status.contains(&line), "{status}");
     stopped(&home, start);
 }
 

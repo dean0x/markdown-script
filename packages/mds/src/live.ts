@@ -65,17 +65,18 @@ export class NoAnswerError extends Error implements MdsError {
 
 /**
  * A live page waits for a person. `reason` is `yes` when the owner of the computer gave
- * no yes for what the page sends, and `start` when the run of its folder does not permit
- * the page; `why` then says why.
+ * no yes for what the page sends, `start` when the run of its folder does not permit the
+ * page, and `secret` when a secret that the page sends is not set. For the last two, `why`
+ * says more: for a secret, with the command that a person runs.
  */
 export class NeedsYesError extends Error implements MdsError {
   readonly code = 'mds::needs_yes';
-  readonly reason: 'yes' | 'start';
+  readonly reason: 'yes' | 'start' | 'secret';
   readonly why: string | null;
   readonly text: string;
   readonly version: string;
 
-  constructor(message: string, state: State & { reason: 'yes' | 'start'; why: string | null }) {
+  constructor(message: string, state: State & { reason: 'yes' | 'start' | 'secret'; why: string | null }) {
     super(message);
     this.name = 'NeedsYesError';
     this.reason = state.reason;
@@ -192,7 +193,7 @@ function typed(error: unknown): unknown {
   if (code !== 'mds::needs_yes' && code !== 'mds::needs_value') return error;
   if (!isText(text) || !isText(version) || !isTextOrNull(why)) return wrong();
   if (code === 'mds::needs_yes') {
-    if (reason !== 'yes' && reason !== 'start') return wrong();
+    if (reason !== 'yes' && reason !== 'start' && reason !== 'secret') return wrong();
     return new NeedsYesError(message, { reason, why, text, version });
   }
   if (!isText(title) || !isTextOrNull(list)) return wrong();

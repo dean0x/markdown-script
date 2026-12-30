@@ -197,6 +197,7 @@ fn attributes(error: &ReadError) -> Option<Option<Json>> {
     let mut all = match error {
         ReadError::NeedsYes { .. } => json!({ "reason": "yes", "why": null }),
         ReadError::NeedsStart { why, .. } => json!({ "reason": "start", "why": why }),
+        ReadError::NeedsSecret { why, .. } => json!({ "reason": "secret", "why": why }),
         ReadError::NeedsValue {
             title,
             questions,

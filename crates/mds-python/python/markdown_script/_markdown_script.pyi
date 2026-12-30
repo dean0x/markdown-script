@@ -357,11 +357,12 @@ class NeedsYesError(MdsError):
     """A live page waits for a person (``mds::needs_yes``).
 
     ``reason`` is ``"yes"`` when the owner of the computer gave no yes for what the page
-    sends, and ``"start"`` when the run of its folder does not permit the page; ``why``
-    then says why.
+    sends, ``"start"`` when the run of its folder does not permit the page, and
+    ``"secret"`` when a secret that the page sends is not set. For the last two, ``why``
+    says more: for a secret, with the command that a person runs.
     """
 
-    reason: Literal["yes", "start"]
+    reason: Literal["yes", "start", "secret"]
     why: str | None
     text: str
     version: str

@@ -21,6 +21,7 @@ use mds_fetch::{Driven, Driver};
 use crate::notes::Notes;
 use crate::page::Source;
 use crate::refresh::{Given, Mark};
+use crate::secrets::Needed;
 use crate::snapshot::{Files, Noted, PageFiles, Sights};
 use crate::trust::{self, Check, Grant};
 
@@ -136,6 +137,7 @@ impl Work {
 /// What one round gave.
 pub(crate) enum Round {
     NeedsYes(Vec<EntrySends>),
+    NeedsSecret(Vec<Needed>),
     Refused(trust::Refused),
     Missing(Vec<Request>),
     Done(Box<CompileResult>),
@@ -417,6 +419,15 @@ fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round,
         Check::Allowed => {}
         Check::Needs(needs) => return Ok(Round::NeedsYes(needs)),
         Check::Refused(refused) => return Ok(Round::Refused(refused)),
+    }
+    // The yes comes first: a page with none names no command for a secret.
+    match work.grant.missing_secrets(&sends) {
+        Some(needed) if needed.is_empty() => {}
+        Some(needed) => return Ok(Round::NeedsSecret(needed)),
+        None => {
+            let why = "the secrets can not be read now".to_owned();
+            return Ok(Round::Unstarted(why));
+        }
     }
 
     let mut options = CompileOptions::default();

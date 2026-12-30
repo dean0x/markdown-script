@@ -87,6 +87,8 @@ pub(super) enum Standing {
     NeedsYes,
     /// The list of the run does not permit the page; why.
     NeedsStart(String),
+    /// A secret that the page sends is not set; what a person has to do.
+    NeedsSecret(String),
     NeedsValue,
     NoAnswer(String),
     Broken(String),
@@ -105,6 +107,7 @@ fn standing(view: Option<&PageView>, not_written: Option<&String>) -> Standing {
         Some(State::Now { .. } | State::Old { .. }) => Standing::Live,
         Some(State::NeedsYes { .. }) => Standing::NeedsYes,
         Some(State::NeedsStart { .. }) => Standing::NeedsStart(why()),
+        Some(State::NeedsSecret { .. }) => Standing::NeedsSecret(why()),
         Some(State::NeedsAnswers { .. }) => Standing::NeedsValue,
         Some(State::NoAnswer { .. }) => Standing::NoAnswer(why()),
         Some(State::Broken(_)) => Standing::Broken(why()),
@@ -163,6 +166,11 @@ impl Lines<'_> {
             ),
             Standing::NeedsStart(why) => ewriteln!(
                 "{}: needs a new start: {}.",
+                safe_inline(&page),
+                safe_inline(why)
+            ),
+            Standing::NeedsSecret(why) => ewriteln!(
+                "{}: needs a secret. {} A program must not do this for them.",
                 safe_inline(&page),
                 safe_inline(why)
             ),

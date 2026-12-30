@@ -256,7 +256,7 @@ def read_live(path: pathlib.Path) -> str:
         _ = (uses, more, title, listed, err.why, err.text, err.version)
         return ""
     except markdown_script.NeedsYesError as err:
-        reason = assert_type(err.reason, Literal["yes", "start"])
+        reason = assert_type(err.reason, Literal["yes", "start", "secret"])
         return reason + err.version
     except markdown_script.NoAnswerError as err:
         return assert_type(err.text, str | None) or ""

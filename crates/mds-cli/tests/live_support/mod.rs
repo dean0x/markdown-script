@@ -384,6 +384,12 @@ pub fn replies(body: String) -> Server {
     })
 }
 
+/// A page whose entry `k` sends the secret `KEY` to `a.test`, and whose entry `u` sends a
+/// value of that answer to `b.test`. No address of the two resolves.
+pub const KEYED: &str = "---\ndata:\n  k:\n    url: 'https://a.test/k'\n    headers: \
+                         {authorization: {secret: KEY, prefix: 'Bearer '}}\n  u: {url: \
+                         'https://b.test/u/{{k.id}}'}\n---\n{{u.id}}\n";
+
 /// `mds start notes`, run until its pages are reported.
 #[track_caller]
 pub fn started(home: &Home) -> Run {

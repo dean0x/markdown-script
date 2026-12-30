@@ -69,9 +69,9 @@ impl Raise for ReadError {
             ReadError::NoAnswer { .. } | ReadError::NoProgram { .. } => {
                 NoAnswerError::new_err(message.clone())
             }
-            ReadError::NeedsYes { .. } | ReadError::NeedsStart { .. } => {
-                NeedsYesError::new_err(message.clone())
-            }
+            ReadError::NeedsYes { .. }
+            | ReadError::NeedsStart { .. }
+            | ReadError::NeedsSecret { .. } => NeedsYesError::new_err(message.clone()),
             ReadError::NeedsValue { .. } => NeedsValueError::new_err(message.clone()),
             _ => MdsError::new_err(message.clone()),
         };
@@ -93,6 +93,10 @@ fn set_state(py: Python<'_>, pyerr: &PyErr, error: &ReadError) -> PyResult<()> {
         }
         ReadError::NeedsStart { why, .. } => {
             inst.setattr("reason", "start")?;
+            inst.setattr("why", why.as_deref())?;
+        }
+        ReadError::NeedsSecret { why, .. } => {
+            inst.setattr("reason", "secret")?;
             inst.setattr("why", why.as_deref())?;
         }
         ReadError::NeedsValue {

@@ -13,6 +13,7 @@ use crate::page::{
     safe_label, Body, Broken, Cause, Confirmed, Good, Kept, Left, Reason, State, CRASH_CODE,
 };
 use crate::refresh::{Fault, ValueError};
+use crate::secrets::Needed;
 use crate::store::{CacheRefused, Full};
 use crate::text::safe_inline;
 
@@ -20,6 +21,8 @@ const NEEDS_YES: &str =
     "This page waits for a yes of the owner of this computer. Do not give it for them.";
 const NEEDS_START: &str = "This page waits for a new start of its live folder by the owner of \
                            this computer. Do not start it for them.";
+const NEEDS_SECRET: &str =
+    "This page waits for a secret of the owner of this computer. Do not set it for them.";
 const START: &str = "LIVE.md says how a person starts it.";
 
 /// The text of the file of a page in `state`, made from the template `template`.
@@ -39,6 +42,9 @@ pub(crate) fn notice(state: &State) -> (String, Option<&Body>) {
         State::NoAnswer { cause } => (no_answer(cause), None),
         State::NeedsYes { kept } => waiting(NEEDS_YES, "the yes", kept.as_ref()),
         State::NeedsStart { kept } => waiting(NEEDS_START, "the new start", kept.as_ref()),
+        State::NeedsSecret { needs } => {
+            (format!("{NEEDS_SECRET}\n{}", Needed::why_all(needs)), None)
+        }
         State::Broken(error) => (broken(error), None),
         State::Stopped { since, kept } => match kept {
             Some(Kept { body, old: fault }) => {

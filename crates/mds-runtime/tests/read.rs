@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use mds::{list_sends_virtual_fs, AllowItem};
+use mds::{list_sends_virtual_fs, AllowItem, SecretValue};
 use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
 use mds_runtime::read::{
     holding_folder, read_from, Freshness, ReadError, ReadLimits, Reading, FIRST_READ,
 };
 use mds_runtime::refresh::Clock as _;
+use mds_runtime::secrets::SecretStore;
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
 use mds_runtime::trust::{give, Grant, PersonAtTerminal};
@@ -158,42 +159,55 @@ fn only_a_run_with_a_list_that_names_an_address_needs_a_new_start() {
     assert_eq!(server.count(), 0);
 }
 
-/// No yes and no list gives a secret to a live page, so the page asks for neither: it says
-/// that its template is the cause.
+/// A page with a secret waits for the yes first, and names no command before it. Then it
+/// waits for the secret, and says the command that a person runs; with both origins when
+/// the secret is set for another one.
 #[test]
-fn a_page_with_a_secret_waits_for_no_person_and_names_the_secret() {
-    let other = AllowItem::parse("http://127.0.0.1:1").unwrap();
-    for listed in [false, true] {
-        let live = Folder::new();
-        live.template(
-            "keyed",
-            "---\ndata:\n  k:\n    url: 'https://127.0.0.1:2/k'\n    headers: {authorization: \
-             {secret: KEY, prefix: ''}}\n---\n{{k.id}}\n",
-        );
-        let mut setup = still(&live);
-        if listed {
-            let items = std::slice::from_ref(&other);
-            setup.grant = Some(Grant::for_run(items, &[]).unwrap());
-        }
-        let running = live.start_with(setup);
-        looked(&running);
+fn a_page_waits_for_the_yes_and_then_for_its_secret() {
+    const RUN: &str = "A person must run `mds secret set KEY --for https://127.0.0.1:2` in a \
+                       terminal.";
+    let live = Folder::new();
+    live.template(
+        "keyed",
+        "---\ndata:\n  k:\n    url: 'https://127.0.0.1:2/k'\n    headers: {authorization: \
+         {secret: KEY, prefix: ''}}\n---\n{{k.id}}\n",
+    );
+    let running = live.start_with(still(&live));
+    looked(&running);
+    match fails(&live, "keyed.md", &[]) {
+        ReadError::NeedsYes { text, .. } => assert!(!text.contains("mds secret"), "{text}"),
+        other => panic!("before the yes: {other:?}"),
+    }
 
-        match fails(&live, "keyed.md", &[]) {
-            ReadError::Template {
-                why: Some(why),
+    let needs_secret = |why_first: &str| {
+        looked(&running);
+        let error = fails(&live, "keyed.md", &[]);
+        assert_eq!(error.code(), "mds::needs_yes");
+        let why = format!("{why_first} {RUN}");
+        match error {
+            ReadError::NeedsSecret {
+                why: Some(found),
                 text,
                 ..
             } => {
-                assert_eq!(
-                    why,
-                    "This version can not give a secret to a live page (secret `KEY`). Take it \
-                     out of the template."
-                );
-                assert!(text.contains("mds::live_refused"), "{text}");
+                assert_eq!(found, why);
+                assert!(text.contains(&why), "{text}");
+                assert!(text.contains("Do not set it for them."), "{text}");
             }
-            other => panic!("listed: {listed}: {other:?}"),
+            other => panic!("after the yes: {other:?}"),
         }
-    }
+    };
+    allow(&live, "keyed");
+    needs_secret("The secret `KEY` is not set.");
+
+    let secrets = SecretStore::beside(&live.folder);
+    let other = mds_runtime::secrets::https_origin("https://other.example").unwrap();
+    let value = SecretValue::new("invented".to_owned()).unwrap();
+    secrets.set_secret("KEY", &other, value, None).unwrap();
+    needs_secret(
+        "The secret `KEY` is set for https://other.example, and the page sends it to \
+         https://127.0.0.1:2.",
+    );
 }
 
 #[test]

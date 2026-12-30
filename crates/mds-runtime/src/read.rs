@@ -120,6 +120,14 @@ pub enum ReadError {
         text: String,
         version: String,
     },
+    /// The yes covers the page, and a secret that it sends is not set for the origin of
+    /// its request. Only a person can set it.
+    NeedsSecret {
+        /// The command that the person runs.
+        why: Option<String>,
+        text: String,
+        version: String,
+    },
     /// A question of the page has no answer, or a wrong one.
     NeedsValue {
         /// The first heading of the template, as its source has it, else the name of the
@@ -185,7 +193,9 @@ impl ReadError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NoAnswer { .. } | Self::NoProgram { .. } => "mds::no_answer",
-            Self::NeedsYes { .. } | Self::NeedsStart { .. } => "mds::needs_yes",
+            Self::NeedsYes { .. } | Self::NeedsStart { .. } | Self::NeedsSecret { .. } => {
+                "mds::needs_yes"
+            }
             Self::NeedsValue { .. } => "mds::needs_value",
             Self::Template { .. } => "mds::live_template",
             Self::NoSuchPage => "mds::no_such_page",
@@ -210,6 +220,7 @@ impl ReadError {
             Self::NoAnswer { version, .. } | Self::NoProgram { version, .. } => version.as_deref(),
             Self::NeedsYes { version, .. }
             | Self::NeedsStart { version, .. }
+            | Self::NeedsSecret { version, .. }
             | Self::NeedsValue { version, .. }
             | Self::Template { version, .. } => Some(version),
             _ => None,
@@ -223,6 +234,7 @@ impl ReadError {
             Self::NoAnswer { text, .. } | Self::NoProgram { text, .. } => text.as_deref(),
             Self::NeedsYes { text, .. }
             | Self::NeedsStart { text, .. }
+            | Self::NeedsSecret { text, .. }
             | Self::NeedsValue { text, .. }
             | Self::Template { text, .. } => Some(text),
             _ => None,
@@ -236,6 +248,7 @@ impl fmt::Display for ReadError {
             Self::NoAnswer { .. } => f.write_str("the page has no answer now"),
             Self::NeedsYes { .. } => f.write_str("the page needs a yes"),
             Self::NeedsStart { .. } => f.write_str("the page needs a new start of its folder"),
+            Self::NeedsSecret { .. } => f.write_str("the page needs a secret"),
             Self::NeedsValue { questions, why, .. } => {
                 let names = questions.iter().map(|question| question.name.as_str());
                 let names = names.collect::<Vec<_>>().join(", ");
@@ -277,6 +290,7 @@ impl fmt::Debug for ReadError {
             Self::NoAnswer { .. } => "NoAnswer",
             Self::NeedsYes { .. } => "NeedsYes",
             Self::NeedsStart { .. } => "NeedsStart",
+            Self::NeedsSecret { .. } => "NeedsSecret",
             Self::NeedsValue { .. } => "NeedsValue",
             Self::Template { .. } => "Template",
             Self::NoSuchPage => "NoSuchPage",
@@ -475,6 +489,7 @@ fn no_text(kind: Kind, name: &str, shown: ShownPage, why: Option<String>) -> Rea
     match kind {
         Kind::NeedsYes => ReadError::NeedsYes { text, version },
         Kind::NeedsStart => ReadError::NeedsStart { why, text, version },
+        Kind::NeedsSecret => ReadError::NeedsSecret { why, text, version },
         Kind::NeedsValue => ReadError::NeedsValue {
             title: title.unwrap_or_else(|| name.to_owned()),
             questions,

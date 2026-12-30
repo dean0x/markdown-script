@@ -16,10 +16,11 @@
 use std::fmt;
 use std::io;
 
-use mds::{AllowItem, CheckedUrl, EntrySends, FixedText, Method, Origin, SentSource};
+use mds::{AllowItem, CheckedUrl, EntrySends, FixedText, Method, Origin, Secret, SentSource};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::is_own_address;
+use crate::secrets::{Needed, One, SecretStore};
 use crate::state::{try_read_private, wait_for_lock, write_json, LiveFolder, StateError};
 use crate::text::{io_cause, safe_inline};
 
@@ -32,6 +33,9 @@ const MAX_RECORDS: usize = 1024;
 /// The most origins of a yes and of the list of one run: the most that one policy of the
 /// core holds. A yes with more would stop each page of the folder.
 const MAX_ORIGINS: usize = 64;
+/// The most secrets that the pages of a folder name: the most that one policy of the core
+/// holds.
+const MAX_SECRETS: usize = 16;
 
 /// The statement that a person at a terminal answered. The check of the terminal is the
 /// work of the caller.
@@ -60,22 +64,6 @@ pub enum Refused {
     Method { method: Method, origin: Origin },
     /// The origin is the address of this program.
     OwnAddress { origin: Origin },
-    /// The requests need the secrets `names`, and a live page has none.
-    Secret { names: Vec<String> },
-}
-
-impl Refused {
-    /// Why the records `needs`, which no yes covers, can get none: they need a secret.
-    #[must_use]
-    pub fn for_secrets(needs: &[EntrySends]) -> Option<Self> {
-        let mut names: Vec<String> = Vec::new();
-        for name in needs.iter().flat_map(|record| &record.secrets) {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-        (!names.is_empty()).then_some(Self::Secret { names })
-    }
 }
 
 impl fmt::Display for Refused {
@@ -109,12 +97,6 @@ impl fmt::Display for Refused {
                 f,
                 "The address {} is the address of this program. It can not be a source.",
                 safe_inline(origin)
-            ),
-            Self::Secret { names } => write!(
-                f,
-                "This version can not give a secret to a live page (secret `{}`). Take it out \
-                 of the template.",
-                safe_inline(names.join("`, `"))
             ),
         }
     }
@@ -193,6 +175,18 @@ pub struct Grant {
     records: Vec<EntrySends>,
     /// The list of a run with `--allow-net`; `None` for the stored yes.
     run: Option<Vec<AllowItem>>,
+    /// The secrets that the records name, for the policy of this grant.
+    secrets: SecretsTaken,
+}
+
+/// The secrets that a grant took.
+#[derive(Clone, PartialEq)]
+pub(crate) enum SecretsTaken {
+    /// The grant took none: its policy gets its secrets from its host.
+    No,
+    /// They could not be read.
+    Unread,
+    Read(Vec<One>),
 }
 
 impl fmt::Debug for Grant {
@@ -232,6 +226,7 @@ impl Grant {
         Ok(Self {
             records: read_yes(folder)?.unwrap_or_default(),
             run: None,
+            secrets: SecretsTaken::No,
         })
     }
 
@@ -241,6 +236,7 @@ impl Grant {
         Self {
             records: Vec::new(),
             run: None,
+            secrets: SecretsTaken::No,
         }
     }
 
@@ -313,9 +309,11 @@ impl Grant {
             }
             records.push(any_text);
         }
+        within_secrets(&records)?;
         Ok(Self {
             records,
             run: Some(items.to_vec()),
+            secrets: SecretsTaken::No,
         })
     }
 
@@ -362,17 +360,109 @@ impl Grant {
             .collect()
     }
 
-    /// Whether the yes of `folder` still is the one of this grant. The yes of one run
-    /// does not change.
+    /// Whether the yes of `folder` and the secrets that it names still are those of this
+    /// grant. The yes of one run does not change.
     pub(crate) fn look(&self, folder: &LiveFolder) -> OnDisk {
-        if self.run.is_some() {
+        if self.run.is_none() {
+            match read_yes(folder) {
+                Ok(records) if records.as_deref().unwrap_or_default() == self.records => {}
+                Ok(_) => return OnDisk::Other,
+                Err(_) => return OnDisk::Unread,
+            }
+        }
+        self.look_secrets(folder)
+    }
+
+    /// [`Grant::look`] for the secrets alone. A grant whose records name none reads no
+    /// file.
+    pub(crate) fn look_secrets(&self, folder: &LiveFolder) -> OnDisk {
+        if self.secrets == SecretsTaken::No || secret_names(&self.records).is_empty() {
             return OnDisk::Same;
         }
-        match read_yes(folder) {
-            Ok(records) if records.as_deref().unwrap_or_default() == self.records => OnDisk::Same,
-            Ok(_) => OnDisk::Other,
-            Err(_) => OnDisk::Unread,
+        match self.read_secrets(folder) {
+            SecretsTaken::Unread => OnDisk::Unread,
+            now if now == self.secrets => OnDisk::Same,
+            _ => OnDisk::Other,
         }
+    }
+
+    /// The grant with the secrets of now that its records name: for its policy, and for
+    /// the looks before each send.
+    #[must_use]
+    pub fn with_secrets(self, folder: &LiveFolder) -> Self {
+        let secrets = self.read_secrets(folder);
+        Self { secrets, ..self }
+    }
+
+    fn read_secrets(&self, folder: &LiveFolder) -> SecretsTaken {
+        let names = secret_names(&self.records);
+        if names.is_empty() {
+            return SecretsTaken::Read(Vec::new());
+        }
+        folder.count_secret_read();
+        match SecretStore::beside(folder).secrets_named(&names) {
+            Ok(secrets) => SecretsTaken::Read(secrets),
+            Err(_) => SecretsTaken::Unread,
+        }
+    }
+
+    pub(crate) fn taken(&self) -> &SecretsTaken {
+        &self.secrets
+    }
+
+    /// The secrets of the policy with the records `records`: each that was taken and that
+    /// a record names for its origin.
+    pub(crate) fn policy_secrets(&self, records: &[EntrySends]) -> Vec<Secret> {
+        let SecretsTaken::Read(secrets) = &self.secrets else {
+            return Vec::new();
+        };
+        secrets
+            .iter()
+            .filter(|one| {
+                records
+                    .iter()
+                    .any(|record| record.origin == one.origin && record.secrets.contains(&one.name))
+            })
+            // The store holds only what the core takes.
+            .filter_map(|one| Secret::new(&one.name, one.value.clone(), one.origin.clone()).ok())
+            .collect()
+    }
+
+    /// The secrets that a page with the records `sends` needs and that are not set for
+    /// their origin, each once, of the secrets that [`Grant::with_secrets`] took; none
+    /// when it did not run. `None`: the secrets can not be read now.
+    #[must_use]
+    pub fn missing_secrets(&self, sends: &[EntrySends]) -> Option<Vec<Needed>> {
+        let secrets = match &self.secrets {
+            SecretsTaken::No => return Some(Vec::new()),
+            SecretsTaken::Read(secrets) => secrets,
+            SecretsTaken::Unread => return secret_names(sends).is_empty().then(Vec::new),
+        };
+        let mut needed: Vec<Needed> = Vec::new();
+        for record in sends {
+            for name in &record.secrets {
+                let set = secrets.iter().find(|one| one.name == *name);
+                if set.is_some_and(|one| one.origin == record.origin) {
+                    continue;
+                }
+                let one = Needed {
+                    name: name.clone(),
+                    origin: record.origin.clone(),
+                    set_for: set.map(|one| one.origin.clone()),
+                };
+                if !needed.contains(&one) {
+                    needed.push(one);
+                }
+            }
+        }
+        Some(needed)
+    }
+
+    /// A page with the records `sends` is a secret page: a request of it carries a secret,
+    /// itself or in a value of another entry. A page with no address is none.
+    pub(crate) fn secret_page(&self, sends: &[EntrySends]) -> bool {
+        let list = [sends, &self.records].concat();
+        sends.iter().any(|record| carries_secret(record, &list))
     }
 
     /// Whether a request of entries with the records `sends` carries a secret of the
@@ -448,6 +538,7 @@ pub fn give(
     if records.len() > MAX_RECORDS {
         return Err(too_many_records());
     }
+    within_secrets(&records)?;
     let mut origins: Vec<&Origin> = Vec::new();
     for record in &records {
         if !origins.contains(&&record.origin) {
@@ -468,6 +559,27 @@ pub fn give(
 pub fn remove(folder: &LiveFolder) -> Result<(), TrustError> {
     let _lock = wait_for_lock(&folder.state_file("yes.lock"))?;
     write_yes(folder, &[])
+}
+
+/// The names of the secrets of `records`, each once.
+fn secret_names(records: &[EntrySends]) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in records.iter().flat_map(|record| &record.secrets) {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn within_secrets(records: &[EntrySends]) -> Result<(), TrustError> {
+    if secret_names(records).len() > MAX_SECRETS {
+        return Err(TrustError::TooMany {
+            limit: MAX_SECRETS,
+            what: "secrets",
+        });
+    }
+    Ok(())
 }
 
 fn too_many_records() -> TrustError {

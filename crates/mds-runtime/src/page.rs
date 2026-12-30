@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mds::{CompiledOutput, Date, MdsError, OnFault, Origin};
 
 use crate::refresh::{Fault, ValueError};
+use crate::secrets::Needed;
 use crate::text::safe_inline;
 
 /// How long a page that decides is good after the last read of the local files, when
@@ -304,6 +305,11 @@ pub enum State {
     NeedsStart {
         kept: Option<Kept>,
     },
+    /// The yes covers the page, and a secret that it sends is not set for the origin of
+    /// its request. It shows no earlier text.
+    NeedsSecret {
+        needs: Vec<Needed>,
+    },
     Broken(Broken),
     Stopped {
         since: SystemTime,
@@ -350,6 +356,7 @@ impl State {
                 Cow::Owned(format!("{}\0{}", left.question, left.choice).into_bytes()),
             ),
             Self::NeedsStart { kept } => (9, kept_text(kept)),
+            Self::NeedsSecret { needs } => (10, Cow::Owned(Needed::why_all(needs).into_bytes())),
         };
         mds::sha256_hex(&[b"mds page 1\0", &[kind], &content])
     }

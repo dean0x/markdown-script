@@ -6,7 +6,7 @@ mod live_support;
 #[allow(dead_code)]
 mod net_listener;
 
-use live_support::{remote, run, server, Home};
+use live_support::{remote, run, server, Home, KEYED};
 use mds_runtime::folder::{list_pages, scan};
 use mds_runtime::publisher::Guard;
 use mds_runtime::trust::{give, PersonAtTerminal};
@@ -127,26 +127,27 @@ fn a_request_that_no_yes_permits_is_left_out_and_the_others_are_asked() {
     assert!(!text.contains("  https://a.test\n"), "{text}");
 }
 
+/// A request with a secret is asked like each other one: the question names the secret
+/// with its origin, also at a value that the secret opens. With no terminal nothing is
+/// stored.
 #[test]
-fn a_record_with_a_secret_is_not_asked() {
+fn the_question_names_each_secret_with_its_origin() {
     let home = Home::new();
-    home.template(
-        "keyed",
-        "---\ndata:\n  k:\n    url: 'https://127.0.0.1:1/k'\n    \
-         headers: {authorization: {secret: KEY, prefix: ''}}\n---\n{{k.id}}\n",
-    );
+    home.template("keyed", KEYED);
     let before = home.files();
     let (code, text) = run(home.mds(&["allow", "notes"]));
-    assert_eq!(code, Some(0), "{text}");
-    assert!(
-        text.contains(
-            "_templates/keyed.mds: This version can not give a secret to a live page (secret \
-             `KEY`). Take it out of the template.\n"
-        ),
-        "{text}"
-    );
-    assert!(text.contains("Nothing new to allow."), "{text}");
-    assert!(!text.contains(ALLOW), "{text}");
+    assert_eq!(code, Some(2), "{text}");
+    for line in [
+        "    _templates/keyed.mds, entry `k`: the request sends the address and the headers \
+         in the template, with your secret `KEY` for https://a.test.\n",
+        "    _templates/keyed.mds, entry `u`: the request sends the address and the headers \
+         in the template, with a value from the entry `k` of `_templates/keyed.mds` \
+         (https://a.test), which your secret `KEY` opens.\n",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    assert!(text.contains(NOT_A_TERMINAL), "{text}");
+    assert!(!text.contains("mds secret"), "{text}");
     assert_eq!(home.files(), before);
 }
 
@@ -214,6 +215,8 @@ fn remove_takes_the_yes_and_needs_no_terminal() {
 mod at_a_terminal {
     use super::*;
     use live_support::{outputs, stopped, until, On, Terminal};
+    use mds::SecretValue;
+    use mds_runtime::secrets::{https_origin, SecretStore};
     use std::fs;
     use std::path::Path;
     use std::process::Command;
@@ -284,6 +287,63 @@ mod at_a_terminal {
             let origin = format!("http://127.0.0.1:{}", server.port);
             assert_eq!(home.allowed(), [origin], "{typed:?}");
         }
+    }
+
+    /// After the yes, a person sees the command for each secret that is not set for its
+    /// origin. Control: with the secret set there is none.
+    #[test]
+    fn a_yes_names_the_command_for_each_missing_secret() {
+        const RUN: &str = "A person must run `mds secret set KEY --for https://a.test` in a \
+                           terminal.";
+        let other = "The secret `KEY` is set for https://c.test, and the page sends it to \
+                     https://a.test.";
+        for (set_for, says) in [
+            (None, Some("The secret `KEY` is not set.")),
+            (Some("https://c.test"), Some(other)),
+            (Some("https://a.test"), None),
+        ] {
+            let home = Home::new();
+            home.template("keyed", KEYED);
+            if let Some(set_for) = set_for {
+                let to = https_origin(set_for).unwrap();
+                let value = SecretValue::new("invented".to_owned()).unwrap();
+                SecretStore::beside(&home.live())
+                    .set_secret("KEY", &to, value, None)
+                    .unwrap();
+            }
+            let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+            terminal.answer("y\n");
+            let (code, text) = terminal.run.finish();
+            assert_eq!(code, Some(0), "{text}");
+            let text = text.replace('\r', "");
+            match says {
+                Some(says) => {
+                    let line = format!("Allowed.\n{says} {RUN}\n");
+                    assert!(text.ends_with(&line), "{set_for:?}: {text}");
+                }
+                None => assert!(text.ends_with("Allowed.\n"), "{text}"),
+            }
+        }
+    }
+
+    /// `mds start` asks too, names the command after the yes, and its window says that the
+    /// page waits for the secret.
+    #[test]
+    fn a_start_names_the_command_and_the_page_waits_for_the_secret() {
+        let home = Home::new();
+        home.template("keyed", KEYED);
+        let mut terminal = Terminal::start(home.mds(&["start", "notes"]), On::Both);
+        terminal.answer("y\n");
+        let text = terminal.run.wait("Ctrl-C stops it").replace('\r', "");
+        const WHY: &str = "The secret `KEY` is not set. A person must run `mds secret set \
+                           KEY --for https://a.test` in a terminal.";
+        assert!(text.contains(&format!("Allowed.\n{WHY}\n")), "{text}");
+        let line =
+            format!("notes/keyed.md: needs a secret. {WHY} A program must not do this for them.");
+        assert!(text.contains(&line), "{text}");
+        let (code, stop) = live_support::run(home.mds(&["stop", "notes"]));
+        assert_eq!(code, Some(0), "{stop}");
+        terminal.run.finish();
     }
 
     #[test]

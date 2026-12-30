@@ -7,6 +7,7 @@ use mds::{BadAnswer, CheckedUrl, CompiledOutput, Date, Origin, TransportFailure}
 use mds_runtime::notice::page_text;
 use mds_runtime::page::{Broken, Compiled, Held, PageValue, Refused, Source, State};
 use mds_runtime::refresh::{Fault, ValueError};
+use mds_runtime::secrets::{https_origin, Needed};
 use mds_runtime::store::{CacheRefused, Full};
 
 /// 2026-12-28T12:00:00Z.
@@ -200,6 +201,57 @@ fn a_page_that_waits_with_its_text_says_the_time_of_its_values() {
              LIVE.md says how a person starts it.\nOLD: The value below is from \
              2026-12-28T13:00:00Z.\n\nYes\n\n{FOOTER}\n"
         )
+    );
+}
+
+/// A page that waits for a secret shows no text of before, and gives the command that a
+/// person runs.
+#[test]
+fn a_page_that_waits_for_a_secret_gives_its_command() {
+    let need = |name: &str, host: &str, set_for: Option<&str>| {
+        let origin = |host: &str| https_origin(&format!("https://{host}")).unwrap();
+        Needed {
+            name: name.to_owned(),
+            origin: origin(host),
+            set_for: set_for.map(origin),
+        }
+    };
+    let waits = State::NeedsSecret {
+        needs: vec![
+            need("KEY", "a.example", None),
+            need("OTHER", "b.example", Some("c.example")),
+        ],
+    };
+    assert_eq!(
+        page_text(&waits, TEMPLATE),
+        only(
+            "This page waits for a secret of the owner of this computer. Do not set it for \
+             them.\nThe secret `KEY` is not set. A person must run `mds secret set KEY --for \
+             https://a.example` in a terminal. The secret `OTHER` is set for \
+             https://c.example, and the page sends it to https://b.example. A person must run \
+             `mds secret set OTHER --for https://b.example` in a terminal."
+        )
+    );
+    let one = State::NeedsSecret {
+        needs: vec![need("KEY", "a.example", None)],
+    };
+    assert_ne!(waits.version(), one.version());
+    let State::Stopped { kept: None, .. } = one.stopped(at(0)) else {
+        panic!("a stopped page keeps no text");
+    };
+}
+
+/// An address with brackets is quoted in the command.
+#[test]
+fn a_command_quotes_an_address_that_a_shell_would_read() {
+    let need = Needed {
+        name: "KEY".to_owned(),
+        origin: https_origin("https://[::1]:9").unwrap(),
+        set_for: None,
+    };
+    assert_eq!(
+        need.command(),
+        "mds secret set KEY --for \"https://[::1]:9\""
     );
 }
 
@@ -434,7 +486,7 @@ fn each_fault_has_one_fixed_reason() {
         (ValueError::Stale, "the yes of this folder changed"),
         (
             ValueError::Unread,
-            "the yes of this folder can not be read now",
+            "the yes or a secret of this folder can not be read now",
         ),
         (ValueError::NotNamed, "no page asked for this value"),
         (
@@ -634,7 +686,10 @@ fn a_value_that_was_not_asked_for_says_why_and_not_that_its_source_is_silent() {
         gate
     };
     for (fault, why) in [
-        (Fault::Unread, "the yes of this folder can not be read now"),
+        (
+            Fault::Unread,
+            "the yes or a secret of this folder can not be read now",
+        ),
         (Fault::Window, "the folder sent too many requests"),
     ] {
         let old = page_text(&state("Yes\n", false, &[kept(fault)], HOUR), TEMPLATE);

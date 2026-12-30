@@ -35,6 +35,61 @@ pub struct Listed {
     pub origin: Origin,
 }
 
+/// A secret that a request of a page needs and that is not set for its origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Needed {
+    pub name: String,
+    pub origin: Origin,
+    /// The origin that the secret of this name is set for, when it is another one.
+    pub set_for: Option<Origin>,
+}
+
+impl Needed {
+    /// What a person has to do, in whole sentences; with both origins when the secret of
+    /// this name is set for another one.
+    #[must_use]
+    pub fn why(&self) -> String {
+        let name = safe_inline(&self.name);
+        let is = match &self.set_for {
+            None => format!("The secret `{name}` is not set."),
+            Some(other) => format!(
+                "The secret `{name}` is set for {}, and the page sends it to {}.",
+                safe_inline(other),
+                safe_inline(&self.origin)
+            ),
+        };
+        format!("{is} A person must run `{}` in a terminal.", self.command())
+    }
+
+    /// [`Needed::why`] of each of `needed`.
+    #[must_use]
+    pub fn why_all(needed: &[Self]) -> String {
+        let each: Vec<String> = needed.iter().map(Self::why).collect();
+        each.join(" ")
+    }
+
+    /// The command that a person runs to set it.
+    #[must_use]
+    pub fn command(&self) -> String {
+        let origin = self.origin.to_string();
+        // Each shell reads these characters as they are; others, such as the brackets of
+        // an address, need quotes.
+        let plain = origin
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".:/-_".contains(c));
+        let origin = if plain {
+            origin
+        } else {
+            format!("\"{origin}\"")
+        };
+        format!(
+            "mds secret set {} --for {}",
+            safe_inline(&self.name),
+            safe_inline(origin)
+        )
+    }
+}
+
 /// Why the secrets were not read or changed. No text holds a value.
 #[derive(Debug)]
 pub enum SecretError {
@@ -106,6 +161,14 @@ pub(crate) struct One {
     pub(crate) name: String,
     pub(crate) origin: Origin,
     pub(crate) value: SecretValue,
+}
+
+impl PartialEq for One {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.origin == other.origin
+            && self.value.expose_for_send() == other.value.expose_for_send()
+    }
 }
 
 /// Why the file gives no secrets.
@@ -202,7 +265,7 @@ impl SecretStore {
     /// # Errors
     ///
     /// [`SecretError`]. Then nothing is changed.
-    pub fn set(
+    pub fn set_secret(
         &self,
         name: &str,
         origin: &Origin,
@@ -218,7 +281,7 @@ impl SecretStore {
             origin: origin.clone(),
             value,
         };
-        self.change(|secrets| {
+        self.change_secrets(|secrets| {
             let there = secrets.iter().position(|one| one.name == name);
             match (there.and_then(|at| secrets.get(at)), replaces) {
                 (Some(one), None) => return Err(SecretError::There(one.origin.clone())),
@@ -243,8 +306,8 @@ impl SecretStore {
     /// # Errors
     ///
     /// [`SecretError`]. Then nothing is changed.
-    pub fn remove(&self, name: &str) -> Result<(), SecretError> {
-        self.change(|secrets| {
+    pub fn remove_secret(&self, name: &str) -> Result<(), SecretError> {
+        self.change_secrets(|secrets| {
             let before = secrets.len();
             secrets.retain(|one| one.name != name);
             if secrets.len() == before {
@@ -254,9 +317,30 @@ impl SecretStore {
         })
     }
 
+    /// The secrets of the names `names`, as they are now. A file that is not one to use
+    /// gives none.
+    ///
+    /// # Errors
+    ///
+    /// The system can not read the file now.
+    pub(crate) fn secrets_named(&self, names: &[&str]) -> io::Result<Vec<One>> {
+        let failed = |cause: String| io::Error::other(cause);
+        let Some(root) = root_at(&self.root).map_err(|error| failed(error.to_string()))? else {
+            return Ok(Vec::new());
+        };
+        match read(&root) {
+            Ok(secrets) => Ok(secrets
+                .into_iter()
+                .filter(|one| names.contains(&one.name.as_str()))
+                .collect()),
+            Err(Fault::Not(_)) => Ok(Vec::new()),
+            Err(Fault::Now(cause)) => Err(failed(cause)),
+        }
+    }
+
     /// Read, change and write the file under its lock. No file that a write left behind
     /// keeps a value after it.
-    fn change(
+    fn change_secrets(
         &self,
         change: impl FnOnce(&mut Vec<One>) -> Result<(), SecretError>,
     ) -> Result<(), SecretError> {

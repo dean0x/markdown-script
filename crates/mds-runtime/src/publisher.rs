@@ -61,11 +61,12 @@ use crate::question::asks_of;
 use crate::refresh::{
     same, Change, Clock, Form, Given, Mark, Outcome, StartError, ValueError, Values,
 };
+use crate::secrets::Needed;
 use crate::snapshot::{Asks, Files, PageView, Published, Shown, Sights, Snapshot, Watched};
 use crate::state::LiveFolder;
 use crate::store::is_demand;
 use crate::text::safe_inline;
-use crate::trust::{self, Check, Grant};
+use crate::trust::{self, Check, Grant, OnDisk};
 
 mod demand;
 mod family;
@@ -200,6 +201,8 @@ enum Event {
     Pages(Vec<PageSpec>),
     Files(Vec<PathBuf>),
     Grant(Box<Grant>),
+    /// Look at the secrets that the pages send.
+    Secrets,
     WriteAgain(Vec<String>),
     Wake,
     Pause(bool),
@@ -511,6 +514,7 @@ struct Rights {
 }
 
 fn permit(values: &Values, grant: Grant, own_port: u16) -> Result<Rights, StartError> {
+    let grant = grant.with_secrets(values.folder());
     let policy =
         folder_policy(&grant, own_port).map_err(|refused| StartError::Policy(refused.0))?;
     let rights = values
@@ -626,6 +630,11 @@ impl Core {
             Event::Pages(pages) => self.list(pages),
             Event::Files(changed) => self.changed_files(&changed),
             Event::Grant(grant) => self.regrant(*grant),
+            Event::Secrets => {
+                if self.rights.grant.look_secrets(&self.folder) == OnDisk::Other {
+                    self.regrant((*self.rights.grant).clone());
+                }
+            }
             Event::WriteAgain(names) => {
                 for name in &names {
                     self.write_again(name);
@@ -824,6 +833,10 @@ impl Core {
         if self.folder.identity_now().as_deref() != Some(self.folder.identity()) {
             return;
         }
+        // A run keeps its list; only its secrets can be other now.
+        if self.rights.grant.has_run_list() {
+            return self.regrant((*self.rights.grant).clone());
+        }
         if let Ok(grant) = Grant::read(&self.folder) {
             self.regrant(grant);
         }
@@ -838,6 +851,7 @@ impl Core {
         });
         // With no new rights the old mark stays, and each value is stale.
         let Ok(rights) = rights else { return };
+        let other_secrets = self.rights.grant.taken() != rights.grant.taken();
         self.rights = rights;
         let now = self.now();
         let names: Vec<String> = self.pages.keys().cloned().collect();
@@ -859,9 +873,18 @@ impl Core {
             page.checked.clear();
             page.dirty = true;
             page.landed = self.revision;
+            // Nothing that an old secret opened stays for the next compile.
+            if other_secrets && self.rights.grant.secret_page(&page.sends) {
+                (page.basis, page.asks) = (Basis::Nothing, None);
+                page.failed_with.clear();
+                page.missing.clear();
+            }
             let verdict = match self.rights.grant.check(&page.sends, port) {
-                Check::Allowed => continue,
-                Check::Needs(needs) => uncovered(&self.rights.grant, &needs, now),
+                Check::Allowed => match self.rights.grant.missing_secrets(&page.sends) {
+                    Some(needed) if !needed.is_empty() => needs_secret(needed),
+                    _ => continue,
+                },
+                Check::Needs(needs) => uncovered(&self.rights.grant, &needs),
                 Check::Refused(refused) => not_sendable(&refused, now),
             };
             (page.basis, page.error) = (Basis::Fixed(verdict.0), Some(verdict.1));
@@ -1127,7 +1150,14 @@ impl Core {
                 if let Err(ValueError::Stale) = self.values.set_uses(mark, name, &[]) {
                     self.stale = true;
                 }
-                uncovered(&self.rights.grant, &needs, now)
+                uncovered(&self.rights.grant, &needs)
+            }
+            Round::NeedsSecret(needed) => {
+                // A page that waits asks for none of its earlier values.
+                if let Err(ValueError::Stale) = self.values.set_uses(mark, name, &[]) {
+                    self.stale = true;
+                }
+                needs_secret(needed)
             }
             Round::Refused(refused) => not_sendable(&refused, now),
             Round::Failed(ref error @ MdsError::Ask { ref questions, .. })
@@ -1360,6 +1390,12 @@ impl Core {
     fn landed(&mut self, id: RequestId, result: &Result<Outcome, ValueError>) {
         // A send of an old yes says nothing about the values of now.
         if matches!(result, Err(ValueError::Stale | ValueError::Stopped)) {
+            // The yes or a secret on the disk is another one: take it now.
+            if matches!(result, Err(ValueError::Stale))
+                && self.rights.grant.look(&self.folder) == OnDisk::Other
+            {
+                self.stale = true;
+            }
             return;
         }
         let new = matches!(
@@ -2136,12 +2172,14 @@ fn may_wait_with_text(header: RuntimeHeader) -> bool {
     !header.has_ask && header.on_fault != Some(OnFault::NoAnswer)
 }
 
-/// The state of a page whose records `needs` the grant `grant` does not cover, and why. A
-/// person can not help a page that needs a secret, so it waits for none.
-fn uncovered(grant: &Grant, needs: &[EntrySends], now: SystemTime) -> (State, String) {
-    if let Some(refused) = trust::Refused::for_secrets(needs) {
-        return not_sendable(&refused, now);
-    }
+/// The state of a page that the yes covers and whose secrets `needed` are not set.
+fn needs_secret(needs: Vec<Needed>) -> (State, String) {
+    let why = Needed::why_all(&needs);
+    (State::NeedsSecret { needs }, why)
+}
+
+/// The state of a page whose records `needs` the grant `grant` does not cover, and why.
+fn uncovered(grant: &Grant, needs: &[EntrySends]) -> (State, String) {
     let mut origins: Vec<String> = needs
         .iter()
         .map(|record| safe_inline(&record.origin))
@@ -2393,6 +2431,12 @@ impl Publisher {
     /// [`LiveFolder::path`] does.
     pub fn files_changed(&self, paths: Vec<PathBuf>) {
         self.post(Event::Files(paths));
+    }
+
+    /// Look whether a secret that a page sends is another one now. A folder whose pages
+    /// name no secret reads nothing.
+    pub fn look_at_secrets(&self) {
+        self.post(Event::Secrets);
     }
 
     /// The yes of the folder is `grant` now.

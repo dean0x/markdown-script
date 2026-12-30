@@ -205,7 +205,7 @@ impl fmt::Display for Fault {
             Self::Answer(_) => f.write_str("the answer can not be read"),
             Self::Full(full) => full.fmt(f),
             Self::Panic => f.write_str("the send stopped with a fault of this program"),
-            Self::Unread => f.write_str("the yes of this folder can not be read now"),
+            Self::Unread => f.write_str("the yes or a secret of this folder can not be read now"),
             Self::Window => f.write_str("the folder sent too many requests"),
         }
     }
@@ -239,6 +239,8 @@ struct Entry {
     /// Sends that wait for this value.
     pins: usize,
     trouble: Option<Trouble>,
+    /// A secret opens its request: what it holds goes with the secret.
+    secret: bool,
 }
 
 impl Entry {
@@ -460,6 +462,24 @@ impl Store {
     pub(crate) fn unpin(&mut self, id: RequestId) {
         if let Some(entry) = self.values.get_mut(&id) {
             entry.pins = entry.pins.saturating_sub(1);
+        }
+    }
+
+    /// Note that a secret opens the request of the value `id`, which is pinned.
+    pub(crate) fn mark_secret(&mut self, id: RequestId) {
+        if let Some(entry) = self.values.get_mut(&id) {
+            entry.secret = true;
+        }
+    }
+
+    /// Forget the answer and the fault of each value that a secret opens. None of them
+    /// has a file.
+    pub(crate) fn forget_secret_answers(&mut self) {
+        for entry in self.values.values_mut().filter(|entry| entry.secret) {
+            if let Some(held) = entry.held.take() {
+                self.bytes = self.bytes.saturating_sub(held.bytes);
+            }
+            entry.trouble = None;
         }
     }
 

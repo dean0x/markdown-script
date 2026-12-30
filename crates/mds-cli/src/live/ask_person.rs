@@ -6,6 +6,7 @@ use std::net::IpAddr;
 
 use mds::{AddressKind, AllowItem, EntrySends, Host, MdsError, Origin, SentSource};
 use mds_runtime::folder::{NotListed, PageSends};
+use mds_runtime::state::LiveFolder;
 use mds_runtime::trust::{Check, Grant, Refused, SinceYes, TextPart, TrustError};
 
 use super::Folder;
@@ -86,6 +87,8 @@ struct Asked {
     /// The label of the template, as records name a file.
     module: String,
     record: EntrySends,
+    /// All that the request sends, in words.
+    sent: String,
 }
 
 /// Why the records of a page are not asked.
@@ -99,6 +102,8 @@ enum LeftOut {
 pub(super) struct Review {
     templates: usize,
     asked: Vec<Asked>,
+    /// Each record of the pages that a yes covers, before or after this one.
+    covered: Vec<EntrySends>,
     left_out: Vec<(String, LeftOut)>,
     errors: Vec<(String, MdsError)>,
 }
@@ -109,6 +114,7 @@ impl Review {
         let mut review = Self {
             templates: listed.len(),
             asked: Vec::new(),
+            covered: Vec::new(),
             left_out: Vec::new(),
             errors: Vec::new(),
         };
@@ -123,16 +129,17 @@ impl Review {
                 Err(NotListed::Panicked) => continue,
             };
             let needed = match grant.check(&sends.records, 0) {
-                Check::Allowed => continue,
+                Check::Allowed => {
+                    review.covered.extend(sends.records);
+                    continue;
+                }
                 Check::Refused(why) => {
                     review.left_out.push((page.template, LeftOut::Refused(why)));
                     continue;
                 }
                 Check::Needs(needed) => needed,
             };
-            if let Some(why) = Refused::for_secrets(&needed) {
-                review.left_out.push((page.template, LeftOut::Refused(why)));
-            } else if let Some(why) = grant.old_secret(&sends.records) {
+            if let Some(why) = grant.old_secret(&sends.records) {
                 review
                     .left_out
                     .push((page.template, LeftOut::OldSecret(why)));
@@ -140,12 +147,28 @@ impl Review {
                 let asked = needed.into_iter().map(|record| Asked {
                     template: page.template.clone(),
                     module: sends.module.clone(),
+                    sent: sent(&record, &sends.records),
                     record,
                 });
                 review.asked.extend(asked);
+                review.covered.extend(sends.records);
             }
         }
         review
+    }
+
+    /// After a yes: what a person has to do for each secret of the pages that is not set
+    /// for its origin.
+    pub(super) fn tell_missing_secrets(&self, folder: &LiveFolder) {
+        let grant = Grant::stored(folder).with_secrets(folder);
+        match grant.missing_secrets(&self.covered) {
+            Some(needed) => {
+                for one in needed {
+                    ewriteln!("{}", safe_inline(one.why()));
+                }
+            }
+            None => ewriteln!("The secrets of this computer can not be read now."),
+        }
     }
 
     pub(super) fn asks(&self) -> bool {
@@ -243,7 +266,7 @@ impl Review {
                     safe_inline(&asked.template),
                     safe_inline(&asked.record.entry),
                     safe_inline(from),
-                    safe_inline(sent(&asked.record))
+                    safe_inline(&asked.sent)
                 );
                 if let Some(since) = stored.since_yes(&asked.record) {
                     ewriteln!("      {}", safe_inline(changed(&since, origin)));
@@ -281,10 +304,6 @@ pub(super) fn grant_of_run(items: &[AllowItem], listed: &[PageSends]) -> Result<
                 ewriteln!("{}: {}", safe_inline(&page.template), safe_inline(refused));
             }
             Check::Needs(needed) => {
-                if let Some(refused) = Refused::for_secrets(&needed) {
-                    ewriteln!("{}: {}", safe_inline(&page.template), safe_inline(refused));
-                    continue;
-                }
                 let mut missing: Vec<&Origin> = Vec::new();
                 for record in &needed {
                     let listed = items.iter().any(|item| item.origin() == record.origin);
@@ -324,15 +343,51 @@ fn changed(since: &SinceYes, now: &Origin) -> String {
     }
 }
 
-/// All that the request of a record sends. No record holds the fixed text of the template,
-/// and a template can hold any text in an address, so the line says that it leaves.
-fn sent(record: &EntrySends) -> String {
+/// All that the request of a record sends, with the records `page` of its page. No record
+/// holds the fixed text of the template, and a template can hold any text in an address,
+/// so the line says that it leaves.
+fn sent(record: &EntrySends, page: &[EntrySends]) -> String {
     let fixed = "the address and the headers in the template";
-    if record.sources.is_empty() {
+    let secrets = record
+        .secrets
+        .iter()
+        .map(|name| format!("your secret `{name}` for {}", record.origin));
+    let values = record.sources.iter().map(|one| {
+        let names = opened_by(one, page);
+        if names.is_empty() {
+            return source(one);
+        }
+        let secrets = if names.len() == 1 {
+            "secret"
+        } else {
+            "secrets"
+        };
+        format!(
+            "{}, which your {secrets} `{}` opens",
+            source(one),
+            names.join("` and `")
+        )
+    });
+    let all: Vec<String> = secrets.chain(values).collect();
+    if all.is_empty() {
         return format!("only {fixed}");
     }
-    let sources: Vec<String> = record.sources.iter().map(source).collect();
-    format!("{fixed}, with {}", sources.join(", "))
+    format!("{fixed}, with {}", all.join(", "))
+}
+
+/// The secrets of the entry that `value` comes from, each once.
+fn opened_by<'a>(value: &SentSource, page: &'a [EntrySends]) -> Vec<&'a str> {
+    let SentSource::UrlEntry { module, entry, .. } = value else {
+        return Vec::new();
+    };
+    let mut names: Vec<&str> = page
+        .iter()
+        .filter(|record| record.module == *module && record.entry == *entry)
+        .flat_map(|record| record.secrets.iter().map(String::as_str))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 fn source(source: &SentSource) -> String {
@@ -414,7 +469,7 @@ mod tests {
         let origin = AllowItem::parse("a.test").unwrap().origin();
         let record = EntrySends::new("_templates/t.mds", "e", origin.clone(), mds::Method::Get);
         assert_eq!(
-            sent(&record),
+            sent(&record, &[]),
             "only the address and the headers in the template"
         );
         let sources = vec![
@@ -447,7 +502,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            sent(&record.with_sources(sources)),
+            sent(&record.with_sources(sources), &[]),
             "the address and the headers in the template, with the data file `d.json`, data \
              of the pages `p/*.md` (from `m.mds`), a value from \
              the entry `o` of `m.mds` (https://a.test), the answer to the question `q` (a \

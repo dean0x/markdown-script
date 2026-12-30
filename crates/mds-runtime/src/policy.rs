@@ -30,7 +30,8 @@ impl std::error::Error for PolicyRefused {}
 
 /// The policy of `grant` for this program, which listens on `own_port`: the origins of
 /// the records that can be sent, strict origins, the imports of entries, no effect
-/// method, and the closed list of those records. A grant with no record gives a policy
+/// method, the closed list of those records, and the secrets that the grant took
+/// ([`Grant::with_secrets`]) for them. A grant with no record gives a policy
 /// that sends nothing. Build it again when the yes or the port changes.
 ///
 /// An origin of the stored yes that is an IP address has its port written, so the yes
@@ -70,11 +71,16 @@ pub fn folder_policy(grant: &Grant, own_port: u16) -> Result<NetworkPolicy, Poli
     if items.is_empty() {
         items.push(AllowItem::parse(NO_SOURCE).map_err(PolicyRefused)?);
     }
-    Ok(NetworkPolicy::new(items)
+    let secrets = grant.policy_secrets(&records);
+    let mut policy = NetworkPolicy::new(items)
         .map_err(PolicyRefused)?
         .with_strict_origins(true)
         .with_imports(true)
-        .with_closed_list(records))
+        .with_closed_list(records);
+    for secret in secrets {
+        policy = policy.with_secret(secret).map_err(PolicyRefused)?;
+    }
+    Ok(policy)
 }
 
 /// `origin` is an IP address that reaches this computer, with the port of this program.

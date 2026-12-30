@@ -497,6 +497,8 @@ impl Looker {
                 self.tell(tally);
             }
         }
+        // Also in a run with a list, whose yes does not change.
+        self.publisher.look_at_secrets();
         let mut notes = held(&self.notes);
         notes.pages.clone_from(&found.pages);
         notes.refused.clone_from(&found.refused);

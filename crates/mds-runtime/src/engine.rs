@@ -894,6 +894,7 @@ impl Local {
                 self.publisher.grant(grant);
             }
         }
+        self.publisher.look_at_secrets();
     }
 }
 

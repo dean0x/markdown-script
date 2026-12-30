@@ -17,6 +17,7 @@ use mds::{
 };
 use mds_fetch::{Driven, Driver, Fetcher};
 use mds_runtime::policy::{folder_policy, PolicyRefused};
+use mds_runtime::secrets::SecretStore;
 use mds_runtime::state::{LiveFolder, Relation, Starter, StateError};
 use mds_runtime::trust::{
     give, remove, Check, Grant, PersonAtTerminal, Refused, SinceYes, TextPart, TrustError,
@@ -1180,4 +1181,90 @@ fn a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read() {
     world.lock_yes(false);
     assert!(matches!(added, Err(TrustError::State(_))), "{added:?}");
     assert_eq!(check(&folder, &records[..1]), Check::Allowed);
+}
+
+// ── Secrets ─────────────────────────────────────────────────────────────────
+
+/// A record of an entry that sends the secret `name` to `origin`.
+fn with_secret_name(entry: &str, origin: Origin, name: &str) -> EntrySends {
+    by_hand(entry, origin).with_secrets(vec![name.to_owned()])
+}
+
+/// The pages of a folder name at most the 16 secrets that one policy can hold, for a
+/// yes and for a run with a list.
+#[test]
+fn a_folder_names_at_most_sixteen_secrets() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let to = origin("h.example");
+    let records: Vec<EntrySends> = (0..17)
+        .map(|n| with_secret_name(&format!("e{n}"), to.clone(), &format!("K{n}")))
+        .collect();
+    yes(&folder, &records[..16]);
+    for one_more in [&records[16..], &records[..]] {
+        let error = give(&folder, PersonAtTerminal::stated_by_the_caller(), one_more);
+        let Err(TrustError::TooMany { limit: 16, what }) = error else {
+            panic!("a refusal: {error:?}");
+        };
+        assert_eq!(what, "secrets");
+    }
+    folder_policy(&Grant::stored(&folder).with_secrets(&folder), OWN).unwrap();
+
+    let items = [AllowItem::parse("https://h.example").unwrap()];
+    Grant::for_run(&items, &records[..16]).unwrap();
+    let error = Grant::for_run(&items, &records).unwrap_err();
+    assert!(matches!(error, TrustError::TooMany { limit: 16, .. }));
+}
+
+/// The policy holds a secret only for the origin that it is set for, and only when the
+/// grant took it.
+#[test]
+fn the_policy_holds_a_secret_for_its_origin_alone() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let (bound, other) = (origin("h.example"), origin("i.example"));
+    let secrets = SecretStore::of(&world.state());
+    let value = SecretValue::new("invented".to_owned()).unwrap();
+    secrets.set_secret("KEY", &bound, value, None).unwrap();
+    yes(&folder, &[with_secret_name("e", bound.clone(), "KEY")]);
+    let bound_in = |grant: &Grant| {
+        let policy = folder_policy(grant, OWN).unwrap();
+        policy.bind_secret("KEY", &bound).is_ok()
+    };
+    assert!(bound_in(&Grant::stored(&folder).with_secrets(&folder)));
+    assert!(!bound_in(&Grant::stored(&folder)));
+
+    yes(&folder, &[with_secret_name("e", other.clone(), "KEY")]);
+    let grant = Grant::stored(&folder).with_secrets(&folder);
+    let policy = folder_policy(&grant, OWN).unwrap();
+    for to in [&bound, &other] {
+        assert!(policy.bind_secret("KEY", to).is_err(), "{to}");
+    }
+}
+
+/// A yes is for one secret name, one header, one prefix and one origin: another one of
+/// each needs a new yes. Control: the same text needs none.
+#[test]
+fn another_secret_header_prefix_or_origin_needs_a_new_yes() {
+    let with = |url: &str, header: &str, secret: &str, prefix: &str| {
+        list(&page(&format!(
+            "---\ndata:\n  u:\n    url: '{url}'\n    headers: {{{header}: {{secret: {secret}, \
+             prefix: '{prefix}'}}}}\n---\n{{{{u.id}}}}\n"
+        )))
+    };
+    const URL: &str = "https://h.example/a";
+    let world = World::new();
+    let folder = world.folder("notes");
+    yes(&folder, &with(URL, "authorization", "KEY", "Bearer "));
+    let allowed = |records: Vec<EntrySends>| matches!(check(&folder, &records), Check::Allowed);
+    assert!(allowed(with(URL, "authorization", "KEY", "Bearer ")));
+    for other in [
+        with(URL, "authorization", "OTHER", "Bearer "),
+        with(URL, "x-key", "KEY", "Bearer "),
+        with(URL, "authorization", "KEY", "Token "),
+        with("https://i.example/a", "authorization", "KEY", "Bearer "),
+    ] {
+        assert!(!allowed(other.clone()), "{other:?}");
+        assert_eq!(needs(check(&folder, &other)).len(), 1);
+    }
 }

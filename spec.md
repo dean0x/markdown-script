@@ -3199,7 +3199,7 @@ and I/O failures are described below the table.
 | `mds::filename_collision` | `options.modules` already contains the entry `filename` | WASM (surfaced through `@mdscript/mds`) | n/a | WASM, `@mdscript/mds` |
 | `mds::invalid_backend_result` | The selected backend returned a result of an unexpected shape | `@mdscript/mds` | n/a | `@mdscript/mds` |
 | `mds::no_answer` | A live page has no answer now, or its first text did not come in time | read of a live page (`mds-runtime`) | n/a | Rust, Python, napi, `@mdscript/mds` |
-| `mds::needs_yes` | A live page waits for a person: the owner of the computer gave no yes for what it sends, or the run of its folder does not permit it | read of a live page (`mds-runtime`) | n/a | Rust, Python, napi, `@mdscript/mds` |
+| `mds::needs_yes` | A live page waits for a person: the owner of the computer gave no yes for what it sends, the run of its folder does not permit it, or a secret that it sends is not set | read of a live page (`mds-runtime`) | n/a | Rust, Python, napi, `@mdscript/mds` |
 | `mds::needs_value` | A question of a live page has no answer, or a wrong one | read of a live page (`mds-runtime`) | n/a | Rust, Python, napi, `@mdscript/mds` |
 | `mds::live_template` | The template of a live page has an error. The message gives the reason | read of a live page (`mds-runtime`) | n/a | Rust, Python, napi, `@mdscript/mds` |
 | `mds::no_such_page` | The live folder has no page of this name | read of a live page (`mds-runtime`) | n/a | Rust, Python, napi, `@mdscript/mds` |

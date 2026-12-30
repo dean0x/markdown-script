@@ -150,6 +150,17 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             }
             NEEDS_YES_EXIT
         }
+        ReadError::NeedsSecret { why, .. } => {
+            ewriteln!(
+                "{}: needs a secret before it reads a network address. A program must not set \
+                 it for a person.",
+                safe_inline(&shown)
+            );
+            if let Some(why) = why {
+                ewriteln!("  {}", safe_inline(why));
+            }
+            NEEDS_YES_EXIT
+        }
         ReadError::NeedsValue {
             title,
             questions,
