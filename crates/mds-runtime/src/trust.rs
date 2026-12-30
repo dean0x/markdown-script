@@ -291,8 +291,8 @@ impl Grant {
             .map(|yes| {
                 (
                     yes.origin != record.origin,
-                    other_parts(yes.fixed_text, record.fixed_text),
-                    names_no_source(yes.fixed_text, record.fixed_text),
+                    other_parts(yes, record),
+                    names_no_source(yes, record),
                     &yes.origin,
                 )
             })
@@ -690,31 +690,47 @@ fn too_many_origins() -> TrustError {
     }
 }
 
-/// The parts in which the fixed text of a record differs from that of its yes.
-fn other_parts(yes: Option<FixedText>, record: Option<FixedText>) -> Vec<TextPart> {
-    let Some((yes, record)) = yes.zip(record) else {
+/// The parts in which the fixed text of a record differs from that of its yes, and which
+/// source a value comes from.
+fn other_parts(yes: &EntrySends, record: &EntrySends) -> Vec<TextPart> {
+    let Some((old, new)) = yes.fixed_text.zip(record.fixed_text) else {
         return Vec::new();
     };
+    // A yes with no hash of the value sources can still hold each source of the record:
+    // see `names_no_source`.
+    let other_source = takes_a_new_source(record, yes)
+        || match old.value_sources {
+            Some(_) => old.value_sources != new.value_sources,
+            None => new.value_sources.is_some() && takes_a_new_source(yes, record),
+        };
     [
-        (TextPart::Address, yes.address != record.address),
-        (TextPart::Query, yes.query != record.query),
-        (TextPart::Headers, yes.headers != record.headers),
-        (TextPart::Body, yes.body != record.body),
-        (
-            TextPart::ValueSources,
-            // A yes with none names no source: see `names_no_source`.
-            yes.value_sources.is_some() && yes.value_sources != record.value_sources,
-        ),
+        (TextPart::Address, old.address != new.address),
+        (TextPart::Query, old.query != new.query),
+        (TextPart::Headers, old.headers != new.headers),
+        (TextPart::Body, old.body != new.body),
+        (TextPart::ValueSources, other_source),
     ]
     .into_iter()
     .filter_map(|(part, other)| other.then_some(part))
     .collect()
 }
 
-/// The yes names no value source and the record has some.
-fn names_no_source(yes: Option<FixedText>, record: Option<FixedText>) -> bool {
-    yes.zip(record)
-        .is_some_and(|(yes, record)| yes.value_sources.is_none() && record.value_sources.is_some())
+/// The yes holds the sources of the record and no other, the record has a hash of its
+/// value sources and the yes has none.
+fn names_no_source(yes: &EntrySends, record: &EntrySends) -> bool {
+    yes.fixed_text
+        .zip(record.fixed_text)
+        .is_some_and(|(old, new)| old.value_sources.is_none() && new.value_sources.is_some())
+        && !takes_a_new_source(record, yes)
+        && !takes_a_new_source(yes, record)
+}
+
+/// `record` takes a value from a source that `from` does not hold.
+fn takes_a_new_source(record: &EntrySends, from: &EntrySends) -> bool {
+    record
+        .sources
+        .iter()
+        .any(|source| !from.sources.contains(source))
 }
 
 /// The question whose free answer `record` takes.

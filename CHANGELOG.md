@@ -39,6 +39,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - When a source gives a new value and a source that uses it is slow, a live page no longer says that the first source gives no answer. The slow source now gets one request for each change, not two.
 - The window of `mds start` now says why a page has no answer. Before, the line ended after `no answer now:`.
 - The yes of one page stays when another page with the same base template gets its yes. Before, `mds allow` then asked for the first page again.
+- The question for a new yes now names each change. Before, a change of the text or of the origin hid that a secret opens a value now, and the question said `not in your yes` for a source that changed.
 
 ## [0.15.1] — 2026-12-31
 

@@ -879,6 +879,62 @@ fn a_record_with_no_value_sources_says_what_changed() {
     );
 }
 
+/// A source that the yes does not hold is a change, also when the yes names no value
+/// source because its request referred to no file and had no list. Control: with the same
+/// sources, a yes file with no value sources says that it names none.
+#[test]
+fn a_new_source_is_a_change_also_when_the_yes_names_no_value_source() {
+    let files = |frontmatter: &str| {
+        let mut files = page(&format!("---\n{frontmatter}---\n{{{{u.id}}}}\n")).to_vec();
+        files.push(("private.json", r#"{"id":"1"}"#.to_owned()));
+        files
+    };
+    let of_u = |files: &Files| of_entry(&list(files), "u").clone();
+    let file = "data:\n  m: ./private.json\n  u: 'https://a.example/{{m.id}}'\n";
+    let asked = |rule: &str| format!("data:\n  u: 'https://a.example/{{{{ask.q}}}}'\n{rule}");
+    let cases = [
+        (
+            "address",
+            "data:\n  m: 'https://b.example/m'\n  u: 'https://a.example/{{m.id}}'\n".to_owned(),
+            file.to_owned(),
+        ),
+        (
+            "free",
+            asked("ask:\n  q: text\n"),
+            asked("ask:\n  q: [a]\n"),
+        ),
+        (
+            "frontmatter",
+            "data:\n  u: 'https://a.example/{{m.id}}'\nm:\n  id: '1'\n".to_owned(),
+            file.to_owned(),
+        ),
+    ];
+    for (name, before, after) in cases {
+        let world = World::new();
+        let folder = world.folder(name);
+        let (before, after) = (files(&before), files(&after));
+        let (old, new) = (of_u(&before), of_u(&after));
+        assert_eq!(old.fixed_text.unwrap().value_sources, None, "{name}");
+        assert!(new.fixed_text.unwrap().value_sources.is_some(), "{name}");
+        yes(&folder, &list(&before));
+        assert_eq!(
+            Grant::stored(&folder).since_yes(&new, &list(&after)),
+            [SinceYes::Text(vec![TextPart::ValueSources])],
+            "{name}"
+        );
+    }
+
+    let world = World::new();
+    let folder = world.folder("notes");
+    let listed = files(&asked("ask:\n  q: [a]\n"));
+    yes(&folder, &list(&listed));
+    without_value_sources(&world);
+    assert_eq!(
+        Grant::stored(&folder).since_yes(&of_u(&listed), &list(&listed)),
+        [SinceYes::SourcesNotNamed]
+    );
+}
+
 /// A yes compares what opens a value of a request and which source each value comes from:
 /// a change of only one of them asks again.
 #[test]
