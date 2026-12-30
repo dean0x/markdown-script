@@ -14,6 +14,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 
 - A program of 0.15.0 or 0.15.1 that keeps a folder does not work with the new commands. After the upgrade, press Ctrl-C in each window that runs `mds start`, and start it again. For a folder that starts by itself, run `mds start <folder> --autostart` again. Until then, `mds read` says that another version keeps the folder.
 - A template that sends a secret: 0.15.0 and 0.15.1 said that a live page can not use one. Now the page needs your yes, and then `mds secret set`.
+- For Rust hosts: the closed list of a policy now also compares `EntrySends::opened_by`. A host that builds its records itself lists the sends again, or adds these entries and secrets with `with_opened_by`. Else a request can fail with `mds::network_denied`.
 
 ### Added
 
@@ -31,6 +32,8 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 ### Fixed
 
 - A read of a large live page no longer stops in the middle of the answer when the system has no memory for the network for a moment. The answer comes later.
+- `mds read` of a page that can never have a text, such as a template with an `@message` block, now says why at once. Before, it waited 30 seconds and then said that there was no answer.
+- `mds read` with a very large number of `--ask` answers now refuses them with no delay.
 
 ## [0.15.1] — 2026-12-31
 
