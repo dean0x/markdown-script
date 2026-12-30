@@ -51,7 +51,7 @@ updated: 2026-11-30
 
 ## Overview
 
-`crates/mds-napi/` is the native Node.js addon built with napi-rs. `src/lib.rs` exports the sync functions `compile`, `compileFile`, `check`, `checkFile`, `lint`, `lintFile` and `lintVirtual`. `src/net.rs` exports the step API of URL data entries: `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` and the class `NetRequest`. `src/pool.rs` is the sender thread pool of `send` (not exported). The full export list is pinned by the `Alpine load probe` test in `__test__/index.spec.mjs` (see KB-AP-6). All compilation, lint and fetch-state logic lives in `mds-core`, and the sender is `mds-fetch`; the napi layer handles FFI marshaling, options parsing, resource-limit enforcement and structured error throwing. The module rustdoc at the top of `src/lib.rs` now lists all sync exports and points to the `net` module.
+`crates/mds-napi/` is the native Node.js addon built with napi-rs. `src/lib.rs` exports the sync functions `compile`, `compileFile`, `check`, `checkFile`, `lint`, `lintFile` and `lintVirtual`. `src/net.rs` exports the step API of URL data entries: `compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits` and the class `NetRequest`. `src/live.rs` exports `read` and the class `Engine` of live pages, over `mds-runtime`. `src/pool.rs` is the sender thread pool of `send` (not exported). The full export list is pinned by the `Alpine load probe` test in `__test__/index.spec.mjs` (see KB-AP-6). All compilation, lint and fetch-state logic lives in `mds-core`, and the sender is `mds-fetch`; the napi layer handles FFI marshaling, options parsing, resource-limit enforcement and structured error throwing. The module rustdoc at the top of `src/lib.rs` now lists all sync exports and points to the `net` module.
 
 `compile`/`compileFile` and `lint`/`lintFile`/`lintVirtual` all build their return value by calling **`.to_canonical_json()`** on the core result type (`mds::CompileResult` / `mds::LintResult`) rather than constructing the JSON by hand. This is the single authoritative wire-format implementation shared byte-for-byte with the WASM binding (AC-API-13). `build_canonical_result` is now a thin one-line wrapper around `CompileResult::to_canonical_json()` — the wire shape itself (field names, absent-vs-null policy) is defined in `mds-core`, not in this crate. Lint results additionally run through `mds::attach_lint_warnings` to splice in the binding-only `lint_warnings` field. For the lint JSON shape and rule/severity/fix-edit semantics in depth, see the **mds-lint** feature knowledge — this file covers only the napi-specific FFI plumbing around it.
 
@@ -59,6 +59,7 @@ updated: 2026-11-30
 
 - Expose `compile`, `compileFile`, `check`, `checkFile`, `lint`, `lintFile`, `lintVirtual` to Node.js as native functions
 - Expose the step API (`compileStep`, `compileFileStep`, `send`, `checkNetwork`, `netLimits`, class `NetRequest`): convert the JS values, call the core step functions, wrap each request of a need step in a `NetRequest`, and run `send` rounds on the addon pool with `mds-fetch`
+- Expose `read` and the class `Engine` for live pages, each call on a thread of its own
 - Delegate wire-format construction to `mds::CompileResult::to_canonical_json` / `mds::LintResult::to_canonical_json` — never build the JSON object by hand at this layer
 - Marshal Rust errors into JS errors with `.code`, `.help`, `.span` properties
 - Enforce the 10 MiB source size limit before mds-core, plus `lintVirtual`'s 257-entry module-map bound and aggregate-size cap
@@ -90,6 +91,10 @@ updated: 2026-11-30
 #[napi(js_name = "checkNetwork")] pub fn check_network(env: Env, network: Unknown) -> napi::Result<Null>
 #[napi(ts_args_type = "...", ts_return_type = "Promise<...>")] pub fn send(env: Env, requests: Unknown, network: Unknown, state: Unknown, deadline_ms: f64) -> napi::Result<sys::napi_value>
 #[napi(js_name = "netLimits")] pub fn net_limits() -> NetLimits
+
+// src/live.rs — live pages. `read` and `Engine.read`/`wait` give { done: Promise, cancel }
+#[napi(js_name = "read")] pub fn read_once(env: Env, path: String, ask: Option<Unknown>)
+#[napi] impl Engine { open, read, wait, close }
 ```
 
 ### Step API and the sender pool (`src/net.rs`, `src/pool.rs`)
