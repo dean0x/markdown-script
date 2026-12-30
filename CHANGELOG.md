@@ -12,8 +12,8 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 
 ### Before you upgrade
 
-- A program of 0.15.0 that keeps a folder does not work with the new commands. After the upgrade, press Ctrl-C in each window that runs `mds start`, and start it again. For a folder that starts by itself, run `mds start <folder> --autostart` again. Until then, `mds read` says that another version keeps the folder.
-- A template that sends a secret: 0.15.0 said that a live page can not use one. Now the page needs your yes, and then `mds secret set`.
+- A program of 0.15.0 or 0.15.1 that keeps a folder does not work with the new commands. After the upgrade, press Ctrl-C in each window that runs `mds start`, and start it again. For a folder that starts by itself, run `mds start <folder> --autostart` again. Until then, `mds read` says that another version keeps the folder.
+- A template that sends a secret: 0.15.0 and 0.15.1 said that a live page can not use one. Now the page needs your yes, and then `mds secret set`.
 
 ### Added
 
@@ -21,18 +21,35 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - Secrets for live pages: `mds secret set | list | remove`. A secret goes only to its one `https` origin, and a folder sends it only after a yes that names it. With no secret, the page waits, and `mds read` gives exit code 7. See [use a secret](docs/runtime.md#use-a-secret).
 - `mds changes [PAGE or FOLDER]` shows how the values from addresses changed. See [see what changed](docs/runtime.md#see-what-changed).
 - `mds mcp <FOLDER>` gives the live pages of one folder to an agent through MCP, with two tools that only read. See [give the pages to an agent](docs/runtime.md#give-the-pages-to-an-agent-mcp).
-- For Rust hosts: an `EntrySends` record names each entry and secret that open a value of its request (`EntrySends::opened_by`), and `MAX_HEADER_VALUE_BYTES` is the largest header value. `FixedText::choices` is the hash of where the choices of its questions come from.
+- For Rust hosts: an `EntrySends` record names each entry and secret that open a value of its request (`EntrySends::opened_by`), and `MAX_HEADER_VALUE_BYTES` is the largest header value.
 
 ### Changed
 
-- A folder whose request uses a question with `from:` asks for a yes one time more after the update. The yes now names where the choices come from, so another `from:` or `each:` needs a new yes. See [what a yes covers](docs/runtime.md#what-a-yes-covers).
 - When a page needs a value, `mds read` also shows the title of the page, the choices of each question and the template lines that use it. `mds status` names each question that no line uses.
 - The Python and Node.js packages are larger, because they now hold the code that reads live pages. Without the `mds` program that it also holds, the Python wheel is 29 percent larger than in 0.15.0. The native addon for Node.js is 34 percent larger (macOS arm64).
 
 ### Fixed
 
-- The question of `mds allow` and `mds start` now also names each address that you allowed before and that gets a new answer.
 - A read of a large live page no longer stops in the middle of the answer when the system has no memory for the network for a moment. The answer comes later.
+
+## [0.15.1] — 2026-12-31
+
+Live pages: a changed source no longer shows as a source with no answer, and a yes says more exactly what a request sends.
+
+### Before you upgrade
+
+- A folder can ask for your yes one time more. This occurs when a request sends a value of a local data file or uses a question with a list or `from:`. Until you run `mds allow`, its page says that it waits.
+- After the upgrade, press Ctrl-C in each window that runs `mds start`, and start it again. For a folder that starts by itself, run `mds start <folder> --autostart` again.
+
+### Changed
+
+- A yes now names which source each value of a request comes from: the file of a data entry, and the list or the `from:` path of a question. `mds` asks again when a page sends other data than you allowed. See [what a yes covers](docs/runtime.md#what-a-yes-covers).
+- For Rust hosts: `FixedText` has the field `value_sources` and the builder `with_value_sources`. A host that keeps the hashes of its records must keep this one too.
+
+### Fixed
+
+- A live page no longer first says that a source gives no answer when the source gives a new value after an equal answer, when it comes back, or while a second source is slow.
+- The question of `mds allow` and `mds start` names each address that you allowed before and that can get a new answer.
 
 ## [0.15.0] — 2026-12-30
 
@@ -2770,7 +2787,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/dean0x/markdown-script/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/dean0x/markdown-script/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/dean0x/markdown-script/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/dean0x/markdown-script/compare/v0.13.0...v0.13.1

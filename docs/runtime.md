@@ -369,32 +369,24 @@ A yes is for the requests that the question shows. It covers these five things:
 |----------------|------------|-----------------|
 | The address | The origin: the scheme, the host and the port. | Another origin. |
 | The fixed text of a request | The address up to the first `?`, the query after it, the headers and the body, as the template has them. | A change of this text. |
-| The entry that sends | The file that declares the `data:` entry, the name of the entry, its method, and the names of the sources of its values. | Another name of the file or the entry, another method, or a value from another source. A question that goes from a list of choices to free text. |
-| Where the choices of a question come from | For each question with `from:` that the request uses: the `from:` path and `each:`. The content of the list can change. | Another path or `each:`, or a change to or from `from:`. |
+| The entry that sends | The file that declares the `data:` entry, the name of the entry, its method, and the names of the sources of its values. | Another name of the file or the entry, another method, or a new source. A question that goes from a list of choices to free text. |
+| Which source each value comes from | For each `data:` entry that reads a local file and that the request names: the file. For each question: a written list, or the `from:` path and `each:`. The content of a list or a file can change. | Another file for an entry, or a file in place of an address. Another `from:` path or `each:`, or a change between a written list and `from:`. |
 | The secret, by name | Each secret that the request sends, and each secret that opens a value that the request takes from another entry. This is also true when that value goes to another address. | Another secret, or a new entry or secret that opens such a value. |
 
+When one of these changes, the request needs a new yes, and nothing of the new request leaves before it.
 The reason: a program that can edit a template must not be able to send other text with an old yes.
-When a request needs a new yes, nothing of the new request leaves before it.
 
-These changes need no new yes:
-
-- the content of a named source, for example a data file, a header value or a list of choices;
-- the text of the page;
-- `cache`, `accept` or `envelope`;
-- comments and spaces in the header of the template;
-- a new value of the same secret.
-
-A new question after a change is normal. It shows each request that needs the yes.
-For an entry that had a yes, it can also say what changed, for example:
+For an entry that had a yes, the question can also say what changed, for example:
 
 - `was: https://old.example, now: https://new.example`
 - `changed since your yes: the query`
+- `changed since your yes: which source a value comes from`
+- `not in your yes: which source each value comes from`
 - `since your yes: a secret opens a value of it now`
-- `changed since your yes: where the choices of a question come from`
 
-Below a request, the question also names each request that you allowed before and that sends on a value of its answer:
+Below a request, the question also names each request that you allowed before and that can get a value of its new answer:
 
-- ``A value of its answer also goes to https://other.example (entry `e`), which you allowed before.``
+- ``A value that comes from its answer can also go to https://other.example (entry `e`), which you allowed before.``
 
 A change of the query of `node.mds` gives this question:
 
@@ -407,10 +399,16 @@ No other text of this folder leaves, besides what you allowed before.
 Allow this for this folder?
 ```
 
+The yes does **not** cover the content of a named source.
+A request can take a value from a data file, from the frontmatter or from a question with a list of choices or with `from:`.
+The yes names this source. The content of the source can change with no new question.
+A change of the text of the page, of `cache`, `accept` or `envelope`, or of comments needs no new yes.
+A new value of the same secret needs no new yes.
+
 `mds allow ./notes --remove` takes the yes away.
 `--allow-net` is for containers and CI, where no person is at a terminal.
 It covers each fixed text of a request to these addresses, but it does not permit a free text answer in a URL or a header.
-So in such a run, a changed template can change the path, the query and the headers of a request to a listed address.
+So in such a run, a changed template can also change which file an entry reads, among the files that the request read at the start, and the `from:` path and `each:` of a question.
 This is also true for a request with a [secret](#use-a-secret). The run names each secret that it can send at its start.
 
 A run with `--allow-net` permits only what the templates read at its start.
