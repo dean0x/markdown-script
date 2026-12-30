@@ -15,7 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::ChildGuard;
-use live_support::{outputs, remote, server, started, stopped, until, Home, KEYED, LIMIT};
+use live_support::{
+    answers_from, outputs, remote, server, started, stopped, until, Home, KEYED, LIMIT,
+};
 use net_listener::{answer, Server};
 use serde_json::{json, Value};
 
@@ -784,4 +786,70 @@ fn a_folder_that_is_not_there_is_an_error() {
     let (code, out, errors) = outputs(home.mds(&["mcp", "missing"]));
     assert_eq!((code, out.as_str()), (Some(2), ""), "{errors}");
     assert!(errors.contains("no folder at missing"), "{errors}");
+}
+
+/// A text whose end is over is a state of its own: a wait that saw it holds, asks the
+/// program a few times only, and gives the next good text, also when it is the same text.
+#[test]
+fn a_wait_that_saw_the_end_of_a_text_gets_the_same_text_with_a_new_end() {
+    let home = Home::new();
+    home.template("plain", "A\n");
+    let start = started(&home);
+    let version_of_text = "a".repeat(64);
+    let page = |end: Value| {
+        json!({
+            "program": env!("CARGO_PKG_VERSION"),
+            "page": "plain",
+            "shown": {"state": "now", "version": version_of_text, "revision": 1,
+                      "end": end, "text": "good-value", "title": null, "questions": []},
+            "error": null,
+        })
+        .to_string()
+    };
+    let body = Arc::new(Mutex::new(page(json!("2000-01-01T00:00:00Z"))));
+    let given = Arc::clone(&body);
+    let fake = Server::plain(move |_| {
+        Some(answer(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            &given.lock().unwrap(),
+        ))
+    });
+    let (file, real) = answers_from(&home, fake.port);
+    let mut agent = Client::start(&home, "notes");
+
+    let over = agent.read("plain.md");
+    assert_eq!(shape(&over)["code"], "mds::no_answer", "{over}");
+    let ended = version(&over);
+    assert_ne!(ended, version_of_text, "{over}");
+    // A wait that saw the good text hears of the end at once.
+    let heard = agent.call(
+        "wait_page",
+        json!({"page": "plain.md", "seen": version_of_text, "seconds": 20}),
+    );
+    assert!(is_error(&heard), "{heard}");
+    assert_eq!(version(&heard), ended, "{heard}");
+    let asked = fake.connections();
+    let held = agent.call(
+        "wait_page",
+        json!({"page": "plain.md", "seen": ended, "seconds": 1}),
+    );
+    assert!(!is_error(&held), "{held}");
+    assert_eq!(shape(&held)["changed"], false, "{held}");
+    assert!(
+        fake.connections() - asked <= 30,
+        "{}",
+        fake.connections() - asked
+    );
+
+    *body.lock().unwrap() = page(Value::Null);
+    let again = agent.call(
+        "wait_page",
+        json!({"page": "plain.md", "seen": ended, "seconds": 20}),
+    );
+    assert!(text(&again).contains("good-value"), "{again}");
+    assert_eq!(version(&again), version_of_text, "{again}");
+    std::fs::write(file, real).unwrap();
+    assert_eq!(agent.close().0, Some(0));
+    stopped(&home, start);
 }

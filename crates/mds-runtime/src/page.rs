@@ -373,6 +373,13 @@ impl State {
         mds::sha256_hex(&[b"mds page 1\0", &[kind], &content])
     }
 
+    /// The version of a text whose end is over. It is that of no state and of no text,
+    /// so the next good text is a new version, also when it is the same text.
+    #[must_use]
+    pub(crate) fn ended_version() -> String {
+        mds::sha256_hex(&[b"mds page 1\0", &[0]])
+    }
+
     /// The page with `lines` below its text. A page that shows no text stays.
     #[must_use]
     pub(crate) fn with_lines(mut self, lines: &str) -> Self {

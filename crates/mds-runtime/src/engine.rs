@@ -742,9 +742,8 @@ impl Shared {
                 *held(&self.silent) = None;
                 let why = answer.error;
                 // A program that stops gives the folder free soon.
-                let shown = answer.shown.filter(|shown| {
-                    shown.state != Kind::Stopped && Some(shown.version.as_str()) != seen
-                });
+                // A text of the seen version goes on too: its end can be over.
+                let shown = answer.shown.filter(|shown| shown.state != Kind::Stopped);
                 Ok(shown.map(|shown| (shown, why)))
             }
             // It ended meanwhile.

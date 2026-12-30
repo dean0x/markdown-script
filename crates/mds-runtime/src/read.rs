@@ -14,6 +14,7 @@ use crate::answers::parts_of;
 use crate::client::{self, AskError, AskLimits, Kind, ShownPage, PROGRAM};
 use crate::folder::TEMPLATES;
 use crate::notice::utc;
+use crate::page::State;
 use crate::question::Question;
 use crate::refresh::{Clock, SystemClock};
 use crate::state::{LiveFolder, StateError, StateFolder};
@@ -491,7 +492,7 @@ pub(crate) fn reading(
             // Its text says that it is good, so no byte of it is given.
             return Err(ReadError::NoAnswer {
                 text: None,
-                version: Some(shown.version),
+                version: Some(State::ended_version()),
             });
         }
         Kind::Now => Freshness::Now,

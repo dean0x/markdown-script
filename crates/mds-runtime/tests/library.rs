@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
 
 use mds::{list_sends_virtual_fs, SecretValue};
@@ -23,6 +23,7 @@ use mds_runtime::client::AskLimits;
 use mds_runtime::engine::{read_path_from, Probe};
 use mds_runtime::folder::{Running, Setup};
 use mds_runtime::read::{read_from, ReadLimits};
+use mds_runtime::refresh::Clock;
 use mds_runtime::secrets::SecretStore;
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::{LiveFolder, Starter};
@@ -1199,4 +1200,95 @@ fn an_engine_sees_a_secret_that_is_set_after_its_open() {
         heads.iter().all(|head| !head.contains("authorization")),
         "a request went"
     );
+}
+
+/// The clock of [`Hands`], which is `ahead` for the thread that reads only: that thread
+/// sees an end that the publisher did not come to yet.
+struct Skewed {
+    hands: Arc<Hands>,
+    reader: ThreadId,
+    ahead: Mutex<Duration>,
+    /// The looks at the time by the reader.
+    looks: AtomicUsize,
+}
+
+impl Clock for Skewed {
+    fn wall(&self) -> SystemTime {
+        let now = self.hands.wall();
+        if thread::current().id() != self.reader {
+            return now;
+        }
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        now + *self.ahead.lock().unwrap()
+    }
+
+    fn mono(&self) -> Instant {
+        self.hands.mono()
+    }
+}
+
+#[test]
+fn the_end_of_a_text_is_a_state_of_its_own() {
+    for with_program in [false, true] {
+        let server = Server::scripted(|_| {
+            reply(
+                "200 OK",
+                &[("content-type", "application/json")],
+                r#"{"id":"1"}"#,
+            )
+        });
+        let template = format!(
+            "---\ndata:\n  v: {{url: '{}', cache: 5m}}\n---\n@if v.id == \"1\":\nid {{{{v.id}}}}\n@end\n",
+            server.url("/d")
+        );
+        let live = folder(&[("deploy", &template)]);
+        allow(&live, "deploy");
+        let _program = with_program.then(|| running(&live));
+        if with_program {
+            live.holds("deploy.md", "id 1");
+        }
+        let clock = Arc::new(Skewed {
+            hands: live.clock.clone(),
+            reader: thread::current().id(),
+            ahead: Mutex::new(Duration::ZERO),
+            looks: AtomicUsize::new(0),
+        });
+        let (var, limits) = (variables(&live.world), ReadLimits::default());
+        let library = Engine::open_from(var, clock.clone(), live.folder.path(), limits).unwrap();
+        let good = reads(&library, "deploy", &[]);
+        assert!(good.end.is_some(), "{good:?}");
+
+        // The read comes when the end is over and the next answer is not there.
+        *clock.ahead.lock().unwrap() = Duration::from_secs(3600);
+        let over = fails(&library, "deploy", &[]);
+        assert_eq!(over.code(), "mds::no_answer", "{with_program}");
+        let ended = over.version().expect("a version").to_owned();
+        assert_ne!(ended, good.version, "{with_program}");
+        // A wait that saw the good text hears of the end that a program gives. With no
+        // program, the publisher of the engine shows the end of its page itself.
+        if with_program {
+            let heard = library
+                .wait("deploy", &[], Some(&good.version), MINUTE)
+                .unwrap_err();
+            assert_eq!(heard.version(), Some(ended.as_str()));
+        }
+        // A wait that saw the end holds, and rests between its looks.
+        clock.looks.store(0, Ordering::SeqCst);
+        let held = library.wait("deploy", &[], Some(&ended), Duration::from_secs(1));
+        assert_eq!(held.unwrap(), None, "{with_program}");
+        let looks = clock.looks.load(Ordering::SeqCst);
+        assert!(looks <= 30, "{with_program}: {looks} looks in one second");
+
+        // The same text with a new end is a new version.
+        *clock.ahead.lock().unwrap() = Duration::ZERO;
+        live.clock.pass(3600);
+        let again = until("no new end", || {
+            library
+                .wait("deploy", &[], Some(&ended), Duration::from_secs(2))
+                .ok()
+                .flatten()
+                .filter(|got| got.end != good.end)
+        });
+        assert_eq!(again.version, good.version, "{with_program}");
+    }
 }
