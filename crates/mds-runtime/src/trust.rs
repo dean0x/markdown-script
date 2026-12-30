@@ -60,6 +60,22 @@ pub enum Refused {
     Method { method: Method, origin: Origin },
     /// The origin is the address of this program.
     OwnAddress { origin: Origin },
+    /// The requests need the secrets `names`, and a live page has none.
+    Secret { names: Vec<String> },
+}
+
+impl Refused {
+    /// Why the records `needs`, which no yes covers, can get none: they need a secret.
+    #[must_use]
+    pub fn for_secrets(needs: &[EntrySends]) -> Option<Self> {
+        let mut names: Vec<String> = Vec::new();
+        for name in needs.iter().flat_map(|record| &record.secrets) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        (!names.is_empty()).then_some(Self::Secret { names })
+    }
 }
 
 impl fmt::Display for Refused {
@@ -93,6 +109,12 @@ impl fmt::Display for Refused {
                 f,
                 "The address {} is the address of this program. It can not be a source.",
                 safe_inline(origin)
+            ),
+            Self::Secret { names } => write!(
+                f,
+                "This version can not give a secret to a live page (secret `{}`). Take it out \
+                 of the template.",
+                safe_inline(names.join("`, `"))
             ),
         }
     }

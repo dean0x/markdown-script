@@ -91,7 +91,6 @@ struct Asked {
 /// Why the records of a page are not asked.
 enum LeftOut {
     Refused(Refused),
-    Secret(Vec<String>),
     /// Refused only because of a secret of the stored yes.
     OldSecret(Refused),
 }
@@ -131,11 +130,8 @@ impl Review {
                 }
                 Check::Needs(needed) => needed,
             };
-            let secrets = secrets_of(&needed);
-            if !secrets.is_empty() {
-                review
-                    .left_out
-                    .push((page.template, LeftOut::Secret(secrets)));
+            if let Some(why) = Refused::for_secrets(&needed) {
+                review.left_out.push((page.template, LeftOut::Refused(why)));
             } else if let Some(why) = grant.old_secret(&sends.records) {
                 review
                     .left_out
@@ -182,7 +178,6 @@ impl Review {
                 LeftOut::Refused(refused) => {
                     ewriteln!("{}: {}", safe_inline(template), safe_inline(refused));
                 }
-                LeftOut::Secret(names) => tell_secret(template, names),
                 LeftOut::OldSecret(refused) => {
                     ewriteln!("{}: {}", safe_inline(template), safe_inline(refused));
                     ewriteln!(
@@ -286,9 +281,8 @@ pub(super) fn grant_of_run(items: &[AllowItem], listed: &[PageSends]) -> Result<
                 ewriteln!("{}: {}", safe_inline(&page.template), safe_inline(refused));
             }
             Check::Needs(needed) => {
-                let secrets = secrets_of(&needed);
-                if !secrets.is_empty() {
-                    tell_secret(&page.template, &secrets);
+                if let Some(refused) = Refused::for_secrets(&needed) {
+                    ewriteln!("{}: {}", safe_inline(&page.template), safe_inline(refused));
                     continue;
                 }
                 let mut missing: Vec<&Origin> = Vec::new();
@@ -307,24 +301,6 @@ pub(super) fn grant_of_run(items: &[AllowItem], listed: &[PageSends]) -> Result<
         }
     }
     Ok(grant)
-}
-
-fn secrets_of(records: &[EntrySends]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for name in records.iter().flat_map(|record| &record.secrets) {
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    names
-}
-
-fn tell_secret(template: &str, names: &[String]) {
-    ewriteln!(
-        "{}: This version can not give a secret to a live page (secret `{}`). The page waits.",
-        safe_inline(template),
-        safe_inline(names.join("`, `"))
-    );
 }
 
 /// What a request changed since the yes of its entry; `now` is its origin. A record holds

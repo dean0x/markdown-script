@@ -464,7 +464,7 @@ $ git config core.worktree "$PWD"
 - A larger edit stays in the page file, and `mds` does not write the page. `mds status` says why.
 - An edit at the same moment as a write of `mds` can be lost.
 - A live page can not read a value from Git, from an environment variable or from the system.
-- A live page can not use a secret (`--secret` of `mds build`). `mds` sends no request that needs one.
+- A live page can not use a secret (`--secret` of `mds build`). The page then says that its template has an error, and `mds` sends no request that needs one.
 - A program that runs as you can change the state folder, and so the yes.
 - On Windows, wait 15 seconds before you make a new folder with the name of a live folder that you deleted, or the old yes stays.
 

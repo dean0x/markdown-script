@@ -141,7 +141,7 @@ fn a_record_with_a_secret_is_not_asked() {
     assert!(
         text.contains(
             "_templates/keyed.mds: This version can not give a secret to a live page (secret \
-             `KEY`). The page waits.\n"
+             `KEY`). Take it out of the template.\n"
         ),
         "{text}"
     );

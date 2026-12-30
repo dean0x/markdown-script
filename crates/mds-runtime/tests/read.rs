@@ -147,6 +147,43 @@ fn only_a_run_with_a_list_that_names_an_address_needs_a_new_start() {
     assert_eq!(server.count(), 0);
 }
 
+/// No yes and no list gives a secret to a live page, so the page asks for neither: it says
+/// that its template is the cause.
+#[test]
+fn a_page_with_a_secret_waits_for_no_person_and_names_the_secret() {
+    let other = AllowItem::parse("http://127.0.0.1:1").unwrap();
+    for listed in [false, true] {
+        let live = Folder::new();
+        live.template(
+            "keyed",
+            "---\ndata:\n  k:\n    url: 'https://127.0.0.1:2/k'\n    headers: {authorization: \
+             {secret: KEY, prefix: ''}}\n---\n{{k.id}}\n",
+        );
+        let mut setup = still(&live);
+        if listed {
+            let items = std::slice::from_ref(&other);
+            setup.grant = Some(Grant::for_run(items, &[]).unwrap());
+        }
+        let running = live.start_with(setup);
+        looked(&running);
+
+        match fails(&live, "keyed.md", &[]) {
+            ReadError::Template {
+                why: Some(why),
+                text,
+            } => {
+                assert_eq!(
+                    why,
+                    "This version can not give a secret to a live page (secret `KEY`). Take it \
+                     out of the template."
+                );
+                assert!(text.contains("mds::live_refused"), "{text}");
+            }
+            other => panic!("listed: {listed}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_template_path_and_a_page_path_give_the_page_also_with_no_page_file() {
     let (live, _running) = running(&[("ops/deploy", "deploy now\n"), ("two", TWO)]);

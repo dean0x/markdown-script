@@ -849,7 +849,7 @@ impl Core {
             page.landed = self.revision;
             let verdict = match self.rights.grant.check(&page.sends, port) {
                 Check::Allowed => continue,
-                Check::Needs(needs) => uncovered(&self.rights.grant, &needs),
+                Check::Needs(needs) => uncovered(&self.rights.grant, &needs, now),
                 Check::Refused(refused) => not_sendable(&refused, now),
             };
             (page.basis, page.error) = (Basis::Fixed(verdict.0), Some(verdict.1));
@@ -1106,7 +1106,7 @@ impl Core {
                 if let Err(ValueError::Stale) = self.values.set_uses(mark, name, &[]) {
                     self.stale = true;
                 }
-                uncovered(&self.rights.grant, &needs)
+                uncovered(&self.rights.grant, &needs, now)
             }
             Round::Refused(refused) => not_sendable(&refused, now),
             Round::Failed(ref error @ MdsError::Ask { ref questions, .. })
@@ -2114,8 +2114,12 @@ fn may_wait_with_text(header: RuntimeHeader) -> bool {
     !header.has_ask && header.on_fault != Some(OnFault::NoAnswer)
 }
 
-/// The state of a page whose records `needs` the grant `grant` does not cover, and why.
-fn uncovered(grant: &Grant, needs: &[EntrySends]) -> (State, String) {
+/// The state of a page whose records `needs` the grant `grant` does not cover, and why. A
+/// person can not help a page that needs a secret, so it waits for none.
+fn uncovered(grant: &Grant, needs: &[EntrySends], now: SystemTime) -> (State, String) {
+    if let Some(refused) = trust::Refused::for_secrets(needs) {
+        return not_sendable(&refused, now);
+    }
     let mut origins: Vec<String> = needs
         .iter()
         .map(|record| safe_inline(&record.origin))

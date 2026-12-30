@@ -4999,6 +4999,8 @@ no record is lost (`a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be
 The yes is for what the question showed: a template that changes while the question is open gets no
 yes for its new text (`a_template_that_changes_while_the_question_is_open_gets_no_yes`,
 `a_template_that_changes_at_the_question_of_start_waits_for_a_yes`).
+A live page can not get a secret. A page that needs one has an error of its template, and it waits
+for no yes and no new start (`a_page_with_a_secret_waits_for_no_person_and_names_the_secret`).
 
 **A run with a list.** A run with `--allow-net` does not read the stored yes. It permits only what
 the templates read at its start. A page that needs more, after a new template, a new entry or a new
