@@ -301,6 +301,21 @@ impl Grant {
         }
     }
 
+    /// The stored records that take a value from the entry of `asked` and that [`give`]
+    /// keeps when it gets `seen`: their addresses can get a value of its new answer.
+    #[must_use]
+    pub fn kept_takers(&self, asked: &EntrySends, seen: &[EntrySends]) -> Vec<EntrySends> {
+        let takes = |record: &EntrySends| {
+            record.sources.iter().any(|source| {
+                matches!(source, SentSource::UrlEntry { module, entry, .. }
+                    if *module == asked.module && *entry == asked.entry)
+            })
+        };
+        let mut kept = after_yes(self.records.clone(), seen);
+        kept.retain(|record| takes(record) && self.records.contains(record));
+        kept
+    }
+
     /// The yes of one run with `--allow-net`: the records of the start list `start`
     /// whose origin is in `items`, with no free answer. A run names origins, not texts,
     /// so its records cover each fixed text of a listed origin. The stored yes is not
@@ -434,7 +449,7 @@ pub fn give(
         return Err(TrustError::Changed);
     }
     // A yes that can not be read now is not replaced: its records would be lost.
-    let mut records = read_yes(folder)
+    let records = read_yes(folder)
         .map_err(|e| StateError::State(safe_inline(io_cause(&e))))?
         .unwrap_or_default();
     // A secret of an entry that a record takes a value from can be in either list.
@@ -442,6 +457,26 @@ pub fn give(
     if let Some(refused) = seen.iter().find_map(|record| never(record, &both)) {
         return Err(TrustError::Refused(refused));
     }
+    let records = after_yes(records, seen);
+    if records.len() > MAX_RECORDS {
+        return Err(too_many_records());
+    }
+    let mut origins: Vec<&Origin> = Vec::new();
+    for record in &records {
+        if !origins.contains(&&record.origin) {
+            if origins.len() == MAX_ORIGINS {
+                return Err(too_many_origins());
+            }
+            origins.push(&record.origin);
+        }
+    }
+    write_yes(folder, &records)
+}
+
+/// The records of a yes `records` after a yes to `seen`. An entry that `seen` holds keeps
+/// only a record of an origin, method and fixed text of `seen`, and a record that one of
+/// `seen` covers gives its place to it.
+fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySends> {
     let same_entry = |a: &EntrySends, b: &EntrySends| a.module == b.module && a.entry == b.entry;
     records.retain(|old| {
         let mut named = seen.iter().filter(|new| same_entry(old, new)).peekable();
@@ -458,19 +493,7 @@ pub fn give(
             records.push(new.clone());
         }
     }
-    if records.len() > MAX_RECORDS {
-        return Err(too_many_records());
-    }
-    let mut origins: Vec<&Origin> = Vec::new();
-    for record in &records {
-        if !origins.contains(&&record.origin) {
-            if origins.len() == MAX_ORIGINS {
-                return Err(too_many_origins());
-            }
-            origins.push(&record.origin);
-        }
-    }
-    write_yes(folder, &records)
+    records
 }
 
 /// Remove the yes of `folder`.

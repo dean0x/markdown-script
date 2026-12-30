@@ -99,8 +99,6 @@ enum LeftOut {
 pub(super) struct Review {
     templates: usize,
     asked: Vec<Asked>,
-    /// Each record of the pages that are not left out which the yes of before covers.
-    allowed: Vec<EntrySends>,
     left_out: Vec<(String, LeftOut)>,
     errors: Vec<(String, MdsError)>,
 }
@@ -111,7 +109,6 @@ impl Review {
         let mut review = Self {
             templates: listed.len(),
             asked: Vec::new(),
-            allowed: Vec::new(),
             left_out: Vec::new(),
             errors: Vec::new(),
         };
@@ -126,10 +123,7 @@ impl Review {
                 Err(NotListed::Panicked) => continue,
             };
             let needed = match grant.check(&sends.records, 0) {
-                Check::Allowed => {
-                    review.allowed.extend(sends.records);
-                    continue;
-                }
+                Check::Allowed => continue,
                 Check::Refused(why) => {
                     review.left_out.push((page.template, LeftOut::Refused(why)));
                     continue;
@@ -143,8 +137,6 @@ impl Review {
                     .left_out
                     .push((page.template, LeftOut::OldSecret(why)));
             } else {
-                let allowed = sends.records.iter().filter(|one| !needed.contains(one));
-                review.allowed.extend(allowed.cloned());
                 let asked = needed.into_iter().map(|record| Asked {
                     template: page.template.clone(),
                     module: sends.module.clone(),
@@ -232,6 +224,7 @@ impl Review {
             ),
         };
         ewriteln!("{} has {}", safe_inline(folder.name()), safe_inline(what));
+        let seen = self.records();
         for origin in origins {
             ewriteln!("  {}{}", safe_inline(origin), safe_inline(place(origin)));
             let mut shown: Vec<(&str, &EntrySends)> = Vec::new();
@@ -256,7 +249,7 @@ impl Review {
                 if let Some(since) = stored.since_yes(&asked.record) {
                     ewriteln!("      {}", safe_inline(changed(&since, origin)));
                 }
-                for line in self.goes_on(&asked.record) {
+                for line in goes_on(stored, &asked.record, &seen) {
                     ewriteln!("      {}", safe_inline(line));
                 }
             }
@@ -271,35 +264,30 @@ impl Review {
             safe_inline(before)
         );
     }
+}
 
-    /// A line for each request that was allowed before and takes a value from the entry of
-    /// `asked`, also through other entries: its address gets a value of the new answer.
-    fn goes_on(&self, asked: &EntrySends) -> Vec<String> {
-        let takes = |record: &EntrySends| {
-            record.sources.iter().any(|source| {
-                matches!(source, SentSource::UrlEntry { module, entry, .. }
-                    if *module == asked.module && *entry == asked.entry)
-            })
+/// A line for each request that was allowed before, stays allowed with a yes to `seen`
+/// and takes a value from the entry of `asked`, also through other entries: its address
+/// can get a value of the new answer. A request of a page that gives no list now counts.
+fn goes_on(stored: &Grant, asked: &EntrySends, seen: &[EntrySends]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for record in stored.kept_takers(asked, seen) {
+        let from = if record.module == asked.module {
+            String::new()
+        } else {
+            format!(" from `{}`", record.module)
         };
-        let mut lines = Vec::new();
-        for record in self.allowed.iter().filter(|record| takes(record)) {
-            let from = if record.module == asked.module {
-                String::new()
-            } else {
-                format!(" from `{}`", record.module)
-            };
-            let line = format!(
-                "A value of its answer also goes to {} (entry `{}`{from}), which you allowed \
-                 before.",
-                record.origin, record.entry
-            );
-            // Several pages can hold one request.
-            if !lines.contains(&line) {
-                lines.push(line);
-            }
+        let line = format!(
+            "A value that comes from its answer can also go to {} (entry `{}`{from}), which \
+             you allowed before.",
+            record.origin, record.entry
+        );
+        // One entry can have several stored requests.
+        if !lines.contains(&line) {
+            lines.push(line);
         }
-        lines
     }
+    lines
 }
 
 /// The yes of a run with a list of addresses, and a line for each page that the list does

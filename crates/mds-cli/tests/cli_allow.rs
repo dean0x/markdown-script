@@ -655,7 +655,7 @@ fn question_of(home: &Home, command: &str) -> String {
 }
 
 /// The start of each line about a value that goes on.
-const ALSO: &str = "A value of its answer also goes to";
+const ALSO: &str = "A value that comes from its answer can also go to";
 
 /// A request changes its path, and another one that was allowed sends a
 /// value of its answer: the question names the address that gets the new answer.
@@ -675,8 +675,8 @@ fn the_question_names_each_allowed_address_that_gets_the_new_answer() {
         let text = question_of(&home, command);
         assert!(
             text.contains(
-                "\n      changed since your yes: the address\n      A value of its answer also \
-                 goes to https://c.test (entry `e`), which you allowed before.\n"
+                "\n      changed since your yes: the address\n      A value that comes from its \
+                 answer can also go to https://c.test (entry `e`), which you allowed before.\n"
             ),
             "{command}: {text}"
         );
@@ -716,7 +716,8 @@ fn the_question_names_an_address_that_gets_the_value_through_another_entry() {
 }
 
 /// The request that takes the value is on other pages, in another file than the one that
-/// changed: the line names that file, one time. A page that is left out gives no line.
+/// changed: the line names that file, one time. The yes of a request of a page that is
+/// left out stays, so the line names it too.
 #[test]
 fn the_question_names_a_request_of_another_page_that_takes_the_value() {
     let home = Home::new();
@@ -756,7 +757,140 @@ fn the_question_names_a_request_of_another_page_that_takes_the_value() {
     home.put("_templates/three.mds", &child(post));
     let text = question_of(&home, "allow");
     assert!(text.contains("entry `u`"), "{text}");
+    assert!(text.contains(&line("two.mds")), "{text}");
+    assert!(text.contains(&line("three.mds")), "{text}");
+    assert_eq!(text.matches(ALSO).count(), 2, "{text}");
+}
+
+/// A page with the entry `u` for the path `path` and the data entries `more`.
+fn with_u(path: &str, more: &str) -> String {
+    format!("---\ndata:\n  u: {{url: 'https://a.test/{path}'}}\n{more}---\n{{{{u.id}}}}\n")
+}
+
+/// The entry `e`, whose address takes a value of the entry `from`.
+fn e_takes(from: &str) -> String {
+    format!("  e: {{url: 'https://c.test/{{{{{from}.id}}}}'}}\n")
+}
+
+/// The line about the entry `e` of the same file.
+fn e_line() -> String {
+    format!("      {ALSO} https://c.test (entry `e`), which you allowed before.\n")
+}
+
+/// The records of the templates of the folder, those of the entry `e`.
+fn records_of_e(home: &Home) -> Vec<EntrySends> {
+    let live = home.live();
+    let pages = scan(&home.notes(), &Default::default()).pages;
+    list_pages(live.path(), &pages, &Unguarded)
+        .into_iter()
+        .flat_map(|page| page.sends.unwrap().records)
+        .filter(|record| record.entry == "e")
+        .collect()
+}
+
+/// A first question has no line about a request that was allowed before. An entry that is
+/// out of the folder keeps its yes, so the line names it.
+#[test]
+fn the_question_names_an_allowed_request_that_is_out_of_the_folder() {
+    let home = Home::new();
+    home.template("pass", &with_u("me", &e_takes("u")));
+    let text = question_of(&home, "allow");
+    assert!(text.contains("entry `e`:"), "{text}");
     assert!(!text.contains(ALSO), "{text}");
+
+    yes_for_all(&home);
+    home.template("pass", &with_u("other", ""));
+    let text = question_of(&home, "allow");
+    assert!(text.contains(&e_line()), "{text}");
+    assert_eq!(text.matches(ALSO).count(), 1, "{text}");
+}
+
+/// A page that has an error gives no list, and the yes of its request stays.
+#[test]
+fn the_question_names_an_allowed_request_of_a_page_with_an_error() {
+    let home = Home::new();
+    let child = format!(
+        "---\ndata:\n{}---\n@extends \"./_base.mds\"\n",
+        e_takes("u")
+    );
+    let base = |path: &str| {
+        format!(
+            "---\ndata:\n  u: {{url: 'https://a.test/{path}'}}\n---\n@block body:\n{{{{u.id}}}}\n\
+             @end\n"
+        )
+    };
+    home.put("_templates/_base.mds", &base("me"));
+    home.template("one", "@extends \"./_base.mds\"\n");
+    home.template("two", &child);
+    yes_for_all(&home);
+    home.put("_templates/_base.mds", &base("other"));
+    home.template("two", "{{nope}}\n");
+
+    let text = question_of(&home, "allow");
+    assert!(text.contains("_templates/two.mds: has an error."), "{text}");
+    let line = format!(
+        "      {ALSO} https://c.test (entry `e` from `_templates/two.mds`), which you allowed \
+         before.\n"
+    );
+    assert!(text.contains(&line), "{text}");
+    assert_eq!(text.matches(ALSO).count(), 1, "{text}");
+}
+
+/// The lines name each request that a new yes keeps, and no other one. A request that
+/// is asked again with other text loses its old yes. One that is not asked keeps it, also
+/// when it takes no value of the changed one now.
+#[test]
+fn the_question_names_what_the_new_yes_keeps() {
+    let home = Home::new();
+    let pages = |path: &str, v: &str, e: &str| {
+        with_u(path, &format!("  v: {{url: 'https://b.test/{v}'}}\n{e}"))
+    };
+    let through = "{{u.id}}";
+    home.template("pass", &pages("me", through, &e_takes("v")));
+    yes_for_all(&home);
+
+    // `v` takes no value of `u` now. `e` did not change, and its yes names `u`.
+    home.template("pass", &pages("other", "v", &e_takes("v")));
+    let text = question_of(&home, "allow");
+    assert!(!text.contains("entry `e`:"), "{text}");
+    assert!(text.contains(&e_line()), "{text}");
+
+    // `e` changed: the question asks it, and the new yes takes the place of the old one.
+    let fixed = "  e: {url: 'https://c.test/e'}\n";
+    home.template("pass", &pages("other", through, fixed));
+    let text = question_of(&home, "allow");
+    assert!(text.contains("entry `e`:"), "{text}");
+    assert!(!text.contains("(entry `e`), which"), "{text}");
+}
+
+/// Two stored requests of one entry give one line.
+#[test]
+fn two_stored_requests_of_one_entry_give_one_line() {
+    let home = Home::new();
+    let page = |e: &str| {
+        with_u(
+            "me",
+            &format!("  e: {{url: 'https://c.test/{e}{{{{u.id}}}}'}}\n"),
+        )
+    };
+    let mut records = Vec::new();
+    for path in ["one/", "two/"] {
+        home.template("pass", &page(path));
+        records.extend(records_of_e(&home));
+    }
+    home.template("pass", &page("one/"));
+    yes_for_all(&home);
+    give(
+        &home.live(),
+        PersonAtTerminal::stated_by_the_caller(),
+        &records,
+    )
+    .unwrap();
+    home.template("pass", &with_u("other", ""));
+
+    let text = question_of(&home, "allow");
+    assert_eq!(text.matches(&e_line()).count(), 1, "{text}");
+    assert_eq!(text.matches(ALSO).count(), 1, "{text}");
 }
 
 /// A request that takes no value of the one that changed has no line.
