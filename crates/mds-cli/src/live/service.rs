@@ -7,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mds::MdsError;
-use mds_runtime::autostart::{self, AutostartError, Found, Listed, Removed, System, SystemRunner};
+use mds_runtime::autostart::{
+    self, After, AutostartError, Found, Listed, Removed, System, SystemRunner,
+};
 use mds_runtime::client::{self, AskLimits, FolderAnswer, Kind, PageStatus, RefusedPage};
 use mds_runtime::state::{LiveFolder, Relation, Starter, StateError, StateFolder};
 use mds_runtime::text::command_path;
@@ -100,11 +102,12 @@ pub(super) fn turn_on(folder: &Folder, quiet: bool) -> Result<i32, MdsError> {
     let added = match turned {
         Ok(turned) => turned.added,
         Err(error) => {
-            ewriteln!(
-                "{}. To keep the pages in a window, run {}.",
-                safe_inline(error),
-                safe_inline(folder.command("start", ""))
-            );
+            // With no answer, a program counts as there: no window is named then.
+            let held = !matches!(live.owner_now(), Ok(None));
+            let listed = is_listed(&state, &folder.path).unwrap_or(false);
+            for line in not_started(folder, error, held, listed) {
+                ewriteln!("{}", safe_inline(line));
+            }
             return Ok(2);
         }
     };
@@ -131,6 +134,41 @@ pub(super) fn turn_on(folder: &Folder, quiet: bool) -> Result<i32, MdsError> {
             Ok(2)
         }
     }
+}
+
+/// The lines that say why the folder does not start by itself, and how the folders stand.
+/// `held`: a program keeps the folder now. `listed`: the folder is in the list.
+fn not_started(folder: &Folder, error: AutostartError, held: bool, listed: bool) -> Vec<String> {
+    let (why, restored, stopped) = match error {
+        AutostartError::Refused { why, after } => match after {
+            After::Restored => (*why, true, Vec::new()),
+            After::Stopped(stopped) => (*why, false, stopped),
+        },
+        other => (other, false, Vec::new()),
+    };
+    let mut first = format!("{}.", safe_inline(why));
+    if restored {
+        first.push_str(" The earlier version of `mds` keeps its folders again.");
+    }
+    // The earlier version can take a moment to hold a folder of the list again.
+    if !(held || restored && listed) {
+        first.push_str(&format!(
+            " To keep the pages in a window, run {}.",
+            safe_inline(folder.command("start", ""))
+        ));
+    }
+    let stopped = stopped.into_iter().map(|path| {
+        let folder = Folder {
+            typed: path.clone(),
+            path,
+        };
+        format!(
+            "{} is stopped now. It starts again when you run {} again.",
+            folder.shown(),
+            folder.command("start", " --autostart")
+        )
+    });
+    std::iter::once(first).chain(stopped).collect()
 }
 
 /// Wait for the pages that the program of the system made. The error is why no page is
@@ -477,6 +515,52 @@ mod tests {
         // Controls: with a folder turned off now it is news, and a system is passed on.
         assert!(for_a_stop(none(), true).is_err());
         assert!(matches!(for_a_stop(Ok(()), false), Ok(Some(()))));
+    }
+
+    fn refused(after: After) -> AutostartError {
+        let why = "`launchctl bootstrap` failed: no".to_owned();
+        AutostartError::Refused {
+            why: Box::new(AutostartError::System(why)),
+            after,
+        }
+    }
+
+    #[test]
+    fn a_refused_start_says_how_the_folders_stand() {
+        let folder = Folder {
+            typed: "notes".into(),
+            path: "notes".into(),
+        };
+        let why = "`launchctl bootstrap` failed: no.";
+        let back = "The earlier version of `mds` keeps its folders again.";
+        let window = "To keep the pages in a window, run `mds start notes`.";
+
+        // A new folder: the earlier version keeps the others again.
+        let lines = not_started(&folder, refused(After::Restored), false, false);
+        assert_eq!(lines, [format!("{why} {back} {window}")]);
+        // The folder of the command is one of them, so a program keeps it.
+        let lines = not_started(&folder, refused(After::Restored), false, true);
+        assert_eq!(lines, [format!("{why} {back}")]);
+
+        let stopped = After::Stopped(vec!["two".into(), "notes".into()]);
+        let one = |name: &str| {
+            format!(
+                "{name} is stopped now. It starts again when you run `mds start {name} \
+                 --autostart` again."
+            )
+        };
+        let lines = not_started(&folder, refused(stopped), false, true);
+        assert_eq!(lines, [format!("{why} {window}"), one("two"), one("notes")]);
+
+        // A program keeps the folder: no line names a window.
+        let kept = refused(After::Stopped(Vec::new()));
+        assert_eq!(not_started(&folder, kept, true, true), [why]);
+        // Before the start, an error is said as it is.
+        let lines = not_started(&folder, AutostartError::NoManager, false, false);
+        assert!(
+            lines[0].ends_with(&format!("account. {window}")),
+            "{lines:?}"
+        );
     }
 
     #[test]

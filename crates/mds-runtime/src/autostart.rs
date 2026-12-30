@@ -8,7 +8,9 @@
 //! whose start failed has its reason in a small file there.
 //!
 //! The order of a turn on is copy, list, entry, start; of a turn off list, folder, entry,
-//! copy. So a stop in the middle leaves nothing that says more than is true.
+//! copy. So a stop in the middle leaves nothing that says more than is true. A start that the
+//! system refuses puts the list back, and the entry of an earlier version. While the system
+//! refuses to stop the program of an entry, the entry and the copy stay.
 
 #[cfg(unix)]
 mod above;
@@ -30,7 +32,10 @@ use serde::{Deserialize, Serialize};
 use self::entry_text::Named;
 use self::system::entry_stays;
 pub use self::system::{Call, Found, Os, Ran, Runner, System, SystemRunner};
-use crate::state::{folder_name, wait_for_lock, write_json, Dir, Starter, StateError, StateFolder};
+use crate::state::{
+    folder_name, wait_for_lock, write_json, Dir, LiveFolder, Owner, Starter, StateError,
+    StateFolder,
+};
 use crate::text::{command_path, io_cause, safe_inline, safe_path};
 use crate::write::{self, CappedRead, Locked};
 
@@ -80,6 +85,23 @@ pub enum AutostartError {
     Program(String),
     /// A program of the system, or the file of the entry.
     System(String),
+    /// Windows: the task is gone, and the program that it started still keeps a folder.
+    TaskGone,
+    /// The system refused the start. `after`: how the folders that started by themselves
+    /// before stand now.
+    Refused {
+        why: Box<AutostartError>,
+        after: After,
+    },
+}
+
+/// How the folders of earlier starts stand after a start that the system refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum After {
+    /// The entry of the earlier version is back, and it keeps its folders again.
+    Restored,
+    /// The folders that the program kept before and does not keep now.
+    Stopped(Vec<PathBuf>),
 }
 
 /// Who owns a folder that another user can change.
@@ -141,6 +163,11 @@ impl fmt::Display for AutostartError {
                  is not changed"
             ),
             Self::Program(why) | Self::System(why) => f.write_str(why),
+            Self::TaskGone => f.write_str(
+                "the task that starts mds is gone, and its program still runs. Sign out of \
+                 Windows, sign in again, then run this command again",
+            ),
+            Self::Refused { why, .. } => why.fmt(f),
         }
     }
 }
@@ -424,21 +451,28 @@ fn canonical_root(state: &StateFolder) -> Result<PathBuf, AutostartError> {
     Ok(plain_path(&root))
 }
 
+/// The run of the program of the entry that keeps `live` now.
+fn run_of_the_program(live: &LiveFolder) -> Option<Owner> {
+    let owner = live.owner_now().ok().flatten()?;
+    (owner.starter == Starter::Autostart).then_some(owner)
+}
+
+/// Each folder of `list` that the program of the entry keeps now, with that run.
+fn kept_by_the_program(state: &StateFolder, list: &[Listed]) -> Vec<(LiveFolder, Owner)> {
+    list.iter()
+        .filter_map(|listed| {
+            let live = state.recorded(Path::new(&listed.path)).ok()??;
+            let owner = run_of_the_program(&live)?;
+            Some((live, owner))
+        })
+        .collect()
+}
+
 /// Ask the folders that the program of the entry holds now to stop, so that their pages
 /// say so before a new program replaces it. The wait is bounded.
 fn stop_old(state: &StateFolder, folders: &[Listed]) {
-    let mut asked = Vec::new();
-    for listed in folders {
-        let Ok(Some(live)) = state.recorded(Path::new(&listed.path)) else {
-            continue;
-        };
-        let Ok(Some(owner)) = live.owner_now() else {
-            continue;
-        };
-        if owner.starter == Starter::Autostart && live.ask_to_stop(&owner).is_ok() {
-            asked.push((live, owner));
-        }
-    }
+    let mut asked = kept_by_the_program(state, folders);
+    asked.retain(|(live, owner)| live.ask_to_stop(owner).is_ok());
     let end = Instant::now() + OLD_STOP;
     while Instant::now() < end
         && asked
@@ -458,15 +492,51 @@ pub struct TurnedOn {
     pub program: PathBuf,
 }
 
+/// Put the list and the entry of an earlier version back after a refused start, and load
+/// the entry again; `true`: it is loaded. `before`: the list as it was. `earlier`: the text
+/// of that entry. Each folder gets a new mark, so that an old program that still runs
+/// starts again the folders that were stopped for the new one.
+fn put_back(
+    system: &System<'_>,
+    dir: &Dir,
+    before: &[Listed],
+    earlier: Option<Vec<u8>>,
+    record: &write::WriteTarget,
+) -> Result<bool, AutostartError> {
+    let now = now_millis();
+    let marked: Vec<Listed> = before
+        .iter()
+        .map(|listed| Listed {
+            path: listed.path.clone(),
+            added: now.max(listed.added.saturating_add(1)),
+        })
+        .collect();
+    write_list(dir, &marked)?;
+    let Some(earlier) = earlier else {
+        // The copy of a task must not say that a task, which was perhaps not made, is
+        // current.
+        if system.entry_file().is_none() {
+            let _ = system.put_entry_bytes(&[], record);
+        }
+        return Ok(false);
+    };
+    Ok(system
+        .put_entry_bytes(&earlier, record)
+        .and_then(|()| system.load(true, &record.path))
+        .is_ok())
+}
+
 /// Turn the start by itself on for the folder at the canonical path `folder`: put the
 /// copy of `program`, the bytes of mds `version`, in the state folder, the folder in the
-/// list and the entry in the system, and start the program of the entry. On a failure of
-/// the last step the folder goes out of the list again.
+/// list and the entry in the system, and start the program of the entry. When the system
+/// refuses the start, the list goes back to what it was, and the entry of an earlier
+/// version is put back and loaded again. With an empty list, the entry and the copy go.
 ///
 /// # Errors
 ///
-/// [`AutostartError`]; the entry of another state folder is left as it is, and nothing is
-/// registered where another user can change a folder above the copy.
+/// [`AutostartError`], [`AutostartError::Refused`] for a refused start; the entry of
+/// another state folder is left as it is, and nothing is registered where another user can
+/// change a folder above the copy.
 pub fn turn_on(
     system: &System<'_>,
     state: &StateFolder,
@@ -501,6 +571,13 @@ pub fn turn_on(
         );
         return Err(AutostartError::Foreign(what));
     }
+    // Looked at before any change: a refused start can leave these folders stopped.
+    let kept = kept_by_the_program(state, &before);
+    // A new task would start a second program beside the one that runs. On the other
+    // systems the start replaces the program.
+    if system.os == Os::Windows && found == Found::Nothing && !kept.is_empty() {
+        return Err(AutostartError::TaskGone);
+    }
 
     let bin = state.child(BIN)?;
     put_program(&bin, &name, program)?;
@@ -515,7 +592,10 @@ pub fn turn_on(
     drop_failure(&change.dir, folder);
 
     let changed = found != Found::Ours { current: true };
-    if changed && found != Found::Nothing {
+    // The entry of an earlier version, which goes back when the new one is refused.
+    let replaces = found == Found::Ours { current: false };
+    let earlier = replaces.then(|| system.entry_bytes(&record)).flatten();
+    if replaces {
         stop_old(state, &before);
     }
     let written = if changed {
@@ -523,18 +603,35 @@ pub fn turn_on(
     } else {
         Ok(())
     };
-    if let Err(error) = written.and_then(|()| system.load(changed, &record.path)) {
-        list.retain(|listed| listed.path != path);
-        write_list(&change.dir, &list)?;
-        if list.is_empty() {
+    if let Err(why) = written.and_then(|()| system.load(changed, &record.path)) {
+        let restored = if before.is_empty() {
+            write_list(&change.dir, &before)?;
             // The failure of the start is what the person gets.
             let _ = remove_entry(system, &named, copy_of, &record);
             // An entry that stays keeps its copy: the next `mds stop` removes both.
             if entry_went(system, &record) {
                 let _ = remove_programs(&bin, None);
             }
-        }
-        return Err(error);
+            false
+        } else if replaces {
+            // Its copy is still there: only a start that is good removes copies.
+            put_back(system, &change.dir, &before, earlier, &record)?
+        } else {
+            write_list(&change.dir, &before)?;
+            false
+        };
+        let after = if restored {
+            After::Restored
+        } else {
+            let stopped = kept
+                .iter()
+                .filter(|(live, _)| run_of_the_program(live).is_none());
+            After::Stopped(stopped.map(|(live, _)| live.path().to_owned()).collect())
+        };
+        return Err(AutostartError::Refused {
+            why: Box::new(why),
+            after,
+        });
     }
     // One that stays is removed at the next start.
     let _ = remove_programs(&bin, Some(&name));

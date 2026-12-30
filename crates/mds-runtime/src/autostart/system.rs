@@ -23,8 +23,12 @@ const CALL_STEP: Duration = Duration::from_millis(20);
 const MAX_OUTPUT: u64 = 256 * 1024;
 /// The most characters of the line of a call that a message shows.
 const MAX_LINE: usize = 300;
-/// The tries of a start that the system refuses while the old program still ends.
+/// The tries of a start that the system refuses although no old agent is left.
 const START_TRIES: u32 = 10;
+/// The most that a start waits, in tries and in time, for an agent that was taken out and
+/// whose program still ends: it can take 20 seconds.
+const LINGER_TRIES: u32 = 50;
+const LINGER: Duration = Duration::from_secs(25);
 
 /// The system whose entry is made. Each runs on each computer with a runner of a test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,22 +391,44 @@ impl<'a> System<'a> {
         Ok(Found::Ours { current })
     }
 
+    /// Where the text of the entry is: on Windows the private copy of the task, `record`.
+    fn entry_target(&self, record: &WriteTarget) -> WriteTarget {
+        self.entry_file().map_or_else(
+            || record.clone(),
+            |file| WriteTarget::new(file.clone(), file),
+        )
+    }
+
+    /// The bytes of the entry as it is written now; `None` when they can not be read.
+    pub(super) fn entry_bytes(&self, record: &WriteTarget) -> Option<Vec<u8>> {
+        match write::read_capped(&self.entry_target(record), MAX_OUTPUT) {
+            Ok(Some(CappedRead::Bytes { bytes, .. })) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Write `bytes` as the entry.
+    pub(super) fn put_entry_bytes(
+        &self,
+        bytes: &[u8],
+        record: &WriteTarget,
+    ) -> Result<(), AutostartError> {
+        write::write_private(&self.entry_target(record), bytes).map_err(|_| {
+            AutostartError::System("the file of the entry can not be written".to_owned())
+        })
+    }
+
     /// Write the entry with `text`. `record` is the private copy of the Windows task.
     ///
     /// # Errors
     ///
     /// [`AutostartError::System`].
     pub fn put_entry(&self, text: &str, record: &WriteTarget) -> Result<(), AutostartError> {
-        let (target, bytes) = match self.entry_file() {
-            Some(file) => (
-                WriteTarget::new(file.clone(), file),
-                text.as_bytes().to_vec(),
-            ),
-            None => (record.clone(), utf16(text)),
+        let bytes = match self.os {
+            Os::Macos | Os::Linux => text.as_bytes().to_vec(),
+            Os::Windows => utf16(text),
         };
-        write::write_private(&target, &bytes).map_err(|_| {
-            AutostartError::System("the file of the entry can not be written".to_owned())
-        })
+        self.put_entry_bytes(&bytes, record)
     }
 
     /// Make the system run the entry that is written. `changed`: its text is new, so a
@@ -455,11 +481,22 @@ impl<'a> System<'a> {
         let file = self.entry_file().unwrap_or_default();
         let load: [&OsStr; 3] = ["bootstrap".as_ref(), domain.as_ref(), file.as_os_str()];
         let mut tried = self.must(&load);
-        for _ in 1..START_TRIES {
-            if tried.is_ok() {
-                break;
+        // The system refuses the load while the program that was taken out still ends.
+        // `print` finds that agent until then.
+        let end = Instant::now() + LINGER;
+        let (mut lingering, mut after) = (0, 1);
+        while tried.is_err() {
+            if self.call_tool(&["print", &agent]).is_ok_and(|ran| ran.ok) {
+                lingering += 1;
+                if lingering > LINGER_TRIES || Instant::now() >= end {
+                    break;
+                }
+            } else {
+                after += 1;
+                if after > START_TRIES {
+                    break;
+                }
             }
-            // The system refuses the load while the program that was taken out still ends.
             thread::sleep(self.pause);
             tried = self.must(&load);
         }
@@ -476,11 +513,8 @@ impl<'a> System<'a> {
     /// again.
     pub fn take_out(&self, record: &WriteTarget) -> Result<(), AutostartError> {
         self.stop_program().map_err(entry_stays)?;
-        let target = self
-            .entry_file()
-            .map(|file| WriteTarget::new(file.clone(), file));
-        let removed = write::remove_proven(target.as_ref().unwrap_or(record), |_| Ok(true))
-            .map_err(|_| {
+        let removed =
+            write::remove_proven(&self.entry_target(record), |_| Ok(true)).map_err(|_| {
                 AutostartError::System("the file of the entry can not be removed".to_owned())
             });
         if self.os == Os::Linux {

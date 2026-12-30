@@ -15,15 +15,16 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use live_support::{outputs, run, started, stopped, until, Home, Run};
 use mds_runtime::autostart::entry_text::{self, Named};
 use mds_runtime::autostart::{
-    self, AutostartError, Call, Found, Os, Ran, Runner, System, SystemRunner,
+    self, After, AutostartError, Call, Found, Listed, Os, Ran, Runner, System, SystemRunner,
 };
-use mds_runtime::state::StateFolder;
+use mds_runtime::state::{Starter, StateFolder};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The text on a page after its folder stopped.
@@ -42,6 +43,11 @@ struct Fake {
     /// What `schtasks /Query` prints; `None`: there is no task.
     task: Mutex<Option<String>>,
     refused: bool,
+    /// Words that are refused for so many calls, and then pass.
+    first: Mutex<Vec<(&'static str, u32)>>,
+    /// A file whose text is kept at each call, in `seen`.
+    watched: Option<PathBuf>,
+    seen: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -56,6 +62,12 @@ impl Fake {
             task: Mutex::new(self.task.lock().unwrap().clone()),
             ..Self::default()
         }
+    }
+
+    /// Refuse the next `times` calls of `word` too.
+    fn for_a_while(self, word: &'static str, times: u32) -> Self {
+        self.first.lock().unwrap().push((word, times));
+        self
     }
 }
 
@@ -88,10 +100,20 @@ impl Runner for Fake {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         self.calls.lock().unwrap().push(args.join(" "));
-        let fails = args
-            .iter()
-            .take(2)
-            .any(|arg| self.failing.contains(&arg.as_str()));
+        if let Some(file) = &self.watched {
+            let text = fs::read_to_string(file).unwrap_or_default();
+            self.seen.lock().unwrap().push(text);
+        }
+        let named = |word: &str| args.iter().take(2).any(|arg| arg == word);
+        let counted = self
+            .first
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(word, left)| *left > 0 && named(word))
+            .map(|(_, left)| *left -= 1)
+            .is_some();
+        let fails = counted || self.failing.iter().any(|word| named(word));
         let mut ran = Ran {
             ok: !fails,
             out: Vec::new(),
@@ -691,6 +713,361 @@ fn a_later_stop_tries_the_removal_again_and_does_not_hide_a_refusal() {
     assert!(text.contains("did not run"), "{text}");
     assert!(text.contains("The entry stays"), "{text}");
     assert_eq!(copies(&home), [copy_name(VERSION)]);
+}
+
+// ── A start that the system refuses ─────────────────────────────────────────
+
+/// Hold `folder` as the program of the entry does, until a request to stop comes or the
+/// result is dropped.
+fn kept_by_the_program(state: &StateFolder, folder: &Path) -> mpsc::Sender<()> {
+    let live = state.live(folder).unwrap();
+    let lock = live.claim(Starter::Autostart).unwrap();
+    let (held, freed) = mpsc::channel();
+    std::thread::spawn(move || {
+        let owner = lock.owner();
+        while !live.stop_asked(&owner)
+            && freed.recv_timeout(Duration::from_millis(10)) == Err(RecvTimeoutError::Timeout)
+        {
+        }
+        drop(lock);
+    });
+    held
+}
+
+/// Whether a program that starts by itself holds `folder` now.
+fn held(state: &StateFolder, folder: &Path) -> bool {
+    let live = state.recorded(folder).unwrap().unwrap();
+    live.owner_now()
+        .unwrap()
+        .is_some_and(|owner| owner.starter == Starter::Autostart)
+}
+
+/// The folders that an earlier version of mds turned on.
+fn earlier_version(home: &Home, os: Os, fake: &Fake) -> [PathBuf; 2] {
+    let two = folder(home, "two", "B");
+    let folders = [notes(home), two];
+    for one in &folders {
+        autostart::turn_on(&system(os, fake, home), &state(home), one, b"old", "0.0.1").unwrap();
+    }
+    fake.taken();
+    folders
+}
+
+/// A fake that refuses the start of a new entry one time: on macOS each try of it, with no
+/// old agent that still ends.
+fn refusing_one_start(os: Os, fake: &Fake) -> Fake {
+    match os {
+        Os::Macos => fake.refusing(&["print"]).for_a_while("bootstrap", 10),
+        Os::Linux => fake.refusing(&[]).for_a_while("restart", 1),
+        Os::Windows => fake.refusing(&[]).for_a_while("/Create", 1),
+    }
+}
+
+/// The words that refuse each start of an entry.
+fn each_start(os: Os) -> &'static [&'static str] {
+    match os {
+        Os::Macos => &["bootstrap", "print"],
+        Os::Linux => &["restart"],
+        Os::Windows => &["/Create"],
+    }
+}
+
+/// The calls that load an entry whose text is new.
+fn load_of_new(home: &Home, system: &System<'_>) -> Vec<String> {
+    let entry = entry_at(home, system);
+    match system.os {
+        Os::Macos => vec![
+            format!("enable {AGENT}"),
+            format!("bootout {AGENT}"),
+            format!("bootstrap gui/501 {}", entry.display()),
+        ],
+        Os::Linux => [
+            "--user daemon-reload",
+            "--user enable mds-autostart.service",
+            "--user restart mds-autostart.service",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        Os::Windows => {
+            // The call has the path as the run made it, with no link resolved.
+            let base = mds_runtime::state::user_base(|name| home.var(name)).unwrap();
+            let task = base.join("mds").join("autostart").join("task.xml");
+            vec![
+                "/End /TN mds-autostart-sam".to_owned(),
+                format!("/Create /TN mds-autostart-sam /XML {} /F", task.display()),
+                "/Run /TN mds-autostart-sam".to_owned(),
+            ]
+        }
+    }
+}
+
+/// Each path of the list, with a mark that is higher than the one of `before`.
+#[track_caller]
+fn each_marked_again(before: &[Listed], state: &StateFolder) {
+    let after = autostart::listed(state).unwrap();
+    assert_eq!(before.len(), after.len(), "{after:?}");
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(before.path, after.path);
+        assert!(after.added > before.added, "{before:?} {after:?}");
+    }
+}
+
+#[test]
+fn a_refused_start_after_an_update_puts_the_earlier_entry_back() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let good = system(os, &fake, &home);
+        let [notes, two] = earlier_version(&home, os, &fake);
+        let entry = entry_at(&home, &good);
+        let earlier = fs::read(&entry).unwrap();
+        let before = autostart::listed(&state).unwrap();
+        let _held = [&notes, &two].map(|one| kept_by_the_program(&state, one));
+
+        let refusing = refusing_one_start(os, &fake);
+        let system = system(os, &refusing, &home);
+        let error = autostart::turn_on(&system, &state, &notes, BYTES, VERSION).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                AutostartError::Refused {
+                    after: After::Restored,
+                    ..
+                }
+            ),
+            "{os:?}: {error:?}"
+        );
+        assert!(error.to_string().contains("failed: refused"), "{error}");
+        assert_eq!(fs::read(&entry).unwrap(), earlier, "{os:?}");
+        each_marked_again(&before, &state);
+        assert!(copies(&home).contains(&copy_name("0.0.1")), "{os:?}");
+        assert!(
+            refusing.taken().ends_with(&load_of_new(&home, &system)),
+            "{os:?}: the earlier entry is loaded again"
+        );
+    }
+}
+
+#[test]
+fn a_start_that_is_refused_each_time_names_the_folders_that_stopped() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let [notes, two] = earlier_version(&home, os, &fake);
+        // A folder of the list that the program did not keep is not named.
+        let three = folder(&home, "three", "C");
+        autostart::turn_on(&system(os, &fake, &home), &state, &three, b"old", "0.0.1").unwrap();
+        state.live(&three).unwrap();
+        let entry = entry_at(&home, &system(os, &fake, &home));
+        let earlier = fs::read(&entry).unwrap();
+        let before = autostart::listed(&state).unwrap();
+        let _held = [&notes, &two].map(|one| kept_by_the_program(&state, one));
+
+        let refusing = fake.refusing(each_start(os));
+        let error = autostart::turn_on(
+            &system(os, &refusing, &home),
+            &state,
+            &notes,
+            BYTES,
+            VERSION,
+        )
+        .unwrap_err();
+
+        let AutostartError::Refused { after, .. } = error else {
+            panic!("{os:?}: {error:?}");
+        };
+        assert_eq!(after, After::Stopped(vec![notes, two]), "{os:?}");
+        assert_eq!(fs::read(&entry).unwrap(), earlier, "{os:?}");
+        each_marked_again(&before, &state);
+        assert!(copies(&home).contains(&copy_name("0.0.1")), "{os:?}");
+    }
+}
+
+#[test]
+fn a_refused_update_of_the_only_folder_keeps_it_in_the_list() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let old = system(os, &fake, &home);
+        autostart::turn_on(&old, &state, &notes(&home), b"old", "0.0.1").unwrap();
+        let _held = kept_by_the_program(&state, &notes(&home));
+
+        let refusing = fake.refusing(each_start(os));
+        let system = system(os, &refusing, &home);
+        autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION).unwrap_err();
+
+        assert_eq!(listed(&state), [notes(&home)], "{os:?}");
+        assert!(entry_at(&home, &system).exists(), "{os:?}");
+        assert!(copies(&home).contains(&copy_name("0.0.1")), "{os:?}");
+    }
+}
+
+/// With no earlier text, the copy of the task must not say that the task is current.
+#[test]
+fn a_task_with_no_earlier_copy_is_made_again_at_the_next_start() {
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    let good = system(Os::Windows, &fake, &home);
+    autostart::turn_on(&good, &state, &notes(&home), b"old", "0.0.1").unwrap();
+    let record = entry_at(&home, &good);
+    fs::remove_file(&record).unwrap();
+    let _held = kept_by_the_program(&state, &notes(&home));
+
+    let refusing = fake.refusing(&["/Create"]);
+    let system_that_refuses = system(Os::Windows, &refusing, &home);
+    let error = autostart::turn_on(&system_that_refuses, &state, &notes(&home), BYTES, VERSION)
+        .unwrap_err();
+    assert!(
+        matches!(&error, AutostartError::Refused { after: After::Stopped(stopped), .. }
+            if stopped == &[notes(&home)]),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&record).unwrap(), b"");
+
+    fake.taken();
+    autostart::turn_on(&good, &state, &notes(&home), BYTES, VERSION).unwrap();
+    assert!(
+        fake.taken().iter().any(|call| call.starts_with("/Create")),
+        "the task is made again"
+    );
+}
+
+#[test]
+fn a_refused_second_folder_changes_nothing_for_the_first() {
+    for os in systems() {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake::default();
+        let good = system(os, &fake, &home);
+        autostart::turn_on(&good, &state, &notes(&home), BYTES, VERSION).unwrap();
+        let entry = entry_at(&home, &good);
+        let written = fs::read(&entry).unwrap();
+        let before = autostart::listed(&state).unwrap();
+        let _held = kept_by_the_program(&state, &notes(&home));
+        let two = folder(&home, "two", "B");
+
+        let refusing = fake.refusing(match os {
+            Os::Macos => &["bootstrap", "print"],
+            Os::Linux => &["start"],
+            Os::Windows => &["/Run"],
+        });
+        let error = autostart::turn_on(&system(os, &refusing, &home), &state, &two, BYTES, VERSION)
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, AutostartError::Refused { after: After::Stopped(stopped), .. }
+                if stopped.is_empty()),
+            "{os:?}: {error:?}"
+        );
+        assert_eq!(autostart::listed(&state).unwrap(), before, "{os:?}");
+        assert_eq!(fs::read(&entry).unwrap(), written, "{os:?}");
+        assert_eq!(copies(&home), [copy_name(VERSION)], "{os:?}");
+        assert!(held(&state, &notes(&home)), "{os:?}: it was asked to stop");
+    }
+}
+
+/// launchd refuses a load while the old agent still ends, which can take 20 seconds.
+#[test]
+fn the_start_goes_on_while_the_old_agent_still_ends_and_no_longer() {
+    let loads = |fake: Fake| {
+        let home = home();
+        let turned = autostart::turn_on(
+            &system(Os::Macos, &fake, &home),
+            &state(&home),
+            &notes(&home),
+            BYTES,
+            VERSION,
+        );
+        let calls = fake.taken();
+        let loads = calls.iter().filter(|call| call.starts_with("bootstrap "));
+        (turned.is_ok(), loads.count())
+    };
+    // `print` finds the old agent: each pause is half a second, so 30 are 15 seconds.
+    let ends_late = Fake::default().for_a_while("bootstrap", 30);
+    assert_eq!(loads(ends_late), (true, 31));
+    let never_ends = Fake {
+        failing: vec!["bootstrap"],
+        ..Fake::default()
+    };
+    assert_eq!(loads(never_ends), (false, 51), "25 seconds of pauses");
+    let gone = Fake {
+        failing: vec!["bootstrap", "print"],
+        ..Fake::default()
+    };
+    assert_eq!(loads(gone), (false, 10));
+}
+
+/// The old program still runs: it starts the folders again that were stopped for the new
+/// one.
+#[test]
+fn a_refused_update_leaves_the_running_program_and_its_page_live_again() {
+    let home = home();
+    let state = state(&home);
+    let program = program();
+    let fake = Fake::default();
+    let good = system(Os::Macos, &fake, &home);
+    let old = autostart::turn_on(&good, &state, &notes(&home), &program, "0.0.1").unwrap();
+    let entry_program = entry_run(&home, &old.program);
+    until("notes is live", || page(&notes(&home)).contains('A'));
+
+    let two = folder(&home, "two", "B");
+    let refusing = Fake {
+        watched: Some(notes(&home).join("plain.md")),
+        ..refusing_one_start(Os::Macos, &fake)
+    };
+    let system = system(Os::Macos, &refusing, &home);
+    let error = autostart::turn_on(&system, &state, &two, &program, VERSION).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            AutostartError::Refused {
+                after: After::Restored,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let seen = refusing.seen.lock().unwrap().first().cloned().unwrap();
+    assert!(seen.contains(STOPPED), "the folder was stopped: {seen}");
+    until("notes is live again", || {
+        let text = page(&notes(&home));
+        text.contains('A') && !text.contains(STOPPED)
+    });
+    drop(entry_program);
+}
+
+#[test]
+fn a_task_that_is_gone_while_its_program_runs_is_not_made_beside_it() {
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    let system = system(Os::Windows, &fake, &home);
+    autostart::turn_on(&system, &state, &notes(&home), b"old", "0.0.1").unwrap();
+    let before = autostart::listed(&state).unwrap();
+    let record = fs::read(entry_at(&home, &system)).unwrap();
+    *fake.task.lock().unwrap() = None;
+    let two = folder(&home, "two", "B");
+    let running = kept_by_the_program(&state, &notes(&home));
+    fake.taken();
+
+    let error = autostart::turn_on(&system, &state, &two, BYTES, VERSION).unwrap_err();
+    assert!(matches!(error, AutostartError::TaskGone), "{error:?}");
+    assert!(error.to_string().contains("Sign out of Windows"), "{error}");
+    assert_eq!(fake.taken(), ["/Query /TN mds-autostart-sam /XML"]);
+    assert_eq!(autostart::listed(&state).unwrap(), before);
+    assert_eq!(fs::read(entry_at(&home, &system)).unwrap(), record);
+    assert_eq!(copies(&home), [copy_name("0.0.1")]);
+
+    // Control: with no program that runs, the task is made.
+    drop(running);
+    until("notes is free", || !held(&state, &notes(&home)));
+    autostart::turn_on(&system, &state, &two, BYTES, VERSION).unwrap();
 }
 
 #[test]
