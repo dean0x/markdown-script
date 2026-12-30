@@ -380,8 +380,6 @@ impl Files {
     }
 }
 
-/// The file system of one page: the rules of [`NativeFs`], the bytes of [`Files`].
-/// The keys of the files and folders that a compile read.
 /// What one compile read or looked for. A page keeps that of its last round: a change of
 /// one of these can give another result, and a change of no other path can.
 #[derive(Default)]
@@ -423,8 +421,10 @@ impl Sights {
     }
 }
 
+/// Where the file system of a page notes what its compile reads.
 pub(crate) type Noted = Arc<Mutex<Sights>>;
 
+/// The file system of one page: the rules of [`NativeFs`], the bytes of [`Files`].
 pub struct PageFiles {
     files: Files,
     realm: Arc<Realm>,

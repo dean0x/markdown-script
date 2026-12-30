@@ -538,3 +538,28 @@ fn a_new_entry_of_a_listed_folder_that_a_host_tells_makes_the_page_again() {
     publisher.files_changed(vec![site.path("rules/r.md")]);
     site.writer.wait_for("a", "found");
 }
+
+/// A file that can not be read for a moment, or a full limit of the folder, can end with a
+/// change of a file that the page did not read: each change tries such a page again.
+#[cfg(unix)]
+#[test]
+fn a_page_with_a_read_error_is_tried_again_at_each_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("a", "---\ndata:\n  d: ./d.json\n---\nsaid {{d.n}}\n");
+    site.put("_templates/d.json", r#"{"n": "one"}"#);
+    let data = site.path("_templates/d.json");
+    let mode = |mode| fs::set_permissions(&data, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let publisher = site.start(&["a"]);
+    site.writer.wait_for("a", "mds::io");
+    settle(&publisher);
+
+    mode(0o600);
+    site.put("beside.md", "not read\n");
+    publisher.files_changed(vec![site.path("beside.md")]);
+
+    site.writer.wait_for("a", "said one");
+}

@@ -4870,8 +4870,10 @@ such as a swap file of an editor, makes no compile
 `a_new_entry_of_a_listed_folder_that_a_host_tells_makes_the_page_again`,
 `a_page_that_panicked_is_made_again_by_a_file_that_it_read`,
 `a_file_at_the_name_of_a_removed_live_page_heals_the_page_that_read_it`). A compile that could not
-start read nothing, so each change tries it again. A page whose compile ended the program keeps its
-own rule.
+start read nothing, so each change tries it again. A compile that could not read a file, or passed a
+limit, is tried again at each change too, because another file can be the cause
+(`a_page_with_a_read_error_is_tried_again_at_each_change`). A page whose compile ended the program
+keeps its own rule.
 
 **A change while a page is made.** A page with a value can need more than one round of a compile.
 A change during these rounds starts them again only when they read the changed file. A round that

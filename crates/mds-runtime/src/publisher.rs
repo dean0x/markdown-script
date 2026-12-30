@@ -332,6 +332,9 @@ struct Page {
     read: Vec<String>,
     /// What the last round read or looked for, in each state of the page.
     sights: Sights,
+    /// The last round could not read a file, or passed a limit: a file that the page did
+    /// not read can be the cause.
+    any_change_helps: bool,
     /// The revision of the newest result.
     landed: u64,
     drive: Option<Drive>,
@@ -386,6 +389,7 @@ impl Page {
             suspect: false,
             read: Vec::new(),
             sights: Sights::default(),
+            any_change_helps: false,
             landed: 0,
             drive: None,
             checks: HashSet::new(),
@@ -779,8 +783,9 @@ impl Core {
                 }
                 continue;
             }
-            // A compile that could not start read nothing: any change tries it again.
-            page.dirty |= page.unstarted.is_some();
+            // A compile that could not start read nothing, and one that could not read a
+            // file or passed a limit can end well after a change of any file.
+            page.dirty |= page.unstarted.is_some() || page.drive.is_none() && page.any_change_helps;
             let entry = entry_of(self.folder.path(), &page.template);
             let seen = page.sees(&entry, changed);
             match &mut page.drive {
@@ -1049,6 +1054,10 @@ impl Core {
             sights.add_result(result);
         }
         page.sights = sights;
+        page.any_change_helps = matches!(
+            round,
+            Round::Failed(MdsError::Io { .. } | MdsError::ResourceLimit { .. })
+        );
         // A file that the round read changed since its drive started: the result can mix
         // an old file with a new one, so the page is made again.
         let entry = entry_of(self.folder.path(), &page.template);
