@@ -157,6 +157,8 @@ pub enum Reason {
     NoAnswerInTime,
     /// The page is past the end that its day or its local files give it.
     NotReadAgain,
+    /// The source is asked, and the page has no text of before to show meanwhile.
+    NotYet,
     Fault(Fault),
     Error(ValueError),
 }
@@ -171,6 +173,16 @@ pub struct Cause {
 }
 
 impl Cause {
+    /// `source` is asked from `since` on, and has no answer yet.
+    pub(crate) fn not_yet(source: &Source, since: SystemTime) -> Self {
+        Self {
+            source: source.label(),
+            reason: Reason::NotYet,
+            since,
+            more: 0,
+        }
+    }
+
     /// The source, safe for a line of a page.
     #[must_use]
     pub fn source(&self) -> &str {

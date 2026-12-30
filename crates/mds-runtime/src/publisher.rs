@@ -53,8 +53,8 @@ use crate::jobs::{entry_of, Finished, Jobs, Round, Work};
 use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
 use crate::page::{
-    local_files_end, new_day_at, Body, Broken, Compiled, Good, Held, Kept as OldText, PageValue,
-    Refused, Source, State, CRASH_CODE,
+    local_files_end, new_day_at, Body, Broken, Cause, Compiled, Good, Held, Kept as OldText,
+    PageValue, Refused, Source, State, CRASH_CODE,
 };
 use crate::policy::folder_policy;
 use crate::question::asks_of;
@@ -460,14 +460,38 @@ impl Page {
         }
     }
 
-    /// Take whether the page is a secret page. The text that it kept as one with no
-    /// secret goes, here and with its writer.
-    fn take_secret(&mut self, secret: bool, name: &str, writer: &dyn PageWriter) {
+    /// Take whether the page is a secret page. When it starts to be one, the text that it
+    /// kept goes, here and with its writer. When it stops to be one, all that it was made
+    /// of goes: the page keeps a text again from now on, and no text that a secret opened
+    /// may be it. `true`: it stops, so it has a new state to say.
+    fn take_secret(
+        &mut self,
+        secret: bool,
+        name: &str,
+        now: SystemTime,
+        writer: &dyn PageWriter,
+    ) -> bool {
+        let stops = self.secret && !secret;
         if secret && !self.secret {
             (self.last, self.saved, self.may_be_kept) = (None, None, false);
             writer.set_last_text(name, None);
         }
+        if stops {
+            // Until a result lands, the page says that its source has no answer yet.
+            let source = self.sends.first().map(|sends| Source {
+                name: sends.entry.clone(),
+                origin: sends.origin.clone(),
+            });
+            self.basis = source.map_or(Basis::Nothing, |source| {
+                let cause = Cause::not_yet(&source, now);
+                Basis::Fixed(State::NoAnswer { cause })
+            });
+            (self.state, self.asks) = (None, None);
+            self.failed_with.clear();
+            self.missing.clear();
+        }
         self.secret = secret;
+        stops
     }
 
     /// Drop the rounds of the page and make it again: no result of an older round counts.
@@ -888,7 +912,7 @@ impl Core {
             page.dirty = true;
             page.landed = self.revision;
             let secret = self.rights.grant.secret_page(&page.sends);
-            page.take_secret(secret, &name, &*self.host.writer);
+            let stops = page.take_secret(secret, &name, now, &*self.host.writer);
             // Nothing that an old secret opened stays for the next compile.
             if other_secrets && self.rights.grant.secret_page(&page.sends) {
                 (page.basis, page.asks) = (Basis::Nothing, None);
@@ -898,7 +922,12 @@ impl Core {
             let verdict = match self.rights.grant.check(&page.sends, port) {
                 Check::Allowed => match self.rights.grant.missing_secrets(&page.sends) {
                     Some(needed) if !needed.is_empty() => needs_secret(needed),
-                    _ => continue,
+                    _ => {
+                        if stops {
+                            self.render(&name);
+                        }
+                        continue;
+                    }
                 },
                 Check::Needs(needs) => uncovered(&self.rights.grant, &needs),
                 Check::Refused(refused) => not_sendable(&refused, now),
@@ -1133,8 +1162,13 @@ impl Core {
         if let Some(sends) = sends {
             let secret = self.rights.grant.secret_page(&sends);
             page.sends = sends;
-            page.take_secret(secret, name, &*self.host.writer);
+            if page.take_secret(secret, name, now, &*self.host.writer) {
+                self.render(name);
+            }
         }
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
         let (state, error) = match round {
             Round::Missing(requests) => {
                 if let Some(drive) = page.drive.as_mut().filter(|_| current) {

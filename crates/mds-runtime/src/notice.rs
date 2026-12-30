@@ -245,6 +245,7 @@ fn reason(reason: &Reason) -> String {
     match reason {
         Reason::NoAnswerInTime => "no answer in time".to_owned(),
         Reason::NotReadAgain => "not read again in time".to_owned(),
+        Reason::NotYet => "no answer yet".to_owned(),
         Reason::Fault(fault) => of_fault(*fault),
         Reason::Error(error) => of_error(error),
     }

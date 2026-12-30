@@ -26,7 +26,7 @@ mod support;
 use support::live::{Hands, Live};
 use support::running::Folder;
 use support::site::{pass, settle, specs, Site, LIMIT};
-use support::{reply, Server, World};
+use support::{reply, Gate, Server, World};
 
 const VALUE: &str = "invented-value-one-7Qx";
 const OTHER: &str = "invented-value-two-4Kp";
@@ -658,6 +658,10 @@ fn a_folder_with_no_secret_never_reads_the_secrets() {
 
 /// A live folder that runs, as `mds start` runs it, with the sender that trusts `api`.
 fn running(folder: &Folder, api: &Api) -> Running {
+    folder.start_with(setup(folder, api))
+}
+
+fn setup(folder: &Folder, api: &Api) -> Setup {
     let mut setup = Setup::new(
         Starter::Window,
         folder.checks.clone(),
@@ -665,7 +669,7 @@ fn running(folder: &Folder, api: &Api) -> Running {
         Box::new(api.sender()),
     );
     setup.writer = folder.options();
-    folder.start_with(setup)
+    setup
 }
 
 /// The program that runs sees a secret that is set after its start, and its removal.
@@ -1150,4 +1154,73 @@ fn passes_a_value_on(taken_out: bool) {
     let publisher = publisher_with(&site, sender, Grant::stored(&site.folder));
     wait_until("nothing was passed on", || passed_on() == 1);
     drop(publisher);
+}
+
+// ── A page that stops to be a secret page ───────────────────────────────────
+
+/// A live folder whose page shows an answer that a secret opened, and a template with no
+/// secret for another address, whose server holds its answer at `gate`.
+fn leaving_the_secret() -> (Folder, Api, Server, Gate, Running) {
+    let gate = Gate::default();
+    let door = gate.clone();
+    let slow = Server::scripted(move |_| {
+        door.pass();
+        answer("{\"id\":\"plain\"}")
+    });
+    let (folder, api) = (Folder::new(), Api::new());
+    let plain = format!(
+        "---\ndata:\n  p: {{url: '{}'}}\n---\n{{{{p.id}}}}\n",
+        slow.url("/p")
+    );
+    folder.template("page", &plain);
+    allow(&folder, &["page"]);
+    folder.template("page", &api.template("/a"));
+    allow(&folder, &["page"]);
+    set_for(&folder.world, &api.origin(), VALUE);
+    // The clock of the test, so that the test turns it.
+    let mut setup = setup(&folder, &api);
+    setup.clock = folder.clock.clone();
+    let program = folder.start_with(setup);
+    folder.holds("page.md", MARKER);
+    assert!(program.settle(LIMIT));
+
+    folder.template("page", &plain);
+    slow.wait_for(1);
+    assert!(program.settle(LIMIT));
+    (folder, api, slow, gate, program)
+}
+
+/// When the page stops to be a secret page, the text that the secret opened goes at once:
+/// also while the new source gives no answer and the old value comes to its end. The page
+/// says that there is no answer yet.
+#[test]
+fn a_page_that_loses_its_secret_keeps_no_text_that_the_secret_opened() {
+    let (folder, _api, _slow, gate, program) = leaving_the_secret();
+    // The end of the old value passes.
+    folder.clock.pass(700);
+    assert!(program.settle(LIMIT));
+    assert_eq!(places(&folder.world, MARKER), [] as [&str; 0]);
+    let page = folder.holds("page.md", "no answer yet");
+    assert!(page.contains("No answer now. p ("), "{page}");
+    let read = read_text(&folder, "page.md");
+    assert!(!read.contains(MARKER), "a reader gets the old text");
+
+    gate.open();
+    folder.holds("page.md", "plain");
+    assert_eq!(places(&folder.world, MARKER), [] as [&str; 0]);
+    program.stop();
+}
+
+/// The same for a stop in that time.
+#[test]
+fn a_stop_while_a_page_loses_its_secret_keeps_no_text_that_the_secret_opened() {
+    let (folder, _api, _slow, gate, program) = leaving_the_secret();
+    program.stop();
+    assert_eq!(places(&folder.world, MARKER), [] as [&str; 0]);
+    let page = folder.read("page.md").expect("the stopped page");
+    assert!(
+        page.contains("NOT LIVE") || page.contains("No answer"),
+        "{page}"
+    );
+    gate.open();
 }

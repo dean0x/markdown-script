@@ -368,6 +368,8 @@ A page with an answer that a secret opened has more rules:
 - `mds` keeps the answer in memory only. Its text is in the page that prints it, in what a reader
   of that page gets, and in a kept edit of that page.
 - The page keeps no earlier text. When it waits and when the program stops, it shows no value.
+- When its template drops the secret, its text goes at once. Until the source of the new request
+  answers, the page says `no answer yet`.
 - An error of its template shows the code and the line only.
 - If a secret opened a list of choices, the list has no answer files. Read an answer with
   `mds read ./notes/deploy.md --ask service=billing`.
