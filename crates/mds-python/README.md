@@ -220,7 +220,10 @@ same read can give the page that lists the answers instead.
 ### Threads, signals and `asyncio`
 
 - `read` and `wait` release the GIL, and threads can share one `Engine`.
-- Ctrl-C ends `read`, `wait` and `close` in about 2 seconds.
+- Ctrl-C ends `read`, `wait` and `close` in about 1 second.
+- The program that keeps the folder can stop its answers, for example after Ctrl-Z at its
+  terminal. Then `wait` ends at most about 2 seconds after `timeout`. `read` and a long
+  `wait` raise `mds::program_silent` after about 6 seconds. Ctrl-C takes about 3 seconds.
 - `close` waits for a request that runs, at most until its time limit. After `close`, each
   call raises `mds::engine_closed`.
 - After `os.fork`, an engine of the parent does not work in the child

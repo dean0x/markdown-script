@@ -147,6 +147,10 @@ same read can give the page that lists the answers instead.
   same code.
 - `signal` takes an `AbortSignal`. An abort rejects the call at once with `signal.reason`,
   and its thread ends in about 1 second.
+- The program that keeps the folder can stop its answers, for example after Ctrl-Z at its
+  terminal. Then `wait` ends at most about 2 seconds after `timeoutMs`. `read` and a long
+  `wait` reject with `mds::program_silent` after about 6 seconds. The thread of an aborted
+  call and `close` can take about 3 seconds.
 - `close` waits for each thread of the engine, also for a request that runs, at most until
   its time limit. After `close`, each call rejects with `mds::engine_closed`. A second
   `close` is no error.
