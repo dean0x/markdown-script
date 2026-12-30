@@ -2,12 +2,12 @@
 //! starts by itself after a restart of the computer.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mds::MdsError;
-use mds_runtime::autostart::{self, Found, Removed, System, SystemRunner};
+use mds_runtime::autostart::{self, Found, Listed, Removed, System, SystemRunner};
 use mds_runtime::client::{self, AskLimits, FolderAnswer, Kind, PageStatus, RefusedPage};
 use mds_runtime::state::{LiveFolder, Relation, Starter, StateError, StateFolder};
 use mds_runtime::text::command_path;
@@ -313,15 +313,53 @@ pub(super) fn gone(typed: Option<&PathBuf>) -> Option<Folder> {
     if typed.is_dir() {
         return None;
     }
-    let absolute = std::env::current_dir().ok()?.join(typed);
-    let path = std::fs::canonicalize(absolute.parent()?)
-        .ok()?
-        .join(absolute.file_name()?);
+    let forms = forms_of_gone(typed, std::env::current_dir().ok());
     let state = StateFolder::look(environment).ok()??;
-    is_listed(&state, &path).ok()?.then(|| Folder {
+    let list = autostart::listed(&state).ok()?;
+    // The path of the list, so that each look for the folder finds it.
+    let path = named_in(&list, &forms)?;
+    Some(Folder {
         typed: typed.clone(),
         path,
     })
+}
+
+/// The path of the list that one of `forms` names, the first form first. `mds status` shows
+/// a path without the verbatim prefix of Windows, so both are compared without it.
+fn named_in(list: &[Listed], forms: &[PathBuf]) -> Option<PathBuf> {
+    forms.iter().find_map(|form| {
+        let form = autostart::plain_path(form);
+        list.iter()
+            .map(|listed| PathBuf::from(&listed.path))
+            .find(|path| autostart::plain_path(path) == form)
+    })
+}
+
+/// The forms in which the list can name the folder `typed` that is gone, the best first:
+/// the nearest folder above that is still there, resolved, with the rest as typed; then the
+/// absolute path as typed. A rest with `..` is only taken as typed. With no `current`
+/// folder, a relative path has no form.
+fn forms_of_gone(typed: &Path, current: Option<PathBuf>) -> Vec<PathBuf> {
+    let absolute = if typed.is_absolute() {
+        typed.to_owned()
+    } else {
+        match current {
+            Some(current) => current.join(typed),
+            None => return Vec::new(),
+        }
+    };
+    let resolved = absolute
+        .ancestors()
+        .skip(1)
+        .find(|above| above.is_dir())
+        .and_then(|above| {
+            let rest = absolute.strip_prefix(above).ok()?;
+            if rest.components().any(|part| part == Component::ParentDir) {
+                return None;
+            }
+            Some(std::fs::canonicalize(above).ok()?.join(rest))
+        });
+    resolved.into_iter().chain([absolute]).collect()
 }
 
 /// What `mds status` adds for the folder at `path`: whether it starts by itself, and why
@@ -388,6 +426,39 @@ mod tests {
         assert!(matches!(one.pages["a"], Standing::NotWritten(_)));
         assert!(matches!(one.pages["b"], Standing::Live));
         assert!(report_of_start(answer(Vec::new(), &[])).is_ok());
+    }
+
+    #[test]
+    fn with_no_current_folder_only_an_absolute_path_has_a_form() {
+        assert!(forms_of_gone(Path::new("gone/notes"), None).is_empty());
+        let temp = tempfile::tempdir().unwrap();
+        let typed = temp.path().join("gone").join("notes");
+        assert_eq!(forms_of_gone(&typed, None).last(), Some(&typed));
+    }
+
+    #[test]
+    fn the_printed_path_names_a_path_of_the_list_with_the_prefix_of_windows() {
+        let list = [Listed {
+            path: r"\\?\C:\a\notes".to_owned(),
+            added: 1,
+        }];
+        let found = named_in(&list, &[PathBuf::from(r"C:\a\notes")]);
+        assert_eq!(found, Some(PathBuf::from(&list[0].path)));
+        assert_eq!(named_in(&list, &[PathBuf::from(r"C:\b\notes")]), None);
+    }
+
+    /// Windows reads `..` in a path before it looks, so there is nothing to keep as typed.
+    #[cfg(unix)]
+    #[test]
+    fn a_rest_with_two_dots_is_only_taken_as_typed() {
+        let temp = tempfile::tempdir().unwrap();
+        let typed = temp.path().join("gone/../notes");
+        assert_eq!(forms_of_gone(&typed, None), std::slice::from_ref(&typed));
+        // Control: with no `..` there is a resolved form too.
+        assert_eq!(
+            forms_of_gone(&temp.path().join("gone/notes"), None).len(),
+            2
+        );
     }
 
     #[test]

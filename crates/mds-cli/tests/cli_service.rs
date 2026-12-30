@@ -1073,6 +1073,93 @@ fn stop_turns_it_off_with_no_program_and_the_last_folder_takes_the_copy() {
     assert!(text.contains("no folder at two"), "{text}");
 }
 
+/// Turn the start by itself on for `gone/notes`, whose parent a test then takes away, and
+/// for `kept/notes`, which has the same last name and stays on.
+fn two_folders_named_notes(home: &Home) -> (PathBuf, PathBuf) {
+    let state = state(home);
+    let gone = folder(home, "gone/notes", "B");
+    let kept = folder(home, "kept/notes", "C");
+    for folder in [&gone, &kept] {
+        on(home, folder, &Fake::default(), BYTES);
+        state.live(folder).unwrap();
+    }
+    (gone, kept)
+}
+
+/// `mds stop typed` turns one folder off and leaves `kept` on.
+#[track_caller]
+fn turns_off(home: &Home, typed: &str, kept: &Path) {
+    let (code, text) = run(mds(home, &["stop", typed]));
+    assert_eq!(code, Some(0), "{typed}: {text}");
+    assert!(
+        text.contains("It does not start by itself any more."),
+        "{text}"
+    );
+    assert_eq!(listed(&state(home)), [kept.to_owned()], "{typed}");
+}
+
+#[test]
+fn stop_turns_off_a_folder_whose_parent_is_renamed() {
+    let home = home();
+    let (gone, kept) = two_folders_named_notes(&home);
+    let parent = gone.parent().unwrap();
+    fs::rename(parent, parent.with_file_name("renamed")).unwrap();
+
+    turns_off(&home, "gone/notes", &kept);
+
+    // Control: a path that is in no list is still no folder.
+    let (code, text) = run(mds(&home, &["stop", "gone/notes"]));
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("no folder at gone/notes"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_resolves_the_folder_above_that_is_still_there() {
+    let home = home();
+    let (gone, kept) = two_folders_named_notes(&home);
+    let link = home.temp.path().join("link");
+    std::os::unix::fs::symlink(home.temp.path(), &link).unwrap();
+    fs::remove_dir_all(gone.parent().unwrap()).unwrap();
+
+    turns_off(&home, link.join("gone/notes").to_str().unwrap(), &kept);
+}
+
+/// The folder above leads to another place now, so the resolved path is in no list.
+#[cfg(unix)]
+#[test]
+fn stop_takes_the_path_of_the_list_when_the_folder_above_leads_elsewhere() {
+    let home = home();
+    let (gone, kept) = two_folders_named_notes(&home);
+    let parent = gone.parent().unwrap();
+    let other = parent.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    fs::remove_dir_all(parent).unwrap();
+    std::os::unix::fs::symlink(&other, parent).unwrap();
+
+    turns_off(&home, gone.to_str().unwrap(), &kept);
+}
+
+#[test]
+fn stop_takes_the_path_as_status_prints_it() {
+    let home = home();
+    let (gone, kept) = two_folders_named_notes(&home);
+    let parent = gone.parent().unwrap();
+    fs::rename(parent, parent.with_file_name("renamed")).unwrap();
+
+    let (code, out, errors) = outputs(mds(&home, &["status"]));
+    assert_eq!(code, Some(0), "{errors}");
+    let printed = out
+        .lines()
+        .find_map(|line| {
+            line.split_once(": the folder is gone")
+                .map(|(path, _)| path)
+        })
+        .unwrap_or_else(|| panic!("no folder that is gone:\n{out}"));
+
+    turns_off(&home, printed, &kept);
+}
+
 #[test]
 fn stop_ends_the_folder_of_the_program_and_leaves_the_others() {
     let home = home();

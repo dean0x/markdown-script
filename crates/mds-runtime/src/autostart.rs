@@ -187,8 +187,9 @@ fn now_millis() -> u64 {
 }
 
 /// The path without the verbatim prefix of Windows, which the system of the entry does
-/// not read.
-fn plain_path(path: &Path) -> PathBuf {
+/// not read, and which a person does not type.
+#[must_use]
+pub fn plain_path(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_owned();
     };
