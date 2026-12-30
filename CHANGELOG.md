@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- With the cache on disk of webpack or Rspack, a page gets the new value of `vars` and the new answer of an address.
+  Before, a second build could give the old page. A page of a loader with an `options` object is now compiled in each build.
+
 ## [0.14.0] — 2026-12-29
 
 ### Before you upgrade
