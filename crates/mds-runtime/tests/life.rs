@@ -1382,6 +1382,7 @@ fn the_processor_time_of_an_idle_folder() {
     }
     println!("{pages} pages written in {:?}", began.elapsed());
     // Quiet: what the writes started is over.
+    server.rest();
     thread::sleep(Duration::from_secs(20));
 
     let (before, git_before) = (running.counts(), asked.load(Ordering::SeqCst));

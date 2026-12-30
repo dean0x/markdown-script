@@ -44,6 +44,7 @@ pub struct Server {
     connections: Arc<AtomicUsize>,
     heads: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
+    idle: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -116,6 +117,8 @@ impl Server {
         let connections = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (count, flag) = (Arc::clone(&connections), Arc::clone(&stop));
+        let idle = Arc::new(AtomicBool::new(false));
+        let rests = Arc::clone(&idle);
         let thread = thread::spawn(move || {
             let end = Instant::now() + Duration::from_secs(120);
             while Instant::now() < end && !flag.load(Ordering::SeqCst) {
@@ -126,7 +129,8 @@ impl Server {
                         serve(stream);
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(1));
+                        let pause = if rests.load(Ordering::SeqCst) { 500 } else { 1 };
+                        thread::sleep(Duration::from_millis(pause));
                     }
                     Err(e) => panic!("accept failed: {e}"),
                 }
@@ -137,8 +141,15 @@ impl Server {
             connections,
             heads,
             stop,
+            idle,
             thread: Some(thread),
         }
+    }
+
+    /// Look for a connection two times a second from now on, and not each millisecond, so
+    /// that a measurement of this process is not one of its server.
+    pub fn rest(&self) {
+        self.idle.store(true, Ordering::SeqCst);
     }
 
     pub fn count(&self) -> usize {
