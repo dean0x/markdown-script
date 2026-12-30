@@ -167,7 +167,8 @@ The compiler enforces several defense-in-depth controls:
     your account can read the file.
     An answer that it opened stays in memory. The page keeps no earlier text. If a secret opened
     its list of choices, the list has no answer files. **Residual:** the check of an answer for the
-    value finds exact bytes only, and the text of the page and a kept edit of it hold what the template prints.
+    value finds exact bytes only, and the text of the page and a kept edit of it hold what the
+    template prints.
   - The disk response cache is off by default. With `mds build --cache`, eligible response
     bodies and headers go to disk only after their compile succeeds. The store omits cookie
     headers that the envelope excludes. It skips responses whose retained bytes contain an
