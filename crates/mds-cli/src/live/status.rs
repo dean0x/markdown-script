@@ -37,12 +37,12 @@ const STATES: [Option<Kind>; 11] = [
 
 /// A status that is printed in one piece.
 #[derive(Default)]
-struct Report(String);
+pub(super) struct Report(String);
 
 impl Report {
     /// One line. It can hold text of another program or of a file, so all of it is
     /// escaped here: no value makes a line of its own.
-    fn line(&mut self, line: impl Display) {
+    pub(super) fn line(&mut self, line: impl Display) {
         self.0.push_str(&safe_inline(line));
         self.0.push('\n');
     }
@@ -58,7 +58,7 @@ impl Report {
         }
     }
 
-    fn print(self) -> Result<(), MdsError> {
+    pub(super) fn print(self) -> Result<(), MdsError> {
         write_stdout(self.0.as_bytes()).into_batch_result()
     }
 }

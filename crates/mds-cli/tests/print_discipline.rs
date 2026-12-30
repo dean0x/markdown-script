@@ -339,6 +339,7 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     // The commands of a live folder.
     ("ask_person.rs", 17),
     ("background.rs", 1),
+    ("changes_list.rs", 1),
     ("example.rs", 6),
     ("live.rs", 14),
     ("read_page.rs", 16),

@@ -4,6 +4,7 @@
 
 mod ask_person;
 mod background;
+mod changes_list;
 #[cfg(windows)]
 mod console_close;
 mod example;
@@ -32,6 +33,7 @@ use mds_runtime::trust::{self, Grant, PersonAtTerminal};
 pub(crate) use self::ask_person::typed_yes;
 use self::ask_person::{Answer, Question, Review};
 pub(crate) use self::background::run_autostart;
+pub(crate) use self::changes_list::run_changes;
 pub(crate) use self::read_page::run_read;
 pub(crate) use self::status::run_status;
 use crate::build::parse_allow_items;

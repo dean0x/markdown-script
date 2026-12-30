@@ -631,6 +631,28 @@ fn assert_closing_keeps_the_verdict_in_a_home(row: &Row<'_>) {
 }
 
 #[test]
+fn changes_with_stdout_closed_exits_0() {
+    assert_closing_keeps_the_verdict_in_a_home(&Row {
+        args: &["changes"],
+        stdin: "",
+        verdict: 0,
+        closed: Stream::Stdout,
+        open_contains: "This computer does not know",
+    });
+}
+
+#[test]
+fn changes_with_stderr_closed_exits_2() {
+    assert_closing_keeps_the_verdict_in_a_home(&Row {
+        args: &["changes", "missing"],
+        stdin: "",
+        verdict: 2,
+        closed: Stream::Stderr,
+        open_contains: "no folder at missing",
+    });
+}
+
+#[test]
 fn secret_list_with_stdout_closed_exits_0() {
     assert_closing_keeps_the_verdict_in_a_home(&Row {
         args: &["secret", "list"],
@@ -1184,6 +1206,18 @@ const TABLE: &[Cell] = &[
         stream: Stream::Stderr,
         file: "broken_pipe.rs",
         test: "status_with_stderr_closed_exits_2",
+    },
+    Cell {
+        subcommand: "changes",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "changes_with_stdout_closed_exits_0",
+    },
+    Cell {
+        subcommand: "changes",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "changes_with_stderr_closed_exits_2",
     },
     Cell {
         subcommand: "secret",

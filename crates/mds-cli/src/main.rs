@@ -431,6 +431,18 @@ enum Commands {
         /// The folder of the pages [default: each folder that this computer knows]
         folder: Option<PathBuf>,
     },
+    /// Show what changed in the values of a live folder
+    ///
+    /// It shows only the values from addresses, and Git shows the changes of local files.
+    /// The program of the folder records them, and this command needs no program.
+    #[command(
+        after_help = "A change keeps at most 5 fields, and a page keeps at most 20 changes for each entry and 30 days. A value that is in no file, such as one that a secret opened, shows only as changed.\n\nExamples:\n  mds changes                     Show the changes of the pages of this folder\n  mds changes ./notes/deploy.md   Show the changes of one page"
+    )]
+    Changes {
+        /// A live folder or one of its pages [default: .]
+        #[arg(value_name = "PAGE or FOLDER")]
+        place: Option<PathBuf>,
+    },
     /// Print one live page, or say why it has no good text
     ///
     /// A program must keep the folder of the page: see `mds start`. The text goes to
@@ -959,6 +971,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Secret { command } => output::exit(secret::run_secret(command, quiet)),
         Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
         Commands::Status { folder } => output::exit(live::run_status(folder)?),
+        Commands::Changes { place } => output::exit(live::run_changes(place)?),
         Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
         Commands::AutostartRun { state } => output::exit(live::run_autostart(&state)?),
     }
