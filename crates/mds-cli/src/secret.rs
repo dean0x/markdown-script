@@ -127,8 +127,7 @@ fn made_store() -> Result<SecretStore, String> {
 
 /// The store when there is a state folder: nothing is made.
 fn found_store() -> Result<Option<SecretStore>, String> {
-    let state = StateFolder::look(environment).map_err(|error| error.to_string())?;
-    Ok(state.map(|state| SecretStore::of(&state)))
+    SecretStore::found(environment).map_err(said)
 }
 
 fn said(error: SecretError) -> String {

@@ -197,6 +197,26 @@ fn the_list_shows_names_and_origins_and_remove_takes_one_away() {
     assert_eq!(errors, "error: no secret has this name\n");
 }
 
+/// The store of the secrets is found without the folder of the live pages, and a list
+/// and a removal make no such folder.
+#[test]
+fn a_secret_is_listed_and_removed_also_without_the_folder_live() {
+    let home = Home::new();
+    set(&home, "KEY", VALUE);
+    let live = secrets_file(&home).unwrap().with_file_name("live");
+    std::fs::remove_dir(&live).unwrap();
+
+    let (code, out, _) = piped(&home, &["secret", "list"], b"");
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("KEY  {API}\n"));
+    assert!(!live.exists(), "the list made a folder");
+
+    let (code, _, errors) = piped(&home, &["secret", "remove", "KEY"], b"");
+    assert_eq!(code, Some(0), "{errors}");
+    assert!(!stored(&home, VALUE), "the value stays");
+    assert!(!live.exists(), "the removal made a folder");
+}
+
 #[test]
 fn a_name_that_is_there_is_not_replaced_without_a_terminal() {
     let home = Home::new();

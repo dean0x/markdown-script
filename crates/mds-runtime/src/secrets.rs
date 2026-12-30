@@ -2,7 +2,7 @@
 //! file of the state folder, for its owner alone. A value is a [`SecretValue`] from the
 //! read on, and no message and no `Debug` holds one.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use mds::{AllowItem, Origin, PolicyError, Scheme, Secret, SecretValue, MAX_HEADER_VALUE_BYTES};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{root_at, wait_for_lock, write_json, Dir, LiveFolder, StateError, StateFolder};
+use crate::state::{
+    root_at, root_below, wait_for_lock, write_json, Dir, LiveFolder, StateError, StateFolder,
+};
 use crate::text::{io_cause, safe_inline};
 use crate::write::{is_temporary_name, read_capped, remove_proven, CappedRead, PrivateIo};
 
@@ -229,6 +231,17 @@ impl SecretStore {
         Self {
             root: state.root_path().to_owned(),
         }
+    }
+
+    /// The secrets of the state folder of the user, when that folder is there. Nothing is
+    /// made, and the state folder needs no folder of live pages in it.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::State`].
+    pub fn found(var: impl FnMut(&str) -> Option<OsString>) -> Result<Option<Self>, SecretError> {
+        let root = root_below(var)?;
+        Ok(root_at(&root)?.map(|_| Self { root }))
     }
 
     /// The secrets of the state folder that holds the state of `folder`.

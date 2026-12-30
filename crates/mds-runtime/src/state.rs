@@ -232,6 +232,11 @@ impl Dir {
     }
 }
 
+/// The path of the state folder below [`user_base`].
+pub(crate) fn root_below(var: impl FnMut(&str) -> Option<OsString>) -> Result<PathBuf, StateError> {
+    Ok(user_base(var)?.join("mds"))
+}
+
 /// The state folder at `path`, when it is there and for its owner alone. Nothing is made.
 pub(crate) fn root_at(path: &Path) -> Result<Option<Dir>, StateError> {
     let target = WriteTarget::new(path.to_owned(), PathBuf::from("state"));
@@ -258,7 +263,7 @@ impl StateFolder {
     /// [`StateError::Base`], and [`StateError::State`] when the folder can not be made
     /// or is not for its owner alone.
     pub fn open(var: impl FnMut(&str) -> Option<OsString>) -> Result<Self, StateError> {
-        let path = user_base(var)?.join("mds");
+        let path = root_below(var)?;
         let target = WriteTarget::new(path.clone(), PathBuf::from("state"));
         let root = Dir::make(&target, path)?;
         let live = root.child("live")?;
@@ -272,7 +277,7 @@ impl StateFolder {
     ///
     /// As [`StateFolder::open`].
     pub fn look(var: impl FnMut(&str) -> Option<OsString>) -> Result<Option<Self>, StateError> {
-        Self::look_at(user_base(var)?.join("mds"))
+        Self::look_at(root_below(var)?)
     }
 
     /// [`StateFolder::look`] for the state folder at `path`.
