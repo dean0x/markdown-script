@@ -236,6 +236,12 @@ impl Jobs {
         more
     }
 
+    /// Whether a round of `page` waits for its start.
+    pub(crate) fn is_waiting(&self, page: &str) -> bool {
+        let queue = held(&self.queue);
+        queue.waiting.iter().any(|work| work.page == page)
+    }
+
     /// Drop the waiting round of `page`. `true`: there was one.
     pub(crate) fn remove(&self, page: &str) -> bool {
         let mut queue = held(&self.queue);

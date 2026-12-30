@@ -973,6 +973,13 @@ fn a_stop_gives_a_reader_that_waits_for_its_first_text_the_stop_text() {
     assert_eq!(text_of(&woken).state, Kind::Stopped);
 }
 
+/// Read the local files of the page again by the clock, in a newer round beside the one
+/// that runs. A change that is told would drop the older one.
+fn read_again_by_the_clock(site: &Site, publisher: &Publisher) {
+    site.clock.pass(8 * 60);
+    publisher.wake();
+}
+
 /// A compile that ends after a newer one asked for another value takes that value from the
 /// page: the newer one then names it again.
 #[test]
@@ -986,7 +993,8 @@ fn a_request_that_an_older_compile_forgot_is_named_again() {
     let site = Site::new(&world, "docs");
     let template = |word: &str| {
         format!(
-            "---\ndata:\n  d: ./d.json\n  v: {{url: '{}/{{{{d.p}}}}'}}\n---\n{word} {{{{v.n}}}}\n",
+            "---\ndata:\n  d: ./d.json\n  v: {{url: '{}/{{{{d.p}}}}'}}\n---\n\
+             @if d.p != \"\":\n{word} {{{{v.n}}}}\n@end\n",
             server.url("")
         )
     };
@@ -1005,7 +1013,7 @@ fn a_request_that_an_older_compile_forgot_is_named_again() {
     older.entered();
     let (asks, newer) = (site.checks.hold_after("a"), site.checks.hold_after("a"));
     site.put("_templates/d.json", r#"{"p": "two"}"#);
-    publisher.files_changed(vec![site.path("_templates/d.json")]);
+    read_again_by_the_clock(&site, &publisher);
     asks.entered();
     asks.open();
     newer.entered();
@@ -1033,12 +1041,13 @@ fn a_request_of_a_new_list_that_an_older_compile_forgot_is_named_again() {
     };
     let plain = |word: &str| {
         let data = data("w", "one");
-        format!("---\n{data}---\n{word} {{{{w.names}}}}\n")
+        format!("---\n{data}  d: ./d.json\n---\n@if d.p != \"\":\n{word} {{{{w.names}}}}\n@end\n")
     };
     let list = format!(
         "---\nask:\n  s: {{from: v.names}}\n{}---\nfor {{{{ask.s}}}}\n",
         data("v", "two")
     );
+    site.put("_templates/d.json", r#"{"p": "here"}"#);
     // The yes is for both requests, each of its own entry.
     site.template("a", &list);
     site.allow(&["a"]);
@@ -1057,7 +1066,7 @@ fn a_request_of_a_new_list_that_an_older_compile_forgot_is_named_again() {
     older.entered();
     let (asks, newer) = (site.checks.hold_after("a"), site.checks.hold_after("a"));
     site.template("a", &list);
-    change();
+    read_again_by_the_clock(&site, &publisher);
     asks.entered();
     asks.open();
     newer.entered();

@@ -10,7 +10,8 @@
 //! take all of them.
 //!
 //! The order of a publish: make the text, drop a result that is older than the newest
-//! one of its page, give the text to the writer, switch the snapshot, wake the waiters.
+//! one of its page or that read a file that changed during its rounds, give the text to
+//! the writer, switch the snapshot, wake the waiters.
 //! A writer that can not take a page yet answers "later": the page shows what its file
 //! has, and the writer says when it can take it.
 //! A page with one question has a page for each answer and a list page (`family`):
@@ -292,6 +293,9 @@ struct Drive {
     values: HashMap<RequestId, (Source, Given)>,
     /// The values whose send this page waits for.
     waiting: HashSet<RequestId>,
+    /// The paths that changed since the drive started: what a round that still runs reads
+    /// is known at its end.
+    changed: BTreeSet<PathBuf>,
 }
 
 /// An error that the page does not say yet: its last good text stays until `at`.
@@ -436,11 +440,16 @@ impl Page {
         }
     }
 
+    /// Drop the rounds of the page and make it again: no result of an older round counts.
+    fn start_again(&mut self, revision: u64) {
+        (self.drive, self.dirty, self.landed) = (None, true, revision);
+    }
+
     /// Whether a change of `changed` can give the page of the template at `entry` another
     /// result.
-    fn sees(&self, entry: &Path, changed: &[PathBuf]) -> bool {
+    fn sees<'a>(&self, entry: &Path, changed: impl IntoIterator<Item = &'a PathBuf>) -> bool {
         changed
-            .iter()
+            .into_iter()
             .any(|path| entry.starts_with(path) || self.sights.sees(path))
     }
 
@@ -513,6 +522,8 @@ struct Core {
     rights: Rights,
     files: Files,
     revision: u64,
+    /// The revision of the newest change of files.
+    changed_at: u64,
     day: Option<Date>,
     /// The first list of pages came.
     listed: bool,
@@ -752,8 +763,11 @@ impl Core {
         false
     }
 
+    /// Make the pages again that can see the change. The rounds of a page go on until
+    /// one of them read a changed file: a result that did is never shown.
     fn changed_files(&mut self, changed: &[PathBuf]) {
         self.files = self.files.without(changed);
+        self.changed_at = self.revision;
         for (name, page) in &mut self.pages {
             if let Some(answer) = &mut page.answer {
                 answer.asked_again = false;
@@ -765,11 +779,24 @@ impl Core {
                 }
                 continue;
             }
-            // A compile that could not start read nothing: any change tries it again. A
-            // page that has had no round is due already.
+            // A compile that could not start read nothing: any change tries it again.
+            page.dirty |= page.unstarted.is_some();
             let entry = entry_of(self.folder.path(), &page.template);
-            page.dirty |=
-                page.drive.is_some() || page.unstarted.is_some() || page.sees(&entry, changed);
+            let seen = page.sees(&entry, changed);
+            match &mut page.drive {
+                // A page that has had no round is due already.
+                None => page.dirty |= seen,
+                // A round of the drive is back, and it read a changed file.
+                Some(drive) if seen && !drive.requests.is_empty() => {
+                    page.start_again(self.revision);
+                }
+                // The first round did not start: nothing is read yet, and the round of
+                // the new files takes its place.
+                Some(drive) if drive.requests.is_empty() && self.jobs.is_waiting(name) => {
+                    page.dirty = true;
+                }
+                Some(drive) => drive.changed.extend(changed.iter().cloned()),
+            }
         }
     }
 
@@ -862,6 +889,7 @@ impl Core {
                 caches: HashMap::new(),
                 values: HashMap::new(),
                 waiting: HashSet::new(),
+                changed: BTreeSet::new(),
             };
             let work = work_of(
                 name,
@@ -1012,11 +1040,22 @@ impl Core {
         }
         // A compile that started ends the row of those that could not.
         page.unstarted = None;
+        // Of a round that a newer one replaced, no changed paths are kept.
+        if !current && self.changed_at > revision {
+            return;
+        }
         let read: Vec<String> = sights.read.iter().cloned().collect();
         if let Round::Done(result) = &round {
             sights.add_result(result);
         }
         page.sights = sights;
+        // A file that the round read changed since its drive started: the result can mix
+        // an old file with a new one, so the page is made again.
+        let entry = entry_of(self.folder.path(), &page.template);
+        let drive = page.drive.as_ref().filter(|_| current);
+        if drive.is_some_and(|drive| page.sees(&entry, &drive.changed)) {
+            return page.start_again(self.revision);
+        }
         // A compile that panicked read no header.
         if !matches!(round, Round::Panicked) {
             page.has_ask = Some(header.has_ask);
@@ -2202,6 +2241,7 @@ impl Publisher {
             host,
             rights,
             revision: 0,
+            changed_at: 0,
             day: None,
             listed: false,
             pages: BTreeMap::new(),

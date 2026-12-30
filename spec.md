@@ -4873,6 +4873,19 @@ such as a swap file of an editor, makes no compile
 start read nothing, so each change tries it again. A page whose compile ended the program keeps its
 own rule.
 
+**A change while a page is made.** A page with a value can need more than one round of a compile.
+A change during these rounds starts them again only when they read the changed file. A round that
+still runs says what it read at its end, so `mds` compares each result with the changes first. It
+never shows a result that read a changed file, because such a result can mix an old file with a new
+one. It then makes the page again at once. A round that did not start yet takes the new files
+(`a_file_that_no_round_reads_does_not_start_the_rounds_again`,
+`a_result_that_read_a_changed_file_is_never_shown`,
+`a_file_that_an_earlier_round_read_changes_and_no_text_mixes_old_and_new`,
+`a_change_of_a_read_file_does_not_wait_for_the_value_of_the_old_rounds`,
+`a_change_before_the_first_round_starts_adds_no_round`,
+`a_replaced_round_shows_nothing_when_a_file_changed_since_it_started`). A new yes, a clock that
+jumps, a pause and another template of a page start the page again as before.
+
 **Page texts.** A notice holds no text from a source. `<source>` names an entry and its origin, the
 local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
 

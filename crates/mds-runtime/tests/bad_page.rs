@@ -476,15 +476,21 @@ fn a_damaged_or_foreign_note_counts_as_none() {
 fn an_older_compile_that_ends_later_does_not_end_the_wait_for_a_new_one() {
     let world = World::new();
     let site = Site::new(&world, "docs");
-    plain(&site, &["a"]);
+    let data = |word: &str| site.put("_templates/d.json", &format!(r#"{{"n": "{word}"}}"#));
+    data("one");
+    let deciding = "---\ndata:\n  d: ./d.json\n---\n@if d.n != \"\":\n{{d.n}}\n@end\n";
+    site.template("a", deciding);
     let (publisher, folder) = start_with_notes(&world, &site, &["a"]);
     let held = site.checks.hold_after("a");
-    site.template("a", "two\n");
-    publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    data("two");
+    publisher.files_changed(vec![site.path("_templates/d.json")]);
     held.entered();
     folder.break_it();
-    site.template("a", "three\n");
-    publisher.files_changed(vec![site.path("_templates/a.mds")]);
+    // Nothing tells of this change. The clock reads the files again in a newer compile,
+    // beside the older one.
+    data("three");
+    site.clock.pass(8 * 60);
+    publisher.wake();
     let end = Instant::now() + LIMIT;
     let waits = |publisher: &Publisher| {
         let snapshot = publisher.published().snapshot();

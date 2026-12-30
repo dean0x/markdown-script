@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use mds_runtime::trust::Grant;
 
 mod support;
 use support::live::{page, Hands};
-use support::site::{pass, settle, specs, Site};
+use support::site::{pass, settle, specs, Held, Site};
 use support::{reply, Gate, Server, World};
 
 /// A folder with two pages that read one data file.
@@ -328,23 +328,33 @@ fn a_reader_that_waits_reads_the_text_of_the_file() {
 fn an_older_revision_never_comes_back() {
     let world = World::new();
     let site = local_site(&world, "docs");
-    let older = site.checks.hold_after("a");
+    let deciding = "---\ndata:\n  d: ./d.json\n---\n@if d.n != \"\":\n{{d.n}}\n@end\n";
+    site.template("a", deciding);
     let publisher = site.start(&["a"]);
-    older.entered();
+    site.writer.wait_for("a", "one");
+    settle(&publisher);
 
+    let older = site.checks.hold_after("a");
     rewrite(&site, &publisher, "two");
-    site.writer.wait_for("a", "two");
+    older.entered();
+    // Nothing tells of this change. The clock reads the files again in a newer round.
+    site.put("_templates/d.json", r#"{"n": "three"}"#);
+    site.clock.pass(8 * 60);
+    publisher.wake();
+    site.writer.wait_for("a", "three");
     // The snapshot is switched after the write.
-    let waited = publisher.published().wait("a", None, soon());
-    assert!(matches!(waited, Waited::Changed(_)), "{waited:?}");
+    let end = soon();
+    while !shown(&publisher, "a").text.contains("three") {
+        assert!(Instant::now() < end, "no reader sees the newer text");
+        std::thread::yield_now();
+    }
     let newer = shown(&publisher, "a").revision;
     older.open();
     settle(&publisher);
 
-    for text in site.writer.calls("a") {
-        assert!(text.contains("two"), "{text}");
-    }
-    assert!(shown(&publisher, "a").text.contains("two"));
+    let calls = site.writer.calls("a");
+    assert!(!calls.iter().any(|text| text.contains("two")), "{calls:?}");
+    assert!(shown(&publisher, "a").text.contains("three"));
     assert_eq!(shown(&publisher, "a").revision, newer);
 }
 
@@ -535,21 +545,20 @@ fn a_page_that_leaves_the_list_is_removed() {
 }
 
 #[test]
-fn a_compile_is_written_while_a_newer_one_of_its_page_runs() {
+fn a_result_that_read_a_changed_file_is_never_shown() {
     let world = World::new();
     let site = local_site(&world, "docs");
     let older = site.checks.hold_after("a");
     let publisher = site.start(&["a"]);
     older.entered();
-    let newer = site.checks.hold("a");
     rewrite(&site, &publisher, "two");
-    newer.entered();
 
     older.open();
 
-    site.writer.wait_for("a", "one");
-    newer.open();
     site.writer.wait_for("a", "two");
+    settle(&publisher);
+    let calls = site.writer.calls("a");
+    assert!(calls.iter().all(|text| !text.contains("one")), "{calls:?}");
 }
 
 #[test]
@@ -640,4 +649,190 @@ fn a_page_that_leaves_and_comes_back_takes_no_result_of_its_old_compile() {
     assert_eq!(site.writer.file("a"), None);
     gate.open();
     site.writer.wait_for("a", "new");
+}
+
+// ── A change during the rounds of a page ────────────────────────────────────
+
+/// A server that answers each request after the gate opens, and says that it did.
+fn after(gate: &Gate) -> (Server, Arc<AtomicBool>) {
+    let (gate, answered) = (gate.clone(), Arc::new(AtomicBool::new(false)));
+    let said = Arc::clone(&answered);
+    let server = Server::scripted(move |_| {
+        gate.pass();
+        said.store(true, Ordering::SeqCst);
+        answer("1")
+    });
+    (server, answered)
+}
+
+/// A file that no round reads changes before, between and in the rounds of a page: the
+/// page is made in the two rounds that it needs.
+#[test]
+fn a_file_that_no_round_reads_does_not_start_the_rounds_again() {
+    let world = World::new();
+    let gate = Gate::default();
+    let (server, _) = after(&gate);
+    let site = Site::new(&world, "docs");
+    site.template("a", &deciding(&server.url("/g"), "1h", ""));
+    site.allow(&["a"]);
+    let log = |publisher: &Publisher, line: &str| {
+        site.put("_templates/log.txt", line);
+        publisher.files_changed(vec![site.path("_templates/log.txt")]);
+    };
+    let first = site.checks.hold_after("a");
+    let publisher = site.start(&["a"]);
+    first.entered();
+    log(&publisher, "one");
+    let second = site.checks.hold_after("a");
+    first.open();
+    server.wait_for(1);
+    log(&publisher, "two");
+    gate.open();
+    second.entered();
+    log(&publisher, "three");
+    second.open();
+
+    site.writer.wait_for("a", "open");
+    settle(&publisher);
+    assert_eq!(site.checks.of("a"), 2);
+}
+
+/// Whether `text` has words of the files of both times.
+fn mixed(text: &str) -> bool {
+    text.contains("alpha") && text.contains("omega")
+}
+
+/// A file that the first round read changes while the page waits for its value: no text
+/// holds a word of the old files beside one of the new files.
+#[test]
+fn a_file_that_an_earlier_round_read_changes_and_no_text_mixes_old_and_new() {
+    let world = World::new();
+    let gate = Gate::default();
+    let (server, _) = after(&gate);
+    let site = Site::new(&world, "docs");
+    let words = |word: &str| format!("@define word():\n{word}\n@end\n\n@export word\n");
+    site.put("_templates/w.mds", &words("alpha"));
+    site.put("_templates/d.json", r#"{"n": "alpha"}"#);
+    let template = format!(
+        "---\ndata:\n  g: {{url: '{}', cache: 1h}}\n  d: ./d.json\n---\n\
+         @import \"./w.mds\"\n\n{{{{g.id}}}} {{{{word()}}}} {{{{d.n}}}}\n",
+        server.url("/g")
+    );
+    site.template("a", &template);
+    site.allow(&["a"]);
+    let publisher = site.start(&["a"]);
+    server.wait_for(1);
+
+    site.put("_templates/w.mds", &words("omega"));
+    site.put("_templates/d.json", r#"{"n": "omega"}"#);
+    publisher.files_changed(vec![
+        site.path("_templates/w.mds"),
+        site.path("_templates/d.json"),
+    ]);
+    gate.open();
+
+    site.writer.wait_for("a", "1 omega omega");
+    settle(&publisher);
+    let calls = site.writer.calls("a");
+    assert!(!calls.iter().any(|text| mixed(text)), "{calls:?}");
+}
+
+/// The page waits for a value that its new template does not ask for: it does not wait
+/// for that value any more.
+#[test]
+fn a_change_of_a_read_file_does_not_wait_for_the_value_of_the_old_rounds() {
+    let world = World::new();
+    let gate = Gate::default();
+    let (server, answered) = after(&gate);
+    let site = Site::new(&world, "docs");
+    site.template("a", &deciding(&server.url("/g"), "1h", ""));
+    site.allow(&["a"]);
+    let publisher = site.start(&["a"]);
+    server.wait_for(1);
+
+    site.template("a", "no value now\n");
+    publisher.files_changed(vec![site.path("_templates/a.mds")]);
+
+    site.writer.wait_for("a", "no value now");
+    assert!(!answered.load(Ordering::SeqCst), "the value came first");
+    gate.open();
+}
+
+/// A change before the first round of a page starts takes the place of that round.
+#[test]
+fn a_change_before_the_first_round_starts_adds_no_round() {
+    let world = World::new();
+    let site = local_site(&world, "docs");
+    for page in ["0", "1", "2"] {
+        site.template(page, "text\n");
+    }
+    let holds = ["0", "1", "2"].map(|page| site.checks.hold(page));
+    let publisher = site.start(&["0", "1", "2", "a"]);
+    holds.iter().for_each(Held::entered);
+
+    rewrite(&site, &publisher, "two");
+    // The publisher took the change when it takes the page that is listed after it.
+    site.template("b", "later\n");
+    publisher.set_pages(specs(&["0", "1", "2", "a", "b"]));
+    let end = soon();
+    while publisher.published().snapshot().page("b").is_none() {
+        assert!(Instant::now() < end, "the change is not taken");
+        std::thread::yield_now();
+    }
+    holds.iter().for_each(Held::open);
+
+    site.writer.wait_for("a", "two");
+    settle(&publisher);
+    assert_eq!(site.checks.of("a"), 1);
+}
+
+/// A round that a newer one replaced reads a file of its older files beside one that
+/// changed since: its text is not shown.
+#[test]
+fn a_replaced_round_shows_nothing_when_a_file_changed_since_it_started() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    let put = |name: &str, word: &str| {
+        site.put(
+            &format!("_templates/{name}.json"),
+            &format!(r#"{{"n": "{word}"}}"#),
+        );
+        site.path(&format!("_templates/{name}.json"))
+    };
+    put("d", "alpha");
+    put("e", "alpha");
+    let template = "---\ndata:\n  d: ./d.json\n  e: ./e.json\n---\n\
+                    @if d.n != \"\":\n{{d.n}} {{e.n}}\n@end\n";
+    site.template("a", template);
+    site.template("x", "text\n");
+    // With the two rounds of `a`, this page takes each compile thread of the folder.
+    let beside = site.checks.hold("x");
+    let publisher = site.start(&["a", "x"]);
+    beside.entered();
+    site.writer.wait_for("a", "alpha alpha");
+
+    let older = site.checks.hold("a");
+    publisher.files_changed(vec![put("d", "alpha")]);
+    older.entered();
+    // The local files are read again by the clock: a second round runs beside the first.
+    let newer = site.checks.hold("a");
+    site.clock.pass(8 * 60);
+    publisher.wake();
+    newer.entered();
+    publisher.files_changed(vec![put("d", "omega"), put("e", "omega")]);
+    older.open();
+    // Only the thread of the older round is free: it takes this page after it gave its
+    // result to the publisher.
+    site.template("b", "later\n");
+    publisher.set_pages(specs(&["a", "b", "x"]));
+    site.writer.wait_for("b", "later");
+    let calls = site.writer.calls("a");
+    assert!(!calls.iter().any(|text| mixed(text)), "{calls:?}");
+    newer.open();
+    beside.open();
+
+    site.writer.wait_for("a", "omega omega");
+    settle(&publisher);
+    let calls = site.writer.calls("a");
+    assert!(!calls.iter().any(|text| mixed(text)), "{calls:?}");
 }
