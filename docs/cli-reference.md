@@ -228,7 +228,7 @@ For `--locked`, see the [manifest and lock rules](../spec.md#712-build-manifest)
   4   `mds build --locked` found a difference from the manifest
   5   An output of `mds build` is over `build.token_budget`
   6   `mds read`: the page has no answer now
-  7   `mds read`: the page needs a yes of a person
+  7   `mds read`: the page needs a yes of a person, or a new start of its live folder
   8   `mds read`: the page needs a value for a question
   101 Internal compiler error: a panic, a bug in mds. It wins over every other code. A panic
       while one file of a directory run or a watch session compiles fails that file alone:
@@ -408,8 +408,9 @@ shared partial rebuilds **all transitive importers** automatically.
 - `--quiet` suppresses status lines and the warnings of a compile. Compile errors and failure
   reports still print (`warning: could not remove …`, `warning: failed to watch …`,
   `warning: watch error …`), and the watcher keeps running.
-- Ctrl+C exits with code 0 and prints `Stopped watching.` The exit code is 101 when a compile
-  panicked during the session: the watcher takes that as a failed compile and keeps watching.
+- Ctrl+C, terminate and hang-up exit with code 0 and print `Stopped watching.` The exit code is
+  101 when a compile panicked during the session: the watcher takes that as a failed compile and
+  keeps watching.
 - With `-o -`, a reader that goes away ends the session: `mds watch page.mds -o - | head -n 1`
   prints `Stopped watching (stdout closed).` (not under `--quiet`) and exits 0 at the next write,
   unless that is the startup write and stderr has also failed for another reason than a closed
