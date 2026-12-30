@@ -1,6 +1,6 @@
 //! The secrets of a user: each has a name, one `https` origin and a value. All are in one
-//! file of the state folder, for its owner alone. A value is a [`SecretValue`] from the
-//! read on, and no message and no `Debug` holds one.
+//! file, in a folder of its own in the state folder, for its owner alone. A value is a
+//! [`SecretValue`] from the read on, and no message and no `Debug` holds one.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -21,13 +21,15 @@ pub const MAX_SECRETS: usize = 256;
 /// The longest name of a secret.
 const MAX_NAME_BYTES: usize = 128;
 /// The file, and the lock that each change holds.
+/// The folder of the secrets in the state folder. No other writer makes files in it.
+const FOLDER: &str = "secrets";
 const FILE: &str = "secrets.json";
 const LOCK: &str = "secrets.lock";
 /// The format of the file.
 const VERSION: u32 = 1;
 /// The largest file that is read: more than [`MAX_SECRETS`] of the longest secrets.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// The most names of the state folder that a change reads.
+/// The most names of the folder of the secrets that a change reads.
 const MAX_NAMES: usize = 4096;
 
 /// A secret as a list shows it: never its value.
@@ -117,7 +119,7 @@ impl fmt::Display for SecretError {
             Self::State(error) => error.fmt(f),
             Self::Unusable(why) => write!(
                 f,
-                "the file `{FILE}` in the state folder can not be used: {why}. Nothing is \
+                "the file `{FOLDER}/{FILE}` in the state folder can not be used: {why}. Nothing is \
                  changed."
             ),
             Self::There(origin) => write!(
@@ -258,10 +260,10 @@ impl SecretStore {
     ///
     /// [`SecretError::State`] and [`SecretError::Unusable`].
     pub fn list(&self) -> Result<Vec<Listed>, SecretError> {
-        let Some(root) = root_at(&self.root)? else {
+        let Some(folder) = self.folder()? else {
             return Ok(Vec::new());
         };
-        let mut listed: Vec<Listed> = read(&root)?
+        let mut listed: Vec<Listed> = read(&folder)?
             .into_iter()
             .map(|one| Listed {
                 name: one.name,
@@ -296,7 +298,7 @@ impl SecretStore {
             origin: origin.clone(),
             value,
         };
-        self.change_secrets(|secrets| {
+        self.change_secrets(true, |secrets| {
             let there = secrets.iter().position(|one| one.name == name);
             match (there.and_then(|at| secrets.get(at)), replaces) {
                 (Some(one), None) => return Err(SecretError::There(one.origin.clone())),
@@ -324,7 +326,7 @@ impl SecretStore {
     /// can also come after the new file is in place, when the system can not sync it. Then
     /// a crash can bring back the old file.
     pub fn remove_secret(&self, name: &str) -> Result<(), SecretError> {
-        self.change_secrets(|secrets| {
+        self.change_secrets(false, |secrets| {
             let before = secrets.len();
             secrets.retain(|one| one.name != name);
             if secrets.len() == before {
@@ -342,10 +344,10 @@ impl SecretStore {
     /// The system can not read the file now.
     pub(crate) fn secrets_named(&self, names: &[&str]) -> io::Result<Vec<One>> {
         let failed = |cause: String| io::Error::other(cause);
-        let Some(root) = root_at(&self.root).map_err(|error| failed(error.to_string()))? else {
+        let Some(folder) = self.folder().map_err(|error| failed(error.to_string()))? else {
             return Ok(Vec::new());
         };
-        match read(&root) {
+        match read(&folder) {
             Ok(secrets) => Ok(secrets
                 .into_iter()
                 .filter(|one| names.contains(&one.name.as_str()))
@@ -355,10 +357,20 @@ impl SecretStore {
         }
     }
 
+    /// The folder of the secrets, when it is there. Nothing is made.
+    fn folder(&self) -> Result<Option<Dir>, SecretError> {
+        let Some(root) = root_at(&self.root)? else {
+            return Ok(None);
+        };
+        Ok(root.found_child(FOLDER)?)
+    }
+
     /// Read, change and write the file under its lock. No file that a write left behind
-    /// keeps a value after it.
+    /// keeps a value after it. With `make`, a missing folder of the secrets is made; else
+    /// there is no secret to change.
     fn change_secrets(
         &self,
+        make: bool,
         change: impl FnOnce(&mut Vec<One>) -> Result<(), SecretError>,
     ) -> Result<(), SecretError> {
         let Some(root) = root_at(&self.root)? else {
@@ -366,9 +378,14 @@ impl SecretStore {
                 "it is not there".to_owned(),
             )));
         };
-        let _lock = wait_for_lock(&root.file(LOCK))?;
-        sweep(&root)?;
-        let mut secrets = read(&root)?;
+        let folder = if make {
+            root.child(FOLDER)?
+        } else {
+            root.found_child(FOLDER)?.ok_or(SecretError::Unknown)?
+        };
+        let _lock = wait_for_lock(&folder.file(LOCK))?;
+        sweep(&folder)?;
+        let mut secrets = read(&folder)?;
         change(&mut secrets)?;
         let file = WrittenFile {
             version: VERSION,
@@ -381,17 +398,17 @@ impl SecretStore {
                 })
                 .collect(),
         };
-        write_json(&root.file(FILE), &file, MAX_FILE_BYTES)?;
+        write_json(&folder.file(FILE), &file, MAX_FILE_BYTES)?;
         Ok(())
     }
 }
 
-/// Remove each temporary file that an ended write left in the state folder itself. Only
+/// Remove each temporary file that an ended write left in the folder of the secrets. Only
 /// the writes of this file are there, and each holds the lock.
-fn sweep(root: &Dir) -> Result<(), SecretError> {
-    for name in root.names(MAX_NAMES)? {
+fn sweep(folder: &Dir) -> Result<(), SecretError> {
+    for name in folder.names(MAX_NAMES)? {
         if is_temporary_name(OsStr::new(&name)) {
-            let _ = remove_proven(&root.file(&name), |_| Ok(true)).map_err(|_| {
+            let _ = remove_proven(&folder.file(&name), |_| Ok(true)).map_err(|_| {
                 SecretError::Unusable(
                     "a file that an ended write left can not be removed".to_owned(),
                 )
@@ -403,9 +420,9 @@ fn sweep(root: &Dir) -> Result<(), SecretError> {
 
 /// The secrets of the file. The error of the JSON reader goes into no message: it can
 /// repeat a part of the text.
-fn read(root: &Dir) -> Result<Vec<One>, Fault> {
+fn read(folder: &Dir) -> Result<Vec<One>, Fault> {
     const OTHER_FORM: &str = "it is not a secrets file of this version";
-    let bytes = match read_capped(&root.file(FILE), MAX_FILE_BYTES) {
+    let bytes = match read_capped(&folder.file(FILE), MAX_FILE_BYTES) {
         Ok(None) => return Ok(Vec::new()),
         Ok(Some(CappedRead::Bytes {
             bytes,

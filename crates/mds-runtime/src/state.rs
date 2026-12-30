@@ -198,6 +198,12 @@ impl Dir {
         Self::make(&self.file(name), self.path.join(name))
     }
 
+    /// The folder `name` of this folder, when it is there and for its owner alone.
+    /// Nothing is made.
+    pub(crate) fn found_child(&self, name: &str) -> Result<Option<Self>, StateError> {
+        Self::found(&self.file(name), self.path.join(name))
+    }
+
     /// The folder `target`, at `path`, when it is there and for its owner alone. Nothing
     /// is made.
     fn found(target: &WriteTarget, path: PathBuf) -> Result<Option<Self>, StateError> {

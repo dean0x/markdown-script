@@ -203,7 +203,11 @@ fn the_list_shows_names_and_origins_and_remove_takes_one_away() {
 fn a_secret_is_listed_and_removed_also_without_the_folder_live() {
     let home = Home::new();
     set(&home, "KEY", VALUE);
-    let live = secrets_file(&home).unwrap().with_file_name("live");
+    let live = secrets_file(&home)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .with_file_name("live");
     std::fs::remove_dir(&live).unwrap();
 
     let (code, out, _) = piped(&home, &["secret", "list"], b"");

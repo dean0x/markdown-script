@@ -55,8 +55,13 @@ fn root(world: &World) -> PathBuf {
     base.join("mds")
 }
 
+/// The folder of the secrets in the state folder.
+fn folder(world: &World) -> PathBuf {
+    root(world).join("secrets")
+}
+
 fn file(world: &World) -> PathBuf {
-    root(world).join("secrets.json")
+    folder(world).join("secrets.json")
 }
 
 fn set(store: &SecretStore, name: &str, text: &str) {
@@ -109,6 +114,14 @@ fn a_secret_is_set_listed_and_removed() {
     let world = World::new();
     let secrets = store(&world);
     assert_eq!(names(&secrets), []);
+    assert!(matches!(
+        secrets.remove_secret("KEY"),
+        Err(SecretError::Unknown)
+    ));
+    assert!(
+        !folder(&world).exists(),
+        "a read or a remove made the folder"
+    );
     let other = origin("https://other.example:8443");
     secrets
         .set_secret("ZED", &other, value(OTHER), None)
@@ -123,7 +136,7 @@ fn a_secret_is_set_listed_and_removed() {
     );
     assert_eq!(holding(&world, VALUE), [file(&world)]);
     #[cfg(unix)]
-    assert_eq!(mode(&file(&world)), 0o600);
+    assert_eq!((mode(&folder(&world)), mode(&file(&world))), (0o700, 0o600));
 
     secrets.remove_secret("KEY").unwrap();
     assert_eq!(names(&secrets), [pair("ZED", "https://other.example:8443")]);
@@ -207,7 +220,11 @@ fn a_change_takes_away_what_an_ended_write_left() {
     } else {
         "0123456789abcdef"
     };
-    let left = root(&world).join(format!(".mds-tmp-{random}.tmp"));
+    let name = format!(".mds-tmp-{random}.tmp");
+    let left = folder(&world).join(&name);
+    // A temporary file of another writer, in the state folder itself.
+    let theirs = root(&world).join(&name);
+    fs::write(&theirs, "another").unwrap();
     for change in ["replace", "remove"] {
         fs::write(&left, VALUE).unwrap();
         match change {
@@ -225,6 +242,10 @@ fn a_change_takes_away_what_an_ended_write_left() {
         }
         assert!(!left.exists(), "{change}");
         assert!(holding(&world, VALUE).is_empty(), "{change}");
+        assert!(
+            theirs.exists(),
+            "{change}: the file of another writer is gone"
+        );
     }
 }
 
@@ -236,11 +257,11 @@ fn a_write_that_fails_leaves_the_file_and_no_copy() {
     let secrets = store(&world);
     set(&secrets, "KEY", VALUE);
     let before = fs::read(file(&world)).unwrap();
-    set_mode(&root(&world), 0o500);
+    set_mode(&folder(&world), 0o500);
     let to = origin("https://api.example");
     let failed = secrets.set_secret("NEW", &to, value(OTHER), None);
     let removed = secrets.remove_secret("KEY");
-    set_mode(&root(&world), 0o700);
+    set_mode(&folder(&world), 0o700);
     assert!(failed.is_err() && removed.is_err());
     assert!(
         fs::read(file(&world)).unwrap() == before,
@@ -291,6 +312,12 @@ fn a_file_that_others_can_read_is_not_used() {
         refused(&world, &secrets, &good, "mode");
         assert_eq!(mode(&file(&world)), other);
     }
+    // The folder of the secrets has the check of each folder of the state folder.
+    set_mode(&file(&world), 0o600);
+    set_mode(&folder(&world), 0o750);
+    assert!(secrets.list().is_err(), "an open folder is used");
+    set_mode(&folder(&world), 0o700);
+    assert_eq!(names(&secrets), [pair("KEY", "https://api.example")]);
 }
 
 #[track_caller]

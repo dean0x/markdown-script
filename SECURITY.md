@@ -162,8 +162,8 @@ The compiler enforces several defense-in-depth controls:
     with `--allow-net` that lists the origin. Such a run names the secret at its start. A request that
     takes a value from an answer that it opened needs the same: a yes that names this, or such a
     run whose templates did so at its start. The value is
-    never a command argument, and no output shows it. It is in `secrets.json` of the state
-    folder, not encrypted, so a program that runs as you can read it. On macOS and Linux, only
+    never a command argument, and no output shows it. It is in `secrets/secrets.json` of the
+    state folder, not encrypted, so a program that runs as you can read it. On macOS and Linux, only
     your account can read the file.
     An answer that it opened stays in memory. The page keeps no earlier text and no answer files
     of its choices. **Residual:** the check of an answer for the value finds exact bytes only,

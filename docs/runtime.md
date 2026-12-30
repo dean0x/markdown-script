@@ -468,7 +468,7 @@ A page with an answer that a secret opened has more rules:
 
 The limits of a secret:
 
-- `mds` keeps it in the file `secrets.json` of your state folder. On macOS and Linux, only your
+- `mds` keeps it in the file `secrets/secrets.json` of your state folder. On macOS and Linux, only your
   account can read the file. A program that runs as you can read it, and the value is not encrypted.
 - `mds` sends it only to a server with a certificate from its built-in list.
 - A server can send a value back in another form. `mds` finds the exact value only.
