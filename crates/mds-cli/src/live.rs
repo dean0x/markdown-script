@@ -112,9 +112,9 @@ fn program_of(live: &LiveFolder) -> Result<Option<FolderAnswer>, String> {
         Ok(answer) if answer.program == client::PROGRAM => Ok(Some(answer)),
         Ok(answer) => Err(answer.program),
         Err(AskError::NoAnswer {
-            program: Some(version),
+            program: Some(theirs),
             ..
-        }) if version != client::PROGRAM => Err(version),
+        }) if theirs != client::PROGRAM => Err(theirs),
         Err(_) => Ok(None),
     }
 }
@@ -123,7 +123,7 @@ fn program_of(live: &LiveFolder) -> Result<Option<FolderAnswer>, String> {
 /// of this version changes nothing of that program.
 fn kept_by_another_version(live: &LiveFolder, folder: &Folder) -> bool {
     program_of(live)
-        .map_err(|version| tell_other_version(&version, folder))
+        .map_err(|theirs| tell_other_version(&theirs, folder))
         .is_err()
 }
 
@@ -289,8 +289,8 @@ pub(crate) fn run_allow(
     let live = recorded_state(&folder)?;
     let program = match live.as_ref().map(program_of).transpose() {
         Ok(answer) => answer.flatten(),
-        Err(version) => {
-            tell_other_version(&version, &folder);
+        Err(theirs) => {
+            tell_other_version(&theirs, &folder);
             return Ok(2);
         }
     };

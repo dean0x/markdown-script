@@ -169,7 +169,7 @@ impl fmt::Display for ValueError {
                          template",
                         shown(target)
                     ),
-                    None => fault.fmt(f),
+                    None => write!(f, "{fault}"),
                 }
             }
             Self::AnswersWindow { free_in: left } => write!(
