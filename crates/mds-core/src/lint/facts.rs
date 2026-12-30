@@ -457,7 +457,6 @@ fn collect_data_entries(
 
 /// The offset in `source` of the key of the data entry `name`, else of the `data:` key,
 /// else 0. Only for a source whose header parsed with that entry.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn data_entry_offset(source: &str, name: &str) -> usize {
     let data = find_frontmatter_content_start(source)
         .and_then(|start| find_yaml_key_in_source(source, start, "data"));

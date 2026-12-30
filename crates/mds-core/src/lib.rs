@@ -41,7 +41,6 @@
 
 pub(crate) mod arity;
 pub(crate) mod ask;
-#[cfg(not(target_arch = "wasm32"))]
 mod ask_outline;
 pub(crate) mod ast;
 pub(crate) mod builtins;
@@ -76,7 +75,6 @@ pub(crate) mod verbatim;
 
 pub use ask::{inspect_runtime_header, OnFault, RuntimeHeader};
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
 pub use ask_outline::{ask_outline, AskOutline, AskUses};
 
 /// The SHA-256 of `parts`, as hex. The runtime names a folder with it, so it needs no hash
