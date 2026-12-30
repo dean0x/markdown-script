@@ -617,6 +617,41 @@ fn status_with_stderr_closed_exits_2() {
     });
 }
 
+/// [`assert_closing_keeps_the_verdict`] with a home folder of its own in each directory,
+/// so a run never reads or writes the secrets of the person who runs the tests.
+fn assert_closing_keeps_the_verdict_in_a_home(row: &Row<'_>) {
+    let (open_dir, closed_dir) = (fixture_dir(), fixture_dir());
+    assert_closing_keeps_the_verdict_in(row, open_dir.path(), closed_dir.path(), |dir, closed| {
+        let mut cmd = mds_bin();
+        for name in ["HOME", "XDG_STATE_HOME", "LOCALAPPDATA"] {
+            cmd.env(name, dir.join("home"));
+        }
+        run_with_closed(cmd, dir, row.args, row.stdin, closed)
+    });
+}
+
+#[test]
+fn secret_list_with_stdout_closed_exits_0() {
+    assert_closing_keeps_the_verdict_in_a_home(&Row {
+        args: &["secret", "list"],
+        stdin: "",
+        verdict: 0,
+        closed: Stream::Stdout,
+        open_contains: "No secret is set.",
+    });
+}
+
+#[test]
+fn secret_set_with_stderr_closed_exits_2() {
+    assert_closing_keeps_the_verdict_in_a_home(&Row {
+        args: &["secret", "set", "KEY", "--for", "http://api.example"],
+        stdin: "",
+        verdict: 2,
+        closed: Stream::Stderr,
+        open_contains: "takes an https origin only",
+    });
+}
+
 /// `mds check` reports on stderr only; closing its stdout changes nothing.
 #[test]
 fn check_a_file_with_stdout_closed_exits_0() {
@@ -1149,6 +1184,18 @@ const TABLE: &[Cell] = &[
         stream: Stream::Stderr,
         file: "broken_pipe.rs",
         test: "status_with_stderr_closed_exits_2",
+    },
+    Cell {
+        subcommand: "secret",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "secret_list_with_stdout_closed_exits_0",
+    },
+    Cell {
+        subcommand: "secret",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "secret_set_with_stderr_closed_exits_2",
     },
     Cell {
         subcommand: "cache",
