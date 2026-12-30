@@ -309,7 +309,9 @@ A change shows at most 5 changed fields, each side at most 80 characters, then t
 A value that a secret opened, or that its server marks `no-store`, shows only that it changed.
 After a new start, the first change of a value that is in no file is not recorded.
 A page with answers that is made only when a program asks for it has no record.
-A page keeps at most 20 changes of each value, and no change that is older than 30 days.
+`mds changes` shows at most 20 changes of each value, and none that is older than 30 days.
+`mds` drops an older change from the disk when the folder starts, and when it writes the record of
+that page again. So a quiet page or a stopped folder can keep one longer.
 
 ## Give the pages to an agent (MCP)
 
