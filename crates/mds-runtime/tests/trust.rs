@@ -1410,7 +1410,7 @@ fn a_yes_over_a_limit_is_refused() {
     let file = subfolder(&world).join("yes.json");
     let good = fs::read_to_string(&file).unwrap();
     let start = good.find("\"records\":[").unwrap() + "\"records\":[".len();
-    let first = &good[start..start + good[start..].find('}').unwrap() + 1];
+    let first = &good[start..start + good[start..].find("}}").unwrap() + 2];
     fs::write(&file, good.replacen(first, &format!("{first},{first}"), 1)).unwrap();
     assert_eq!(needs(check(&folder, &many(1))), many(1));
     fs::write(&file, &good).unwrap();
