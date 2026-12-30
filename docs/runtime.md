@@ -282,6 +282,10 @@ If no line uses a question, `mds read` and `mds status` say so.
 
 With each code but `0`, standard output is empty. The other codes are in the [CLI reference](cli-reference.md#mds-read-page).
 
+A Python program can read a page with no command, also when no program keeps the folder.
+It raises an error for each state that has code `6`, `7` or `8`.
+See [Read a live page](../crates/mds-python/README.md#read-a-live-page).
+
 While a program keeps a folder, it has an address on `127.0.0.1` with a random port and a random path.
 `mds read` and `mds status` use this address. You do not need it.
 The port and the path are in a private file of the state folder, and they stay the same after a restart.
