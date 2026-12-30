@@ -295,6 +295,38 @@ fn a_file_that_can_not_be_used_changes_nothing() {
         fs::write(file(&world), &text).unwrap();
         refused(&world, &secrets, &text, case);
     }
+    // More secrets than one user can set, a file that is too large, and a name two times.
+    let entry = |name: String| {
+        format!("{{\"name\":\"{name}\",\"origin\":\"https://api.example\",\"value\":\"{VALUE}\"}}")
+    };
+    let of = |names: Vec<String>| {
+        let secrets: Vec<String> = names.into_iter().map(entry).collect();
+        format!("{{\"version\":1,\"secrets\":[{}]}}", secrets.join(","))
+    };
+    let many = of((0..=MAX_SECRETS).map(|at| format!("K{at}")).collect());
+    let twice = of(vec!["KEY".to_owned(), "KEY".to_owned()]);
+    let large = format!("{good}{}", " ".repeat(8 * 1024 * 1024));
+    for (case, text) in [("many", many), ("twice", twice), ("large", large)] {
+        fs::write(file(&world), &text).unwrap();
+        refused(&world, &secrets, &text, case);
+    }
+    // The control of the form: as many secrets as one user can set are used.
+    let full = of((0..MAX_SECRETS).map(|at| format!("K{at}")).collect());
+    fs::write(file(&world), &full).unwrap();
+    assert_eq!(names(&secrets).len(), MAX_SECRETS);
+    // A link in the place of the file, to a file that is good.
+    #[cfg(unix)]
+    {
+        let other = folder(&world).join("other.json");
+        fs::write(&other, &good).unwrap();
+        set_mode(&other, 0o600);
+        fs::remove_file(file(&world)).unwrap();
+        std::os::unix::fs::symlink(&other, file(&world)).unwrap();
+        refused(&world, &secrets, &good, "link");
+        fs::remove_file(file(&world)).unwrap();
+        fs::write(file(&world), &good).unwrap();
+        set_mode(&file(&world), 0o600);
+    }
     fs::write(file(&world), &good).unwrap();
     assert_eq!(names(&secrets), [pair("KEY", "https://api.example")]);
 }
