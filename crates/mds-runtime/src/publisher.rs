@@ -502,14 +502,17 @@ impl Page {
         stops
     }
 
-    /// Give the readers `state` although the file does not take it now, when it holds no
-    /// value, and the page is a secret page or their text is one that a secret opened:
-    /// that text leaves them at once. The file is still to be written. `true`: they have
+    /// Give the readers `state` although the file does not take it now: when their text
+    /// is one that a secret opened and the page is no secret page any more, or when the
+    /// state holds no value and the page is a secret page or their text was so opened.
+    /// That text leaves them at once. The file is still to be written. `true`: they have
     /// another text now.
     fn withdraw(&mut self, state: &State, text: &str, revision: u64) -> bool {
         let holds_a_value = matches!(state, State::Now { .. } | State::Old { .. });
+        // A new value of a secret page waits for the file, as each other value does.
+        let waits = holds_a_value && (self.secret || !self.opened_shown);
         let theirs = self.shown.as_ref();
-        if holds_a_value
+        if waits
             || !(self.secret || self.opened_shown)
             || theirs.is_some_and(|shown| *shown.text == *text)
         {
@@ -518,7 +521,7 @@ impl Page {
         self.shown = Some(Shown {
             text: text.into(),
             version: state.version(),
-            end: None,
+            end: end_of(state),
             state: state.clone(),
             revision,
         });
@@ -1863,13 +1866,7 @@ impl Core {
                         page.shown = Some(Shown {
                             text: text.into(),
                             version: state.version(),
-                            end: match &state {
-                                State::Now {
-                                    good: Good::Until(end),
-                                    ..
-                                } => Some(*end),
-                                _ => None,
-                            },
+                            end: end_of(&state),
                             state,
                             revision,
                         });
@@ -2315,6 +2312,17 @@ fn page_value(source: Source, given: &Given) -> PageValue {
             past_end: given.past_end,
             fault: given.fault,
         },
+    }
+}
+
+/// Until when the text of `state` is good, for a state that has an end.
+fn end_of(state: &State) -> Option<SystemTime> {
+    match state {
+        State::Now {
+            good: Good::Until(end),
+            ..
+        } => Some(*end),
+        _ => None,
     }
 }
 

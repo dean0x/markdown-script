@@ -1505,7 +1505,7 @@ fn of_a_reader(publisher: &Publisher) -> (String, String) {
 /// waits, has an error, stops, or is no secret page any more. The error stays.
 #[test]
 fn readers_of_a_secret_page_lose_its_text_when_it_can_not_be_written() {
-    for case in ["waits", "error", "stop", "plain"] {
+    for case in ["waits", "error", "stop", "plain", "drops"] {
         let (world, api) = (World::new(), Api::new());
         let site = allowed(&world, &api);
         set_for(&world, &api.origin(), VALUE);
@@ -1533,6 +1533,12 @@ fn readers_of_a_secret_page_lose_its_text_when_it_can_not_be_written() {
             "stop" => {
                 publisher.stop();
                 "engine stopped"
+            }
+            // No secret and no address is in it any more: its new text is current.
+            "drops" => {
+                site.template("page", "no source now\n");
+                publisher.files_changed(changed);
+                "no source now"
             }
             // No secret is in it any more, and its new address has no yes.
             _ => {
