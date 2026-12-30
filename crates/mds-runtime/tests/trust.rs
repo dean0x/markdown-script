@@ -1861,6 +1861,27 @@ fn each_change_since_the_yes_is_named() {
     );
 }
 
+/// A yes file with no value sources names no list, so the question is told that too when a
+/// secret opens a value now.
+#[test]
+fn a_secret_does_not_hide_that_the_yes_names_no_value_source() {
+    let files = |header: &str| {
+        page(&format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{ask.q}}}}/{{{{k.id}}}}'}}\nask:\n  q: [a]\n---\n{{{{u.id}}}}\n"
+        ))
+    };
+    let world = World::new();
+    let folder = world.folder("notes");
+    yes(&folder, &list(&files("")));
+    without_value_sources(&world);
+    let now = list(&files(", headers: {x-key: {secret: KEY, prefix: ''}}"));
+    assert_eq!(
+        Grant::stored(&folder).since_yes(of_entry(&now, "u"), &now),
+        [SinceYes::Opened, SinceYes::SourcesNotNamed]
+    );
+}
+
 /// `u` sends `KEY`, `v` sends the secret that is named for it, if one is, and `e` takes a
 /// value of each.
 fn two_sources(v: Option<&str>) -> Vec<EntrySends> {
