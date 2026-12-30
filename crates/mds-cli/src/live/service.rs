@@ -72,6 +72,7 @@ fn held_by_another_run(folder: &Folder) -> Result<Option<i32>, MdsError> {
 
 /// What `--autostart` says for a folder that the program of this version keeps and that is
 /// in the list; `None`: the entry is gone or not current, so it goes on.
+#[must_use]
 fn kept_already(folder: &Folder, state: &StateFolder) -> Option<i32> {
     let runner = SystemRunner::for_environment(environment);
     let switched = System::of_this_computer(&runner, environment)
@@ -160,6 +161,7 @@ pub(super) fn turn_on(folder: &Folder, quiet: bool) -> Result<i32, MdsError> {
 
 /// The lines that say why the folder does not start by itself, and how the folders stand.
 /// `held`: a program keeps the folder now. `listed`: the folder is in the list.
+#[must_use]
 fn not_started(folder: &Folder, error: AutostartError, held: bool, listed: bool) -> Vec<String> {
     let (why, restored, stopped) = match error {
         AutostartError::Refused { why, after } => match after {
@@ -395,6 +397,7 @@ pub(super) fn gone(typed: Option<&PathBuf>) -> Option<Folder> {
 
 /// The path of the list that one of `forms` names, the first form first. `mds status` shows
 /// a path without the verbatim prefix of Windows, so both are compared without it.
+#[must_use]
 fn named_in(list: &[Listed], forms: &[PathBuf]) -> Option<PathBuf> {
     forms.iter().find_map(|form| {
         let form = autostart::plain_path(form);
@@ -408,6 +411,7 @@ fn named_in(list: &[Listed], forms: &[PathBuf]) -> Option<PathBuf> {
 /// the nearest folder above that is still there, resolved, with the rest as typed; then the
 /// absolute path as typed. A rest with `..` is only taken as typed. With no `current`
 /// folder, a relative path has no form.
+#[must_use]
 fn forms_of_gone(typed: &Path, current: Option<PathBuf>) -> Vec<PathBuf> {
     let absolute = if typed.is_absolute() {
         typed.to_owned()
@@ -455,6 +459,7 @@ pub(super) fn self_starts(state: &StateFolder) -> Result<SelfStarts, MdsError> {
 
 /// What `mds status` adds for `folder`: how it starts by itself, and why its last start
 /// failed. Empty for another folder.
+#[must_use]
 pub(super) fn status_words(state: &StateFolder, starts: &SelfStarts, folder: &Folder) -> String {
     let mut words = String::new();
     let entry = starts.entry.as_ref();

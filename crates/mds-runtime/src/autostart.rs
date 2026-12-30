@@ -241,6 +241,7 @@ fn program_name(version: &str) -> String {
 }
 
 /// Where the state folder `root` has the copy of the version `version`.
+#[must_use]
 fn copy_at(root: &Path, version: &str) -> PathBuf {
     root.join(BIN).join(program_name(version))
 }
