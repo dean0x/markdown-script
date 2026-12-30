@@ -217,7 +217,7 @@ export async function livePages(): Promise<void> {
     void code; void line;
   }
   if (caught instanceof NeedsYesError) {
-    const reason: 'yes' | 'start' = caught.reason;
+    const reason: 'yes' | 'start' | 'secret' = caught.reason;
     const text: string = caught.text;
     void reason; void text;
   }
