@@ -503,7 +503,7 @@ impl LiveFolder {
 
     /// [`LiveFolder::identity_now`], with the error of a system that can not say now.
     pub(crate) fn try_identity_now(&self) -> io::Result<Option<String>> {
-        Ok(DirIdentity::read(&self.path)?.and_then(|folder| folder.record_text()))
+        Ok(DirIdentity::identity_at(&self.path)?.and_then(|folder| folder.record_text()))
     }
 
     /// The name of the folder in places that other live folders share.

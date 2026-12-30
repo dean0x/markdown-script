@@ -360,11 +360,11 @@ pub struct DirIdentity {
 impl DirIdentity {
     /// The directory at `path`, through a symlink; `None` when there is none.
     pub fn of(path: &Path) -> Option<Self> {
-        Self::read(path).ok().flatten()
+        Self::identity_at(path).ok().flatten()
     }
 
     /// [`DirIdentity::of`], with the error of a system that can not say now.
-    pub(crate) fn read(path: &Path) -> std::io::Result<Option<Self>> {
+    pub(crate) fn identity_at(path: &Path) -> std::io::Result<Option<Self>> {
         use std::io::ErrorKind::{NotADirectory, NotFound};
 
         match std::fs::metadata(path) {
