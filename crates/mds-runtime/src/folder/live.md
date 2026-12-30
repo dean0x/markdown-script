@@ -3,15 +3,15 @@
 A live page is a Markdown file that `mds` keeps current. Read it as each other file.
 The last line of a live page names its template. Do not edit a live page: `mds` writes it again.
 
-A line near the top says until when the page is good. If a page says to read it again, or not to
-use it, do that.
+A line near the top says until when it is good, on which day it was confirmed, or why it holds
+no current answer. If a page says to read it again, or not to use it, do that.
 
 ## Start mds
 
     npx @mdscript/mds start ./notes
 
-Live pages are not in Git. In a clone with no program, install Node.js and run the line above,
-or run `cargo install mds-cli` and then `mds start ./notes`.
+Live pages are not in Git. In a clone with no program, install Node.js 22.12 or later and run
+the line above, or run `cargo install mds-cli` and then `mds start ./notes`.
 
 Before a page sends data to a network address, `mds` asks.
 A person gives the yes, not you. Do not answer that question for a person.

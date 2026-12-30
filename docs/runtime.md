@@ -86,7 +86,7 @@ This week: Ana, ext. 204
 ```
 
 A change of `rota.json` or of the template changes the page in about 2 seconds or less.
-A template can also read a network address. Then a person must say [yes](#the-yes).
+A template can also read a network address. Then a person must say [yes](#the-yes), or you permit the address for one run.
 See [data sources](../spec.md#412-data-sources-data) for `data:` entries.
 
 A page name has letters, digits, spaces, `.`, `_` and `-`.
@@ -292,8 +292,9 @@ The port and the path are in a private file of the state folder, and they stay t
 
 ## The yes
 
-Before a template reads a network address, a person must say yes at a terminal.
-No flag says yes, and an agent must not answer for you.
+Before a template reads a network address, `mds` needs a yes for it, and it stores this yes.
+Only a person at a terminal can give it. No flag gives it, and an agent must not answer for you.
+The one other way is `--allow-net`. It permits the addresses that you name for one run, asks nobody and stores nothing.
 `mds start` asks when it starts. `mds allow ./notes` asks at each other time.
 
 The yes covers the address (origin) and what each request sends.
@@ -318,7 +319,7 @@ The yes names this source. The content of the source can change with no new ques
 A change of the text of the page, of `cache`, `accept` or `envelope`, or of comments needs no new yes.
 
 `mds allow ./notes --remove` takes the yes away.
-For containers and CI, `--allow-net` names the addresses for one run, and `mds` does not store it.
+`--allow-net` is for containers and CI, where no person is at a terminal.
 It covers each fixed text of a request to these addresses, but it does not permit a free text answer in a URL or a header.
 
 A run with `--allow-net` permits only what the templates read at its start.
@@ -344,6 +345,7 @@ The line near the top is the state of the page.
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
 | waits for a new start | `This page waits for a new start of its live folder by the owner of this computer. Do not start it for them.` |
 | has a template with an error | `No answer now. The template of this page has an error` |
+| needs an answer before it can hold one | ``This page has the question `<name>`. This file holds no answer.`` |
 | is stopped and keeps its text | `NOT LIVE since <time>: the engine stopped.` |
 | is stopped and keeps no text | `No answer now. The engine stopped, since <time>.` |
 
@@ -351,7 +353,12 @@ A page decides when it has a question, or when an `@if` condition or an `@for` l
 A page that decides shows no old value.
 A page that does not decide keeps its last good text, if each of its requests had an answer before.
 If one had none, the page says that it has no answer.
-A template can change this with `on_fault: old` or `on_fault: no_answer`.
+
+A template can change this with `on_fault:` in its header:
+
+- `on_fault: old`: a page that decides also keeps its last good text when a source gives no answer.
+  It does not go with `ask:`. A page with a question never shows an old value.
+- `on_fault: no_answer`: a page that does not decide also shows no old value.
 
 A page that decides has an exact end time. The earliest of these ends counts:
 
@@ -453,7 +460,7 @@ It starts by itself after you restart the computer. To turn this off, run `mds s
 The program starts when you sign in to the computer, also after a restart. Before that, it does not run.
 On Linux, the program also ends when you sign out for the last time, and the pages then say that they are not live.
 On a server that nobody signs in to, it does not start. `loginctl enable-linger` changes both.
-If the program is killed, systemd on Linux and the Task Scheduler on Windows start it again.
+If the program is killed, the system starts it again: launchd on macOS, systemd on Linux and the Task Scheduler on Windows.
 The program never asks a question. A new address or a changed request waits for `mds allow`.
 It is a copy of `mds` in the state folder. After an update of `mds`, run the command again.
 If the system refuses that start, the earlier version keeps its folders, or the command names each folder that is stopped.

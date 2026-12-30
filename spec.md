@@ -4939,7 +4939,8 @@ A page that waits for a new start ends this line with `before the new start.`
 A page that does not decide keeps its last good text when a source gives no answer, if each of its
 requests had an answer before. When one had none, the page says that it has no answer
 (`a_value_that_was_never_there_gives_no_answer_and_comes_back`). A page that
-decides keeps none. `on_fault: old` or `on_fault: no_answer` changes this. A template with an error
+decides keeps none. `on_fault: old` or `on_fault: no_answer` changes this. A page with `ask:` can
+not have `old`, so it never keeps an old text. A template with an error
 gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`).
 
 **The error of a template.** `mds read` prints the notice line and then the error, also for an

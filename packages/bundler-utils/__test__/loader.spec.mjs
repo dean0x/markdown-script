@@ -265,6 +265,37 @@ describe('createMdsLoader — T-C5: options semantics', () => {
 
     _resetForTesting();
   });
+
+  test('only a page of a loader with no options can stay in the cache of the bundler', async () => {
+    const network = { allow: ['api.example'] };
+    const cases = [
+      { name: 'no options', query: '', options: {}, kept: true },
+      { name: 'an empty options object', query: {}, options: {}, kept: false },
+      { name: 'an options object with vars', query: { vars: { env: 'prod' } }, options: { vars: { env: 'prod' } }, kept: false },
+      { name: 'a query string with an address', query: `?${JSON.stringify({ network })}`, options: { network }, kept: false },
+      { name: 'a host with no query value', query: undefined, options: { today: '2026-12-27' }, kept: false },
+    ];
+    for (const { name, query, options, kept } of cases) {
+      const { loader } = createMdsLoader();
+      const flags = [];
+      const ctx = createLoaderContext(SIMPLE_MDS, {
+        query,
+        getOptions() { return options; },
+        cacheable(flag) { flags.push(flag); },
+      });
+      await loader.call(ctx);
+      assert.equal(ctx.callbackResult.err, null, name);
+      assert.deepEqual(flags, kept ? [] : [false], name);
+    }
+  });
+
+  test('a loader with no options that works with the options of an earlier call is not kept', async () => {
+    const { loader } = createMdsLoader();
+    await loader.call(createLoaderContext(SIMPLE_MDS, { getOptions() { return { vars: { env: 'prod' } }; } }));
+    const flags = [];
+    await loader.call(createLoaderContext(SIMPLE_MDS, { query: '', cacheable(flag) { flags.push(flag); } }));
+    assert.deepEqual(flags, [false]);
+  });
 });
 
 // ---------------------------------------------------------------------------

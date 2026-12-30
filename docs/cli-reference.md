@@ -457,8 +457,10 @@ the name in a sentence, with no ready command.
 
 The yes:
 
-- Before a template reads a network address, a person must say yes. The question shows the
-  address (origin) and what each request sends.
+- Before a template reads a network address, a person must say yes at a terminal. MDS stores
+  this yes. The question shows the address (origin) and what each request sends.
+- The one other way is `--allow-net`. It permits the addresses that you name for one run, asks
+  nobody and stores nothing.
 - A yes is also for the fixed text of each request: the address (the URL up to the first `?`),
   the query (after it), the headers and the body. When a template changes this text, the request
   needs a new yes, and nothing of the new request leaves before it. The reason: a program that
@@ -474,8 +476,8 @@ The yes:
 - A page that waits for a yes says so, and keeps its last good values with their time. A page
   that shows no old value, for example one that decides or has a question, says only that it
   waits. `mds read` gives exit code 7 and no text on standard output.
-- The question needs a person at a terminal. No flag says yes.
-- `--allow-net` is for one run, and MDS does not store it. It names addresses, so it covers
+- The question needs a person at a terminal. No flag answers it.
+- `--allow-net` names addresses, so it covers
   each fixed text of a request to them. The run permits only what the templates read at its
   start. After a new template, a new entry or a new address, start it again. Until then, the
   page says that it waits for a new start, and `mds read` gives exit code 7.

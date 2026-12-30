@@ -67,6 +67,8 @@ export interface LoaderContext {
   addDependency(dep: string): void;
   emitWarning(err: Error): void;
   getOptions(): MdsPluginOptions;
+  /** The options object of the loader when the config has one, else a query string. */
+  query?: string | object | undefined;
   /**
    * The compiler of the compile, which webpack and rspack set: the source of the build
    * mode. `root` is the top compiler; a child compiler of a plugin is not the root.
@@ -87,6 +89,19 @@ type Transformer = ReturnType<typeof createMdsTransformer>;
 function loaderMode(context: LoaderContext): BuildMode {
   const compiler = context._compiler;
   return compiler?.watchMode === false && compiler.root?.watchMode === false ? 'once' : 'repeated';
+}
+
+/**
+ * Whether the module depends on more than its files. The bundler has no part of an options
+ * object or of an address answer in the key of a stored module, so it would give the old
+ * module for a new value. An empty options object counts too: a later build can have
+ * values in it, with the same key.
+ */
+function dependsOnOptions(context: LoaderContext, ...used: MdsPluginOptions[]): boolean {
+  return (
+    typeof context.query === 'object' ||
+    used.some((options) => Object.values(options).some((value) => value != null))
+  );
 }
 
 export interface MdsLoaderApi {
@@ -238,9 +253,7 @@ export function createMdsLoader(): MdsLoaderApi {
     try {
       const options = this.getOptions();
       const active = captured?.options ?? options;
-      if (active.ask != null || active.today != null || options.ask != null || options.today != null) {
-        this.cacheable?.(false);
-      }
+      if (dependsOnOptions(this, active, options)) this.cacheable?.(false);
       const t = await getLazy(options, loaderMode(this), this.emitWarning.bind(this)).get();
       const result = await t.transform(this.resourcePath);
       if (active.ask != null) recordPage(this, t, result);
