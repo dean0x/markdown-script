@@ -25,6 +25,8 @@ const MAX_OUTPUT: u64 = 256 * 1024;
 const MAX_LINE: usize = 300;
 /// What the XML of a task holds after `schtasks /Change /DISABLE`. Our own text never does.
 const SWITCHED_OFF: &str = "<Enabled>false</Enabled>";
+/// The start of the name of the task of each account.
+const TASK_PREFIX: &str = "mds-autostart-";
 /// The tries of a start that the system refuses although no old agent is left.
 const START_TRIES: u32 = 10;
 /// The most that a start waits, in tries and in time, for an agent that was taken out and
@@ -264,7 +266,7 @@ impl<'a> System<'a> {
     #[must_use]
     pub fn task_name(&self) -> String {
         let user = self.account.rsplit('\\').next().unwrap_or_default();
-        format!("mds-autostart-{user}")
+        format!("{TASK_PREFIX}{user}")
     }
 
     fn call_tool<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Ran, AutostartError> {
@@ -372,9 +374,22 @@ impl<'a> System<'a> {
         })
     }
 
-    /// The task as the system has it.
-    fn query_task(&self) -> Result<Ran, AutostartError> {
-        self.call_tool(&["/Query", "/TN", &self.task_name(), "/XML"])
+    /// The task as the system has it; `None`: there is no task. `schtasks` ends with one code
+    /// for no task and for a refusal, and says why in the language of the computer. So after
+    /// a look that fails, the list of all tasks tells the two apart.
+    fn query_task(&self) -> Result<Option<Ran>, AutostartError> {
+        let name = self.task_name();
+        let ran = self.call_tool(&["/Query", "/TN", &name, "/XML"])?;
+        if ran.ok {
+            return Ok(Some(ran));
+        }
+        match self.call_tool(&["/Query", "/FO", "CSV", "/NH"]) {
+            Ok(list) if list.ok && shows_no_task(&list.out, &name) => Ok(None),
+            _ => Err(AutostartError::System(format!(
+                "`mds` could not check if the task is there: {}",
+                first_said(&ran)
+            ))),
+        }
     }
 
     fn standing_task(
@@ -383,10 +398,9 @@ impl<'a> System<'a> {
         now: &str,
         record: &WriteTarget,
     ) -> Result<Found, AutostartError> {
-        let ran = self.query_task()?;
-        if !ran.ok {
+        let Some(ran) = self.query_task()? else {
             return Ok(Found::Nothing);
-        }
+        };
         if !holds_text(&ran.out, &entry_text::task_mark(state)) {
             return Ok(Found::Foreign);
         }
@@ -414,10 +428,10 @@ impl<'a> System<'a> {
         record: &WriteTarget,
     ) -> Result<bool, AutostartError> {
         if self.os == Os::Windows {
-            let ran = self.query_task()?;
-            return Ok(ran.ok
-                && holds_text(&ran.out, &entry_text::task_mark(named.state))
-                && !holds_text(&ran.out, SWITCHED_OFF));
+            let mark = entry_text::task_mark(named.state);
+            return Ok(self.query_task()?.is_some_and(|ran| {
+                holds_text(&ran.out, &mark) && !holds_text(&ran.out, SWITCHED_OFF)
+            }));
         }
         let ours = matches!(
             self.standing_entry(named, older, record)?,
@@ -616,6 +630,23 @@ fn utf16(text: &str) -> Vec<u8> {
         .chain(text.encode_utf16())
         .flat_map(u16::to_le_bytes)
         .collect()
+}
+
+/// Whether the list of all tasks, which arrived whole, shows that there is no task `name`.
+fn shows_no_task(list: &[u8], name: &str) -> bool {
+    // An empty list is one that did not arrive: Windows has tasks of its own.
+    if list.is_empty() || list.len() as u64 >= MAX_OUTPUT {
+        return false;
+    }
+    // The names of tasks do not differ by case.
+    let list = list.to_ascii_lowercase();
+    if name.is_ascii() {
+        // With the end of its field: a longer name is another task.
+        !holds_text(&list, &format!("{}\"", name.to_ascii_lowercase()))
+    } else {
+        // Such a name can have another form in the list, so each task of mds counts.
+        !holds_text(&list, TASK_PREFIX)
+    }
 }
 
 /// Whether the output of `schtasks` holds the plain ASCII text `text`, in 8 or 16 bits

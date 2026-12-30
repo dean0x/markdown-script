@@ -42,6 +42,10 @@ struct Fake {
     failing: Vec<&'static str>,
     /// What `schtasks /Query` prints; `None`: there is no task.
     task: Mutex<Option<String>>,
+    /// The look at the one task is refused, also while the task is there.
+    unseen: bool,
+    /// What the list of all tasks prints; `None`: another task, and the one of this fake.
+    list: Option<Vec<u8>>,
     refused: bool,
     /// Words that are refused for so many calls, and then pass.
     first: Mutex<Vec<(&'static str, u32)>>,
@@ -126,6 +130,17 @@ impl Runner for Fake {
         };
         let mut task = self.task.lock().unwrap();
         match args.first().map(String::as_str) {
+            Some("/Query") if args[1] == "/FO" => {
+                if ran.ok {
+                    let ours = task.as_ref().map_or("", |_| LISTED_TASK);
+                    let listed = format!("{LISTED_OTHER}{ours}").into_bytes();
+                    ran.out = self.list.clone().unwrap_or(listed);
+                }
+            }
+            Some("/Query") if self.unseen => {
+                ran.ok = false;
+                ran.err = b"ERROR: Access is denied.\r\n".to_vec();
+            }
             Some("/Query") => match &*task {
                 Some(xml) => ran.out = xml.clone().into_bytes(),
                 None => ran.ok = false,
@@ -480,6 +495,7 @@ fn each_system_gets_exactly_these_calls_to_turn_on_and_off() {
             .to_vec(),
             Os::Windows => vec![
                 "/Query /TN mds-autostart-sam /XML".to_owned(),
+                LIST.to_owned(),
                 "/End /TN mds-autostart-sam".to_owned(),
                 format!("/Create /TN mds-autostart-sam /XML {} /F", task.display()),
                 "/Run /TN mds-autostart-sam".to_owned(),
@@ -1088,7 +1104,7 @@ fn a_task_that_is_gone_while_its_program_runs_is_not_made_beside_it() {
     let error = autostart::turn_on(&system, &state, &two, BYTES, VERSION).unwrap_err();
     assert!(matches!(error, AutostartError::TaskGone), "{error:?}");
     assert!(error.to_string().contains("Sign out of Windows"), "{error}");
-    assert_eq!(fake.taken(), ["/Query /TN mds-autostart-sam /XML"]);
+    assert_eq!(fake.taken(), [QUERY, LIST]);
     assert_eq!(autostart::listed(&state).unwrap(), before);
     assert_eq!(fs::read(entry_at(&home, &system)).unwrap(), record);
     assert_eq!(copies(&home), [copy_name("0.0.1")]);
@@ -1192,6 +1208,10 @@ fn look_of_current(os: Os) -> Vec<String> {
 }
 
 const QUERY: &str = "/Query /TN mds-autostart-sam /XML";
+const LIST: &str = "/Query /FO CSV /NH";
+/// Lines of the list of all tasks.
+const LISTED_OTHER: &str = "\"\\Microsoft\\Windows\\Other\",\"N/A\",\"Ready\"\r\n";
+const LISTED_TASK: &str = "\"\\mds-autostart-sam\",\"N/A\",\"Ready\"\r\n";
 
 /// Take the entry of `os` away as a person or a tool does: the file, or the task.
 fn take_away(fake: &Fake, system: &System<'_>) {
@@ -1234,14 +1254,19 @@ fn an_entry_that_is_gone_or_of_an_earlier_version_is_not_switched_on() {
         let system = system(os, &fake, &home);
         autostart::turn_on(&system, &state, &notes(&home), b"old", "0.0.1").unwrap();
         fake.taken();
-        let off = || {
+        let off = |gone: bool| {
             let on = autostart::switch_on_again(&system, &state, VERSION).unwrap();
             assert!(!on, "{os:?}");
-            assert_eq!(fake.taken(), look_of_current(os), "{os:?}");
+            let mut calls = look_of_current(os);
+            // With no task, the list of all tasks says so.
+            if gone && os == Os::Windows {
+                calls.push(LIST.to_owned());
+            }
+            assert_eq!(fake.taken(), calls, "{os:?}");
         };
-        off();
+        off(false);
         take_away(&fake, &system);
-        off();
+        off(true);
     }
 }
 
@@ -1328,10 +1353,12 @@ fn the_entry_stands_when_it_is_ours_and_switched_on_and_a_look_changes_nothing()
             assert!(home.files() == before, "{os:?}: {what}: a look wrote");
             // macOS and Linux read files and call no program.
             let calls = fake.taken();
-            let asked = if os == Os::Windows && !calls.is_empty() {
-                vec![QUERY.to_owned()]
+            let asked: &[&str] = if os != Os::Windows || calls.is_empty() {
+                &[]
+            } else if fake.task.lock().unwrap().is_some() {
+                &[QUERY]
             } else {
-                Vec::new()
+                &[QUERY, LIST]
             };
             assert_eq!(calls, asked, "{os:?}: {what}");
         };
@@ -1388,6 +1415,120 @@ fn a_task_that_can_not_be_asked_for_is_not_known() {
         .unwrap_err()
         .to_string();
     assert_eq!(error, "schtasks did not run: a test says no");
+}
+
+/// The ways in which the system says nothing sure about the task: `fake` has it or not.
+fn no_answer(fake: &Fake) -> [(&'static str, Fake); 5] {
+    let unseen = |list: Option<Vec<u8>>| Fake {
+        unseen: true,
+        list,
+        ..fake.refusing(&[])
+    };
+    // A list of this length is one that was cut: the name can follow.
+    let mut cut = LISTED_OTHER.as_bytes().to_vec();
+    cut.resize(256 * 1024, b' ');
+    let wide = LISTED_TASK.encode_utf16().flat_map(u16::to_le_bytes);
+    let refused = Fake {
+        unseen: true,
+        ..fake.refusing(&["/FO"])
+    };
+    [
+        ("the list is refused", refused),
+        (
+            "the list has the name",
+            unseen(Some(LISTED_TASK.to_uppercase().into_bytes())),
+        ),
+        ("the list has the name, wide", unseen(Some(wide.collect()))),
+        ("the list is cut", unseen(Some(cut))),
+        ("the list is empty", unseen(Some(Vec::new()))),
+    ]
+}
+
+/// `schtasks` ends with one code for no task and for a refusal. With no sure answer, each
+/// command says so, nothing is taken away, and the next stop takes all away.
+#[test]
+fn a_task_that_schtasks_does_not_show_is_not_taken_as_gone() {
+    let home = home();
+    let state = state(&home);
+    let fake = Fake::default();
+    let good = system(Os::Windows, &fake, &home);
+    autostart::turn_on(&good, &state, &notes(&home), BYTES, VERSION).unwrap();
+    let two = folder(&home, "two", "B");
+    let unsure = "`mds` could not check if the task is there: ERROR: Access is denied.";
+
+    for (what, may_not) in no_answer(&fake) {
+        let may_not_system = system(Os::Windows, &may_not, &home);
+        let before = home.files();
+        for error in [
+            autostart::entry_stands(&may_not_system, &state, VERSION).map(drop),
+            autostart::switch_on_again(&may_not_system, &state, VERSION).map(drop),
+            autostart::turn_on(&may_not_system, &state, &two, BYTES, VERSION).map(drop),
+        ] {
+            assert_eq!(error.unwrap_err().to_string(), unsure, "{what}");
+            assert!(home.files() == before, "{what}: something changed");
+        }
+        assert_eq!(may_not.taken(), [QUERY, LIST].repeat(3), "{what}");
+    }
+
+    autostart::unlist(&state, &notes(&home)).unwrap();
+    for (what, may_not) in no_answer(&fake) {
+        let error = autostart::tear_down(&system(Os::Windows, &may_not, &home), &state, VERSION)
+            .unwrap_err()
+            .to_string();
+        let stays = format!("{unsure}. The entry stays, and the next `mds stop` tries again");
+        assert_eq!(error, stays, "{what}");
+        assert_eq!(may_not.taken(), [QUERY, LIST], "{what}");
+        assert!(entry_at(&home, &good).exists(), "{what}");
+        assert_eq!(copies(&home), [copy_name(VERSION)], "{what}");
+        assert_eq!(listed(&state), Vec::<PathBuf>::new(), "{what}");
+    }
+
+    let torn = autostart::tear_down(&good, &state, VERSION).unwrap();
+    assert!(matches!(torn.entry, Found::Ours { .. }), "{torn:?}");
+    assert!(!entry_at(&home, &good).exists());
+    assert!(copies(&home).is_empty());
+    assert!(fake.task.lock().unwrap().is_none());
+}
+
+/// With a good list that does not have the name, there is no task: the private copy of it
+/// goes. A longer name is another task. A name that is not ASCII can have another form in
+/// the list, so then each task of mds counts.
+#[test]
+fn a_good_list_without_the_name_says_that_there_is_no_task() {
+    let other_form = "\"\\mds-autostart-Zo?\",\"N/A\",\"Ready\"\r\n";
+    let longer = LISTED_TASK.replace("sam", "sam2");
+    for (account, list, gone) in [
+        ("PC\\sam", LISTED_OTHER.to_owned(), true),
+        ("PC\\sam", longer, true),
+        ("PC\\Zoë", LISTED_OTHER.to_owned(), true),
+        ("PC\\Zoë", other_form.to_owned(), false),
+    ] {
+        let home = home();
+        let state = state(&home);
+        let fake = Fake {
+            list: Some(list.clone().into_bytes()),
+            ..Fake::default()
+        };
+        let system = System {
+            account: account.to_owned(),
+            ..system(Os::Windows, &fake, &home)
+        };
+        if gone {
+            autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION).unwrap();
+            take_away(&fake, &system);
+            autostart::unlist(&state, &notes(&home)).unwrap();
+            fake.taken();
+            let torn = autostart::tear_down(&system, &state, VERSION).unwrap();
+            assert_eq!(torn.entry, Found::Nothing, "{account} {list}");
+            assert_eq!(fake.taken().len(), 2, "{account} {list}");
+            assert!(!entry_at(&home, &system).exists(), "{account} {list}");
+            assert!(copies(&home).is_empty(), "{account} {list}");
+        } else {
+            let error = autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION);
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("could not check"), "{account}: {error}");
+        }
+    }
 }
 
 // ── The copy, and what is already there ─────────────────────────────────────
