@@ -458,6 +458,14 @@ impl Grant {
         Some(needed)
     }
 
+    /// Whether a secret opens what the entry `entry` of a page with the records `sends`
+    /// gives.
+    pub(crate) fn opened_by_secret(&self, sends: &[EntrySends], entry: &str) -> bool {
+        let list = [sends, &self.records].concat();
+        let mut of_entry = sends.iter().filter(|record| record.entry == entry);
+        of_entry.any(|record| carries_secret(record, &list))
+    }
+
     /// A page with the records `sends` is a secret page: a request of it carries a secret,
     /// itself or in a value of another entry. A page with no address is none.
     pub(crate) fn secret_page(&self, sends: &[EntrySends]) -> bool {

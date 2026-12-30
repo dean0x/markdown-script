@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use mds::{list_sends_virtual_fs, AllowItem, NetworkPolicy, Origin, SecretValue};
 use mds_fetch::{Fetcher, SetupError};
+use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
 use mds_runtime::publisher::{Host, Permits, Publisher};
-use mds_runtime::refresh::Values;
+use mds_runtime::read::{read_from, ReadError, ReadLimits, Reading};
+use mds_runtime::refresh::{SystemClock, Values};
 use mds_runtime::secrets::{https_origin, SecretError, SecretStore, MAX_SECRETS};
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
@@ -663,5 +665,333 @@ fn allow(folder: &Folder, pages: &[&str]) {
             &records,
         )
         .unwrap();
+    }
+}
+
+// ── Where the answer can be ─────────────────────────────────────────────────
+
+/// A secret page whose template fails on the answer says the code and the line of the
+/// error, and nothing else. Control: a page with no secret says the whole message.
+#[test]
+fn an_error_of_a_secret_page_is_its_code_and_line() {
+    // Each template fails on the values of the answer in its own way.
+    let failing = [
+        "{{number(u.id)}}",
+        "{{u.id.x}}",
+        "{{u.x}}",
+        "{{u}}",
+        "@for x in u.id:\n{{x}}\n@end",
+        "{{join(u.mixed, ',')}}",
+        "{{sort(u.mixed)}}",
+        "@for k, v in u.id:\n{{v}}\n@end",
+        "{{date(u.id)}}",
+        "@if u.id == 1:\nx\n@end",
+    ];
+    for secret in [true, false] {
+        for body in failing {
+            let (world, server) = (World::new(), Api::scripted(|_| answer(&failing_answer())));
+            let site = Site::new(&world, "notes");
+            let url = format!("{}/a", server.origin());
+            let header = if secret {
+                ", headers: {authorization: {secret: KEY, prefix: 'Bearer '}}"
+            } else {
+                ""
+            };
+            site.template(
+                "page",
+                &format!("---\ndata:\n  u: {{url: '{url}'{header}}}\n---\n{body}\n"),
+            );
+            site.allow(&["page"]);
+            set_for(&world, &server.origin(), VALUE);
+            let publisher = publisher(&site, &server, Grant::stored(&site.folder));
+            let mut said = None;
+            wait_until(body, || {
+                let snapshot = publisher.published().snapshot();
+                said = snapshot.page("page").and_then(|view| view.error.clone());
+                said.is_some()
+            });
+            settle(&publisher);
+            let said = said.unwrap();
+            let page = shows(&site);
+            assert!(!page.contains(MARKER), "{body}: the page shows the answer");
+            if secret {
+                assert!(
+                    !said.contains(MARKER),
+                    "{body}: the error repeats the answer"
+                );
+                assert!(
+                    is_code_and_line(&said),
+                    "{body}: more than the code and the line: {said}"
+                );
+            } else {
+                assert!(
+                    !said.starts_with("the template has an error: mds::"),
+                    "{body}: {said}"
+                );
+            }
+        }
+    }
+}
+
+/// An answer whose values make each of the templates fail.
+fn failing_answer() -> String {
+    format!("{{\"id\":\"{MARKER}\",\"mixed\":[\"{MARKER}\",1]}}")
+}
+
+fn is_code_and_line(said: &str) -> bool {
+    let Some(rest) = said.strip_prefix("the template has an error: mds::") else {
+        return false;
+    };
+    let (code, line) = match rest.split_once(", line ") {
+        Some((code, line)) => (code, Some(line)),
+        None => (rest, None),
+    };
+    code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        && line.is_none_or(|line| line.parse::<usize>().is_ok())
+}
+
+/// Each file below the folder of the test whose bytes or name hold `needle`, by its path
+/// from there.
+fn places(world: &World, needle: &str) -> Vec<String> {
+    let root = world.temp.path().to_owned();
+    let mut pending = vec![root.clone()];
+    let mut found = Vec::new();
+    for _ in 0..2048 {
+        let Some(path) = pending.pop() else { break };
+        let below = path.strip_prefix(&root).unwrap().to_string_lossy();
+        let mut holds = below.contains(needle);
+        if path.is_dir() {
+            let entries = fs::read_dir(&path).unwrap();
+            pending.extend(entries.map(|entry| entry.unwrap().path()));
+        } else {
+            // A file that goes away during the walk holds nothing.
+            let bytes = fs::read(&path).unwrap_or_default();
+            holds |= bytes
+                .windows(needle.len())
+                .any(|part| part == needle.as_bytes());
+        }
+        if holds {
+            found.push(below.replace('\\', "/"));
+        }
+    }
+    assert!(pending.is_empty(), "too many files");
+    found.sort();
+    found
+}
+
+fn status_text(program: &Running) -> String {
+    format!("{:?}", program.status())
+}
+
+fn read_text(folder: &Folder, file: &str) -> String {
+    match read_answer(folder, file, &[]) {
+        Ok(reading) => reading.text,
+        Err(error) => format!("{error} {:?} {:?}", error.text(), why(&error)),
+    }
+}
+
+// The error of a read is large by its fields; a test returns it as it is.
+#[allow(clippy::result_large_err)]
+fn read_answer(
+    folder: &Folder,
+    file: &str,
+    answers: &[(&str, &str)],
+) -> Result<Reading, ReadError> {
+    let limits = ReadLimits {
+        first_text: LIMIT,
+        ask: AskLimits::default(),
+    };
+    let base: OsString = folder.world.temp.path().join("base").into();
+    let variables = |name: &str| {
+        matches!(name, "HOME" | "XDG_STATE_HOME" | "LOCALAPPDATA").then(|| base.clone())
+    };
+    read_from(
+        variables,
+        &SystemClock,
+        &folder.path(file),
+        answers,
+        &limits,
+    )
+}
+
+fn why(error: &ReadError) -> Option<&str> {
+    match error {
+        ReadError::Template { why, .. } | ReadError::NeedsSecret { why, .. } => why.as_deref(),
+        ReadError::NeedsValue { why, .. } => why.as_deref(),
+        _ => None,
+    }
+}
+
+/// The value is only in the file of the secrets, and the answer that it opened only in the
+/// page that prints it: for a good page, a template error, a page that waits and a list of
+/// choices, also after a stop and a new start.
+#[test]
+fn the_value_and_its_answer_are_in_no_other_place() {
+    let body = format!("{{\"id\":\"{MARKER}\",\"names\":[\"{MARKER}\",\"two\"]}}");
+    let api = Api::scripted(move |_| answer(&body));
+    let folder = Folder::new();
+    let url = format!("{}/a", api.origin());
+    let entry = format!(
+        "u: {{url: '{url}', headers: {{authorization: {{secret: KEY, prefix: 'Bearer '}}}}}}"
+    );
+    folder.template(
+        "good",
+        &format!("---\ndata:\n  {entry}\n---\n{{{{u.id}}}}\n"),
+    );
+    folder.template(
+        "broken",
+        &format!("---\ndata:\n  {entry}\n---\n{{{{number(u.id)}}}}\n"),
+    );
+    folder.template("waits", &waiting_for(&url));
+    folder.template(
+        "pick",
+        &format!(
+            "---\nask:\n  q: {{from: u.names}}\ndata:\n  {entry}\n---\n{{{{u.id}}}} {{{{ask.q}}}}\n"
+        ),
+    );
+    allow(&folder, &["good", "broken", "waits", "pick"]);
+    set_for(&folder.world, &api.origin(), VALUE);
+
+    let check = |program: Option<&Running>| {
+        for place in places(&folder.world, VALUE) {
+            assert!(place.ends_with("/secrets.json"), "the value is in {place}");
+        }
+        let held = places(&folder.world, MARKER);
+        assert!(
+            held.iter().all(|place| place == "notes/good.md"),
+            "the answer is in {held:?}"
+        );
+        let Some(program) = program else { return };
+        let mut said = status_text(program);
+        for file in ["broken.md", "waits.md", "pick.md"] {
+            said.push_str(&read_text(&folder, file));
+        }
+        assert!(!said.contains(MARKER), "the answer is said");
+        assert!(!said.contains(VALUE), "the value is said");
+    };
+    for start in ["first", "second"] {
+        let program = running(&folder, &api);
+        folder.holds("good.md", MARKER);
+        folder.holds("broken.md", "has an error");
+        folder.holds("waits.md", "waits for a secret");
+        folder.holds("pick.md", "mds read pick.md --ask");
+        assert!(program.settle(LIMIT), "{start}");
+        // The control of the scan: the answer is found where it has to be.
+        assert_eq!(places(&folder.world, MARKER), ["notes/good.md"], "{start}");
+        assert!(read_text(&folder, "good.md").contains(MARKER), "{start}");
+        check(Some(&program));
+        program.stop();
+        check(None);
+    }
+}
+
+/// A page whose secret `NOPE` is not set.
+fn waiting_for(url: &str) -> String {
+    format!(
+        "---\ndata:\n  u: {{url: '{url}', headers: {{x-key: {{secret: NOPE, prefix: \
+         ''}}}}}}\n---\n{{{{u.id}}}}\n"
+    )
+}
+
+/// The text that a page keeps for the time that it waits goes away when the page becomes
+/// one with a secret, and it shows none of it.
+#[test]
+fn a_page_that_becomes_a_secret_page_loses_its_earlier_text() {
+    let api = Api::new();
+    let folder = Folder::new();
+    let url = format!("{}/a", api.origin());
+    let plain = format!("---\ndata:\n  u: {{url: '{url}'}}\n---\n{{{{u.id}}}}\n");
+    folder.template("page", &plain);
+    allow(&folder, &["page"]);
+    let program = running(&folder, &api);
+    folder.holds("page.md", MARKER);
+    wait_until("the control: a page with no secret keeps its text", || {
+        let held = places(&folder.world, MARKER);
+        held.iter().any(|place| place.starts_with("base/"))
+    });
+
+    folder.template("page", &sending(&url));
+    wait_until("the page does not wait", || {
+        folder
+            .read("page.md")
+            .is_some_and(|text| text.contains("waits for a yes"))
+    });
+    assert!(program.settle(LIMIT));
+    let mut held = places(&folder.world, MARKER);
+    // The answer of the request with no secret, which is another request, can stay.
+    held.retain(|place| !place.contains("/values/"));
+    assert_eq!(held, [] as [&str; 0]);
+    program.stop();
+}
+
+/// A list of choices that a secret opened has no answer files, and the files of a list of
+/// before go away. A list from the template keeps its files, and the list shows no text of
+/// an answer.
+#[test]
+fn a_list_that_a_secret_opened_has_no_answer_files() {
+    let body = format!("{{\"id\":\"{MARKER}\",\"names\":[\"one\",\"two\"]}}");
+    let api = Api::scripted(move |_| answer(&body));
+    let folder = Folder::new();
+    let url = format!("{}/a", api.origin());
+    let page = |choices: &str| {
+        format!(
+            "---\nask:\n  q: {choices}\ndata:\n  u: {{url: '{url}', headers: {{authorization: \
+             {{secret: KEY, prefix: 'Bearer '}}}}}}\n---\n{{{{u.id}}}} {{{{ask.q}}}}\n"
+        )
+    };
+    folder.template("pick", &page("[one, two]"));
+    allow(&folder, &["pick"]);
+    set_for(&folder.world, &api.origin(), VALUE);
+    let program = running(&folder, &api);
+    folder.holds("pick/q-one.md", MARKER);
+    folder.holds("pick/q-two.md", MARKER);
+    assert!(program.settle(LIMIT));
+    let list = folder.holds("pick.md", "q-two.md");
+    assert!(!list.contains(MARKER), "the list shows an answer");
+
+    folder.template("pick", &page("{from: u.names}"));
+    folder.holds("pick.md", "mds read pick.md --ask");
+    wait_until("an answer file stays with its answer", || {
+        places(&folder.world, MARKER).is_empty()
+    });
+    // A reader gets one answer on demand, and no file holds it.
+    let read = match read_answer(&folder, "pick.md", &[("q", "two")]) {
+        Ok(read) => read,
+        Err(error) => panic!("{error:?} {:?}", error.text()),
+    };
+    assert!(read.text.contains(MARKER), "no answer on demand");
+    assert_eq!(places(&folder.world, MARKER), [] as [&str; 0]);
+    program.stop();
+}
+
+/// An answer that holds the value, in a header that the page can read or in its body, is
+/// not used.
+#[test]
+fn an_answer_that_holds_the_value_is_not_used() {
+    let in_header = reply("200 OK", &[("x-echo", VALUE)], "{\"id\":\"one\"}");
+    let in_body = answer(&format!("{{\"id\":\"{VALUE}\"}}"));
+    for (response, envelope) in [(in_header, true), (in_body, false)] {
+        let api = Api::scripted(move |_| response.clone());
+        let folder = Folder::new();
+        let text = api.template("/a");
+        let text = if envelope {
+            text.replace("    headers:", "    envelope: true\n    headers:")
+                .replace("{{u.id}}", "{{u.body.id}}")
+        } else {
+            text
+        };
+        folder.template("page", &text);
+        allow(&folder, &["page"]);
+        set_for(&folder.world, &api.origin(), VALUE);
+        let program = running(&folder, &api);
+        folder.holds("page.md", "the answer holds a secret of this computer");
+        assert!(program.settle(LIMIT));
+        assert_eq!(api.carried(VALUE), 1, "{envelope}");
+        for place in places(&folder.world, VALUE) {
+            assert!(place.ends_with("/secrets.json"), "the value is in {place}");
+        }
+        let said = status_text(&program) + &read_text(&folder, "page.md");
+        assert!(!said.contains(VALUE), "the value is said");
+        program.stop();
     }
 }

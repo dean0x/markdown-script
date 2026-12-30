@@ -362,6 +362,9 @@ struct Page {
     /// When the state can change with no word from anywhere.
     next: Option<SystemTime>,
     sends: Vec<EntrySends>,
+    /// A secret opens a value of the page ([`Grant::secret_page`]): of its text nothing
+    /// is kept, and of its errors only the code and the line are said.
+    secret: bool,
     /// The text that the page shows when it has to wait for a yes, with the time of its
     /// values.
     last: Option<(Body, SystemTime)>,
@@ -414,6 +417,7 @@ impl Page {
             later: false,
             next: None,
             sends: Vec::new(),
+            secret: false,
             last: None,
             saved: None,
             may_be_kept: true,
@@ -454,6 +458,16 @@ impl Page {
             of_list: self.answer.as_ref().map(|answer| answer.list.clone()),
             asks: self.asks.clone(),
         }
+    }
+
+    /// Take whether the page is a secret page. The text that it kept as one with no
+    /// secret goes, here and with its writer.
+    fn take_secret(&mut self, secret: bool, name: &str, writer: &dyn PageWriter) {
+        if secret && !self.secret {
+            (self.last, self.saved, self.may_be_kept) = (None, None, false);
+            writer.set_last_text(name, None);
+        }
+        self.secret = secret;
     }
 
     /// Drop the rounds of the page and make it again: no result of an older round counts.
@@ -873,6 +887,8 @@ impl Core {
             page.checked.clear();
             page.dirty = true;
             page.landed = self.revision;
+            let secret = self.rights.grant.secret_page(&page.sends);
+            page.take_secret(secret, &name, &*self.host.writer);
             // Nothing that an old secret opened stays for the next compile.
             if other_secrets && self.rights.grant.secret_page(&page.sends) {
                 (page.basis, page.asks) = (Basis::Nothing, None);
@@ -1115,7 +1131,9 @@ impl Core {
             page.has_ask = Some(header.has_ask);
         }
         if let Some(sends) = sends {
+            let secret = self.rights.grant.secret_page(&sends);
             page.sends = sends;
+            page.take_secret(secret, name, &*self.host.writer);
         }
         let (state, error) = match round {
             Round::Missing(requests) => {
@@ -1200,14 +1218,19 @@ impl Core {
                 page.dirty |= values.iter().any(|(&id, (_, given))| {
                     has_changed(&self.values, self.rights.mark, id, given)
                 });
-                let state = State::Broken(Broken::error(&error, &template, now));
-                // The message of an error can hold an answer: of an answer on demand
-                // only the code is said.
-                let said = if page.demand.is_some() {
-                    format!("the template has an error: {}", error.serialize().code)
+                let broken = Broken::error(&error, &template, now);
+                // The message of an error can hold an answer: of a secret page only the
+                // code and the line are said, and of an answer on demand only the code.
+                let said = if page.secret {
+                    let line = broken.line.map(|line| format!(", line {line}"));
+                    let line = line.unwrap_or_default();
+                    format!("the template has an error: {}{line}", broken.code)
+                } else if page.demand.is_some() {
+                    format!("the template has an error: {}", broken.code)
                 } else {
                     safe_inline(&error)
                 };
+                let state = State::Broken(broken);
                 let failed_with = values.into_keys().collect();
                 return self.failed(name, revision, state, said, failed_with);
             }
@@ -1599,6 +1622,7 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
+        let text = text.filter(|_| !page.secret);
         let other = page.last.as_ref().map(|(body, _)| body) != text.as_ref().map(|(body, _)| body);
         page.last = text;
         if page.sends.is_empty() {
@@ -2004,7 +2028,10 @@ impl Core {
                 .map_or(State::Stopped { since, kept: None }, |state| {
                     state.stopped(since)
                 });
-            page.state = Some(state);
+            page.state = Some(match state {
+                State::Stopped { since, .. } if page.secret => State::Stopped { since, kept: None },
+                state => state,
+            });
             page.retry = None;
             self.write(&name);
             if self.is_not_written(&name) {
