@@ -383,7 +383,7 @@ impl Values {
         fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
         let store = Store::open(&folder).map_err(StartError::State)?;
-        Self::with_store(store, folder, clock, fetcher)
+        Self::of_given_store(store, folder, clock, fetcher)
     }
 
     /// [`Values::open`] with no value of the disk, and none that is written there.
@@ -392,10 +392,10 @@ impl Values {
         clock: Arc<dyn Clock>,
         fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
-        Self::with_store(Store::in_memory(), folder, clock, fetcher)
+        Self::of_given_store(Store::in_memory(), folder, clock, fetcher)
     }
 
-    fn with_store(
+    fn of_given_store(
         store: Store,
         folder: Arc<LiveFolder>,
         clock: Arc<dyn Clock>,

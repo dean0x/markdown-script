@@ -172,6 +172,7 @@ fn named(page: &str) -> Result<String, ReadError> {
 /// # Ok(())
 /// # }
 /// ```
+#[non_exhaustive]
 pub struct Engine {
     shared: Arc<Shared>,
 }
@@ -498,7 +499,7 @@ impl Shared {
 
     /// Where the pages are read now. While a program holds the folder, the engine has no
     /// publisher and sends nothing.
-    fn source(&self) -> Result<Source, ReadError> {
+    fn page_giver(&self) -> Result<Source, ReadError> {
         let holder = self.holder();
         let mut own = held(&self.own);
         // A close that ran meanwhile: no publisher is made after it.
@@ -595,7 +596,7 @@ impl Shared {
                 }
             }
             // An error is said to the next reader.
-            if let Ok(Source::Local(local)) = self.source() {
+            if let Ok(Source::Local(local)) = self.page_giver() {
                 local.look_again(self.clock.as_ref());
             }
         }
@@ -658,7 +659,7 @@ impl Shared {
         if !good_answers(answers) {
             return Err(ReadError::BadAnswers);
         }
-        let given = match self.source()? {
+        let given = match self.page_giver()? {
             Source::Program(folder) => self.asked_program(&folder, name, answers, seen, slice),
             Source::Local(local) => self.asked_local(&local, name, answers, seen, slice),
         };
