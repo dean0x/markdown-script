@@ -158,7 +158,10 @@ impl Client {
 /// The text content of a tool result.
 #[track_caller]
 fn text(result: &Value) -> &str {
-    assert_eq!(result["content"][0]["type"], "text", "{result}");
+    assert_eq!(
+        result["content"][0]["type"], "text",
+        "the first content of a result is text"
+    );
     result["content"][0]["text"].as_str().unwrap()
 }
 
@@ -474,12 +477,12 @@ fn a_page_with_no_usable_text_says_what_a_person_must_do() {
 
     // No secret: the yes covers the page, and the person did not set the secret.
     let secret = agent.read("keyed.md");
-    assert!(is_error(&secret), "{secret}");
-    assert_eq!(shape(&secret)["code"], "mds::needs_yes", "{secret}");
+    assert!(is_error(&secret), "the read of the page is no error");
+    assert_eq!(shape(&secret)["code"], "mds::needs_yes", "the code");
     assert!(
         text(&secret).contains("A program must not set it for a person.")
             && text(&secret).contains("mds secret set KEY --for https://a.test"),
-        "{secret}"
+        "the text does not say what a person must do"
     );
     assert_eq!(agent.close().0, Some(0));
     stopped(&home, start);

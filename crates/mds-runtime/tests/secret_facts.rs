@@ -38,7 +38,7 @@ const VALUE: &str = "invented-value-one-7Qx";
 const OTHER: &str = "invented-value-two-4Kp";
 
 fn origin(text: &str) -> Origin {
-    https_origin(text).unwrap_or_else(|| panic!("an https origin: {text}"))
+    https_origin(text).expect("an https origin")
 }
 
 fn value(text: &str) -> SecretValue {
