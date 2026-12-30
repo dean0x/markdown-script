@@ -619,6 +619,10 @@ pub const MAX_FILE_SIZE: u64 = limits::MAX_FILE_SIZE;
 /// CLI binary — eliminating the duplicate definition.
 pub const MAX_TRAVERSAL_DEPTH: usize = limits::MAX_TRAVERSAL_DEPTH;
 
+/// Maximum bytes of one request header value (8 KiB): the literal prefix and the secret
+/// value of a secret header together. A host that keeps secrets can refuse a longer one.
+pub const MAX_HEADER_VALUE_BYTES: usize = limits::MAX_HEADER_VALUE_BYTES;
+
 /// Maximum number of lint diagnostics collected per file before truncation.
 ///
 /// When the `lint_*` entry points accumulate this many diagnostics for a single

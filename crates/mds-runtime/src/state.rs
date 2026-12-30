@@ -232,6 +232,12 @@ impl Dir {
     }
 }
 
+/// The state folder at `path`, when it is there and for its owner alone. Nothing is made.
+pub(crate) fn root_at(path: &Path) -> Result<Option<Dir>, StateError> {
+    let target = WriteTarget::new(path.to_owned(), PathBuf::from("state"));
+    Dir::found(&target, path.to_owned())
+}
+
 /// The state folder of one user.
 pub struct StateFolder {
     root: Dir,
@@ -510,6 +516,12 @@ impl LiveFolder {
 
     pub(crate) fn identity(&self) -> &str {
         &self.identity
+    }
+
+    /// The state folder that holds the state of this folder.
+    pub(crate) fn state_root(&self) -> &Path {
+        let all = self.all.path();
+        all.parent().unwrap_or(all)
     }
 
     /// How often the yes of this folder was read from the disk.

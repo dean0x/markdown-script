@@ -59,6 +59,8 @@ pub mod refresh;
 #[doc(hidden)]
 pub mod repo;
 #[doc(hidden)]
+pub mod secrets;
+#[doc(hidden)]
 pub mod snapshot;
 #[doc(hidden)]
 pub mod state;
