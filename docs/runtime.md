@@ -291,6 +291,53 @@ While a program keeps a folder, it has an address on `127.0.0.1` with a random p
 `mds read` and `mds status` use this address. You do not need it.
 The port and the path are in a private file of the state folder, and they stay the same after a restart.
 
+## See what changed
+
+`mds changes` shows how the values from addresses changed, the newest change first.
+It needs no program, and it makes nothing:
+
+```console
+$ mds changes ./notes
+2026-12-30T12:34:10Z ./notes/oncall.md: roster from https://api.example
+  primary: "Ana" -> "Ben"
+```
+
+Give a folder, or one page. With no argument it takes the folder where you are.
+It shows only values from addresses. Git shows the changes of your templates and other local files.
+
+The program that keeps the folder records a change when a new value changed the text of a page.
+A change shows at most 5 changed fields, each side at most 80 characters, then the number of the others.
+A value that a secret opened, or that its server marks `no-store`, shows only that it changed.
+After a new start, the first change of a value that is in no file is not recorded.
+A page with answers that is made only when a program asks for it has no record.
+A page keeps at most 20 changes of each value, and no change that is older than 30 days.
+
+## Give the pages to an agent (MCP)
+
+`mds mcp` serves the live pages of one folder to a program that speaks the Model Context Protocol (MCP).
+Set that program to start this command. The two speak on standard input and output:
+
+```console
+$ mds mcp ./notes
+```
+
+It has two tools, and both only read:
+
+- `read_page` takes a page as the folder shows it, such as `ops/deploy.md`, and answers to its questions.
+- `wait_page` takes also the version of the last answer. It waits at most 50 seconds for a change.
+
+A result has the text of the page, its state, its version and, for some pages, its end time.
+A page with no text to use gives the reason, and what a person must do. The agent gets no way to do it: `mds mcp` gives no yes and sets no secret.
+
+Limits:
+
+- A program must keep the folder: run `mds start`. With no program, the tools give no text. `mds mcp` starts none.
+- It serves one folder. For a second folder, set a second command.
+- At most 8 calls are open at one time.
+- A message is at most 1 MiB. For a longer page, the answer says so, and names the page file if there is one.
+
+It speaks MCP 2026-07-28, and also 2025-11-25 and 2025-06-18.
+
 ## The yes
 
 Before a template reads a network address, `mds` needs a yes for it, and it stores this yes.

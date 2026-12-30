@@ -669,6 +669,15 @@ original source fails the check, the gate compares the tokens of the two sources
 - **Your files.** `mds` does not replace a file that it did not write. In a Git repository, Git does
   not report a live page as a new file, and a page that Git tracks is not written. On macOS and
   Linux, only your account can read a live page, with the same limit on access lists on macOS.
+- **The record of changes.** For `mds changes`, the state folder keeps what changed in the values
+  from addresses: at most 20 changes of each value of a page, and none that is older than 30 days.
+  A record holds the time, the name of the value, the origin and at most 5 changed fields, each
+  side at most 80 characters. It holds no field of a value that a secret opened, and none of a
+  value that a server marks `no-store`: it says only that the value changed. The files are private,
+  as the rest of the state folder.
+- **`mds mcp`.** It serves one folder to the program that starts it, on standard input and output,
+  and opens no port. Its tools only read: it asks the program that keeps the folder, gives no yes
+  and sets no secret. It gives pages of its own folder only. The text of a page reaches a model.
 - **Start by itself.** It is off until you turn it on for a folder. The entry of the system names
   only a private copy of the program, and holds no address and no value. `mds` changes the entry
   with `launchctl`, `systemctl` or `schtasks` only, with no shell, and does not change an entry that
