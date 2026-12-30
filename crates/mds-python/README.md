@@ -211,7 +211,7 @@ example `mds::no_such_page` or `mds::live_template`. The `text` of an error is t
 that the page shows. It is not a page to use. `version` is the next `seen` of `wait`.
 
 With no program, a question with no answer raises `NeedsValueError`. With a program, the
-same read gives the page that lists the answers.
+same read can give the page that lists the answers instead.
 
 ### Threads, signals and `asyncio`
 
