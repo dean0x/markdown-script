@@ -10,6 +10,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -126,6 +127,84 @@ fn limit_of(milliseconds: f64) -> Option<Duration> {
     })
 }
 
+// ── The end of the environment ────────────────────────────────────────────────
+//
+// A worker that is terminated, or that exits, settles none of its calls. A cleanup hook of
+// its environment tells each one to stop, so it gives back its place soon.
+
+/// The stop flag of one call.
+#[derive(Default)]
+struct Stop {
+    /// The thread of the call ends at the end of its slice.
+    said: AtomicBool,
+    /// The environment ended, and its hook dropped its handle on this flag.
+    env_ended: AtomicBool,
+}
+
+type Hook = unsafe extern "C" fn(*mut c_void);
+
+/// The cleanup hooks of an environment, so that a test can give a list of its own. Only
+/// the JS thread calls them. `false`: Node-API refused.
+///
+/// The wrapper of `napi` is not used: its removal keeps the memory of the hook. No
+/// `napi::Error` comes from here, so that a test can link with no Node.js.
+trait Hooks {
+    fn add(&self, hook: Hook, arg: *mut c_void) -> bool;
+    fn remove(&self, hook: Hook, arg: *mut c_void) -> bool;
+}
+
+impl Hooks for Env {
+    fn add(&self, hook: Hook, arg: *mut c_void) -> bool {
+        // SAFETY: an `Env` is the environment of this JS thread.
+        let status = unsafe { sys::napi_add_env_cleanup_hook(self.raw(), Some(hook), arg) };
+        status == sys::Status::napi_ok
+    }
+
+    fn remove(&self, hook: Hook, arg: *mut c_void) -> bool {
+        // SAFETY: an `Env` is the environment of this JS thread.
+        let status = unsafe { sys::napi_remove_env_cleanup_hook(self.raw(), Some(hook), arg) };
+        status == sys::Status::napi_ok
+    }
+}
+
+/// The hook of one call. `arg` is a handle on its [`Stop`].
+unsafe extern "C" fn env_ends(arg: *mut c_void) {
+    // SAFETY: `stop_at_end` gave this handle away. Either this hook runs or `unhook` takes
+    // XXX the handle back.
+    let stop = unsafe { Arc::from_raw(arg.cast_const().cast::<Stop>()) };
+    stop.env_ended.store(true, Ordering::SeqCst);
+    stop.said.store(true, Ordering::SeqCst);
+}
+
+/// A call that has a hook. [`unhook`] takes it by value: Node-API accepts a second removal
+/// too, which would free the handle of the hook two times.
+struct Hooked(Arc<Stop>);
+
+/// Say `stop` when the environment ends. `None`: no hook was made.
+fn stop_at_end(env: &impl Hooks, stop: &Arc<Stop>) -> Option<Hooked> {
+    let arg = Arc::into_raw(Arc::clone(stop)).cast_mut().cast::<c_void>();
+    if env.add(env_ends, arg) {
+        return Some(Hooked(Arc::clone(stop)));
+    }
+    // SAFETY: no hook has `arg`, so its handle comes back here.
+    drop(unsafe { Arc::from_raw(arg.cast_const().cast::<Stop>()) });
+    None
+}
+
+/// Take out the hook of a call that settles.
+fn unhook(env: &impl Hooks, Hooked(stop): Hooked) {
+    // A hook that ran took its handle with it.
+    if stop.env_ended.load(Ordering::SeqCst) {
+        return;
+    }
+    let arg = Arc::as_ptr(&stop).cast_mut().cast::<c_void>();
+    // A hook that stays keeps its handle, so nothing is freed under it.
+    if env.remove(env_ends, arg) {
+        // SAFETY: the hook is out of the list, so its handle comes back here.
+        drop(unsafe { Arc::from_raw(arg.cast_const().cast::<Stop>()) });
+    }
+}
+
 // ── The promise ───────────────────────────────────────────────────────────────
 
 /// Why a promise rejects.
@@ -145,10 +224,21 @@ type Deferred = JsDeferred<sys::napi_value, Resolve>;
 /// The value of a result, made on the JS thread.
 type ToValue<T> = fn(&Env, T) -> Result<sys::napi_value>;
 
-fn settle<T: 'static>(deferred: Deferred, outcome: Outcome<T>, value: ToValue<T>) {
-    deferred.resolve(Box::new(move |env| match outcome {
-        Ok(got) => value(&env, got),
-        Err(fault) => Err(rejection(&env, fault)),
+/// Settle a promise. `hooked` is a call that ran on a thread of its own.
+fn settle<T: 'static>(
+    deferred: Deferred,
+    outcome: Outcome<T>,
+    value: ToValue<T>,
+    hooked: Option<Hooked>,
+) {
+    deferred.resolve(Box::new(move |env| {
+        if let Some(hooked) = hooked {
+            unhook(&env, hooked);
+        }
+        match outcome {
+            Ok(got) => value(&env, got),
+            Err(fault) => Err(rejection(&env, fault)),
+        }
     }));
 }
 
@@ -411,18 +501,27 @@ fn one_page(
 }
 
 /// A promise that is settled from a thread of its own with the result of `work`. The
-/// thread then drops `running`, and waits for the end that `work` names.
+/// thread then drops `running`, and waits for the end that `work` names. Until the promise
+/// settles, the end of the environment says `stop`.
 fn promised<T: Send + 'static>(
     env: &Env,
     work: impl FnOnce() -> (Outcome<T>, Option<Ending>) + Send + 'static,
     value: ToValue<T>,
     running: Option<Running>,
+    stop: Option<Arc<Stop>>,
 ) -> Result<sys::napi_value> {
+    let hooked = match stop {
+        Some(stop) => Some(
+            stop_at_end(env, &stop)
+                .ok_or_else(|| napi::Error::from_reason("internal compiler error"))?,
+        ),
+        None => None,
+    };
     let (deferred, promise) = env.create_deferred::<sys::napi_value, Resolve>()?;
     let promise = promise.raw();
     on_own_thread(spawn_live, work, move |done| {
         let (outcome, ending) = done.unwrap_or((Err(Fault::Internal), None));
-        settle(deferred, outcome, value);
+        settle(deferred, outcome, value, hooked);
         drop(running);
         if let Some((ended, _place)) = ending {
             while !ended.within(END_LOOK) {}
@@ -435,14 +534,14 @@ fn promised<T: Send + 'static>(
 fn refused(env: &Env, fault: Fault) -> Result<sys::napi_value> {
     let (deferred, promise) = env.create_deferred::<sys::napi_value, Resolve>()?;
     let promise = promise.raw();
-    settle::<()>(deferred, Err(fault), nothing);
+    settle::<()>(deferred, Err(fault), nothing, None);
     Ok(promise)
 }
 
 /// `{ done, cancel }`: the promise of a call, and the function that ends its thread.
-fn cancellable(env: &Env, done: sys::napi_value, stop: Arc<AtomicBool>) -> Result<sys::napi_value> {
+fn cancellable(env: &Env, done: sys::napi_value, stop: Arc<Stop>) -> Result<sys::napi_value> {
     let cancel = env.create_function_from_closure::<(), (), _>("cancel", move |_| {
-        stop.store(true, Ordering::SeqCst);
+        stop.said.store(true, Ordering::SeqCst);
         Ok(())
     })?;
     let mut call = Object::new(env)?;
@@ -488,7 +587,7 @@ impl Engine {
             + Send
             + 'static,
     ) -> Result<sys::napi_value> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::default());
         let done = match (self.open.ready(), CALLS.take()) {
             (Err(error), _) => refused(env, Fault::Read(error))?,
             (Ok(()), None) => refused(env, Fault::Busy)?,
@@ -497,9 +596,10 @@ impl Engine {
                 let work = move || {
                     // Given back before the result, so the caller can use it at once.
                     let _place = place;
-                    (work(&open, &told).map_err(Fault::Read), None)
+                    (work(&open, &told.said).map_err(Fault::Read), None)
                 };
-                promised(env, work, reading_value, Some(Running::new(&self.open)))?
+                let running = Some(Running::new(&self.open));
+                promised(env, work, reading_value, running, Some(Arc::clone(&stop)))?
             }
         };
         cancellable(env, done, stop)
@@ -516,7 +616,7 @@ impl Engine {
             let opened = mds_runtime::Engine::open(folder);
             (opened.map(Held::new).map_err(Fault::Read), None)
         };
-        promised(&env, work, engine_value, None)
+        promised(&env, work, engine_value, None, None)
     }
 
     /// The page `page` now.
@@ -574,7 +674,7 @@ impl Engine {
         self.open.closed.store(true, Ordering::SeqCst);
         let mut closing = held(&self.open.closing);
         match &mut *closing {
-            Closing::Done => settle(deferred, Ok(()), nothing),
+            Closing::Done => settle(deferred, Ok(()), nothing, None),
             Closing::Waiting(waiting) => waiting.push(deferred),
             Closing::NotAsked => {
                 *closing = Closing::Waiting(vec![deferred]);
@@ -595,7 +695,7 @@ impl Engine {
                         };
                         for deferred in waiting {
                             let outcome = ended.as_ref().copied().map_err(|_| Fault::Internal);
-                            settle(deferred, outcome, nothing);
+                            settle(deferred, outcome, nothing, None);
                         }
                     },
                 );
@@ -613,7 +713,7 @@ impl Engine {
 )]
 pub fn read_once(env: Env, path: String, ask: Option<Unknown>) -> Result<sys::napi_value> {
     let answers = answers_of(&env, ask)?;
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Stop::default());
     let place = if ENDING.full() { None } else { CALLS.take() };
     let done = match place {
         None => refused(&env, Fault::Busy)?,
@@ -621,10 +721,10 @@ pub fn read_once(env: Env, path: String, ask: Option<Unknown>) -> Result<sys::na
             let (path, told) = (fixed_path(path), Arc::clone(&stop));
             let work = move || {
                 let _place = place;
-                let (got, ending) = one_page(&path, &answers, &told);
+                let (got, ending) = one_page(&path, &answers, &told.said);
                 (got.map_err(Fault::Read), ending)
             };
-            promised(&env, work, reading_value, None)?
+            promised(&env, work, reading_value, None, Some(Arc::clone(&stop)))?
         }
     };
     cancellable(&env, done, stop)
@@ -632,6 +732,7 @@ pub fn read_once(env: Env, path: String, ask: Option<Unknown>) -> Result<sys::na
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::sync::mpsc::{channel, Receiver};
     use std::thread;
 
@@ -681,6 +782,75 @@ mod tests {
         assert!(TWO.take().is_none(), "a third place");
         drop(first);
         assert!(TWO.take().is_some(), "the place did not come back");
+    }
+
+    /// The hooks of an environment as a list, as Node-API keeps them.
+    #[derive(Default)]
+    struct Listed(RefCell<Vec<(Hook, *mut c_void)>>);
+
+    impl Hooks for Listed {
+        fn add(&self, hook: Hook, arg: *mut c_void) -> bool {
+            self.0.borrow_mut().push((hook, arg));
+            true
+        }
+
+        fn remove(&self, _hook: Hook, arg: *mut c_void) -> bool {
+            self.0.borrow_mut().retain(|(_, listed)| *listed != arg);
+            true
+        }
+    }
+
+    impl Listed {
+        fn len(&self) -> usize {
+            self.0.borrow().len()
+        }
+
+        /// The end of the environment: each hook that is left runs.
+        fn end(&self) {
+            for (hook, arg) in self.0.take() {
+                // SAFETY: the list holds what `stop_at_end` gave it, and gives it one time.
+                unsafe { hook(arg) };
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_that_settles_leaves_no_hook() {
+        let env = Listed::default();
+        for _ in 0..200 {
+            let stop = Arc::new(Stop::default());
+            let hooked = stop_at_end(&env, &stop).expect("a hook");
+            assert_eq!(env.len(), 1);
+
+            unhook(&env, hooked);
+
+            assert_eq!(env.len(), 0);
+            assert_eq!(Arc::strong_count(&stop), 1, "the hook kept its handle");
+            assert!(!stop.said.load(Ordering::SeqCst), "a good call was stopped");
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_environment_stops_each_call_that_still_runs() {
+        let env = Listed::default();
+        let stops = [(); 3].map(|()| Arc::new(Stop::default()));
+        let [first, second, third] = stops
+            .each_ref()
+            .map(|stop| stop_at_end(&env, stop).expect("a hook"));
+        unhook(&env, first);
+
+        env.end();
+
+        let said = stops
+            .each_ref()
+            .map(|stop| stop.said.load(Ordering::SeqCst));
+        assert_eq!(said, [false, true, true]);
+        // A call that settles after the end frees nothing two times.
+        unhook(&env, second);
+        unhook(&env, third);
+        for stop in &stops {
+            assert_eq!(Arc::strong_count(stop), 1);
+        }
     }
 
     #[test]

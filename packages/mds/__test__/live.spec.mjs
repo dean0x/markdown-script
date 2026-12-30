@@ -788,6 +788,57 @@ describe('a live page from Node.js', () => {
     assert.ok(Number(end.stdout) < 3_000, end.stdout);
   });
 
+  for (const [how, ending] of [
+    ['terminate()', 'await worker.terminate();'],
+    ['its own exit', "const gone = new Promise((resolve) => worker.once('exit', resolve));\n        worker.postMessage('exit');\n        await gone;"],
+  ]) {
+    test(`a worker that ends by ${how} ends its waits, which give their places back`, async () => {
+      template('note', 'a note\n');
+      // The calls that settle first must leave nothing that the end of the worker runs.
+      const worker = `
+        import { parentPort, workerData } from 'node:worker_threads';
+        import { Engine } from ${JSON.stringify(PACKAGE)};
+        const engine = await Engine.open(workerData);
+        const { version } = await engine.read('note');
+        for (let call = 0; call < 200; call += 1) {
+          await engine.wait('note', { seen: version, timeoutMs: 0 });
+        }
+        for (let place = 0; place < 64; place += 1) {
+          engine.wait('note', { seen: version, timeoutMs: 20_000 }).catch(() => {});
+        }
+        parentPort.once('message', () => process.exit(0));
+        parentPort.postMessage('waiting');
+      `;
+      const child = node(`
+        import { Worker } from 'node:worker_threads';
+        import { read } from ${JSON.stringify(PACKAGE)};
+        const outcome = () => read(process.argv[2]).then(() => 'read', (error) => error.code);
+        const worker = new Worker(new URL('./worker.mjs', import.meta.url), { workerData: process.argv[3] });
+        worker.once('message', async () => {
+          const full = await outcome();
+          ${ending}
+          const began = Date.now();
+          let after = await outcome();
+          while (after !== 'read' && Date.now() - began < 8_000) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            after = await outcome();
+          }
+          process.stdout.write(JSON.stringify({ full, after, took: Date.now() - began }));
+        });
+      `, { args: [path.join(notes, 'note.md'), notes], files: { 'worker.mjs': worker } });
+
+      const end = await ended(child);
+
+      assert.deepEqual([end.code, end.signal], [0, null], end.stderr);
+      const { full, after, took } = JSON.parse(end.stdout);
+      // The control: the waits of the worker held each place.
+      assert.equal(full, 'mds::too_many_readers');
+      assert.equal(after, 'read', `after ${took} ms`);
+      // At most one slice and its limit, far less than the 20 s of the waits.
+      assert.ok(took < 3_000, `${took} ms`);
+    });
+  }
+
   // ── Without the addon ──────────────────────────────────────────────────────
 
   const WITHOUT = `
