@@ -435,6 +435,64 @@ fn a_page_with_no_yes_sends_nothing_and_a_yes_counts_while_the_engine_is_open() 
     assert_eq!(server.count(), 1);
 }
 
+/// A yes is of one folder. A folder that is made again at the same path has none, also
+/// for an engine that was open all the time.
+#[test]
+fn a_folder_that_is_made_again_while_an_engine_is_open_has_no_yes() {
+    let server = counting();
+    let template = fetching(&server.url("/d"));
+    let live = folder(&[("deploy", &template)]);
+    allow(&live, "deploy");
+    let library = engine(&live);
+    let first = reads(&library, "deploy", &[]);
+    assert!(first.text.contains("id 1"), "{}", first.text);
+
+    fs::remove_dir_all(live.folder.path()).unwrap();
+    live.template("deploy", &template);
+
+    let waits = fails(&library, "deploy", &[]);
+
+    assert!(matches!(waits, ReadError::NeedsYes { .. }), "{waits:?}");
+    let kept = waits.text().unwrap_or_default();
+    assert!(!kept.contains("id 1"), "{kept}");
+    // The value of the old yes is due again, and the thread of the engine has turns.
+    live.clock.pass(120);
+    thread::sleep(Duration::from_secs(3));
+    let still = fails(&library, "deploy", &[]);
+    assert!(matches!(still, ReadError::NeedsYes { .. }), "{still:?}");
+    assert_eq!(server.count(), 1);
+}
+
+#[test]
+fn a_program_that_starts_inside_or_around_the_folder_ends_the_pages_of_an_engine() {
+    for (other, which) in [
+        ("outer/notes/inner", "a folder inside this folder is in use"),
+        ("outer", "a folder around this folder is in use"),
+    ] {
+        let server = counting();
+        let live = Folder::at(World::new(), "outer/notes");
+        live.template("deploy", &fetching(&server.url("/d")));
+        allow(&live, "deploy");
+        let library = engine(&live);
+        let first = reads(&library, "deploy", &[]);
+        assert!(first.text.contains("id 1"), "{}", first.text);
+
+        let program = live.world.folder(other);
+        let held = program.claim(Starter::Window).unwrap();
+        let refused = fails(&library, "deploy", &[]);
+
+        assert!(
+            matches!(&refused, ReadError::State(why) if why.starts_with(which)),
+            "{refused:?}"
+        );
+        // The value is due again, and the thread of the engine has turns.
+        live.clock.pass(120);
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(server.count(), 1, "{other}");
+        drop(held);
+    }
+}
+
 // ── Which folder ────────────────────────────────────────────────────────────
 
 #[test]
