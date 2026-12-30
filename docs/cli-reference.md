@@ -650,7 +650,7 @@ mds secret set KEY --for https://api.example
 password-tool get key | mds secret set KEY --for https://api.example
 ```
 
-- A name has letters, digits and `_`.
+- A name has letters, digits and `_`. It does not start with a digit, and it has at most 128 characters.
 - At a terminal, `set` asks for the value and shows nothing. Else it reads standard input, and removes one line end.
 - A value is visible ASCII characters with no space, at most 8 KiB.
 - To replace a secret, `set` asks at a terminal. With no terminal, it changes nothing.
@@ -658,7 +658,8 @@ password-tool get key | mds secret set KEY --for https://api.example
 - A user has at most 256 secrets.
 
 Exit codes: `0` when it is done, also for a list with no secret; `1` when it did not do the change,
-for example for a value that is not permitted, or a name that no secret has; `2` for wrong
+for example for a value that is not permitted, or a name that no secret has, and when
+`mds secret list` can not use the file of the secrets; `2` for wrong
 arguments, a wrong name or a wrong origin; `130` for Ctrl-C or a stop at the prompt. After a fault
 of the disk with exit code `1`, the change can be there: `mds secret list` shows the names.
 
@@ -720,8 +721,9 @@ mds changes ./notes
 mds changes ./notes/deploy.md
 ```
 
-Exit codes: `0` also with no change, and for a folder that this computer does not know; `2` for a
-folder that is not there, a path that is no page of a live folder, or a fault.
+Exit codes: `0` also with no change, and for a folder that this computer does not know. A page with
+no record gives `0` too, also when its name is wrong. `2` for a folder that is not there, a path in
+no live folder, or a fault.
 
 ### `mds read <PAGE>`
 
