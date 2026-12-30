@@ -279,25 +279,25 @@ impl Grant {
     /// of the entry is left, or when the nearest one differs in none of these.
     #[must_use]
     pub fn since_yes(&self, record: &EntrySends, now: &[EntrySends]) -> Vec<SinceYes> {
-        let older: Vec<&EntrySends> = self
+        // A yes of the origin is nearer than one of another origin; then the fewest parts.
+        let nearest = self
             .records
             .iter()
             .filter(|yes| yes.module == record.module && yes.entry == record.entry)
             .filter(|yes| !in_use(yes, now))
-            .collect();
-        // A yes of the origin is nearer than one of another origin; then the fewest parts.
-        let nearest = older
-            .iter()
             .map(|yes| {
                 (
                     yes.origin != record.origin,
                     other_parts(yes, record),
                     names_no_source(yes, record),
+                    opens_more(record, yes),
                     &yes.origin,
                 )
             })
-            .min_by_key(|(moved, parts, not_named, _)| (*moved, parts.len(), *not_named));
-        let Some((moved, parts, not_named, origin)) = nearest else {
+            .min_by_key(|(moved, parts, not_named, opened, _)| {
+                (*moved, parts.len(), *not_named, *opened)
+            });
+        let Some((moved, parts, not_named, opened, origin)) = nearest else {
             return Vec::new();
         };
         let mut changes = Vec::new();
@@ -307,7 +307,7 @@ impl Grant {
         if !parts.is_empty() {
             changes.push(SinceYes::Text(parts));
         }
-        if opens_more(record, &older, origin) {
+        if opened {
             changes.push(SinceYes::Opened);
         }
         if not_named {
@@ -635,14 +635,12 @@ fn in_use(yes: &EntrySends, now: &[EntrySends]) -> bool {
     now.iter().any(|record| yes.covers(record))
 }
 
-/// An entry and its secret open a value of `record`, and no yes of `older` for `origin`
-/// names the two.
-fn opens_more(record: &EntrySends, older: &[&EntrySends], origin: &Origin) -> bool {
-    record.opened_by.iter().any(|opening| {
-        !older
-            .iter()
-            .any(|yes| yes.origin == *origin && yes.opened_by.contains(opening))
-    })
+/// An entry and its secret open a value of `record`, and `yes` does not name the two.
+fn opens_more(record: &EntrySends, yes: &EntrySends) -> bool {
+    record
+        .opened_by
+        .iter()
+        .any(|opening| !yes.opened_by.contains(opening))
 }
 
 /// Remove the yes of `folder`.

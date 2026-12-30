@@ -379,7 +379,7 @@ When one of these changes, the request needs a new yes, and nothing of the new r
 The reason: a program that can edit a template must not be able to send other text with an old yes.
 
 A yes that a page uses stays when another page gets its yes for the same entry of a shared template.
-For an entry that had a yes, the question can also say what changed. It has a line for each change, for example:
+For an entry that had a yes, the question can also say what changed. It names each change, for example:
 
 - `was: https://old.example, now: https://new.example`
 - `changed since your yes: the query`

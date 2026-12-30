@@ -1882,6 +1882,30 @@ fn a_secret_does_not_hide_that_the_yes_names_no_value_source() {
     );
 }
 
+/// Two older yes of one entry: only the nearest says what changed. The first one names the
+/// secret, but for a value of another address.
+#[test]
+fn an_older_yes_with_the_secret_does_not_hide_that_it_opens_a_value_now() {
+    let files = |from: &str, header: &str| {
+        page(&format!(
+            "---\ndata:\n  d: {{url: '{from}'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{d.id}}}}'}}\n---\n{{{{u.id}}}}\n"
+        ))
+    };
+    let keyed = ", headers: {x-key: {secret: KEY, prefix: ''}}";
+    let world = World::new();
+    let folder = world.folder("notes");
+    let first = list(&files("https://a.test/d", keyed));
+    yes(&folder, &first);
+    yes(&folder, &list(&files("https://c.test/d", "")));
+    let now = list(&files("https://c.test/d", keyed));
+    let u = of_entry(&now, "u");
+    assert_eq!(
+        Grant::stored(&folder).since_yes(u, &now),
+        [SinceYes::Opened]
+    );
+}
+
 /// `u` sends `KEY`, `v` sends the secret that is named for it, if one is, and `e` takes a
 /// value of each.
 fn two_sources(v: Option<&str>) -> Vec<EntrySends> {
