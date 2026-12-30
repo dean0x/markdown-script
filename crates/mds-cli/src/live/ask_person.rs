@@ -299,6 +299,7 @@ pub(super) fn grant_of_run(items: &[AllowItem], listed: &[PageSends]) -> Result<
         .flat_map(|sends| sends.records.iter().cloned())
         .collect();
     let grant = Grant::for_run(items, &records)?;
+    tell_secrets_of_run(&grant.sendable(0));
     for page in listed {
         let Ok(sends) = &page.sends else {
             continue;
@@ -325,6 +326,43 @@ pub(super) fn grant_of_run(items: &[AllowItem], listed: &[PageSends]) -> Result<
         }
     }
     Ok(grant)
+}
+
+/// Say which secrets a run with the records `records` can send, and where, and each
+/// other origin that can get a value which one of them opened. No person is asked in such
+/// a run, so it says this at its start, also with `--quiet`.
+fn tell_secrets_of_run(records: &[EntrySends]) {
+    let mut sent: Vec<(&str, &Origin)> = Vec::new();
+    for record in records {
+        for name in &record.secrets {
+            if !sent.contains(&(name.as_str(), &record.origin)) {
+                sent.push((name, &record.origin));
+            }
+        }
+    }
+    for (name, origin) in &sent {
+        ewriteln!(
+            "This run can send your secret `{}` to {}.",
+            safe_inline(name),
+            safe_inline(origin)
+        );
+    }
+    let mut passed: Vec<(&str, &Origin)> = Vec::new();
+    for record in records {
+        for name in &record.opened_by {
+            let to = (name.as_str(), &record.origin);
+            if !sent.contains(&to) && !passed.contains(&to) {
+                passed.push(to);
+            }
+        }
+    }
+    for (name, origin) in passed {
+        ewriteln!(
+            "This run can send a value that your secret `{}` opens to {}.",
+            safe_inline(name),
+            safe_inline(origin)
+        );
+    }
 }
 
 /// What a request changed since the yes of its entry; `now` is its origin. A record holds

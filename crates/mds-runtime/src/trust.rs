@@ -368,8 +368,10 @@ impl Grant {
         }
     }
 
-    /// The records that a policy of a program on `own_port` can hold.
-    pub(crate) fn sendable(&self, own_port: u16) -> Vec<EntrySends> {
+    /// The records that a policy of a program on `own_port` can hold: all that the
+    /// grant lets a page send.
+    #[must_use]
+    pub fn sendable(&self, own_port: u16) -> Vec<EntrySends> {
         self.records
             .iter()
             .filter(|record| !is_own_address(&record.origin, own_port))

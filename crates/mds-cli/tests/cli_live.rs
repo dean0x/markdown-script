@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use live_support::{address_file, outputs, remote, run, server, started, until, Home, Run};
+use live_support::{address_file, outputs, remote, run, server, started, until, Home, Run, KEYED};
 use mds_runtime::state::{Owner, Starter};
 use net_listener::{answer, Server};
 
@@ -217,6 +217,42 @@ fn with_allow_net_nothing_is_asked_or_stored_and_no_other_address_is_sent_to() {
     start.wait("Ctrl-C stops it");
     stopped(&home, start);
     assert!(other.connections() >= 1);
+}
+
+/// A run with a list names each secret that it can send, and each other address that can
+/// get a value which a secret opened, at its start and also with `--quiet`.
+#[test]
+fn with_allow_net_the_start_names_each_secret_that_the_run_can_send() {
+    const SENDS: &str = "This run can send your secret `KEY` to https://a.test.\n";
+    const PASSES: &str =
+        "This run can send a value that your secret `KEY` opens to https://b.test.\n";
+    for (list, passes) in [
+        ("https://a.test,https://b.test", true),
+        // The page waits for `b.test`; the run can still send the secret.
+        ("https://a.test", false),
+    ] {
+        for quiet in [true, false] {
+            let home = Home::new();
+            home.template("keyed", KEYED);
+            let mut args = vec!["start", "notes", "--allow-net", list];
+            args.extend(quiet.then_some("--quiet"));
+            let start = Run::start(home.mds(&args));
+            until("no page", || home.notes().join("keyed.md").exists());
+            let text = start.wait(SENDS);
+            assert_eq!(text.matches(SENDS).count(), 1, "{text}");
+            assert_eq!(text.matches(PASSES).count(), usize::from(passes), "{text}");
+            stopped(&home, start);
+        }
+    }
+    // Control: a run with no secret says nothing of one.
+    let server = server();
+    let home = Home::new();
+    home.template("plain", &remote(server.port));
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let start = Run::start(home.mds(&["start", "notes", "--allow-net", &origin]));
+    let text = start.wait("Ctrl-C stops it");
+    assert!(!text.contains("secret"), "{text}");
+    stopped(&home, start);
 }
 
 #[test]

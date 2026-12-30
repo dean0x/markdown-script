@@ -322,6 +322,8 @@ A change of the text of the page, of `cache`, `accept` or `envelope`, or of comm
 `mds allow ./notes --remove` takes the yes away.
 `--allow-net` is for containers and CI, where no person is at a terminal.
 It covers each fixed text of a request to these addresses, but it does not permit a free text answer in a URL or a header.
+So in such a run, a changed template can change the path, the query and the headers of a request to a listed address.
+This is also true for a request with a [secret](#use-a-secret). The run names each secret that it can send at its start.
 
 A run with `--allow-net` permits only what the templates read at its start.
 After a new template, a new entry or a new address, start it again.
