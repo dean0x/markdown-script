@@ -17,7 +17,8 @@ use mds_runtime::read::{ask_reading, Freshness, ReadError, Reading, FIRST_READ};
 use serde_json::{json, Value};
 
 use super::mcp_wire::{
-    answer, id_in_use, next_line, short, too_long, Call, Era, Line, Message, Session, MAX_LINE,
+    id_in_use, line_too_long, next_input_line, result_message, short_text, Call, Era, Line,
+    Message, Session, MAX_LINE,
 };
 use super::read_page::{why_no_text, Reader};
 use super::{failed, recorded_state, Folder};
@@ -53,7 +54,7 @@ struct Server {
     broken: Mutex<Option<MdsError>>,
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+fn lock_of<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -74,8 +75,8 @@ pub(crate) fn run_mcp(folder: PathBuf) -> Result<i32, MdsError> {
     let mut session = Session::default();
     let mut input = std::io::stdin().lock();
     // The end of the input ends the loop.
-    while locked(&server.broken).is_none() {
-        let line = next_line(&mut input).map_err(|error| {
+    while lock_of(&server.broken).is_none() {
+        let line = next_input_line(&mut input).map_err(|error| {
             failed(format!(
                 "cannot read standard input: {}",
                 safe_inline(io_cause(&error))
@@ -83,47 +84,51 @@ pub(crate) fn run_mcp(folder: PathBuf) -> Result<i32, MdsError> {
         })?;
         match line {
             Line::End => break,
-            Line::TooLong => server.send(&too_long()),
-            Line::Text(text) => match session.take(&text) {
+            Line::TooLong => server.write_message(&line_too_long()),
+            Line::Text(text) => match session.read_message(&text) {
                 Message::Nothing => {}
-                Message::Cancel(key) => server.cancel(&key),
-                Message::Answer(message) => server.send(&message),
-                Message::Call { id, era, call } => server.begin(id, era, call),
+                Message::Cancel(key) => server.cancel_call(&key),
+                Message::Answer(message) => server.write_message(&message),
+                Message::Call { id, era, call } => server.begin_call(id, era, call),
             },
         }
     }
-    server.finish()
+    server.end_of_calls()
 }
 
 impl Server {
     /// Write one message as one line.
-    fn send(&self, message: &Value) {
+    fn write_message(&self, message: &Value) {
         let mut line = message.to_string();
         line.push('\n');
         if let Err(error) = write_stdout(line.as_bytes()).into_batch_result() {
-            *locked(&self.broken) = Some(error);
+            *lock_of(&self.broken) = Some(error);
         }
     }
 
-    fn cancel(&self, key: &str) {
-        if let Some(stop) = locked(&self.open).remove(key) {
+    fn cancel_call(&self, key: &str) {
+        if let Some(stop) = lock_of(&self.open).remove(key) {
             stop.store(true, Ordering::SeqCst);
         }
     }
 
     /// Start a call in a thread of its own, so that it blocks no other one.
-    fn begin(self: &Arc<Self>, id: Value, era: Era, call: Call) {
+    fn begin_call(self: &Arc<Self>, id: Value, era: Era, call: Call) {
         let key = id.to_string();
         let stop = Arc::new(AtomicBool::new(false));
         {
-            let mut open = locked(&self.open);
+            let mut open = lock_of(&self.open);
             if open.contains_key(&key) {
                 drop(open);
-                return self.send(&id_in_use(&id));
+                return self.write_message(&id_in_use(&id));
             }
             if self.calls.load(Ordering::SeqCst) >= MAX_CALLS {
                 drop(open);
-                return self.send(&answer(&id, era, busy().value()));
+                return self.write_message(&result_message(
+                    &id,
+                    era,
+                    all_places_taken().protocol_result(),
+                ));
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.threads.fetch_add(1, Ordering::SeqCst);
@@ -132,22 +137,26 @@ impl Server {
         let server = Arc::clone(self);
         let (request, waiting) = (id.clone(), key.clone());
         let spawned = thread::Builder::new().spawn(move || {
-            server.run(&request, &waiting, era, &call, &stop);
+            server.serve_call(&request, &waiting, era, &call, &stop);
             server.threads.fetch_sub(1, Ordering::SeqCst);
         });
         if spawned.is_err() {
-            locked(&self.open).remove(&key);
+            lock_of(&self.open).remove(&key);
             self.calls.fetch_sub(1, Ordering::SeqCst);
             self.threads.fetch_sub(1, Ordering::SeqCst);
-            self.send(&answer(&id, era, busy().value()));
+            self.write_message(&result_message(
+                &id,
+                era,
+                all_places_taken().protocol_result(),
+            ));
         }
     }
 
-    fn run(&self, id: &Value, key: &str, era: Era, call: &Call, stop: &AtomicBool) {
-        let result = self.call(call, stop);
+    fn serve_call(&self, id: &Value, key: &str, era: Era, call: &Call, stop: &AtomicBool) {
+        let result = self.tool_result(call, stop);
         // Under the lock of the cancellation: a cancelled call sends nothing.
         let result = {
-            let mut open = locked(&self.open);
+            let mut open = lock_of(&self.open);
             let cancelled = stop.load(Ordering::SeqCst);
             if !cancelled {
                 open.remove(key);
@@ -156,31 +165,35 @@ impl Server {
             result.filter(|_| !cancelled)
         };
         if let Some(result) = result {
-            let mut message = answer(id, era, result.value());
+            let mut message = result_message(id, era, result.protocol_result());
             if message.to_string().len() >= MAX_LINE {
-                message = answer(id, era, self.too_long_page(call, result).value());
+                message = result_message(
+                    id,
+                    era,
+                    self.in_place_of_long(call, result).protocol_result(),
+                );
             }
-            self.send(&message);
+            self.write_message(&message);
         }
     }
 
     /// Wait a short time for the calls that are open, and give the exit code.
-    fn finish(&self) -> Result<i32, MdsError> {
+    fn end_of_calls(&self) -> Result<i32, MdsError> {
         self.ending.store(true, Ordering::SeqCst);
         let end = Instant::now() + LAST_CALLS;
         while self.threads.load(Ordering::SeqCst) > 0 && Instant::now() < end {
             thread::sleep(Duration::from_millis(10));
         }
-        match locked(&self.broken).take() {
+        match lock_of(&self.broken).take() {
             Some(error) => Err(error),
             None => Ok(0),
         }
     }
 
     /// The result of a call; `None` for one that is to say nothing.
-    fn call(&self, call: &Call, stop: &AtomicBool) -> Option<ToolResult> {
-        let Some(name) = page_asked(&self.folder.path, &call.page) else {
-            return Some(not_a_page());
+    fn tool_result(&self, call: &Call, stop: &AtomicBool) -> Option<ToolResult> {
+        let Some(name) = page_of_argument(&self.folder.path, &call.page) else {
+            return Some(refused_page());
         };
         let answers: Vec<(&str, &str)> = call
             .answers
@@ -196,20 +209,20 @@ impl Server {
         // Each pass takes a pause at least, so the time ends the loop.
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            let asked = self.ask(&name, &answers, seen, left.min(SLICE));
+            let asked = self.ask_program(&name, &answers, seen, left.min(SLICE));
             let over = Instant::now() >= end;
             match asked {
                 Ok(Some(reading)) if seen != Some(reading.version.as_str()) => {
-                    return Some(ToolResult::page(reading));
+                    return Some(ToolResult::of_reading(reading));
                 }
-                Ok(Some(reading)) if over => return Some(ToolResult::unchanged(reading)),
+                Ok(Some(reading)) if over => return Some(ToolResult::of_unchanged(reading)),
                 Ok(Some(_)) => {}
                 Ok(None) if over => {
                     let error = ReadError::NoAnswer {
                         text: None,
                         version: None,
                     };
-                    return Some(self.no_text(call, &answers, &error));
+                    return Some(self.without_usable_text(call, &answers, &error));
                 }
                 Ok(None) => {}
                 // A state that the caller saw, and that holds still. A text whose end is
@@ -217,11 +230,15 @@ impl Server {
                 Err(error) if seen.is_some() && error.version() == seen => {
                     let ended = matches!(*error, ReadError::NoAnswer { text: None, .. });
                     if over {
-                        let result = self.no_text(call, &answers, &error);
-                        return Some(if ended { result } else { result.still() });
+                        let result = self.without_usable_text(call, &answers, &error);
+                        return Some(if ended {
+                            result
+                        } else {
+                            result.with_no_change()
+                        });
                     }
                 }
-                Err(error) => return Some(self.no_text(call, &answers, &error)),
+                Err(error) => return Some(self.without_usable_text(call, &answers, &error)),
             }
             if stop.load(Ordering::SeqCst) || self.ending.load(Ordering::SeqCst) {
                 return None;
@@ -231,7 +248,7 @@ impl Server {
     }
 
     /// One request to the program of the folder.
-    fn ask(
+    fn ask_program(
         &self,
         name: &str,
         answers: &[(&str, &str)],
@@ -248,11 +265,16 @@ impl Server {
     }
 
     /// Why a page gives no text, in the words of `mds read`.
-    fn no_text(&self, call: &Call, answers: &[(&str, &str)], error: &ReadError) -> ToolResult {
+    fn without_usable_text(
+        &self,
+        call: &Call,
+        answers: &[(&str, &str)],
+        error: &ReadError,
+    ) -> ToolResult {
         if matches!(error, ReadError::NoSuchPage) {
-            return not_a_page();
+            return refused_page();
         }
-        let page = short(&call.page);
+        let page = short_text(&call.page);
         let folder = || self.folder.clone();
         let why = why_no_text(Path::new(&page), Reader::Agent(answers), &folder, error);
         let lines: Vec<String> = why
@@ -262,13 +284,13 @@ impl Server {
             .collect();
         ToolResult {
             version: error.version().map(str::to_owned),
-            ..ToolResult::none(lines.join("\n"), error.code())
+            ..ToolResult::without_text(lines.join("\n"), error.code())
         }
     }
 
     /// What is said in the place of a result that does not fit in one line.
-    fn too_long_page(&self, call: &Call, result: ToolResult) -> ToolResult {
-        let page = short(&call.page);
+    fn in_place_of_long(&self, call: &Call, result: ToolResult) -> ToolResult {
+        let page = short_text(&call.page);
         let text = if result.state == "none" {
             "The words for this page are too long for one answer. `mds status` in the folder \
              shows more."
@@ -295,7 +317,7 @@ impl Server {
 /// The name of the page `page` of the folder `root`, such as `ops/deploy` for
 /// `ops/deploy.md`. `None` for a path that names no page file below the folder: an
 /// absolute one, one with `..`, one through a link, or a template.
-fn page_asked(root: &Path, page: &str) -> Option<String> {
+fn page_of_argument(root: &Path, page: &str) -> Option<String> {
     if page.len() > MAX_PAGE || page.contains(['\\', '\0']) {
         return None;
     }
@@ -336,7 +358,7 @@ struct ToolResult {
 }
 
 impl ToolResult {
-    fn none(text: String, code: &'static str) -> Self {
+    fn without_text(text: String, code: &'static str) -> Self {
         Self {
             text,
             state: "none",
@@ -348,7 +370,7 @@ impl ToolResult {
         }
     }
 
-    fn page(reading: Reading) -> Self {
+    fn of_reading(reading: Reading) -> Self {
         let state = match reading.state {
             Freshness::Now => "now",
             // Also a state of a newer program: its text is not said to be current.
@@ -365,12 +387,12 @@ impl ToolResult {
         }
     }
 
-    fn unchanged(reading: Reading) -> Self {
-        Self::page(reading).still()
+    fn of_unchanged(reading: Reading) -> Self {
+        Self::of_reading(reading).with_no_change()
     }
 
     /// The result of a wait in which nothing changed: no error.
-    fn still(self) -> Self {
+    fn with_no_change(self) -> Self {
         Self {
             text: UNCHANGED.to_owned(),
             changed: Some(false),
@@ -381,7 +403,7 @@ impl ToolResult {
 
     /// The result of the protocol. The second content repeats the structured one, for a
     /// client that shows the content only.
-    fn value(&self) -> Value {
+    fn protocol_result(&self) -> Value {
         let mut shape = json!({"state": self.state});
         if let Some(end) = &self.end {
             shape["end"] = end.as_str().into();
@@ -406,18 +428,18 @@ impl ToolResult {
     }
 }
 
-fn not_a_page() -> ToolResult {
-    ToolResult::none(NOT_A_PAGE.to_owned(), ReadError::NoSuchPage.code())
+fn refused_page() -> ToolResult {
+    ToolResult::without_text(NOT_A_PAGE.to_owned(), ReadError::NoSuchPage.code())
 }
 
-fn busy() -> ToolResult {
+fn all_places_taken() -> ToolResult {
     let text = format!("{MAX_CALLS} calls are open. Try again after one of them ends.");
-    ToolResult::none(text, ReadError::TooManyReaders.code())
+    ToolResult::without_text(text, ReadError::TooManyReaders.code())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::page_asked;
+    use super::page_of_argument;
 
     /// The program of a folder gives its own pages only. These checks come before it.
     #[test]
@@ -425,7 +447,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("notes");
         std::fs::create_dir_all(root.join("ops")).unwrap();
-        let asked = |page: &str| page_asked(&root, page);
+        let asked = |page: &str| page_of_argument(&root, page);
         assert_eq!(asked("ops/deploy.md").as_deref(), Some("ops/deploy"));
         assert_eq!(asked("not-there.md").as_deref(), Some("not-there"));
         let long = format!("{}.md", "a".repeat(super::MAX_PAGE));
@@ -458,7 +480,7 @@ mod tests {
         std::os::unix::fs::symlink(temp.path(), root.join("out")).unwrap();
         std::os::unix::fs::symlink(temp.path().join("x.md"), root.join("x.md")).unwrap();
         for refused in ["out/deploy.md", "x.md"] {
-            assert_eq!(page_asked(&root, refused), None, "{refused}");
+            assert_eq!(page_of_argument(&root, refused), None, "{refused}");
         }
     }
 }
