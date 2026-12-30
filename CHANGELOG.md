@@ -15,6 +15,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - A program of 0.15.0 or 0.15.1 that keeps a folder does not work with the new commands. After the upgrade, press Ctrl-C in each window that runs `mds start`, and start it again. For a folder that starts by itself, run `mds start <folder> --autostart` again. Until then, `mds read` says that another version keeps the folder.
 - A template that sends a secret: 0.15.0 and 0.15.1 said that a live page can not use one. Now the page needs your yes, and then `mds secret set`.
 - For Rust hosts: the closed list of a policy now also compares `EntrySends::opened_by`. A host that builds its records itself lists the sends again, or adds these entries and secrets with `with_opened_by`. Else a request can fail with `mds::network_denied`.
+- For Rust hosts: `trust::give`, `Grant::since_yes` and `Grant::kept_takers` of `mds-runtime` now also take the records that the pages of the folder have now. A stored yes that one of them uses stays.
 
 ### Added
 
@@ -36,6 +37,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - `mds read` with a very large number of `--ask` answers now refuses them with no delay.
 - When a source gives a new value and a source that uses it is slow, a live page no longer says that the first source gives no answer. The slow source now gets one request for each change, not two.
 - The window of `mds start` now says why a page has no answer. Before, the line ended after `no answer now:`.
+- The yes of one page stays when another page with the same base template gets its yes. Before, `mds allow` then asked for the first page again.
 
 ## [0.15.1] — 2026-12-31
 

@@ -160,7 +160,13 @@ impl Home {
             .into_iter()
             .flat_map(|page| page.sends.unwrap().records)
             .collect();
-        give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+        give(
+            &live,
+            PersonAtTerminal::stated_by_the_caller(),
+            &records,
+            &[],
+        )
+        .unwrap();
     }
 }
 

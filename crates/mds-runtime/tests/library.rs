@@ -103,7 +103,7 @@ fn allow_in(folder: &LiveFolder, clock: &Arc<Hands>, name: &str) {
     let entry = folder.path().join(format!("_templates/{name}.mds"));
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(folder, person, &seen.unwrap()).unwrap();
+    give(folder, person, &seen.unwrap(), &[]).unwrap();
 }
 
 fn allow(live: &Folder, name: &str) {

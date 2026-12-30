@@ -154,6 +154,7 @@ impl Live {
             &self.folder,
             PersonAtTerminal::stated_by_the_caller(),
             &records,
+            &[],
         )
         .unwrap();
         self.permit();

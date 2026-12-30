@@ -122,7 +122,13 @@ fn policy_of(folder: &LiveFolder) -> NetworkPolicy {
 }
 
 fn yes(folder: &LiveFolder, records: &[EntrySends]) {
-    give(folder, PersonAtTerminal::stated_by_the_caller(), records).unwrap();
+    give(
+        folder,
+        PersonAtTerminal::stated_by_the_caller(),
+        records,
+        &[],
+    )
+    .unwrap();
 }
 
 fn check(folder: &LiveFolder, records: &[EntrySends]) -> Check {
@@ -353,6 +359,76 @@ fn an_older_fixed_text_does_not_stay_allowed() {
     assert_eq!(server.count(), 1);
 }
 
+/// The records of a page that extends a base with the entry `u`, whose address takes a
+/// value of `d`, and the entry `e`, which takes one of `u` and of `d`. The page reads `d`
+/// from the file `<data>.json`.
+fn extending(data: &str) -> Vec<EntrySends> {
+    let base = "---\ndata:\n  u: 'https://a.test/{{d.id}}'\n  e: \
+                'https://c.test/{{u.id}}/{{d.id}}'\n---\n@block body:\n{{e.id}}\n@end\n";
+    let child = format!("---\ndata:\n  d: ./{data}.json\n---\n@extends \"./_base.mds\"\n");
+    let files = [
+        ("_base.mds".to_owned(), base.to_owned()),
+        ("page.mds".to_owned(), child),
+        (format!("{data}.json"), r#"{"id":"1"}"#.to_owned()),
+    ];
+    let files = VirtualFs::new(files.into_iter().collect());
+    let records = list_sends_virtual_fs(files, "page.mds", None).unwrap();
+    assert_eq!(entry_names(&records), ["e", "u"]);
+    records
+}
+
+fn of_entry<'a>(records: &'a [EntrySends], entry: &str) -> &'a EntrySends {
+    records.iter().find(|record| record.entry == entry).unwrap()
+}
+
+/// Two pages extend one base, and each reads its own file for a value of the shared
+/// entries. A yes for one page keeps the yes of the other. Controls: a page that changes
+/// its file loses the yes of its old file, and a yes that is taken away is not stored
+/// again for a page that the question did not show.
+#[test]
+fn a_yes_for_one_page_keeps_the_yes_of_a_page_with_the_same_base() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    let give_beside = |seen: &[EntrySends], now: &[EntrySends]| {
+        give(&folder, PersonAtTerminal::stated_by_the_caller(), seen, now).unwrap();
+    };
+    let (one, two) = (extending("one"), extending("two"));
+    let both = [one.clone(), two.clone()].concat();
+    give_beside(&one, &both);
+
+    // The yes of page one is in use, so it is no older form of a request of page two.
+    let stored = Grant::stored(&folder);
+    for record in &two {
+        assert_eq!(stored.since_yes(record, &both), None, "{}", record.entry);
+    }
+    // `e` of page one stays: a value of the new answer of `u` can go there.
+    assert_eq!(
+        stored.kept_takers(of_entry(&two, "u"), &two, &both),
+        std::slice::from_ref(of_entry(&one, "e"))
+    );
+    give_beside(&two, &both);
+    assert_eq!(check(&folder, &one), Check::Allowed);
+    assert_eq!(check(&folder, &two), Check::Allowed);
+
+    // Control: page one reads another file now. The yes of its old file is not in use.
+    let other = extending("other");
+    let now = [other.clone(), two.clone()].concat();
+    assert_eq!(
+        Grant::stored(&folder).since_yes(of_entry(&other, "u"), &now),
+        Some(SinceYes::Text(vec![TextPart::ValueSources]))
+    );
+    give_beside(&other, &now);
+    assert_eq!(check(&folder, &other), Check::Allowed);
+    assert_eq!(check(&folder, &two), Check::Allowed);
+    assert_eq!(needs(check(&folder, &one)), one);
+
+    // Control: the yes is taken away during the question. Only what it showed is stored.
+    remove(&folder).unwrap();
+    give_beside(&two, &now);
+    assert_eq!(check(&folder, &two), Check::Allowed);
+    assert_eq!(needs(check(&folder, &other)), other);
+}
+
 /// What a record changes against the yes of its entry: another origin, or the parts of
 /// the fixed text. The yes holds no text, and a record with no hashes gets no yes.
 #[test]
@@ -364,23 +440,23 @@ fn a_yes_says_what_a_record_changes() {
         list(&request(&lines)).remove(0)
     };
     let approved = record("https://a.example/a?x=planted-mark", "planted-mark");
-    assert_eq!(Grant::nothing().since_yes(&approved), None);
+    assert_eq!(Grant::nothing().since_yes(&approved, &[]), None);
     yes(&folder, std::slice::from_ref(&approved));
     let stored = Grant::stored(&folder);
-    assert_eq!(stored.since_yes(&approved), None);
+    assert_eq!(stored.since_yes(&approved, &[]), None);
     let query = record("https://a.example/a?x=other", "planted-mark");
     assert_eq!(
-        stored.since_yes(&query),
+        stored.since_yes(&query, &[]),
         Some(SinceYes::Text(vec![TextPart::Query]))
     );
     let two = record("https://a.example/b?x=planted-mark", "other");
     assert_eq!(
-        stored.since_yes(&two),
+        stored.since_yes(&two, &[]),
         Some(SinceYes::Text(vec![TextPart::Address, TextPart::Headers]))
     );
     let moved = record("https://b.example/a?x=planted-mark", "planted-mark");
     assert_eq!(
-        stored.since_yes(&moved),
+        stored.since_yes(&moved, &[]),
         Some(SinceYes::Origin(approved.origin.clone()))
     );
     let file = fs::read_to_string(subfolder(&world).join("yes.json")).unwrap();
@@ -388,7 +464,7 @@ fn a_yes_says_what_a_record_changes() {
 
     let bare = EntrySends::new("main.mds", "v", approved.origin.clone(), mds::Method::Get);
     let person = PersonAtTerminal::stated_by_the_caller();
-    let error = give(&folder, person, std::slice::from_ref(&bare)).unwrap_err();
+    let error = give(&folder, person, std::slice::from_ref(&bare), &[]).unwrap_err();
     assert!(matches!(error, TrustError::Unknown), "{error:?}");
     assert_eq!(needs(check(&folder, std::slice::from_ref(&bare))), [bare]);
 }
@@ -448,7 +524,13 @@ fn a_new_folder_at_the_same_path_does_not_get_the_old_yes() {
         denied(compile(&policy_of(folder), &files, &[]));
     }
     assert_eq!(server.count(), 1);
-    let error = give(&old, PersonAtTerminal::stated_by_the_caller(), &records).unwrap_err();
+    let error = give(
+        &old,
+        PersonAtTerminal::stated_by_the_caller(),
+        &records,
+        &[],
+    )
+    .unwrap_err();
     assert!(matches!(error, TrustError::Changed), "{error:?}");
 }
 
@@ -586,7 +668,7 @@ fn another_choice_source_after_the_yes_sends_nothing() {
         assert_eq!(server.count(), sent + 1, "{name}: {:?}", server.heads());
         let records = list(&after);
         assert_eq!(needs(check(&folder, &records)), records, "{name}");
-        let since = Grant::stored(&folder).since_yes(&records[0]);
+        let since = Grant::stored(&folder).since_yes(&records[0], &[]);
         let expected = told.then(|| SinceYes::Text(vec![TextPart::ValueSources]));
         assert_eq!(since, expected, "{name}");
         yes(&folder, &records);
@@ -629,7 +711,7 @@ fn a_yes_file_keeps_the_choice_sources_and_an_older_one_has_none() {
     assert_eq!(check(&folder, &plain), Check::Allowed);
     assert_eq!(needs(check(&folder, &asked)), asked);
     assert_eq!(
-        Grant::stored(&folder).since_yes(&asked[0]),
+        Grant::stored(&folder).since_yes(&asked[0], &[]),
         Some(SinceYes::SourcesNotNamed)
     );
 
@@ -758,11 +840,11 @@ fn a_yes_with_no_value_sources_covers_only_a_request_that_needs_none() {
             let records = of_u(files);
             assert_eq!(needs(check(&folder, &records)), records, "{name}");
             assert!(
-                Grant::stored(&folder).since_yes(&records[0]).is_some(),
+                Grant::stored(&folder).since_yes(&records[0], &[]).is_some(),
                 "{name}: the question gives no reason"
             );
         }
-        let since = Grant::stored(&folder).since_yes(&of_u(&before)[0]);
+        let since = Grant::stored(&folder).since_yes(&of_u(&before)[0], &[]);
         assert_eq!(since, Some(SinceYes::SourcesNotNamed), "{name}");
     }
 }
@@ -786,7 +868,7 @@ fn a_record_with_no_value_sources_says_what_changed() {
     assert_eq!(records[0].fixed_text.unwrap().value_sources, None);
     assert_eq!(needs(check(&folder, &records)), records);
     assert_eq!(
-        Grant::stored(&folder).since_yes(&records[0]),
+        Grant::stored(&folder).since_yes(&records[0], &[]),
         Some(SinceYes::Text(vec![TextPart::ValueSources]))
     );
 }
@@ -836,7 +918,7 @@ fn a_change_of_only_the_opening_secret_or_only_the_value_sources_asks_again() {
         assert_eq!(check(&folder, &[old]), Check::Allowed, "{name}");
         let asked = std::slice::from_ref(&new);
         assert_eq!(needs(check(&folder, asked)), asked, "{name}");
-        let since = Grant::stored(&folder).since_yes(&new);
+        let since = Grant::stored(&folder).since_yes(&new, &[]);
         assert_eq!(since, Some(told), "{name}");
     }
 }
@@ -878,7 +960,12 @@ fn a_free_answer_with_a_secret_gets_no_yes() {
     let through = list(&two(SECRET));
     for records in [same, through] {
         free_with_secret(check(&folder, &records));
-        let error = give(&folder, PersonAtTerminal::stated_by_the_caller(), &records);
+        let error = give(
+            &folder,
+            PersonAtTerminal::stated_by_the_caller(),
+            &records,
+            &[],
+        );
         assert!(
             matches!(
                 error,
@@ -1118,7 +1205,12 @@ fn an_effect_method_gets_no_yes() {
             panic!("{method}: a refusal");
         };
         assert_eq!(seen.as_str(), method);
-        let error = give(&folder, PersonAtTerminal::stated_by_the_caller(), &records);
+        let error = give(
+            &folder,
+            PersonAtTerminal::stated_by_the_caller(),
+            &records,
+            &[],
+        );
         assert!(
             matches!(error, Err(TrustError::Refused(Refused::Method { .. }))),
             "{method}: {error:?}"
@@ -1199,7 +1291,7 @@ fn a_yes_with_too_many_origins_is_refused_and_the_folder_goes_on() {
     let all = spread(65, 65);
     yes(&folder, &all[..64]);
     let person = PersonAtTerminal::stated_by_the_caller();
-    let error = give(&folder, person, &all[64..]).unwrap_err();
+    let error = give(&folder, person, &all[64..], &[]).unwrap_err();
     assert!(matches!(error, TrustError::TooMany { .. }), "{error:?}");
     assert_eq!(check(&folder, &all[..64]), Check::Allowed);
     folder_policy(&Grant::stored(&folder), OWN).unwrap();
@@ -1230,7 +1322,7 @@ fn a_yes_with_more_than_16_secrets_is_refused() {
     let full: Vec<EntrySends> = (0..16).map(sending).collect();
     yes(&folder, &full);
     let person = PersonAtTerminal::stated_by_the_caller();
-    let error = give(&folder, person, &[sending(16)]).unwrap_err();
+    let error = give(&folder, person, &[sending(16)], &[]).unwrap_err();
     assert!(
         matches!(error, TrustError::TooMany { limit: 16, .. }),
         "{error:?}"
@@ -1244,11 +1336,11 @@ fn a_yes_over_a_limit_is_refused() {
     let world = World::new();
     let folder = world.folder("notes");
     let person = PersonAtTerminal::stated_by_the_caller;
-    let error = give(&folder, person(), &many(1025)).unwrap_err();
+    let error = give(&folder, person(), &many(1025), &[]).unwrap_err();
     assert!(matches!(error, TrustError::TooMany { .. }), "{error:?}");
     // The limit is checked before the work, also for one record that comes many times.
     let same = vec![many(1).remove(0); 1025];
-    let error = give(&folder, person(), &same).unwrap_err();
+    let error = give(&folder, person(), &same, &[]).unwrap_err();
     assert!(matches!(error, TrustError::TooMany { .. }), "{error:?}");
     yes(&folder, &many(1024));
 
@@ -1264,7 +1356,7 @@ fn a_yes_over_a_limit_is_refused() {
 
     let mut one_more = many(1025);
     one_more.drain(..1024);
-    let error = give(&folder, person(), &one_more).unwrap_err();
+    let error = give(&folder, person(), &one_more, &[]).unwrap_err();
     assert!(matches!(error, TrustError::TooMany { .. }), "{error:?}");
     let items = vec![AllowItem::parse("a.example").unwrap(); 65];
     let error = Grant::for_run(&items, &[]).unwrap_err();
@@ -1322,7 +1414,7 @@ fn a_change_waits_for_the_lock_of_the_yes() {
     // SAFETY: the descriptor is open for as long as `lock` lives.
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
     let person = PersonAtTerminal::stated_by_the_caller();
-    let given = give(&folder, person, &many(1));
+    let given = give(&folder, person, &many(1), &[]);
     let removed = remove(&folder);
     for result in [given, removed] {
         assert!(
@@ -1416,6 +1508,7 @@ fn a_yes_gives_its_origins_and_no_yes_covers_nothing() {
         &folder,
         PersonAtTerminal::stated_by_the_caller(),
         &[records[0].clone(), second],
+        &[],
     )
     .unwrap();
     let origins: Vec<String> = Grant::stored(&folder)
@@ -1458,6 +1551,7 @@ fn a_secret_of_an_old_yes_is_told_before_the_question() {
         &folder,
         person,
         &[keyed.clone().with_secrets(vec!["S".to_owned()])],
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -1492,6 +1586,7 @@ fn a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read() {
         &folder,
         PersonAtTerminal::stated_by_the_caller(),
         &records[1..],
+        &[],
     );
 
     world.lock_yes(false);
@@ -1518,7 +1613,12 @@ fn a_folder_names_at_most_sixteen_secrets() {
         .collect();
     yes(&folder, &records[..16]);
     for one_more in [&records[16..], &records[..]] {
-        let error = give(&folder, PersonAtTerminal::stated_by_the_caller(), one_more);
+        let error = give(
+            &folder,
+            PersonAtTerminal::stated_by_the_caller(),
+            one_more,
+            &[],
+        );
         let Err(TrustError::TooMany { limit: 16, what }) = error else {
             panic!("a refusal: {error:?}");
         };
@@ -1648,7 +1748,9 @@ fn a_yes_of_the_same_text_says_that_a_secret_opens_a_value_now() {
     let stored = Grant::stored(&folder);
     let since = |name: &str| {
         let record = now.iter().find(|record| record.entry == name).unwrap();
-        stored.since_yes(record).map(|since| format!("{since:?}"))
+        stored
+            .since_yes(record, &[])
+            .map(|since| format!("{since:?}"))
     };
     for name in ["v", "e"] {
         assert_eq!(since(name).as_deref(), Some("Opened"), "{name}");
@@ -1681,7 +1783,7 @@ fn a_second_source_with_the_same_secret_asks_again() {
 
     let now = two_sources(Some("KEY"));
     let e = now.iter().find(|record| record.entry == "e").unwrap();
-    let since = Grant::stored(&folder).since_yes(e);
+    let since = Grant::stored(&folder).since_yes(e, &[]);
     assert_eq!(
         since.map(|since| format!("{since:?}")).as_deref(),
         Some("Opened")

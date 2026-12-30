@@ -109,6 +109,9 @@ pub(super) struct Review {
     asked: Vec<Asked>,
     /// Each record of the pages that a yes covers, before or after this one.
     covered: Vec<EntrySends>,
+    /// Each record that the pages have now, also of a page that is not asked: a stored
+    /// yes that one of them uses stays.
+    now: Vec<EntrySends>,
     left_out: Vec<(String, LeftOut)>,
     errors: Vec<(String, MdsError)>,
 }
@@ -120,6 +123,7 @@ impl Review {
             templates: listed.len(),
             asked: Vec::new(),
             covered: Vec::new(),
+            now: Vec::new(),
             left_out: Vec::new(),
             errors: Vec::new(),
         };
@@ -133,6 +137,7 @@ impl Review {
                 // The catch of the compile said it.
                 Err(NotListed::Panicked) => continue,
             };
+            review.now.extend_from_slice(&sends.records);
             let needed = match grant.check(&sends.records, 0) {
                 Check::Allowed => {
                     review.covered.extend(sends.records);
@@ -189,6 +194,11 @@ impl Review {
             }
         }
         records
+    }
+
+    /// Each record that the pages have now.
+    pub(super) fn now(&self) -> &[EntrySends] {
+        &self.now
     }
 
     /// Show the errors of the templates that have no list.
@@ -274,10 +284,10 @@ impl Review {
                     safe_inline(from),
                     safe_inline(&asked.sent)
                 );
-                if let Some(since) = stored.since_yes(&asked.record) {
+                if let Some(since) = stored.since_yes(&asked.record, &self.now) {
                     ewriteln!("      {}", safe_inline(changed(&since, origin)));
                 }
-                for line in goes_on(stored, &asked.record, &seen) {
+                for line in goes_on(stored, &asked.record, &seen, &self.now) {
                     ewriteln!("      {}", safe_inline(line));
                 }
             }
@@ -297,9 +307,15 @@ impl Review {
 /// A line for each request that was allowed before, stays allowed with a yes to `seen`
 /// and takes a value from the entry of `asked`, also through other entries: its address
 /// can get a value of the new answer. A request of a page that gives no list now counts.
-fn goes_on(stored: &Grant, asked: &EntrySends, seen: &[EntrySends]) -> Vec<String> {
+/// `now` is each record that the pages have now.
+fn goes_on(
+    stored: &Grant,
+    asked: &EntrySends,
+    seen: &[EntrySends],
+    now: &[EntrySends],
+) -> Vec<String> {
     let mut lines = Vec::new();
-    for record in stored.kept_takers(asked, seen) {
+    for record in stored.kept_takers(asked, seen, now) {
         let from = if record.module == asked.module {
             String::new()
         } else {

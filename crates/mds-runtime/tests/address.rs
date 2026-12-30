@@ -82,7 +82,7 @@ fn allow(live: &Folder, name: &str) {
     let entry = live.path(&format!("_templates/{name}.mds"));
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&live.folder, person, &seen.unwrap()).unwrap();
+    give(&live.folder, person, &seen.unwrap(), &[]).unwrap();
 }
 
 // ── The address file ────────────────────────────────────────────────────────

@@ -274,19 +274,23 @@ impl Grant {
             .find_map(|record| never(record, &both))
     }
 
-    /// What `record` changes against the stored yes of its entry. `None` when the entry
-    /// has no yes, or when its yes has the origin and the fixed text of the record, and
-    /// names each entry with its secret that opens a value of it.
+    /// What `record` changes against the stored yes of its entry. `now` is each record
+    /// that the pages of the folder have now: a yes that covers one of them is in use, so
+    /// it is no older form of `record`. `None` when no other yes of the entry is left, or
+    /// when such a yes has the origin and the fixed text of the record, and names each
+    /// entry with its secret that opens a value of it.
     #[must_use]
-    pub fn since_yes(&self, record: &EntrySends) -> Option<SinceYes> {
-        let mut of_entry = self
+    pub fn since_yes(&self, record: &EntrySends, now: &[EntrySends]) -> Option<SinceYes> {
+        let older: Vec<&EntrySends> = self
             .records
             .iter()
             .filter(|yes| yes.module == record.module && yes.entry == record.entry)
-            .peekable();
-        let other = of_entry.peek()?.origin.clone();
+            .filter(|yes| !in_use(yes, now))
+            .collect();
+        let other = older.first()?.origin.clone();
         // Of several yes of the origin, the one that is nearest says what changed.
-        let nearest = of_entry
+        let nearest = older
+            .iter()
             .filter(|yes| yes.origin == record.origin)
             .map(|yes| {
                 (
@@ -298,7 +302,7 @@ impl Grant {
         match nearest {
             None => Some(SinceYes::Origin(other)),
             Some((parts, not_named)) if parts.is_empty() => {
-                if self.opens_more(record) {
+                if opens_more(record, &older) {
                     Some(SinceYes::Opened)
                 } else {
                     not_named.then_some(SinceYes::SourcesNotNamed)
@@ -308,30 +312,23 @@ impl Grant {
         }
     }
 
-    /// An entry and its secret open a value of `record`, and no yes of its entry and
-    /// origin names the two.
-    fn opens_more(&self, record: &EntrySends) -> bool {
-        record.opened_by.iter().any(|opening| {
-            !self.records.iter().any(|yes| {
-                yes.module == record.module
-                    && yes.entry == record.entry
-                    && yes.origin == record.origin
-                    && yes.opened_by.contains(opening)
-            })
-        })
-    }
-
     /// The stored records that take a value from the entry of `asked` and that [`give`]
-    /// keeps when it gets `seen`: their addresses can get a value of its new answer.
+    /// keeps when it gets `seen` and `now`: their addresses can get a value of its new
+    /// answer.
     #[must_use]
-    pub fn kept_takers(&self, asked: &EntrySends, seen: &[EntrySends]) -> Vec<EntrySends> {
+    pub fn kept_takers(
+        &self,
+        asked: &EntrySends,
+        seen: &[EntrySends],
+        now: &[EntrySends],
+    ) -> Vec<EntrySends> {
         let takes = |record: &EntrySends| {
             record.sources.iter().any(|source| {
                 matches!(source, SentSource::UrlEntry { module, entry, .. }
                     if *module == asked.module && *entry == asked.entry)
             })
         };
-        let mut kept = after_yes(self.records.clone(), seen);
+        let mut kept = after_yes(self.records.clone(), seen, now);
         kept.retain(|record| takes(record) && self.records.contains(record));
         kept
     }
@@ -548,10 +545,12 @@ impl Grant {
     }
 }
 
-/// Add the records `seen`, those that the person saw, to the yes of `folder`. `seen`
-/// names each origin of an entry that it holds: an older origin of that entry is removed,
-/// and so is an older fixed text. Each record has the hashes of its fixed text, as the
-/// list functions give it.
+/// Add the records `seen`, those that the person saw, to the yes of `folder`. `now` is
+/// each record that the pages of the folder have now; none of them is added.
+///
+/// For an entry that `seen` holds, an older origin and an older fixed text are removed. A
+/// stored record that covers one of `now` stays: another page with the same entry uses it.
+/// Each record has the hashes of its fixed text, as the list functions give it.
 ///
 /// # Errors
 ///
@@ -562,6 +561,7 @@ pub fn give(
     folder: &LiveFolder,
     _person: PersonAtTerminal,
     seen: &[EntrySends],
+    now: &[EntrySends],
 ) -> Result<(), TrustError> {
     if seen.len() > MAX_RECORDS {
         return Err(too_many_records());
@@ -581,7 +581,7 @@ pub fn give(
     if let Some(refused) = seen.iter().find_map(|record| never(record, &both)) {
         return Err(TrustError::Refused(refused));
     }
-    let records = after_yes(records, seen);
+    let records = after_yes(records, seen, now);
     if records.len() > MAX_RECORDS {
         return Err(too_many_records());
     }
@@ -599,9 +599,13 @@ pub fn give(
 }
 
 /// The records of a yes `records` after a yes to `seen`. An entry that `seen` holds keeps
-/// only a record of an origin, method and fixed text of `seen`, and a record that one of
-/// `seen` covers gives its place to it.
-fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySends> {
+/// a record of an origin, method and fixed text of `seen`, and a record that is in use by
+/// `now`. A record that one of `seen` covers gives its place to it.
+fn after_yes(
+    mut records: Vec<EntrySends>,
+    seen: &[EntrySends],
+    now: &[EntrySends],
+) -> Vec<EntrySends> {
     let same_entry = |a: &EntrySends, b: &EntrySends| a.module == b.module && a.entry == b.entry;
     records.retain(|old| {
         let mut named = seen.iter().filter(|new| same_entry(old, new)).peekable();
@@ -611,6 +615,7 @@ fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySend
                     && new.method == old.method
                     && new.fixed_text == old.fixed_text
             })
+            || in_use(old, now)
     });
     for new in seen {
         if !records.iter().any(|old| old.covers(new)) {
@@ -619,6 +624,21 @@ fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySend
         }
     }
     records
+}
+
+/// The stored record `yes` covers a record that a page has now.
+fn in_use(yes: &EntrySends, now: &[EntrySends]) -> bool {
+    now.iter().any(|record| yes.covers(record))
+}
+
+/// An entry and its secret open a value of `record`, and no yes of `older` with its origin
+/// names the two.
+fn opens_more(record: &EntrySends, older: &[&EntrySends]) -> bool {
+    record.opened_by.iter().any(|opening| {
+        !older
+            .iter()
+            .any(|yes| yes.origin == record.origin && yes.opened_by.contains(opening))
+    })
 }
 
 /// Remove the yes of `folder`.

@@ -124,7 +124,7 @@ fn allow(live: &Folder, name: &str) {
     let entry = live.path(&format!("_templates/{name}.mds"));
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&live.folder, person, &seen.unwrap()).unwrap();
+    give(&live.folder, person, &seen.unwrap(), &[]).unwrap();
 }
 
 /// A run with a list that does not name the address: a new start is its own error, with

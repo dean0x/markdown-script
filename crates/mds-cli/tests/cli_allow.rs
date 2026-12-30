@@ -176,7 +176,13 @@ fn a_secret_of_an_old_yes_says_how_to_remove_it() {
     let records = listed.remove(0).sends.unwrap().records;
     let keyed = records.iter().find(|record| record.entry == "k").unwrap();
     let keyed = keyed.clone().with_secrets(vec!["KEY".to_owned()]);
-    give(&live, PersonAtTerminal::stated_by_the_caller(), &[keyed]).unwrap();
+    give(
+        &live,
+        PersonAtTerminal::stated_by_the_caller(),
+        &[keyed],
+        &[],
+    )
+    .unwrap();
 
     let (code, text) = run(home.mds(&["allow", "notes"]));
     assert_eq!(code, Some(0), "{text}");
@@ -289,6 +295,58 @@ mod at_a_terminal {
             let origin = format!("http://127.0.0.1:{}", server.port);
             assert_eq!(home.allowed(), [origin], "{typed:?}");
         }
+    }
+
+    /// Two pages extend one base, and each reads its own file for a value of the shared
+    /// entry: a yes for one page keeps the yes of the other. Control: a yes that is taken
+    /// away while the question is open is not stored again for a page that the question
+    /// does not show.
+    #[test]
+    fn a_yes_for_one_page_keeps_the_yes_of_a_page_with_the_same_base() {
+        let home = Home::new();
+        home.put(
+            "_templates/_base.mds",
+            "---\ndata:\n  u: 'https://a.test/{{d.id}}'\n---\n@block body:\n{{u.id}}\n@end\n",
+        );
+        let page = |name: &str| {
+            home.put(&format!("{name}.json"), r#"{"id":"1"}"#);
+            home.template(
+                name,
+                &format!("---\ndata:\n  d: ../{name}.json\n---\n@extends \"./_base.mds\"\n"),
+            );
+        };
+        let asked = |name: &str| format!("_templates/{name}.mds, entry `u`");
+        let allow = || {
+            let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+            terminal.answer("y\n");
+            let (code, text) = terminal.run.finish();
+            assert_eq!(code, Some(0), "{text}");
+            text.replace('\r', "")
+        };
+        page("one");
+        allow();
+        page("two");
+        let text = allow();
+        assert!(text.contains(&asked("two")), "{text}");
+        assert!(!text.contains(&asked("one")), "{text}");
+        assert!(!text.contains("your yes:"), "{text}");
+        // Each page has its yes: nothing is asked.
+        let (code, text) = live_support::run(home.mds(&["allow", "notes"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(!text.contains(ALLOW), "{text}");
+
+        page("three");
+        let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+        terminal.run.wait("[y/N]");
+        let (code, text) = live_support::run(home.mds(&["allow", "notes", "--remove"]));
+        assert_eq!(code, Some(0), "{text}");
+        terminal.answer("y\n");
+        let (code, text) = terminal.run.finish();
+        assert_eq!(code, Some(0), "{text}");
+        let text = question_of(&home, "allow");
+        assert!(text.contains(&asked("one")), "{text}");
+        assert!(text.contains(&asked("two")), "{text}");
+        assert!(!text.contains(&asked("three")), "{text}");
     }
 
     /// After the yes, a person sees the command for each secret that is not set for its
@@ -683,7 +741,13 @@ fn another_source_of_the_choices_is_shown_again() {
         )
     };
     let (live, records) = listed_pass(&home, &pages("u.names"));
-    give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+    give(
+        &live,
+        PersonAtTerminal::stated_by_the_caller(),
+        &records,
+        &[],
+    )
+    .unwrap();
     home.template("pass", &pages("u.others"));
 
     let (code, text) = run(home.mds(&["allow", "notes"]));
@@ -703,7 +767,13 @@ fn yes_for_all(home: &Home) {
         .into_iter()
         .flat_map(|page| page.sends.unwrap().records)
         .collect();
-    give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+    give(
+        &live,
+        PersonAtTerminal::stated_by_the_caller(),
+        &records,
+        &[],
+    )
+    .unwrap();
 }
 
 /// The text of the question of `command`, which nothing can answer here.
@@ -944,6 +1014,7 @@ fn two_stored_requests_of_one_entry_give_one_line() {
         &home.live(),
         PersonAtTerminal::stated_by_the_caller(),
         &records,
+        &[],
     )
     .unwrap();
     home.template("pass", &with_u("other", ""));
@@ -991,11 +1062,11 @@ fn a_request_that_a_new_secret_opens_a_value_of_is_shown_again() {
     };
     let person = || PersonAtTerminal::stated_by_the_caller();
     let (live, plain) = records("");
-    give(&live, person(), &plain).unwrap();
+    give(&live, person(), &plain, &[]).unwrap();
 
     let (live, keyed) = records(", headers: {x-key: {secret: KEY, prefix: ''}}");
     let sender: Vec<_> = keyed.into_iter().filter(|one| one.entry == "k").collect();
-    give(&live, person(), &sender).unwrap();
+    give(&live, person(), &sender, &[]).unwrap();
 
     let (code, text) = run(home.mds(&["allow", "notes"]));
     assert_eq!(code, Some(2), "{text}");
@@ -1032,11 +1103,11 @@ fn a_second_source_with_the_same_secret_is_shown_again() {
     };
     let person = || PersonAtTerminal::stated_by_the_caller();
     let (live, plain) = records("");
-    give(&live, person(), &plain).unwrap();
+    give(&live, person(), &plain, &[]).unwrap();
 
     let (live, keyed) = records(", headers: {x-key: {secret: KEY, prefix: ''}}");
     let source: Vec<_> = keyed.into_iter().filter(|one| one.entry == "v").collect();
-    give(&live, person(), &source).unwrap();
+    give(&live, person(), &source, &[]).unwrap();
 
     let (code, text) = run(home.mds(&["allow", "notes"]));
     assert_eq!(code, Some(2), "{text}");

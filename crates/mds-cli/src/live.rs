@@ -273,7 +273,7 @@ fn open_state(
 fn allow(folder: &Folder, review: &Review, quiet: bool) -> Result<(), MdsError> {
     let live = open_state(folder, environment)?;
     let person = PersonAtTerminal::stated_by_the_caller();
-    trust::give(&live, person, &review.records()).map_err(failed)?;
+    trust::give(&live, person, &review.records(), review.now()).map_err(failed)?;
     if !quiet {
         ewriteln!("Allowed.");
     }

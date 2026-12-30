@@ -909,6 +909,7 @@ fn allow(folder: &Folder, pages: &[&str]) {
             &folder.folder,
             PersonAtTerminal::stated_by_the_caller(),
             &records,
+            &[],
         )
         .unwrap();
     }
@@ -1342,7 +1343,7 @@ fn entries(records: &[EntrySends]) -> Vec<&str> {
 /// Say yes to exactly what the question asks about.
 fn answer_yes(site: &Site) {
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&site.folder, person, &asked(site)).unwrap();
+    give(&site.folder, person, &asked(site), &[]).unwrap();
 }
 
 /// `u` asks `account`, with the secret `KEY` when `keyed`; `e` sends what `u` gives to
@@ -1406,7 +1407,7 @@ fn passes_a_value_on(taken_out: bool) {
     } else {
         // A yes for the request with the secret alone, as the question was before.
         let person = PersonAtTerminal::stated_by_the_caller();
-        give(&site.folder, person, &asked(&site)[..1]).unwrap();
+        give(&site.folder, person, &asked(&site)[..1], &[]).unwrap();
     }
 
     let roots = [account.root.clone(), other.root.clone()];
@@ -1457,7 +1458,7 @@ fn a_second_source_with_the_same_secret_sends_nothing_before_a_yes() {
     assert_eq!(entries(&asked_now), ["v", "e"]);
     // A yes for the source alone.
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&site.folder, person, &asked_now[..1]).unwrap();
+    give(&site.folder, person, &asked_now[..1], &[]).unwrap();
     let start = |site: &Site| {
         let roots = [account.root.clone(), other.root.clone()];
         let sender = move |policy| Fetcher::new(policy, &roots);
