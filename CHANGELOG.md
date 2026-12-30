@@ -7,11 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-30
+
+Start `mds` once for a folder. Then each program that reads the Markdown files of this folder gets fresh facts.
+Your editor, a search tool and your agent read these pages as ordinary files, with no setting and no plugin.
+Each live page says until when it is good, or on which day it was confirmed, so an old page does not look new.
+
+```bash
+npx @mdscript/mds start ./notes
+```
+
+The folder must exist. The command offers one example page, and it asks you before a page reads a network address.
+It keeps the pages current while its window is open. With `--autostart`, it starts by itself each time you sign in to the computer.
+See [live pages](docs/runtime.md).
+
+### Before you upgrade
+
+- Rspack with `cache: { type: 'persistent' }`: delete the cache folder one time after the upgrade. If you do not, a build can still give an old page. With webpack, you do nothing.
+- A webpack or Rspack loader with an `options` object now compiles its pages in each build and in each rebuild of a watch. A page with a `GET` address sends its request again each time.
+- `mds watch` now also stops cleanly on terminate and hang-up, for example when its terminal closes. It prints `Stopped watching.` and exits with code 0, as on Ctrl-C. If a script reads this exit code, expect 0. To keep the watcher after the terminal closes, start it with `nohup`, as before.
+
 ### Added
 
 - Live pages: `mds start ./notes` keeps the pages of a folder current. You write templates in `_templates/`, and each reader reads the pages as ordinary Markdown files. Each page says until when it is good, or on which day it was confirmed, and a stop writes on it that it is not kept current. A template reads a network address only after a yes of a person, and a change of the fixed text of a request needs a new yes. `mds read` prints one page or answers its question, `mds status` shows a folder, `mds allow` gives or takes away the yes, and `mds stop` stops it. With `--autostart`, a folder starts by itself after you restart the computer, when you sign in. See [live pages](docs/runtime.md) and the [CLI reference](docs/cli-reference.md#live-pages).
 - For Rust hosts: `list_sends_native_fs` and `list_sends_virtual_fs` name what each URL entry sends,
   and `NetworkPolicy::with_closed_list` refuses each other request. See [the closed list](spec.md#network-access).
+- For Rust hosts: an `EntrySends` record from `list_sends_native_fs` or `list_sends_virtual_fs` holds hashes of the fixed text of its request (`EntrySends::fixed_text`).
+  A closed list of these records refuses a request with other text in its address, query, headers or body. A record from `EntrySends::new` covers each fixed text.
 - For Rust hosts: a request gives its declared `cache` rule (`Request::declared_cache`). A compile
   result says if the page decides on data (`decides`) and which requests it used (`used_requests`).
   A condition or a `@for` list that reads data decides.
@@ -26,16 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `safe_line` gives the safe one-line form of a value, `header_end` gives the length of the header of a
   compiled page, and `Date::of_time` and `Date::start` go from a moment to its UTC day and back.
 
-### Changed
-
-- `mds watch` ends on terminate and hang-up, with the same stop as on Ctrl-C. With `nohup` it goes on, as before.
-- For Rust hosts: an `EntrySends` record from `list_sends_native_fs` or `list_sends_virtual_fs` holds hashes of the fixed text of its request (`EntrySends::fixed_text`). A closed list of these records now refuses a request with other text in its address, query, headers or body. A record from `EntrySends::new` covers each fixed text, as before.
-
 ### Fixed
 
 - With the cache on disk of webpack or Rspack, a page gets the new value of `vars` and the new answer of an address.
-  Before, a second build could give the old page. A page of a loader with an `options` object is now compiled in each build.
-  With the persistent cache of Rspack, delete the cache folder one time after the upgrade. webpack drops its old cache by itself.
+  Before, a second build could give the old page.
 
 ## [0.14.0] — 2026-12-29
 
@@ -2727,7 +2743,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/dean0x/markdown-script/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/dean0x/markdown-script/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/dean0x/markdown-script/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/dean0x/markdown-script/compare/v0.12.0...v0.13.0
