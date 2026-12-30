@@ -29,7 +29,7 @@ use crate::value::{check_number, Value, MAX_EXACT_INTEGER};
 const MAX_CALCULATION_INTEGER: u64 = MAX_EXACT_INTEGER - 1;
 
 /// Maximum call depth to prevent stack overflow from deeply nested calls.
-const MAX_CALL_DEPTH: usize = 128;
+pub(crate) const MAX_CALL_DEPTH: usize = 128;
 
 /// Maximum number of iterations allowed in a single @for loop.
 const MAX_LOOP_ITERATIONS: usize = 100_000;
@@ -69,6 +69,8 @@ pub(crate) struct EvalBudget {
     function_calls: usize,
     pub(crate) mem: MemBudget,
     pub(crate) today: Option<crate::Date>,
+    /// The compile took the built-in `today`.
+    pub(crate) read_today: bool,
     pub(crate) emitted_code: bool,
     code_site: CodeSite,
 }
@@ -1174,6 +1176,7 @@ fn resolve_var(name: &str, scope: &Scope, ctx: &mut EvalContext) -> Result<Slot,
         )
     })?;
     charge_literal(&mut ctx.budget.mem, 0)?;
+    ctx.budget.read_today = true;
     Ok(Slot::from(Value::Date(day)))
 }
 

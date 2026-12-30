@@ -1770,6 +1770,25 @@ host secrets. The core checks each request against it before the request leaves 
   `strict_origins_refuse_a_cross_origin_effect_request_before_any_send` in `cli_net.rs`, and
   'TP-104 (JS part, strict): a DELETE that uses a value of another origin fails before any send;
   control: the same origin sends once' in `packages/mds/__test__/net.spec.mjs`.
+- **Closed list (Rust hosts).** `list_sends_native_fs` and `list_sends_virtual_fs` name what
+  each URL entry sends, with no request: the declaring file, the entry, the origin, the method,
+  the secret names, and the source of each value in the URL, the headers and the body. A source
+  is a data file, a page collection, another URL entry, a question, a runtime value or a
+  frontmatter value with its file. A question says if its answer is free text (no choice list
+  and no `from:`), so a record of a question with choices does not cover free text. A value counts with each source that it comes from, also
+  through other entries. A policy with a closed list of these records
+  (`NetworkPolicy::with_closed_list`) refuses a request that no record covers with
+  `mds::network_denied` (`closed-list`), before any send and before a stored response is used.
+  It also refuses a redirect to an origin that no record of the entry names. A value with no
+  known source fails the same way.
+  A record from these list functions also holds a hash of each part of the fixed text of the
+  request (`FixedText`): the address (the URL up to the first `?`), the query, the headers and
+  the body, as the template declares them. Such a record covers only a request with the same
+  text. A record with no hashes (`EntrySends::new`) covers each fixed text.
+  A list only narrows the policy. A policy with no closed list does not change. The commands
+  of live pages (`mds start`) use a closed list. The other commands, Node and Python have
+  none. Tests:
+  `what_leaves.rs`.
 - **Narrowing.** A host can make a narrower policy from a wider one. Each item must permit no
   request that the wider list refuses, and the import opt-in can be on only when the wider
   policy has it. An IP address item with a port can open a refused address (below), so it needs
@@ -1816,6 +1835,33 @@ list`). Tests: `the_allow_list_check_refuses_another_host_port_or_scheme` in `po
 `crates/mds-fetch/tests/plain.rs`, 'TP-110 (napi part): a sender narrower than the step opens no
 connection, and the step fails at the allow list' in `crates/mds-napi/__test__/net.spec.mjs`, and
 'TP-110 (fetch)' and 'TP-110 (node)' in `packages/mds/__test__/net-transport.spec.mjs`.
+
+**Conditional send.** A Rust host that keeps an answer can ask the server if it changed
+(`Fetcher::send_conditional` of `mds-fetch`). The sender adds `If-None-Match` with the `etag` of
+the answer. The header is not part of the request identity. Only GET and HEAD have this send, and
+an effect method is refused before any send. The sender adds the header only for one entity tag of
+RFC 9110, weak or strong, of at most 1024 bytes, and only when the request has no `if-none-match`
+header of its own. All other rules of a send apply. A `304` to that header is "not modified": it
+gives the `cache-control` values and the new `etag`, and no response for a step compile. Tests:
+`crates/mds-fetch/tests/conditional.rs`.
+
+**Request window.** A Rust host that runs for a long time can give its driver a window in place of
+the run cap (`Driver::with_window` of `mds-fetch`), for example 600 requests in 10 minutes. The
+driver then counts the requests of the last period. A round over the limit sends nothing and leaves
+the count as it was. The refusal gives the time to wait (`Driver::try_reserve`). The default stays
+512 requests for one run. A host can ask how many requests it can count now (`Driver::room`).
+Tests: `the_window_refuses_one_over_the_limit_and_leaves_the_count`,
+`old_requests_leave_the_window_and_a_refusal_names_the_wait` and
+`a_driver_says_how_much_room_it_has_and_counts_nothing` in `crates/mds-fetch/tests/drive.rs`.
+
+**Given answers.** A Rust host can run a compile from the answers that it has
+(`Driver::drive_from` of `mds-fetch`). The driver sends nothing and writes to no store. The result
+is the finished compile, or the requests with no answer: all those of the first round with a gap.
+The core checks the policy, also the closed list, before it needs a request. The sender's allow
+list and method grant apply too. A request with no answer that has an effect method is an error.
+Tests: `the_policy_is_checked_before_a_given_answer_is_used` and
+`a_compile_from_given_answers_sends_nothing_and_names_what_is_missing` in
+`crates/mds-fetch/tests/drive.rs`.
 
 ##### Response cache
 
@@ -2087,8 +2133,8 @@ network access denied for data entries: "main.mds", entry "u", URL "https://api.
 ```
 
 The checks are `allow-list`, `import-opt-in`, `url-parser`, `redirect-check`,
-`secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build` and
-`reference-origin`. Each check has its own fixed help. A `response-check` refusal ends with the
+`secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build`,
+`reference-origin` and `closed-list`. Each check has its own fixed help. A `response-check` refusal ends with the
 secret name, as ` (secret "NAME")`. A transport failure gives `network error in <request>:
 <reason>`. The message never holds the expanded URL, a header value, a body byte, a secret
 value or response text (`layer_names_are_distinct_kebab_case_words` in `policy_tests.rs`,
@@ -3027,6 +3073,10 @@ Two base directories are possible:
 
 **`.git` and `.mdsroot` are not ordered relative to each other.** The rule is nearest-ancestor: whichever marker appears in the closest ancestor wins. A consequence: placing a `.mdsroot` in a subdirectory that is nearer to the input than an existing `.git` narrows the containment boundary — files above that `.mdsroot` but still inside the repository are then outside the project root, and imports to them are rejected.
 
+**Default root (Rust hosts).** A host can give `NativeFs` a default root
+(`NativeFs::with_default_root`). It is the project root only when the walk finds no marker and
+the starting directory is inside it. The CLI, Node and Python set none.
+
 **Marker, not configuration.** The contents of `.mdsroot` are never read. An empty file works; a directory named `.mdsroot` also works.
 
 **Depth limit.** The walk ascends at most 256 directory levels. If no marker is found within that range, the starting directory itself becomes the project root, silently.
@@ -3130,7 +3180,7 @@ and I/O failures are described below the table.
 | `mds::yaml` | Frontmatter YAML the parser refuses (syntax, duplicate keys, nesting beyond the parser's limits — §4.1), or a [reserved output key form error](#reserved-output-keys). Also, a syntax error in a YAML or JSON data file. For a data file, the message names the project-relative file and the entry, escaped, without source text. | resolver | 1 / 2 | all |
 | `mds::json` | Malformed JSON, or a non-object root, in `load_vars_str` and other JSON sites except data files | `mds-core` vars API | 1 / 2 | Rust, CLI |
 | `mds::data` | Invalid data declaration or a data value that violates the data rules, such as a duplicate key or a number outside the supported range. The message names the project-relative module and, where applicable, the entry and field. These labels are escaped. Resolver errors normally have no source span. A `parse_json()` error names the function instead of the module. In arithmetic or an order comparison, it can have a source span. | resolver, evaluator | 1 / 2 | CLI, Rust, napi, WASM, Python |
-| `mds::network_denied` | A compile needs a network data entry with no replay value. The message names the entries and their project-relative modules, escaped, with no source span; the help is the replay help. Also a step compile that refuses a request (§4.12 "Step compiles"): the message names the module, the entry, the URL as declared and the origin, escaped, then the check (`allow-list`, `import-opt-in`, `url-parser`, `redirect-check`, `secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build` or `reference-origin`) and its fixed reason, and a secret by name only. The help is fixed text for each check. The Rust constructor is `MdsError::network_refused`. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python |
+| `mds::network_denied` | A compile needs a network data entry with no replay value. The message names the entries and their project-relative modules, escaped, with no source span; the help is the replay help. Also a step compile that refuses a request (§4.12 "Step compiles"): the message names the module, the entry, the URL as declared and the origin, escaped, then the check (`allow-list`, `import-opt-in`, `url-parser`, `redirect-check`, `secret-binding`, `transport-address`, `response-check`, `method`, `repeated-build`, `reference-origin` or `closed-list`) and its fixed reason, and a secret by name only. The help is fixed text for each check. The Rust constructor is `MdsError::network_refused`. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python |
 | `mds::network` | A request of a network data entry failed in transport, or its answer has a status that is not 2xx and the entry has no status envelope (`the server answered with HTTP status <n>`). The message names the project-relative module, the entry, the URL as declared and the origin, escaped, with no source span. It never holds the expanded URL, a header value or a body. | resolver | 2 / 2 | CLI, Rust, napi, WASM, Python, `@mdscript/mds` |
 | `mds::invalid_vars` | `--vars` file is malformed JSON or not an object (`load_vars_file`) | `mds-core` vars API | 1 / 2 | CLI, Rust |
 | `mds::var_conflict` | Same key given to both `--set` and `--set-string`. Variant builds and `mds diff` also exit 1 before a compile. | CLI | 1 / 1 | CLI |
@@ -3311,12 +3361,17 @@ by the bindings and do not exist in `mds-core`.
 | `mds build [FILE\|DIR]` | Compile a template or directory. Select named variants with `--variant` or `--all-variants` (§7.2). Use `--manifest` to record the build or `--locked` to check it (§7.12). |
 | `mds diff <FILE> --variant <OLD> --variant <NEW>` | Compare the compiled outputs of two named variants (§7.13). |
 | `mds diff <FILE> --rev <OLD> --rev <NEW>` | Compare the compiled outputs of two Git revisions (§7.13). |
-| `mds watch [FILE\|DIR]` | Recompile on changes. Use `--ask` for questions. Use `mds build --today` if the page needs the UTC day. |
+| `mds watch [FILE\|DIR]` | Recompile on changes. Use `--ask` for questions. Use `mds build --today` if the page needs the UTC day. It ends on Ctrl-C, terminate and hang-up (`watch_ends_on_terminate_and_hang_up_as_on_ctrl_c`). When it starts with the hang-up ignored, as with `nohup`, it goes on after one (`watch_that_starts_with_the_hang_up_ignored_goes_on_after_one`). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
 | `mds init [FILENAME]` | Create a starter `.mds` file |
 | `mds cache clear [--cache-dir <DIR>]` | Remove recognized response cache entries |
+| `mds start [FOLDER] [--allow-net <ORIGINS>]` | Keep the pages of a live folder current until a stop. A live folder holds templates in `_templates/`, and `mds` keeps one page for each. |
+| `mds allow [FOLDER] [--remove]` | Give or take away the yes for the network addresses of a live folder |
+| `mds stop [FOLDER]` | Stop the program that keeps a live folder |
+| `mds status [FOLDER]` | Show what a live folder does, or one line for each live folder that this computer knows |
+| `mds read <PAGE> [--ask NAME=VALUE]` | Print one live page, or say why it has no good text |
 
 ### 7.2 `mds build`
 
@@ -3516,7 +3571,7 @@ Whichever route resolves it, an output that is the entry file itself is refused 
 
 **Checks at the write (#425).** `mds build` and `mds watch` refuse to write a compiled output or `.map` sidecar over an MDS module — a `.mds` file, or a `.md` file whose frontmatter declares `type: mds` (§10.2), either of which a template can import — nor over a file the run reads: the entry, the modules its compile imported, the data files its compile read (§4.12), the `--vars` file and the `mds.json` in force — and, in directory mode, also the `mds.json` nearest each source, the one `mds build <source>` would hold in force, which a directory run never reads but never writes over either (so `mds build .` refuses `sub/mds.mds`'s messages output `sub/mds.json` as `mds build sub/mds.mds` does). The inputs for this check also include pages and indexes the compile reads. In directory mode, this check uses the source's own inputs, the `--vars` file and the `mds.json` files named above. So `mds build chat.mds --vars chat.json`, whose messages output is `chat.json`, a messages template `chat.mds` whose data entry reads `./chat.json`, and `mds.mds` beside `mds.json` are refused (for data files: `build_never_writes_over_a_data_file_it_reads` in `crates/mds-cli/tests/cli_data.rs`, with the default output and with `-o`; `directory_build_never_writes_over_a_data_file_its_source_reads` in the same file, for a directory build; `watch_never_writes_over_a_data_file_its_entry_reads` in `crates/mds-cli/tests/cli_watch.rs`), as is `-o` naming a module the template imports and `-o` naming any `.mds` file, imported or not (only `-o` can name one: no other route ends in `.mds`). An output whose own frontmatter declares `type: mds` — a template that generates a module — is a module itself and may replace one: it rewrites its own output in `mds build` and `mds watch` alike, and replaces a module written by hand at its output path the same way. It is judged by its text, as the file at the output path is, and is still never written over a file the run reads. A generator can replace a module that another source of the same directory run imports. See [Directory build and watch read checks](#directory-build-and-watch-read-checks). Just before the rename (below), the file at the output path is looked at in the directory the write is in, without following a symlink. A regular `.mds` file there is a module by its name alone — mds-core imports any `.mds` file — and is never read. A regular `.md` file there (each extension taken in any case: on a case-insensitive volume `-o LIB.MD` names the file `lib.md`, and `-o LIB.MDS` the file `lib.mds`) is read as opened in that directory — on Unix from the descriptor the write walked to, never by path; on Windows by path — past its first line only when that line is a frontmatter fence, and then no further than the end of its frontmatter (the first `---` after it that begins a line — all the module check looks at), nor than 10 MiB: a fence that does not close by then is no module; one that cannot be read is refused (`cannot write <path>: cannot tell whether it is an MDS module: <cause>`, the read's cause last), since nothing tells it is no module. Any regular file there is compared with each file the run reads, looked up by its path at that moment, so a file an editor has replaced since it was read is the one compared: on Unix by device and inode, so a hard link to one of them is that file; on Windows, whose standard library gives no file index, by canonical path, so a hard link to one is another file there and is written over by the rename (the other name keeps its content); a target whose canonical path cannot be had, but that is not gone, is refused there with the cause, as a look that fails is on Unix. On Windows the file at the output path is judged by the name of the file it opens: Windows drops the dots and spaces a path's last component ends in, so `-o "lib.md."` and `-o "lib.md "` write `lib.md` and are judged as `lib.md`; an output whose file name holds a `:` — NTFS stream syntax, so `-o "lib.mds::$DATA"` names the file `lib.mds` itself and `-o "lib.md:x"` a stream of `lib.md` — is refused there before anything is written (`cannot write <path>: invalid filename`), as is any write, rewrite or removal of such a name (on Unix a `:` is an ordinary character). A module is refused `cannot write <path>: refusing to replace an MDS module (an output that declares type: mds is a generated module, and is rebuilt from its source)` — the way out, which an `mds::io` error has no help line of its own to carry, ends the cause — a file the run reads `cannot write <path>: refusing to replace a file this run reads` — `mds::io`, the path as its `Compiled to` line would name it — and the file is left as it is, with no temporary file left behind. The refusal comes at the write, after the directories the write needs have been made, and removes none: `-o nd/../lib.md`, with `nd` not there yet and `lib.md` a module or a file the run reads, is refused and leaves an empty `nd`, except on Windows, which resolves `..` in a path by its text, so that `nd` is never made (the entry's refusal, above, comes before any directory is made). `mds build` given a file exits 2; given a directory it goes on with the other sources and exits 2; `mds watch` reports the refusal at startup or on the rebuild, in file and directory mode, and keeps watching — a refused write is retried by the next rebuild of that source, and does not change how the session ends (§5 "Streams and I/O failures"). The refusal comes at the write, after the `-o` extension-mismatch warning, which is printed as before. An unmarked `.md` file does not count as a module at the write. The check errs toward keeping a file: a `.md` file whose frontmatter declares `type: mds` is refused even when no import could load it — its frontmatter is not valid YAML, its closing line is `----`, it is larger than the 10 MiB a module may be, or it is not valid UTF-8 (judged with each invalid byte replaced) — since it declares itself a module, and replacing it would lose it. A module or a file the run reads put at the output path in the instant between that look and the rename is replaced.
 
-**Output writing.** Compiled outputs and `.map` sidecars written by `mds build` and `mds watch`, `.mds` sources rewritten by `mds fmt` and `mds lint --fix`, and the starter file written by `mds init`, are written to a temporary file in the target's directory and then renamed over the target: on a local filesystem a crash or kill of the run, or a full disk, never leaves a truncated file behind (excepted, on a filesystem without hard links: `mds init` without `--force`, §7.6, and `mds watch`'s write of a source's output after a change of kind, below — each is written in place into a file created exclusively, which a crash or kill while it is written can leave partly written; a write that fails, a full disk included, removes that file again while its name is still the file it created). A network or FUSE filesystem can report a full disk only when the file is closed, which the write does not check: there a compiled output, a sidecar or the starter file — which are not synced (below) — can be renamed into place truncated. Every write is made below an **anchor** — the parent of a file argument or of `-o`, `--out-dir`, a directory argument's root, or, for `build.output_dir`, the directory that contains `mds.json` — which is resolved by path, so a symlinked anchor the user named is followed (a symlinked directory argument is refused before anything is written). The parent of a file argument or of `-o`, and a single file's `--out-dir`, are resolved as typed; a directory-mode `--out-dir`, and the entry's directory or the directory argument of `mds watch`, are resolved once, when the run starts, so a symlink among them is followed to where it pointed then. `mds watch` holds its out-dir — `--out-dir`, or `build.output_dir` below the directory that contains `mds.json` — to the directory it resolved at startup: before each write below it, the path as typed (for `build.output_dir`, the directory `mds.json` was reached by) is resolved again as the write would create it, and when it now leads to a different directory — a symlink on it retargeted, or the out-dir replaced by a link — the write is refused (`cannot write <path>: the output directory now resolves to a different directory; restart mds watch to follow it`), nothing is written, and watching continues (#160). The check goes by path, and so does the write's open of its anchor, so the check also finds the directory the write is anchored at — the out-dir, the nearest directory above it once it has been deleted (the out-dir is then created below that one without following a symlink), or, for `build.output_dir`, the directory that contains `mds.json`, below which `build.output_dir`'s own directories lie, where a link, one put in place of the out-dir included, is refused as below — and the write refuses an anchor it opens that is another directory, and one gone by then, which it does not make again, in the same words: on Unix it compares the directory it opened, so a link swapped onto the path between the check and the write is refused, not followed. A deleted out-dir is created again by the next write below it, and another directory made in its place is written into; neither holds the outputs the session wrote, so a rebuild writes its output there even when it has not changed (a directory made where the old one was can be taken for it: on Windows, which tells the two apart by their creation time alone, one made under the same name moments after the old one moved away, and on a Unix filesystem that keeps no birth time, one given the deleted directory's inode number). `build.output_dir` is the repository's, not a path the user typed: its own directories lie below the anchor. Nothing below the anchor is followed (#160): a directory between the anchor and the target that is a symlink — planted before the run, swapped in while it runs, or committed as `build.output_dir` — is refused, naming the file as the user knows it and, after the cause, that directory (`cannot write out/sub/x.md: refusing to follow a symlink at out/sub`), and so is a symlink at the target, live or dangling (`cannot write <path>: refusing to replace a symlink`); nothing is written through either, and the link is left in place. A symlink that appears at the target while the write runs is replaced by the rename, never written through. `mds build` and `mds watch` create a missing anchor, by path — one that is a symlink leading nowhere is reported as a missing directory, and nothing is created — and the directories below it; `mds fmt`, `mds lint --fix` and `mds init` create no directory. On Unix the walk below the anchor goes from one open directory to the next without following a symlink, and the temporary file is created, given a replaced file's permission bits (below) and renamed in the last one. On Linux each directory on the way, the anchor included, is opened for search alone, so a directory the user may write to and search but not list (mode `-wx`, a drop box) takes a write, as it did before #160; other Unix systems, which offer mds no such open, open each to read, so there such a directory refuses the write (`cannot write <path>: Permission denied (os error 13)`). **Windows residual:** Windows has no such walk in the standard library: each directory below the anchor is checked and refused when it is a symlink or a junction (another reparse point, such as a cloud-sync placeholder, is written to), and the write then goes by path, so a directory replaced by a link between that check and the write — by another process, during the write — is followed; the anchor `mds watch` checked is compared by path there, just before that walk, so a link swapped onto the out-dir's path after the comparison is followed too. Because the output is created as a sibling temporary file and renamed into place, the destination must be a regular-file path inside a writable directory: on Unix a device file such as `/dev/null`, a FIFO or a socket at the target is refused without being opened (`cannot write <path>: not a regular file`) and left in place — write to stdout instead — and a target that names a directory, an existing one or a path ending in a separator such as `-o dist/`, is refused, leaving nothing behind. Source rewrites (`fmt`, `lint --fix`) are additionally fsynced before the rename — on Apple platforms with a full flush of the drive's cache (`F_FULLFSYNC`), and with a plain `fsync` on a filesystem that refuses that, such as some network volumes — and on Unix their directory after it, where the filesystem can sync a directory (one that refuses it does not fail a rewrite that landed). A file argument's rewrite syncs its directory as it lands; a directory run — `mds fmt <dir>`, `mds lint --fix <dir>` — syncs each directory once, when it is past the last of its files there, and shows the `Formatted:` or `Fixed:` lines of the rewrites in it only after that sync, so a status line shown still means the rewrite is durable (§7.4, §7.5). A directory that cannot be synced otherwise — its sync fails, or it cannot be opened to read for it, as a directory the user may write to but not list cannot, so on Linux a rewrite there always comes to this — leaves the rewrite landed and said so: `<path> written, but its directory could not be synced: <cause>` is reported, `mds::io`, exit 2 — in place of the `Formatted:` or `Fixed:` line that names the file, for a file argument as in a directory run, once for each rewrite in that directory — and a directory run counts the file as what it now holds (#160). Compiled outputs, sidecars and the starter file rely on the rename alone — they are regenerable, and an unconditional fsync made directory-mode startup several times slower on macOS. Because the rename gives the target a new inode, a pre-existing target's hard links (other links keep the old content), ACLs, extended attributes, and owner/group are not preserved; permission bits are preserved on Unix — the read, write and execute bits alone, never a setuid, setgid or sticky bit, and only from a file the user running mds owns: a file another user owns, in a shared directory say, lends none, and the new file has the mode a new file is created with (`0666` narrowed by the umask) (#160). This is enforced for the CLI's write sites by `crates/mds-cli/tests/write_funnel.rs`. A write that fails is `mds::io`, exit 2 (#157), worded `cannot write <path>: <cause>` whichever step failed — an output directory that cannot be created included — with the path as the output's `Compiled to` line names it and the operating system's cause; so are the refusals above and a stale `.map` sidecar that cannot be read or removed. Output to stdout (`-o -`, or stdin input with no `-o`) is written and flushed at once: a reader that has gone away (a closed pipe) ends it without an error and the exit code stands; any other stdout failure is `mds::io`, exit 2.
+**Output writing.** Compiled outputs and `.map` sidecars written by `mds build` and `mds watch`, `.mds` sources rewritten by `mds fmt` and `mds lint --fix`, and the starter file written by `mds init`, are written to a temporary file in the target's directory and then renamed over the target: on a local filesystem a crash or kill of the run, or a full disk, never leaves a truncated file behind (excepted, on a filesystem without hard links: `mds init` without `--force`, §7.6, and `mds watch`'s write of a source's output after a change of kind, below — each is written in place into a file created exclusively, which a crash or kill while it is written can leave partly written; a write that fails, a full disk included, removes that file again while its name is still the file it created). A network or FUSE filesystem can report a full disk only when the file is closed, which the write does not check: there a compiled output, a sidecar or the starter file — which are not synced (below) — can be renamed into place truncated. Every write is made below an **anchor** — the parent of a file argument or of `-o`, `--out-dir`, a directory argument's root, or, for `build.output_dir`, the directory that contains `mds.json` — which is resolved by path, so a symlinked anchor the user named is followed (a symlinked directory argument is refused before anything is written). The parent of a file argument or of `-o`, and a single file's `--out-dir`, are resolved as typed; a directory-mode `--out-dir`, and the entry's directory or the directory argument of `mds watch`, are resolved once, when the run starts, so a symlink among them is followed to where it pointed then. `mds watch` holds its out-dir — `--out-dir`, or `build.output_dir` below the directory that contains `mds.json` — to the directory it resolved at startup: before each write below it, the path as typed (for `build.output_dir`, the directory `mds.json` was reached by) is resolved again as the write would create it, and when it now leads to a different directory — a symlink on it retargeted, or the out-dir replaced by a link — the write is refused (`cannot write <path>: the output directory now resolves to a different directory; restart mds watch to follow it`), nothing is written, and watching continues (#160). The check goes by path, and so does the write's open of its anchor, so the check also finds the directory the write is anchored at — the out-dir, the nearest directory above it once it has been deleted (the out-dir is then created below that one without following a symlink), or, for `build.output_dir`, the directory that contains `mds.json`, below which `build.output_dir`'s own directories lie, where a link, one put in place of the out-dir included, is refused as below — and the write refuses an anchor it opens that is another directory, and one gone by then, which it does not make again, in the same words: on Unix it compares the directory it opened, so a link swapped onto the path between the check and the write is refused, not followed. A deleted out-dir is created again by the next write below it, and another directory made in its place is written into; neither holds the outputs the session wrote, so a rebuild writes its output there even when it has not changed (a directory made where the old one was can be taken for it: on Windows, which tells the two apart by their creation time alone, one made under the same name moments after the old one moved away, and on a Unix filesystem that keeps no birth time, one given the deleted directory's inode number). `build.output_dir` is the repository's, not a path the user typed: its own directories lie below the anchor. Nothing below the anchor is followed (#160): a directory between the anchor and the target that is a symlink — planted before the run, swapped in while it runs, or committed as `build.output_dir` — is refused, naming the file as the user knows it and, after the cause, that directory (`cannot write out/sub/x.md: refusing to follow a symlink at out/sub`), and so is a symlink at the target, live or dangling (`cannot write <path>: refusing to replace a symlink`); nothing is written through either, and the link is left in place. A symlink that appears at the target while the write runs is replaced by the rename, never written through. `mds build` and `mds watch` create a missing anchor, by path — one that is a symlink leading nowhere is reported as a missing directory, and nothing is created — and the directories below it; `mds fmt`, `mds lint --fix` and `mds init` create no directory. On Unix the walk below the anchor goes from one open directory to the next without following a symlink, and the temporary file is created, given a replaced file's permission bits (below) and renamed in the last one. On Linux each directory on the way, the anchor included, is opened for search alone, so a directory the user may write to and search but not list (mode `-wx`, a drop box) takes a write, as it did before #160; other Unix systems, which offer mds no such open, open each to read, so there such a directory refuses the write (`cannot write <path>: Permission denied (os error 13)`). **Windows residual:** Windows has no such walk in the standard library: each directory below the anchor is checked and refused when it is a symlink or a junction (another reparse point, such as a cloud-sync placeholder, is written to), and the write then goes by path, so a directory replaced by a link between that check and the write — by another process, during the write — is followed; the anchor `mds watch` checked is compared by path there, just before that walk, so a link swapped onto the out-dir's path after the comparison is followed too. Because the output is created as a sibling temporary file and renamed into place, the destination must be a regular-file path inside a writable directory: on Unix a device file such as `/dev/null`, a FIFO or a socket at the target is refused without being opened (`cannot write <path>: not a regular file`) and left in place — write to stdout instead — and a target that names a directory, an existing one or a path ending in a separator such as `-o dist/`, is refused, leaving nothing behind. Source rewrites (`fmt`, `lint --fix`) are additionally fsynced before the rename — on Apple platforms with a full flush of the drive's cache (`F_FULLFSYNC`), and with a plain `fsync` on a filesystem that refuses that, such as some network volumes — and on Unix their directory after it, where the filesystem can sync a directory (one that refuses it does not fail a rewrite that landed). A file argument's rewrite syncs its directory as it lands; a directory run — `mds fmt <dir>`, `mds lint --fix <dir>` — syncs each directory once, when it is past the last of its files there, and shows the `Formatted:` or `Fixed:` lines of the rewrites in it only after that sync, so a status line shown still means the rewrite is durable (§7.4, §7.5). A directory that cannot be synced otherwise — its sync fails, or it cannot be opened to read for it, as a directory the user may write to but not list cannot, so on Linux a rewrite there always comes to this — leaves the rewrite landed and said so: `<path> written, but its directory could not be synced: <cause>` is reported, `mds::io`, exit 2 — in place of the `Formatted:` or `Fixed:` line that names the file, for a file argument as in a directory run, once for each rewrite in that directory — and a directory run counts the file as what it now holds (#160). Compiled outputs, sidecars and the starter file rely on the rename alone — they are regenerable, and an unconditional fsync made directory-mode startup several times slower on macOS. Because the rename gives the target a new inode, a pre-existing target's hard links (other links keep the old content), ACLs, extended attributes, and owner/group are not preserved; permission bits are preserved on Unix — the read, write and execute bits alone, never a setuid, setgid or sticky bit, and only from a file the user running mds owns: a file another user owns, in a shared directory say, lends none, and the new file has the mode a new file is created with (`0666` narrowed by the umask) (#160). This is enforced for the CLI's write sites by `crates/mds-cli/tests/write_funnel.rs` and `crates/mds-runtime/tests/write_funnel.rs`. A write that fails is `mds::io`, exit 2 (#157), worded `cannot write <path>: <cause>` whichever step failed — an output directory that cannot be created included — with the path as the output's `Compiled to` line names it and the operating system's cause; so are the refusals above and a stale `.map` sidecar that cannot be read or removed. Output to stdout (`-o -`, or stdin input with no `-o`) is written and flushed at once: a reader that has gone away (a closed pipe) ends it without an error and the exit code stands; any other stdout failure is `mds::io`, exit 2.
 
 #### Directory build and watch read checks
 
@@ -4238,17 +4293,20 @@ Maximum config file size: 1 MiB (1,048,576 bytes).
 The empty-directory rule for exit 1 does not apply to `mds build --locked`.
 It checks for removed outputs instead (§7.12, `a_removed_output_key_is_not_opened`).
 
-If more than one code applies to a batch run, the highest rank wins: `101 > 3 > 2 > 1 > 4 > 5 > 0`.
+If more than one code applies to a batch run, the highest rank wins: `101 > 3 > 2 > 1 > 8 > 7 > 6 > 4 > 5 > 0`.
 See `each_pair_of_exit_codes_gives_the_higher_rank` in `crates/mds-cli/src/output.rs`,
 `a_directory_output_read_failure_outranks_a_lock_difference` in `crates/mds-cli/tests/cli_lock.rs`,
 and `directory_template_error_outranks_a_budget_breach` in `crates/mds-cli/tests/cli_tokens.rs`.
 
-| Rank (7 is highest) | Code |
+| Rank (10 is highest) | Code |
 |---|---|
-| 7 | `101` |
-| 6 | `3` |
-| 5 | `2` |
-| 4 | `1` |
+| 10 | `101` |
+| 9 | `3` |
+| 8 | `2` |
+| 7 | `1` |
+| 6 | `8` |
+| 5 | `7` |
+| 4 | `6` |
 | 3 | `4` |
 | 2 | `5` |
 | 1 | `0` |
@@ -4274,11 +4332,38 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | `3` | Resource limit exceeded (stdin over 10 MiB included — changed in v0.5.0; previously exit 2); a source file over 10 MiB in every mode and format, a directory's entry included, unless its `mds.json` cannot load (§7.5) (changed in v0.5.0 for a directory under `--format human`; previously exit 2, #309); a `--vars` file over 10 MiB (changed in v0.5.0; previously exit 2, #309) |
 | `101` | Internal compiler error: a panic (§5 "Panics on the CLI", #389), or a failed memory-counter check (`mds::internal`, §5 "Compile memory budget") — wins over every other code |
 
+**`mds start`, `mds allow`, `mds stop`, `mds status`, `mds read`** (live pages):
+
+| Code | Command | Meaning | Test |
+|------|---------|---------|------|
+| `0` | `start` | A stop ended the run | `a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window` |
+| `0` | `start` | With `--autostart`: the folder starts by itself, also when it did before | `a_current_entry_is_switched_on_again_and_the_list_stays` |
+| `0` | `allow` | The yes is stored or removed, or nothing is new | `remove_takes_the_yes_and_needs_no_terminal` |
+| `0` | `stop` | The program stopped, or no program keeps the folder | `stop_with_no_program_says_so_and_makes_nothing` |
+| `0` | `status` | The status was read, also with a page that has an error or with no program | `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
+| `0` | `read` | The page is live or old, and its text is on standard output | `a_live_page_goes_to_standard_output_byte_for_byte_by_both_of_its_paths`, `an_old_page_is_given_with_exit_0` |
+| `1` | `start` | A second Ctrl-C at a terminal, 1 second or more after the first, ended the program at once; pages can then lack the stop text | `only_a_later_signal_at_a_terminal_ends_the_program_at_once` |
+| `1` | `allow` | A person said no | `each_other_answer_is_no` |
+| `1` | `read` | The template has an error, or the live folder has no such page | `a_template_with_an_error_exits_1` |
+| `2` | `start`, `allow` | A question with no terminal | `with_no_terminal_start_and_allow_print_the_question_and_change_nothing` |
+| `2` | `start`, `allow`, `stop` | A program of another version keeps the folder; for `start`, any program | `a_program_of_another_version_is_not_touched`, `a_second_start_names_the_first_and_changes_nothing` |
+| `2` | `start` | With `--autostart`: the folder does not start by itself, for example when a window keeps it or `--allow-net` is also given | `autostart_where_the_system_may_not_change_registers_nothing`, `a_window_keeps_the_folder_so_autostart_says_stop_it_first`, `autostart_with_a_list_of_addresses_is_wrong_use` |
+| `2` | `start` | With `--autostart`, a folder that the program keeps already: `mds` cannot check its entry, and the folder goes on | `autostart_on_a_folder_that_the_program_keeps_asks_about_its_entry_first` |
+| `2` | `stop` | The system refused to remove the entry of the start by itself, or on Windows `mds` cannot check that the task is there; the entry stays | `a_later_stop_tries_the_removal_again_and_does_not_hide_a_refusal`, `a_task_that_schtasks_does_not_show_is_not_taken_as_gone` |
+| `2` | `status` | The status could not be read | `a_program_of_another_version_is_shown_and_one_with_no_answer_exits_2` |
+| `2` | `read` | Wrong use, a path in no live folder, or a fault of the state folder | `wrong_use_and_a_path_in_no_live_folder_exit_2`, `a_fault_of_the_state_folder_exits_2` |
+| `6` | `read` | No answer now | `a_page_whose_source_gives_no_answer_exits_6`, `with_no_program_and_after_a_stop_read_exits_6_and_names_start` |
+| `7` | `read` | The page needs a yes, or a new start of its live folder | `a_page_that_needs_a_yes_exits_7`, `a_run_with_a_list_says_that_a_page_needs_a_new_start` |
+| `8` | `read` | The page needs a value | `a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers` |
+| `101` | `start` | Internal compiler error: a page panicked during the run | `a_page_that_panics_leaves_the_others_and_the_run_exits_101` |
+
+`mds read` writes to standard output only with exit code 0.
+
 The code-by-code classification behind these tables is the "Error Codes" registry in §5.
 
 ### 7.10 Path labels
 
-The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` and `mds init` that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. The table also lists the diff headers and the lock warning and help line. The warning and help line name no path. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
+The table lists lines of `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch`, `mds init` and of the commands of a live folder that name a path, the form each names it in, and the tests that pin that form (#390). A row marked **carve-out** names a path in another form than the lines beside it, for the reason it gives, and its tests pin that form as it stands. In each error and warning the table lists, the cause after the path — the operating system's, the file watcher's or tempfile's — names no path: one that carried a path is shown by its kind alone (`permission denied`), and the file watcher's without the paths it lists. The table also lists the diff headers and the lock warning and help line. The warning and help line name no path. A line the table does not list is outside it: among others, the refusals of a directory argument and of a symlink below a write's anchor (§7.2) and of a forbidden path character (§4.6), the errors that name `mds.json`, the source frame of a compile error `mds lint` reports, and `mds lint`'s `fix rejected:` and diagnostic-cap notices.
 
 The forms:
 
@@ -4338,6 +4423,13 @@ On Windows a `/` the user typed stays `/`, and the parts `mds` joins to it take 
 | `mds build`, `mds check`, `mds fmt`, `mds lint`, `mds watch` | auto-detection in a working directory that cannot be listed: `cannot read directory .: <reason>` | `.` | `auto_detection_in_a_working_directory_it_cannot_list_names_it_as_a_dot` |
 | `mds build` (Windows) | `Compiled to` and `Source map written to` below an `--out-dir` that exists | below `--out-dir` as typed, with no verbatim `\\?\` prefix | `compiled_to_and_map_lines_under_an_existing_out_dir_carry_no_verbatim_prefix`, `dir_build_out_dir_status_line_has_no_verbatim_prefix_on_windows` |
 | `mds watch` (Windows) | `Watching`, `Watching directory` and `Recompiled` | as typed, with no verbatim `\\?\` prefix | `watch_banner_and_recompiled_lines_carry_no_verbatim_prefix` |
+| `mds stop`, `mds status` | `no folder at <folder>` | as typed: `missing` | `a_folder_that_this_computer_does_not_know_is_said_and_nothing_is_made` |
+| `mds start` | the live pages and `LIVE.md` | below the folder as typed: `notes/plain.md` | `a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window` |
+| `mds status <folder>` | a page, `.ignore` and the page of a kept edit | below the folder as typed: `notes/in.md` | `each_state_of_a_page_and_each_note_of_a_folder_has_its_line`, `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
+| `mds status <folder>` | **carve-out:** the private file of a kept edit | its full path in the state folder, which no typed path leads to | `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
+| `mds status` | **carve-out:** each folder of the list, and a folder of the state folder that cannot be read | the full path: no argument names it | `with_no_folder_each_known_folder_has_one_line_by_path` |
+| `mds read` | the page at the start of each message, and in the command that answers a question | as typed: `notes/two.md`; in double quotes when it has a space | `a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers`, `the_printed_command_works_for_a_page_with_a_space_in_its_path` |
+| `mds read` | the folder in `mds start <folder>`, `mds allow <folder>` and `mds status <folder>` | the part of the typed path that is the folder: `notes`; `.` for a page named from inside it | `with_no_program_and_after_a_stop_read_exits_6_and_names_start`, `a_page_that_needs_a_yes_exits_7`, `wrong_use_and_a_path_in_no_live_folder_exit_2` |
 
 The `failed to watch` lines print only when the file watcher refuses a directory, which these tests have no way to make it do for a directory that exists, so their rule is pinned by a unit test of the function that names the directory — and `crates/mds-cli/tests/print_discipline.rs` checks that each of them names it through that function — and the cause after the colon by a unit test of the function that drops the paths the watcher lists. The `--vars` file's directory is pinned by a run as well, whole line and cause included, its bare-file-name arm on macOS only: its watcher refuses the empty path that stands for the working directory, where the Linux and Windows watchers watch the working directory instead. The case-variant row's test runs where the volume does not tell case apart (macOS by default), and each Windows row's tests on Windows only. `crates/mds-cli/tests/path_labels.rs` checks that every row cites at least one test, that each test the table cites is defined in exactly one file and not marked ignored, and that the table cites, row by row, the tests that file lists for it.
 
@@ -4704,6 +4796,268 @@ The integration tests are in [`cli_diff.rs`](crates/mds-cli/tests/cli_diff.rs) a
 [`cli_diff_rev.rs`](crates/mds-cli/tests/cli_diff_rev.rs). The Git unit tests are in [`git.rs`](crates/mds-cli/src/git.rs).
 The renderer and stream tests are in [`output.rs`](crates/mds-cli/src/output.rs).
 The shared compiler exit tests are in [`build.rs`](crates/mds-cli/src/build.rs).
+
+### 7.14 Live pages
+
+A live folder holds templates in `_templates/`. `mds start` keeps one page for each, in the folder,
+and `mds read` gives one page. [Live pages](docs/runtime.md) describes their use, and the
+[CLI reference](docs/cli-reference.md#live-pages) gives the flags. The exit codes are in §7.9.
+`mds` asks before a template reads a network address: see "Replay and network access" in §4.12.
+
+**Templates and pages.** A `.mds` file below `_templates` gives the page with the same path and the
+ending `.md`: `_templates/ops/deploy.mds` gives `ops/deploy.md`. A file whose name starts with `_`
+is a part for imports, as in `mds build`. No link is followed. A folder of templates that can not
+be read takes no page: each of its pages says that it has no answer, and it goes only when its
+template is not there (`a_folder_of_templates_that_can_not_be_read_takes_no_page`,
+`a_template_that_is_deleted_in_a_scan_that_is_not_complete_takes_its_page`). A name that can not be a page is
+named with its reason (`a_name_that_can_not_be_a_page_is_refused_with_its_reason`). A template with
+one question and a list of choices gives a list page and one answer page for each choice, in a
+folder with the name of the page. A choice gets an answer page if it has 1 to 64 of `a-z`, `0-9`,
+`_` and `-`, starts with a letter or a digit, and is no device name of Windows (`con`, `prn`,
+`aux`, `nul`, `com1` to `com9`, `lpt1` to `lpt9`)
+(`a_name_that_is_not_safe_in_a_file_name_has_no_page`). Each other template with a question gives one file
+with no answer (`a_page_with_two_questions_or_free_text_is_one_file_with_no_answer`). A live page
+can not have an output of messages (`an_output_of_messages_is_refused`). A page that decides can not
+use `cache: forever`. A folder has at most 2,000 pages, answer pages included, so a folder at this
+limit gets no more answer pages (`a_folder_has_at_most_2000_pages_with_its_answer_pages`).
+
+**Files.** A page file holds the header of the template, a notice, the text and the last line
+`<!-- live page, made by mds start from <template> -->`
+(`the_notice_stands_after_the_header_under_the_first_heading_or_at_the_top`). `mds` does not
+replace a file of a person, and it keeps a copy of an edit of a live page
+(`an_edited_page_is_kept_and_written_again`). It keeps the last 10 edits of a page, each of at most
+10 MiB (`an_edit_that_is_saved_again_is_the_newest_one`,
+`an_edit_that_is_too_large_to_keep_is_not_written_over`). When a template goes, `mds` removes its page only
+while the file has the text that `mds` wrote or the last line of a live page; an edit is kept first.
+Each other file at that name stays, and its name leaves the exclude file
+(`a_template_that_a_person_moves_to_the_name_of_its_page_stays`,
+`a_file_that_a_person_gave_to_git_stays_and_leaves_the_block`). A file with that last line and no
+record, as after a move of the folder, stays too, and the reason says that `mds` has no record of it
+(`after_a_move_of_the_folder_a_page_says_that_mds_has_no_record_of_it`), and Git does not report it
+(`a_page_with_no_record_is_refused_and_git_does_not_report_it`). In a Git repository, it names its pages in the exclude
+file, and it does not write a page that Git tracks
+(`git_reports_only_live_md_and_the_templates_during_a_run_and_after_the_stop`,
+`a_tracked_page_is_refused_also_after_a_branch_switch_and_keeps_its_bytes`). It writes the exclude
+file only when the common folder of the repository is in the work tree, or names that work tree
+as for a linked worktree or a submodule, and when `info` in it is not a link
+(`each_repository_of_the_folder_itself_ignores_its_pages`,
+`a_git_file_that_names_another_repository_writes_nothing_there`,
+`an_info_folder_that_is_a_link_is_not_written_through`). Else it writes no page, and the start
+stops. A repository with its Git folder outside the project is accepted once `core.worktree` names
+the work tree (`a_git_folder_outside_the_project_is_accepted_once_it_names_the_work_tree`).
+
+**Time.** A page *decides* when it has a question, or when an `@if` or `@elseif` condition or an
+`@for` list reads data. A page that decides names an end time. The end is the first of: the end of
+the `cache` time of each value from an address; 10 minutes after the last read of its local files;
+the next midnight (UTC), if it reads `today`. The 10 minutes count when the page reads a local file
+or lists a folder besides its template. They also count when the page has no value from an address
+and does not read `today`. `mds` then makes the page again from its files after 8 minutes, which
+sends no request for a value that is still good. A list page and the pages of its answers follow
+the same rule. Each other page names the day of its last good check. `mds` sees a change of a file
+in about 2 seconds or less
+(`a_page_with_only_local_data_ends_ten_minutes_after_the_last_read`,
+`a_long_cache_does_not_keep_a_local_file_past_its_ten_minutes`,
+`a_page_with_only_an_address_keeps_the_end_of_the_address`,
+`a_listed_folder_with_no_page_is_local_data_too`,
+`a_long_cache_does_not_keep_the_local_file_of_a_list_past_its_ten_minutes`,
+`a_list_from_an_address_with_a_local_file_ends_ten_minutes_after_the_last_read`,
+`a_list_from_an_address_with_only_its_template_keeps_the_end_of_the_address`).
+
+**Which pages a change makes again.** A change of a file makes a page again when the last compile
+of the page read the file, or looked for it and did not find it, or listed its folder. The template
+of the page always counts. The same rule holds in each state of the page: good, with an error, with
+no value, with a list, refused or waiting for a yes. Thus a file in `_templates` that no page reads,
+such as a swap file of an editor, makes no compile
+(`pages_that_wait_for_a_yes_are_not_made_again_by_a_file_that_none_reads`,
+`a_change_of_a_file_that_a_page_read_makes_it_again_in_each_state`,
+`a_missing_file_that_is_made_later_heals_the_page_also_in_a_new_folder`,
+`a_new_file_in_a_listed_folder_heals_a_page_with_an_error`,
+`a_new_entry_of_a_listed_folder_that_a_host_tells_makes_the_page_again`,
+`a_page_that_panicked_is_made_again_by_a_file_that_it_read`,
+`a_file_at_the_name_of_a_removed_live_page_heals_the_page_that_read_it`). A compile that could not
+start read nothing, so each change tries it again. A compile that could not read a file, or passed a
+limit, is tried again at each change too, because another file can be the cause
+(`a_page_with_a_read_error_is_tried_again_at_each_change`). A page whose compile ended the program
+keeps its own rule.
+
+**A change while a page is made.** A page with a value can need more than one round of a compile.
+A change during these rounds starts them again only when they read the changed file. A round that
+still runs says what it read at its end, so `mds` compares each result with the changes first. It
+never shows a result that read a changed file, because such a result can mix an old file with a new
+one. It then makes the page again at once. A round that did not start yet takes the new files
+(`a_file_that_no_round_reads_does_not_start_the_rounds_again`,
+`a_result_that_read_a_changed_file_is_never_shown`,
+`a_file_that_an_earlier_round_read_changes_and_no_text_mixes_old_and_new`,
+`a_change_of_a_read_file_does_not_wait_for_the_value_of_the_old_rounds`,
+`a_change_before_the_first_round_starts_adds_no_round`,
+`a_replaced_round_shows_nothing_when_a_file_changed_since_it_started`). A new yes, a clock that
+jumps, a pause and another template of a page start the page again as before.
+
+**Page texts.** A notice holds no text from a source. `<source>` names an entry and its origin, the
+local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
+
+| State | Notice |
+|---|---|
+| current, decides | `Valid until <time>. If it is later now, or you can not get the time (date -u), do not act on this page. Read it again; if it is still too old, tell a person that the MDS engine does not run.` |
+| current, does not decide | `Confirmed on <day> (UTC). If that is not today or yesterday, the MDS engine does not run and this page can be old. LIVE.md says how a person starts it.` |
+| old | `OLD: <source> gives no answer since <time>. The value below is from <time>.` |
+| old, the source was not asked | `OLD: <source>: <reason>, since <time>. The value below is from <time>.` |
+| no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
+| waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
+| waits for a new start | `This page waits for a new start of its live folder by the owner of this computer. Do not start it for them.` |
+| template with an error | `No answer now. The template of this page has an error (<code>, line <n>), since <time>. Do not use an earlier copy. mds read shows the error.` |
+| needs a value | ``This page has the question `<name>`. This file holds no answer. Run this command to read one answer: `<command>` `` |
+| choice left the list | ``No answer now. `<choice>` is no longer in the list of `<question>`, since <time>. Do not use an earlier copy.`` |
+| stopped, keeps its text | `NOT LIVE since <time>: the engine stopped. This page can be old. LIVE.md says how a person starts it.` |
+| stopped, keeps no text | `No answer now. The engine stopped, since <time>. Do not use an earlier copy. LIVE.md says how a person starts it.` |
+
+The day line starts with `Values were at most <age> old at the last check.` when the page has a value
+from an address, and with `Some values are read one time and not checked again.` for
+`cache: forever`. A page that read `today` says `If that is not today`. A page that waits for a yes
+and keeps its text adds `OLD: The value below is from <time>. It gets no new value before the yes.`
+A page that waits for a new start ends this line with `before the new start.`
+
+A page that does not decide keeps its last good text when a source gives no answer, if each of its
+requests had an answer before. When one had none, the page says that it has no answer
+(`a_value_that_was_never_there_gives_no_answer_and_comes_back`). A page that
+decides keeps none. `on_fault: old` or `on_fault: no_answer` changes this. A template with an error
+gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`).
+
+**The error of a template.** `mds read` prints the notice line and then the error, also for an
+answer on demand (`a_template_with_an_error_exits_1`). `mds status` names no answer page, because
+its name holds a value. The line of the list page says how many of its answer pages have an error
+(`the_line_of_a_list_counts_its_answer_pages_with_an_error`). The list says of an answer page that
+was not written that `mds status` shows why, if it names it
+(`a_list_does_not_send_a_reader_to_the_status_for_a_page_that_it_may_not_name`).
+
+`mds` did not ask the source when `<reason>` is one of these:
+
+| Reason | When |
+|---|---|
+| `the yes of this folder can not be read now` | The system can not read the stored yes. |
+| `the folder sent too many requests` | The request window of the folder has no room. |
+
+**One address with and without the envelope.** Two pages of a folder can read one address, one
+with `envelope: true` and one without it. One request serves both. `mds` keeps an answer that one
+of the two forms can read (`an_answer_is_judged_for_each_form_that_an_entry_reads`). With the
+envelope, an error status is a value. The page without it gets no answer, with the reason `the
+server answered with HTTP status <n>`, and `mds read` gives exit code 6. When that page showed a
+good value, it keeps the value by the rules for a source that gives no answer
+(`an_error_status_is_a_value_with_the_envelope_and_no_answer_without_it`). With `cache: forever`,
+`mds` asks again for an error status that a page can not read, as for a `cache` of 10 minutes
+(`a_status_that_a_page_can_not_read_is_asked_for_again_also_with_no_end`).
+
+**Waits after a fault.** A server that gives no answer, or answers with status 408, 429 or 500 to
+599, gets no request for 5 seconds, then twice as long after each such fault in a row, at most 15
+minutes (`the_wait_after_a_fault_doubles_up_to_15_minutes`). A longer `Retry-After`, at most 24
+hours, is used instead. A shorter one does not make the wait shorter
+(`a_broken_server_with_no_wait_leaves_requests_for_the_other_values`). A value with any fault
+waits in the same steps before its own next request. When a page with `envelope: true` reads such a
+status, it is a value and no fault: only a `Retry-After` stops the server then
+(`with_the_envelope_an_error_status_is_a_value_and_a_429_or_503_still_stops_the_origin`), so the
+page stays current while the server is down
+(`a_page_with_the_envelope_stays_current_while_its_server_is_down`).
+
+**A clock that jumps.** After a sleep or a clock that was set forward, `mds` makes each page again
+from its files and asks only for the values that are due by the clock
+(`a_jump_forward_asks_for_no_value_that_is_still_good`). After a clock that was set back, it asks
+for each value (`a_clock_that_goes_back_asks_for_each_value`).
+
+**More values than requests.** A folder sends at most 600 requests in 10 minutes. When more values
+are due than the window has room for, the value whose turn came first goes first, so each value
+gets its turn (`with_more_values_than_requests_each_value_gets_its_turn`). A value that waits for
+room can end. Its page then says that the folder sent too many requests, and not that the source
+gives no answer (`a_page_whose_values_ended_with_no_room_says_so`). While the values of the folder
+need more requests than the limit permits, `mds status` says so, and that a longer `cache:` helps
+(`the_status_says_that_the_values_need_more_requests_than_the_limit`).
+
+**A compile that can not start.** Before each compile, `mds` writes a private note of it. When it
+can not write the note, for example on a full disk, it makes no compile, and this is no error of the
+template. The page keeps its text and its end. Its error in the status says why, and that `mds`
+tries again; an error that the page had stays. `mds` tries again after 5 seconds, then after two
+times as long each time, at most 5 minutes. A change of a file, of a value or of the yes tries
+again before that. The new try reads the files again. While the page waits, it gets no new day. A
+reader of an answer on demand gets the reason at once
+(`a_page_whose_compile_can_not_start_keeps_its_text_and_is_made_later`,
+`the_wait_for_a_compile_that_can_not_start_grows_to_five_minutes`,
+`a_change_of_a_file_tries_a_compile_that_could_not_start`,
+`a_page_that_waited_is_made_with_the_files_of_the_new_try`,
+`a_page_that_decides_ends_at_its_end_while_its_compile_can_not_start`,
+`a_page_that_does_not_decide_gets_no_new_day_while_its_compile_can_not_start`,
+`an_error_that_a_page_has_not_said_stays_while_its_compile_can_not_start`,
+`an_answer_whose_compile_can_not_start_says_why_at_once`).
+
+**The yes and each request.** `mds` reads the stored yes before each request and again when the
+answer comes. To give a stored value to a page, it does not read the yes. A running program sees a
+changed yes at its next look, in about 2 seconds or less, and a page can show a stored value until
+then (`a_yes_removed_after_a_stored_answer_was_given_sends_nothing`). A yes that is not there, is
+damaged or is of another folder is no yes. When the system can not read the yes (for example too
+many open files, no right or an input or output error), `mds` sends no request, keeps no answer and
+forgets nothing. It tries again by itself
+(`a_yes_that_can_not_be_read_for_a_moment_stops_no_refresh`). Then `mds allow` stores nothing, so
+no record is lost (`a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read`).
+The yes is for what the question showed: a template that changes while the question is open gets no
+yes for its new text (`a_template_that_changes_while_the_question_is_open_gets_no_yes`,
+`a_template_that_changes_at_the_question_of_start_waits_for_a_yes`).
+A live page can not get a secret. A page that needs one has an error of its template, and it waits
+for no yes and no new start (`a_page_with_a_secret_waits_for_no_person_and_names_the_secret`).
+
+**A run with a list.** A run with `--allow-net` does not read the stored yes. It permits only what
+the templates read at its start. A page that needs more, after a new template, a new entry or a new
+address, waits for a new start of the live folder
+(`a_run_with_a_list_says_that_a_page_needs_a_new_start`,
+`only_a_run_with_a_list_that_names_an_address_needs_a_new_start`,
+`a_page_that_waits_for_a_new_start_keeps_its_last_text`). `mds allow` then says that the yes, or its
+removal, counts from the next start without `--allow-net`
+(`during_a_run_with_a_list_allow_says_that_the_yes_counts_later`).
+
+**Redirects.** A live page follows a redirect only on the same address (origin)
+(`a_redirect_that_turns_back_never_shows_the_old_target`). Each other redirect is a fault of the
+source. For a page with no answer, the status and the window of the program name the origin of its
+target and say to write the final address in the template. No page file names it
+(`a_redirect_to_another_address_names_its_origin_in_the_status_alone`,
+`a_redirect_to_another_address_is_named_in_the_window_and_in_the_status`).
+
+**A start that fails.** A start can fail after it made pages, when the system gives no thread for
+the address. It then leaves what a stop leaves: the pages get their stop texts, `.ignore` goes when
+it is ours, no thread of the folder runs on, and the folder is free for a new start at once
+(`a_start_that_fails_at_its_last_step_leaves_what_a_stop_leaves`). A stop and the end of the run
+do this work one time (`a_drop_after_a_stop_writes_nothing_again`).
+
+**The kept text.** A page that waits for a yes can show its last good text, also in a later run.
+`mds` keeps that text in its state folder, with no sync. For a page with an address it saves the
+text after each change. For a page with no address it saves the text only when the page starts to
+wait for a yes, and at a stop
+(`a_change_of_a_shared_file_writes_no_kept_text_of_a_page_with_no_address`,
+`a_change_while_nothing_runs_keeps_the_last_text`). When the text of such a page changes, `mds`
+removes an older one, so it does not come back
+(`an_old_kept_text_of_a_page_with_no_address_goes_when_the_text_changes`). A kill can thus lose the
+kept text of a page with no address, and a crash or a loss of power can lose each one. A file that is
+cut, empty or holds zeros is no kept text (`a_cut_or_zeroed_kept_text_is_no_text`).
+
+**Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
+stop texts. A start with the hang-up ignored, as with `nohup`, goes on after one
+(`a_start_with_the_hang_up_ignored_goes_on_after_one`). A kill, a crash or a loss of power writes none. A stop names each page that got no stop
+text and whose file a reader can still take as current: a page that it can not write, and a file
+with the last line of a live page that `mds` has no record of
+(`a_stop_names_each_page_that_got_no_stop_text`,
+`a_stop_names_an_old_page_with_no_record_and_no_file_of_a_person`). It names no file of a person,
+no page with no file and no answer on demand
+(`a_stop_does_not_name_a_file_of_a_person_at_the_name_of_a_recorded_page`). A moved or removed
+folder gets no stop text, and the stop waits for none of its pages
+(`a_stop_of_a_moved_folder_names_the_pages_that_got_no_stop_text`,
+`a_stop_of_a_paused_folder_waits_for_no_page`). A window then says that in one sentence. When no
+page got the stop text, the window says so
+(`a_stop_of_a_moved_folder_says_in_one_sentence_that_no_page_got_the_stop_text`,
+`a_stop_that_wrote_no_page_says_that_no_page_got_the_stop_text`). When no program keeps the folder
+any more, `mds stop` also takes out of the exclude file each name whose file is not a live page, also
+when no program ran before it (`a_stop_frees_the_name_of_a_file_that_is_no_live_page`). A file that
+can not be read keeps its name (`a_stop_keeps_the_name_of_a_page_that_can_not_be_read`). An
+exclude file with no block is not written. A failure prints one sentence and keeps the exit code
+(`a_stop_is_good_when_the_exclude_file_is_not_its_to_write`).
+
+**Address.** While a program keeps a folder, it listens on `127.0.0.1`, on a random port, with a
+random path. Both are in the state folder. It only reads. `mds read` and `mds status` use it.
 
 ---
 

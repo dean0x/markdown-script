@@ -1,0 +1,50 @@
+[package]
+name = "mds-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "MDS (Markdown Script) compiler — live pages and safe file writes of the mds command (no public API)"
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["filesystem", "template-engine"]
+
+# The command line's file writer and private state. mds-core and mds-wasm never depend on this crate:
+# `crates/mds-core/tests/supply_chain.rs` fails if they do.
+[dependencies]
+mds = { package = "mds-core", path = "../mds-core", version = "0.14.0" }
+# The one sender: a live folder asks it for a new value.
+mds-fetch = { path = "../mds-fetch", version = "0.14.0" }
+# The random part of the address of a live folder.
+ring = { workspace = true }
+# The events of the file watch, which `mds watch` and a live folder read the same way.
+notify = { workspace = true }
+# The records of the state folder.
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+# The home folder of the account, which no variable gives.
+libc = { workspace = true }
+
+# The Windows arm of the writer makes its temporary file with tempfile; the unix arm
+# uses rustix and needs none.
+[target.'cfg(windows)'.dependencies]
+tempfile = { workspace = true }
+# The start by itself: the folders and the name of the account, and the console window.
+# `src/autostart/windows.rs`.
+windows-sys = { workspace = true, features = [
+  "Win32_Security_Authentication_Identity",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_SystemInformation",
+  "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+# The test server of a request with a secret speaks TLS, with its own certificate.
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tempfile = { workspace = true }

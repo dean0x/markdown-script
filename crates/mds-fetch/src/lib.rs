@@ -3,11 +3,12 @@
 //! [`Fetcher`] sends each [`mds::Request`] of a step compile and gives the
 //! [`mds::Response`] that the host adds to the [`mds::FetchState`] of the next step.
 //! [`Driver`] runs the step compiles of one run to the end over the sender, under the run
-//! cap, one deadline per compile and the body share of each send; in a repeated build it
-//! keeps the session record of the effect requests that may have reached the server.
-//! [`send_round`] sends
-//! one round for a host that runs its own loop. This crate holds the HTTP, TLS and root
-//! list crates, so `mds-core` and `mds-wasm` depend on none of them.
+//! cap (or a window, [`Driver::with_window`]), one deadline per compile and the body share
+//! of each send; in a repeated build it keeps the session record of the effect requests
+//! that may have reached the server. [`Driver::drive_from`] reads the answers that the
+//! host has and sends nothing. [`send_round`] sends one round for a host that runs its
+//! own loop. This crate holds the HTTP, TLS and root list crates, so `mds-core` and
+//! `mds-wasm` depend on none of them.
 //!
 //! The sender keeps these rules:
 //! - It checks the origin of each request against its own allow list with
@@ -26,6 +27,8 @@
 //! - It follows no redirect. A redirect answer goes back to the core, which checks
 //!   each hop. An effect request follows none.
 //! - It sends each request once, with no retry.
+//! - [`Fetcher::send_conditional`] adds `If-None-Match` to a GET or a HEAD request from
+//!   an `etag` that the host kept. A 304 to that condition is [`Conditional::NotModified`].
 //! - It uses no proxy. The agent has no proxy setting, and its connector chain has no
 //!   proxy connector, so a proxy environment variable has no effect.
 //! - It looks up a host name once per request, checks every address of the answer with
@@ -52,13 +55,15 @@ mod resolve;
 mod send;
 mod store;
 mod tls;
+mod window;
 
-pub use drive::{add_group, body_share, send_round, send_round_tracked, Driver};
+pub use drive::{add_group, body_share, send_round, send_round_tracked, Driven, Driver};
 pub use resolve::{Lookup, SystemLookup};
 pub use rustls::pki_types::CertificateDer;
-pub use send::{Delivery, Fetcher};
+pub use send::{Conditional, Delivery, Fetcher, NotModified};
 pub use store::ResponseStore;
 pub use tls::parse_pem_roots;
+pub use window::ReserveRefused;
 
 /// Why the sender can not start. The message is fixed text and holds no input.
 ///

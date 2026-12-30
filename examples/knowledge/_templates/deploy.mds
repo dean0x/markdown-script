@@ -1,0 +1,13 @@
+---
+data:
+  release: ./release.yaml
+---
+# Deploy
+
+@if release.freeze:
+A deploy freeze is on. Do not deploy.
+@else:
+No deploy freeze is on. You can deploy.
+@end
+
+{{release.note}}

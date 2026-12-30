@@ -1272,3 +1272,20 @@ pub fn header_value<'h>(head: &'h str, name: &str) -> Option<&'h str> {
         key.eq_ignore_ascii_case(name).then(|| value.trim())
     })
 }
+
+/// Start `command` with the hang-up ignored, as `nohup` does.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn ignore_hang_up(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: between the fork and the start of the program, the closure makes only a call
+    // that is safe in a signal handler, and it takes no memory.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}

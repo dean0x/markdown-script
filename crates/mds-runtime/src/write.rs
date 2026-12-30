@@ -7,8 +7,8 @@
 //! files, [`write_over_own`] for an `mds watch` output after its source's change of kind
 //! (#227, #160) — and every file it removes, through [`remove_proven`]. A debug build also
 //! writes, by path and outside it, the readiness marker `mds watch` creates for the test
-//! suite (`MDS_TEST_READY`). `tests/write_funnel.rs` keeps it the only one, that marker's
-//! module aside.
+//! suite (`MDS_TEST_READY`). `tests/write_funnel.rs`, here and in the command line, keeps it
+//! the only one, that marker's module aside.
 //!
 //! # Replace by rename
 //!
@@ -121,7 +121,7 @@
 //! input is another path, and is written over by the rename; a target whose canonical
 //! path cannot be had, but that is not gone, is refused, as a look that fails is on unix.
 //! A name holding a `:`, stream syntax there — `lib.mds::$DATA` is `lib.mds` itself — is
-//! refused on Windows before anything is opened ([`names_a_stream`]).
+//! refused on Windows before anything is opened (`names_a_stream`).
 //!
 //! # Over the caller's own file, or as a new one (#160)
 //!
@@ -177,7 +177,129 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::output::{io_cause, safe_inline, safe_path, WriteTarget};
+use crate::text::{io_cause, safe_inline, safe_path};
+
+/// One file the CLI writes, in the two forms fixed where its location is resolved —
+/// `output_path_for` in directory mode, `resolve_output_path_for_kind` for a single
+/// file (#390) — and the anchor its write resolves by path (#160).
+///
+/// `path` is where the bytes go. `shown` is the same file as the user named it: the path
+/// as typed, or the part below a directory they named — the directory argument,
+/// `--out-dir`, or the directory `mds.json` was reached by — joined to that directory as
+/// typed. A status line, a message the caller writes itself, and the error
+/// [`write_compiled`] raises writing it name the file by `shown` alone,
+/// so display never resolves a path again.
+///
+/// The last `below_anchor` components of `path` — and of `shown`, which ends in the same
+/// names — lie below the write's anchor: the parent of a file argument or of `-o`,
+/// `--out-dir`, a directory argument's root, or, for `mds.json`'s `build.output_dir`, the
+/// directory `mds.json` is in, with `build.output_dir`'s own directories below it. The
+/// write resolves the anchor by path, in the form `path` holds it — as typed, or as
+/// resolved once when the run started: a directory-mode `--out-dir` (`OutputBase::Dir`'s
+/// `canonical`) and the entry's directory or directory argument of `mds watch` — and
+/// refuses a symlink at any of the components below it instead of writing through it.
+/// A write `mds watch` makes below its out-dir also names the directory its anchor must
+/// be ([`WriteTarget::below_checked_anchor`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteTarget {
+    pub path: PathBuf,
+    pub shown: PathBuf,
+    below_anchor: usize,
+    /// The directory the write must find its anchor to be, when its caller has just
+    /// checked which one that is; `None`: whatever directory the anchor's path leads to.
+    checked_anchor: Option<DirIdentity>,
+}
+
+impl WriteTarget {
+    /// A file named exactly as it is written: a path the user typed, or one built from a
+    /// typed path alone, so its two forms are one. Its anchor is its own directory.
+    pub fn as_typed(path: PathBuf) -> Self {
+        Self::new(path.clone(), path)
+    }
+
+    /// A file written at `path` and named as `shown`, anchored at the directory it is in:
+    /// the typed parent of a file argument, of `-o`, or of a file-mode output's directory.
+    pub fn new(path: PathBuf, shown: PathBuf) -> Self {
+        Self {
+            path,
+            shown,
+            below_anchor: 1,
+            checked_anchor: None,
+        }
+    }
+
+    /// The file `rel` below the anchor `anchor`, named below `shown_anchor`, the same
+    /// directory as the user named it: a directory-mode output below `--out-dir` or the
+    /// directory argument, or a directory's entry its walk found. `rel` is relative; the
+    /// write refuses a `..` in it.
+    pub fn below(anchor: &Path, shown_anchor: &Path, rel: &Path) -> Self {
+        Self {
+            path: anchor.join(rel),
+            shown: shown_anchor.join(rel),
+            // `components` keeps a `.` only at the start, which a join drops.
+            below_anchor: rel
+                .components()
+                .filter(|c| *c != std::path::Component::CurDir)
+                .count(),
+            checked_anchor: None,
+        }
+    }
+
+    /// The file `rel` below a directory-mode out-dir, `dir` in its two forms, whose own last
+    /// `dir_below_anchor` components lie below the anchor too — none for `--out-dir`,
+    /// `build.output_dir`'s below the directory `mds.json` is in (`OutputBase::Dir`).
+    pub fn below_out_dir(
+        dir: &Path,
+        shown_dir: &Path,
+        dir_below_anchor: usize,
+        rel: &Path,
+    ) -> Self {
+        let mut target = Self::below(dir, shown_dir, rel);
+        target.below_anchor += dir_below_anchor;
+        target
+    }
+
+    /// How many of the last components of `path` lie below the anchor.
+    pub fn below_anchor(&self) -> usize {
+        self.below_anchor
+    }
+
+    /// The same file below `dir`, the directory its anchor is as its caller resolved and
+    /// checked it — `mds watch`'s out-dir, or the directory `mds.json` is in — written only
+    /// if the directory the write opens as its anchor is `identity` (#160). The last
+    /// `missing` components of `dir`, which were not there when it was checked, lie below
+    /// the anchor too: the write opens the directory above them, the one checked, and
+    /// creates them below it without following a symlink. Named as before.
+    pub fn below_checked_anchor(&self, dir: &Path, missing: usize, identity: DirIdentity) -> Self {
+        let above = self
+            .path
+            .components()
+            .count()
+            .saturating_sub(self.below_anchor);
+        Self {
+            path: dir.join(self.path.components().skip(above).collect::<PathBuf>()),
+            shown: self.shown.clone(),
+            below_anchor: self.below_anchor + missing,
+            checked_anchor: Some(identity),
+        }
+    }
+
+    /// The directory the write must find its anchor to be, if its caller checked it.
+    pub fn checked_anchor(&self) -> Option<DirIdentity> {
+        self.checked_anchor
+    }
+
+    /// The file `edit` derives from this one, in both forms and below the same anchor —
+    /// the sidecar map beside an output, say. `edit` changes the file name alone.
+    pub fn sibling(&self, edit: impl Fn(&Path) -> PathBuf) -> Self {
+        Self {
+            path: edit(&self.path),
+            shown: edit(&self.shown),
+            below_anchor: self.below_anchor,
+            checked_anchor: self.checked_anchor,
+        }
+    }
+}
 
 /// How hard [`atomic_write_file`] works to make the new bytes survive a crash.
 ///
@@ -191,7 +313,7 @@ use crate::output::{io_cause, safe_inline, safe_path, WriteTarget};
 /// file. Measured on a 500-template `mds watch` startup (#227): 1.44 s → 4.69 s, and the
 /// `cli_watch` suite 4.2 s → 8.3 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Durability {
+pub enum Durability {
     /// `sync_all()` on the temporary file before the rename — `F_FULLFSYNC` on Apple
     /// platforms, and a plain `fsync` on a filesystem that refuses that — and, on unix, on
     /// its directory after it — where the filesystem can sync a directory at all: one that refuses it
@@ -211,7 +333,7 @@ pub(crate) enum Durability {
 
 /// Whether a write creates the directories its file goes in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Parents {
+pub enum Parents {
     /// A compiled output or a `.map` sidecar: a missing anchor is created by path, as typed,
     /// and a missing directory below it inside the anchor, the first time a write needs it.
     Create,
@@ -227,7 +349,7 @@ pub(crate) enum Parents {
 /// before each write below it, and the write is made only in the directory the check
 /// found ([`WriteTarget::below_checked_anchor`], #160).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DirIdentity {
+pub struct DirIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -237,9 +359,38 @@ pub(crate) struct DirIdentity {
 
 impl DirIdentity {
     /// The directory at `path`, through a symlink; `None` when there is none.
-    pub(crate) fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_dir())?;
-        Some(Self::of_metadata(&meta))
+    pub fn of(path: &Path) -> Option<Self> {
+        Self::identity_at(path).ok().flatten()
+    }
+
+    /// [`DirIdentity::of`], with the error of a system that can not say now.
+    pub(crate) fn identity_at(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(meta.is_dir().then(|| Self::of_metadata(&meta))),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The identity as text, for a record: two directories that are not equal give two
+    /// texts. `None` when the system gave nothing that tells a directory from another.
+    pub fn record_text(&self) -> Option<String> {
+        let created = self
+            .created
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|at| format!("{}.{:09}", at.as_secs(), at.subsec_nanos()));
+        #[cfg(unix)]
+        let text = Some(format!(
+            "{}:{}:{}",
+            self.dev,
+            self.ino,
+            created.as_deref().unwrap_or("-")
+        ));
+        #[cfg(not(unix))]
+        let text = created;
+        text
     }
 
     /// The directory `meta` describes.
@@ -284,7 +435,7 @@ impl DirIdentity {
 /// an error too, though the file holds `content`: `<file> written, but its directory could
 /// not be synced: <cause>` ([`replace_if_unchanged`] gives it back apart, as
 /// [`Rewritten::NotSynced`]).
-pub(crate) fn atomic_write_file(
+pub fn atomic_write_file(
     target: &WriteTarget,
     content: &str,
     durability: Durability,
@@ -316,7 +467,7 @@ pub(crate) fn atomic_write_file(
 /// source)`, `cannot write <file>: cannot tell whether it is an MDS module: <cause>` with
 /// the read's cause, or `cannot write <file>: refusing to replace a file this run reads` —
 /// and left as they are, with no temporary file left behind.
-pub(crate) fn write_compiled(
+pub fn write_compiled(
     target: &WriteTarget,
     content: &str,
     inputs: &Inputs,
@@ -326,12 +477,12 @@ pub(crate) fn write_compiled(
 
 /// Write an output only at a new name or over a file that passes `accepts` and stays
 /// unchanged. Read the prior file in the same directory that receives the write.
-pub(crate) fn write_proven_output(
+pub fn write_proven_output(
     target: &WriteTarget,
     content: &str,
     inputs: &Inputs,
     cap: u64,
-    accepts: fn(&[u8]) -> bool,
+    accepts: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(), mds::MdsError> {
     let below = Below::of(target).map_err(|e| io_error(&target.shown, io_cause(&e)))?;
     imp::write_proven_output(
@@ -347,11 +498,119 @@ pub(crate) fn write_proven_output(
     .map(drop)
 }
 
+/// The steps of a caller around the look at the file of a live page.
+pub trait LiveSteps {
+    /// The new text is beside the file, which is not looked at yet.
+    ///
+    /// # Errors
+    ///
+    /// The reason; nothing is written then.
+    fn beside(&mut self) -> std::result::Result<(), String>;
+
+    /// Whether the file that is there, with the bytes `present`, can be written over.
+    fn accepts(&mut self, present: &[u8]) -> bool;
+
+    /// The look is done, and the rename comes next.
+    ///
+    /// # Errors
+    ///
+    /// The reason; nothing is written then.
+    fn looked(&mut self) -> std::result::Result<(), String>;
+}
+
+/// Why [`write_live_page`] did not write. No variant holds a path.
+#[derive(Debug)]
+pub enum LiveNotWritten {
+    /// A step of the caller said no.
+    Stopped(String),
+    /// A link is at the name, or on the way to it.
+    Link,
+    /// Something is at the name that is not a regular file.
+    NotAFile,
+    /// The steps did not accept the file that is there.
+    Refused,
+    /// The file that is there is too large to look at.
+    TooLarge,
+    /// The file changed, or one came, between the look and the rename.
+    Changed,
+    /// The live folder is not the folder that was checked.
+    FolderMoved,
+    /// The file system has no step that makes a new file at once, and never over another.
+    NoSafeStep,
+    /// The cause, with no path.
+    Failed(String),
+}
+
+/// Write `content` to the live page `target`, below its anchor and through no symlink
+/// there, in this order: write the new text to a temporary file beside the page,
+/// [`LiveSteps::beside`], look at the file that is there ([`LiveSteps::accepts`], only for
+/// a regular file of at most `cap` bytes), [`LiveSteps::looked`], rename. The rename goes
+/// over that file only while it is unchanged since the look, and a new page only takes a
+/// name that nothing has. A new page is never written in place: without a safe step the
+/// write fails. On unix the page has mode 0400 after each write. Directories below the
+/// anchor are made; the anchor is not.
+///
+/// The temporary file is not synced: a page can be made again.
+///
+/// # Errors
+///
+/// [`LiveNotWritten`]; the file that was there stays, and no temporary file is left.
+pub fn write_live_page(
+    target: &WriteTarget,
+    content: &[u8],
+    cap: u64,
+    steps: &mut dyn LiveSteps,
+) -> std::result::Result<(), LiveNotWritten> {
+    let below = Below::of(target).map_err(|e| LiveNotWritten::Failed(io_cause(&e)))?;
+    imp::write_live(&below, target.checked_anchor(), content, cap, steps)
+        .map_err(LiveNotWritten::from)
+}
+
+impl From<Failure> for LiveNotWritten {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Step(why) => Self::Stopped(why),
+            Failure::LinkAtTarget | Failure::LinkBelowAnchor { .. } => Self::Link,
+            Failure::NotARegularFile => Self::NotAFile,
+            Failure::UnprovenOutput => Self::Refused,
+            Failure::TooLarge => Self::TooLarge,
+            Failure::Changed | Failure::Exists => Self::Changed,
+            Failure::AnchorMoved => Self::FolderMoved,
+            Failure::NoSafeStep => Self::NoSafeStep,
+            Failure::Io(e) | Failure::Unreadable(e) | Failure::UnreadMarkdown(e) => {
+                Self::Failed(io_cause(&e))
+            }
+            // A live page reads no input and is no output of a build.
+            Failure::Input | Failure::Module => Self::Refused,
+        }
+    }
+}
+
+/// The bytes of the file at a live page's name, at most `cap` of them.
+fn look_at_live(
+    mut file: std::fs::File,
+    size: u64,
+    cap: u64,
+    steps: &mut dyn LiveSteps,
+) -> Result<(), Failure> {
+    if size > cap {
+        return Err(Failure::TooLarge);
+    }
+    let bytes = mds::read_at_most(&mut file, cap.saturating_add(1), size)?;
+    if bytes.len() as u64 > cap {
+        return Err(Failure::TooLarge);
+    }
+    if !steps.accepts(&bytes) {
+        return Err(Failure::UnprovenOutput);
+    }
+    Ok(())
+}
+
 fn prove_output(
     mut file: std::fs::File,
     size: u64,
     cap: u64,
-    accepts: fn(&[u8]) -> bool,
+    accepts: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(), Failure> {
     if size > cap {
         return Err(Failure::UnprovenOutput);
@@ -399,7 +658,7 @@ fn write_compiled_in(
 /// # Errors
 ///
 /// As [`write_compiled`]; nothing is looked at when the write fails.
-pub(crate) fn write_compiled_and_look(
+pub fn write_compiled_and_look(
     target: &WriteTarget,
     content: &str,
     inputs: &Inputs,
@@ -419,7 +678,7 @@ pub(crate) fn write_compiled_and_look(
 /// What [`write_compiled_and_look`] found at the name it looked at beside its output.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Beside {
+pub enum Beside {
     /// Nothing had the name.
     Nothing,
     /// Something had it — a file, a symlink, a directory, anything — or the look could not
@@ -434,7 +693,7 @@ pub(crate) enum Beside {
 /// identity behind. One can be held as a search instead ([`Inputs::and_found_from`]), made
 /// only by a write that meets a file at its target.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Inputs {
+pub struct Inputs {
     files: Vec<PathBuf>,
     found: Option<Found>,
 }
@@ -449,7 +708,7 @@ struct Found {
 
 impl Inputs {
     /// The files at `files`, each as the run reads it — through a symlink.
-    pub(crate) fn new(files: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub fn new(files: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             files: files.into_iter().collect(),
             found: None,
@@ -458,7 +717,7 @@ impl Inputs {
 
     /// Include the cache files this compile used in the same output check.
     #[must_use]
-    pub(crate) fn with_files(mut self, files: Vec<PathBuf>) -> Self {
+    pub fn with_files(mut self, files: Vec<PathBuf>) -> Self {
         self.files.extend(files);
         self
     }
@@ -467,7 +726,7 @@ impl Inputs {
     /// write that meets a file at its target, and then at that moment, after the files
     /// named: where nothing is, nothing is replaced, so nothing needs to be found.
     #[must_use = "the search is part of the inputs only in the value returned"]
-    pub(crate) fn and_found_from(self, from: &Path, find: fn(&Path) -> Option<PathBuf>) -> Self {
+    pub fn and_found_from(self, from: &Path, find: fn(&Path) -> Option<PathBuf>) -> Self {
         Self {
             found: Some(Found {
                 from: from.to_path_buf(),
@@ -502,7 +761,7 @@ impl Inputs {
 /// caller words the refusal, as it words its own earlier look's. Any other failure is
 /// [`NotCreated::Failed`], worded as [`atomic_write_file`] words it — a symlink at the
 /// target is refused as it refuses one.
-pub(crate) fn create_new(
+pub fn create_new(
     target: &WriteTarget,
     content: &str,
     durability: Durability,
@@ -517,7 +776,7 @@ pub(crate) fn create_new(
 
 /// Why [`create_new`], or [`write_over_own`], did not write its file.
 #[derive(Debug)]
-pub(crate) enum NotCreated {
+pub enum NotCreated {
     /// Something has the target's name: it was there, or it appeared while the write ran
     /// — for [`write_over_own`], anything but the caller's own file, unchanged.
     Exists,
@@ -540,7 +799,7 @@ pub(crate) enum NotCreated {
 /// [`NotCreated::Failed`], worded as [`atomic_write_file`] words it — a file at the
 /// target that cannot be read again included, with the read's cause: whether it is still
 /// the caller's cannot be told, and it is left as it is.
-pub(crate) fn write_over_own(
+pub fn write_over_own(
     target: &WriteTarget,
     own: Option<&str>,
     content: &str,
@@ -630,11 +889,18 @@ fn write_bytes(
 enum Access {
     Shared,
     Private,
+    /// The copy of the program that starts by itself: its owner alone reads, writes and
+    /// runs it.
+    Program,
+    /// A live page: read-only for its owner, and never written in place.
+    // Only the unix arm sets modes.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    LivePage,
 }
 
 /// Why a private file operation failed. No variant holds a path.
 #[derive(Debug)]
-pub(crate) enum PrivateIo {
+pub enum PrivateIo {
     Exists,
     AnchorMoved,
     Link,
@@ -653,16 +919,20 @@ impl From<Failure> for PrivateIo {
             Failure::LinkAtTarget | Failure::LinkBelowAnchor { .. } => Self::Link,
             Failure::NotARegularFile => Self::NotAFile,
             Failure::Io(e) | Failure::Unreadable(e) | Failure::UnreadMarkdown(e) => Self::Io(e),
-            Failure::Changed | Failure::Input | Failure::Module | Failure::UnprovenOutput => {
-                Self::Io(std::io::ErrorKind::Other.into())
-            }
+            Failure::Changed
+            | Failure::Input
+            | Failure::Module
+            | Failure::UnprovenOutput
+            | Failure::TooLarge
+            | Failure::NoSafeStep
+            | Failure::Step(_) => Self::Io(std::io::ErrorKind::Other.into()),
         }
     }
 }
 
 /// Replace an entry. Create missing directories and request owner-only access below
 /// the anchor. The entry can be made again, so do not sync it.
-pub(crate) fn write_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+pub fn write_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
     write_bytes(
         target,
         content,
@@ -675,7 +945,7 @@ pub(crate) fn write_private(target: &WriteTarget, content: &[u8]) -> Result<(), 
 }
 
 /// Write and sync a new key in an existing folder. Never replace a file.
-pub(crate) fn create_new_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+pub fn create_new_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
     let landed = write_bytes(
         target,
         content,
@@ -690,9 +960,126 @@ pub(crate) fn create_new_private(target: &WriteTarget, content: &[u8]) -> Result
     }
 }
 
+/// Replace the file `target` that holds `old` with `new`, or make it where `old` is
+/// `None`, only while it is as it was read: `false` when it changed or came since. A file
+/// that is there keeps its mode. Missing directories are made. The write and its folder
+/// are synced: the file holds text of a person.
+///
+/// # Errors
+///
+/// [`PrivateIo`]; a link at the file is one.
+pub fn replace_shared(
+    target: &WriteTarget,
+    old: Option<&[u8]>,
+    new: &[u8],
+) -> Result<bool, PrivateIo> {
+    let written = match old {
+        None => write_bytes(
+            target,
+            new,
+            Durability::Fsync,
+            Parents::Create,
+            Commit::New,
+            Access::Shared,
+        ),
+        Some(old) => {
+            let below = Below::of(target).map_err(PrivateIo::Io)?;
+            imp::read_stamped(&below, target.checked_anchor(), old).and_then(|held| {
+                pause_before_replace();
+                imp::replace_held(held, new, Durability::Fsync)
+            })
+        }
+    };
+    match written {
+        Ok(_) => Ok(true),
+        Err(Failure::Changed | Failure::Exists) => Ok(false),
+        Err(failure) => Err(failure.into()),
+    }
+}
+
+/// Replace a record in a folder that is there, and sync the record and its folder.
+/// Request owner-only access.
+pub fn replace_private(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    let landed = write_bytes(
+        target,
+        content,
+        Durability::Fsync,
+        Parents::Existing,
+        Commit::Replace(None),
+        Access::Private,
+    )?;
+    match landed.not_synced {
+        Some(error) => Err(PrivateIo::NotSynced(error)),
+        None => Ok(()),
+    }
+}
+
+/// Replace an entry in a folder that is there, with no sync of the file or of its folder.
+/// Request owner-only access. For what the program asks for again when it is lost, such
+/// as a value: a crash can leave the old file, or a new one that is empty, cut or holds
+/// zeros, and its reader must take such a file as no entry.
+pub fn replace_private_unsynced(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    write_bytes(
+        target,
+        content,
+        Durability::RenameOnly,
+        Parents::Existing,
+        Commit::Replace(None),
+        Access::Private,
+    )?;
+    Ok(())
+}
+
+/// Replace the program `target` in a folder that is there, for its owner alone, and sync
+/// it and its folder.
+pub fn replace_program(target: &WriteTarget, content: &[u8]) -> Result<(), PrivateIo> {
+    let landed = write_bytes(
+        target,
+        content,
+        Durability::Fsync,
+        Parents::Existing,
+        Commit::Replace(None),
+        Access::Program,
+    )?;
+    match landed.not_synced {
+        Some(error) => Err(PrivateIo::NotSynced(error)),
+        None => Ok(()),
+    }
+}
+
+/// A held lock of a file.
+pub struct Locked(std::fs::File);
+
+impl Drop for Locked {
+    /// Freed by name, not only by the close: a child that another thread starts holds a
+    /// copy of the open file until it runs its program.
+    fn drop(&mut self) {
+        imp::unlock(&self.0);
+    }
+}
+
+/// What [`try_lock_private`] found. It has no `Debug`: the one of a file shows its path.
+pub enum TryLock {
+    /// The lock is the caller's, until this is dropped or the process ends.
+    Locked(Locked),
+    /// Another open of the file holds the lock.
+    Held,
+    /// Nothing is there, and nothing was made.
+    Missing,
+}
+
+/// Take the lock of the file `target` below its anchor, and wait for nothing. `create`
+/// makes a missing file, owner-only, in a folder that is there. The file is never removed
+/// or written. The system frees the lock when the file is closed, also for a process that
+/// is killed: `flock` on unix, an open that shares with no other on Windows.
+pub fn try_lock_private(target: &WriteTarget, create: bool) -> Result<TryLock, PrivateIo> {
+    let below = Below::of(target).map_err(PrivateIo::Io)?;
+    imp::try_lock(&below, target.checked_anchor(), create).map_err(PrivateIo::from)
+}
+
 /// The result of a capped read of an existing file.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CappedRead {
+pub enum CappedRead {
     TooLarge,
     /// On unix, `private` means that the effective user owns the file and that it
     /// has no group or other permissions. Windows always reports `true` here.
@@ -704,12 +1091,12 @@ pub(crate) enum CappedRead {
 
 /// Read at most `cap` bytes from a regular file below the anchor, without following
 /// a link there. Return `None` for a missing file or folder.
-pub(crate) fn read_capped(target: &WriteTarget, cap: u64) -> Result<Option<CappedRead>, PrivateIo> {
+pub fn read_capped(target: &WriteTarget, cap: u64) -> Result<Option<CappedRead>, PrivateIo> {
     let below = Below::of(target).map_err(PrivateIo::Io)?;
     imp::read_capped(&below, target.checked_anchor(), cap).map_err(PrivateIo::from)
 }
 
-fn read_opened_capped(
+pub(crate) fn read_opened_capped(
     mut reader: impl std::io::Read,
     size: u64,
     cap: u64,
@@ -728,7 +1115,7 @@ fn read_opened_capped(
 
 /// Check a folder below the anchor and give back its identity. Create it only when
 /// `create` is true. On Windows the folder takes the ACL of its parent.
-pub(crate) fn private_folder(
+pub fn private_folder(
     target: &WriteTarget,
     create: bool,
 ) -> Result<Option<DirIdentity>, PrivateIo> {
@@ -794,7 +1181,7 @@ impl<'i> Commit<'i> {
 /// A file `mds fmt` or `mds lint --fix` is about to rewrite, read again by
 /// [`read_stamped`] and held for [`replace_if_unchanged`] (#160): the directory it was
 /// read in, still open on unix, its name there, and a stamp of the file as it was read.
-pub(crate) struct ReadForRewrite {
+pub struct ReadForRewrite {
     target: WriteTarget,
     held: imp::Held,
 }
@@ -815,7 +1202,7 @@ pub(crate) struct ReadForRewrite {
 /// anchor or at the file is refused as it refuses one — and, for a file whose bytes are
 /// not `read` any more, or that is gone, `cannot write <file>: changed since it was read;
 /// not written`, the file named by `target.shown`.
-pub(crate) fn read_stamped(
+pub fn read_stamped(
     target: &WriteTarget,
     read: &str,
 ) -> std::result::Result<ReadForRewrite, mds::MdsError> {
@@ -842,7 +1229,7 @@ pub(crate) fn read_stamped(
 ///
 /// `mds::io`, the file left as it was: `cannot write <file>: changed since it was read; not
 /// written` for a file that changed, else as [`atomic_write_file`] words a failure.
-pub(crate) fn replace_if_unchanged(
+pub fn replace_if_unchanged(
     read: ReadForRewrite,
     content: &str,
     durability: Durability,
@@ -860,7 +1247,7 @@ pub(crate) fn replace_if_unchanged(
 /// A rewrite [`replace_if_unchanged`] made: its file holds the new bytes.
 #[must_use]
 #[derive(Debug)]
-pub(crate) enum Rewritten {
+pub enum Rewritten {
     /// As its [`Durability`] tier asks.
     Done,
     /// The rename landed, but in the [`Durability::Fsync`] tier the directory it was made
@@ -880,7 +1267,7 @@ pub(crate) enum Rewritten {
 /// # Errors
 ///
 /// As [`replace_if_unchanged`].
-pub(crate) fn replace_owing_sync(
+pub fn replace_owing_sync(
     read: ReadForRewrite,
     content: &str,
 ) -> std::result::Result<Renamed, mds::MdsError> {
@@ -894,7 +1281,7 @@ pub(crate) fn replace_owing_sync(
 /// directory they were renamed in is still owed — until [`DirectorySyncs`] makes it, a crash
 /// may undo the rename. On unix it holds that directory open.
 #[must_use]
-pub(crate) struct Renamed {
+pub struct Renamed {
     target: WriteTarget,
     dir: imp::Dir,
 }
@@ -911,7 +1298,7 @@ pub(crate) struct Renamed {
 /// both runs take their files — the walk's, and `mds lint`'s sorted keys — the files below a
 /// directory come together, so only the directories of the current file and of those above
 /// it owe a sync at once: a run holds no more of them open than its walk is deep.
-pub(crate) struct DirectorySyncs<T> {
+pub struct DirectorySyncs<T> {
     /// For each file of the run, by its place in the run, its directory: an index into
     /// `last` and `owed`.
     directory_of: Vec<usize>,
@@ -930,7 +1317,7 @@ struct Owed<T> {
 impl<T> DirectorySyncs<T> {
     /// What a run over `files`, in the order it takes them, owes: nothing yet. A file's
     /// directory is its path's parent, as the run names it.
-    pub(crate) fn new<'p>(files: impl IntoIterator<Item = &'p Path>) -> Self {
+    pub fn new<'p>(files: impl IntoIterator<Item = &'p Path>) -> Self {
         let files = files.into_iter();
         let mut directories: HashMap<&Path, usize> = HashMap::new();
         let mut directory_of = Vec::with_capacity(files.size_hint().0);
@@ -959,7 +1346,7 @@ impl<T> DirectorySyncs<T> {
     /// directory's last file ([`DirectorySyncs::past`]). What comes back is what was owed
     /// before it in another directory at the same path, synced now ([`Flushed`]); a place
     /// the run did not name is synced at once, and comes back itself.
-    pub(crate) fn landed(&mut self, place: usize, renamed: Renamed, item: T) -> Option<Flushed<T>> {
+    pub fn landed(&mut self, place: usize, renamed: Renamed, item: T) -> Option<Flushed<T>> {
         let Renamed { target, dir } = renamed;
         let owed = self
             .directory_of
@@ -988,7 +1375,7 @@ impl<T> DirectorySyncs<T> {
 
     /// The run is past its file at `place`: when that was the last of its directory's
     /// files, what is owed there is synced now, and comes back ([`Flushed`]).
-    pub(crate) fn past(&mut self, place: usize) -> Option<Flushed<T>> {
+    pub fn past(&mut self, place: usize) -> Option<Flushed<T>> {
         let &directory = self.directory_of.get(place)?;
         if self.last.get(directory) != Some(&place) {
             return None;
@@ -1010,7 +1397,7 @@ fn flush<T>(owed: Owed<T>) -> Flushed<T> {
 
 /// The rewrites one directory sync was made for, in the order they were renamed: each comes
 /// out once, as [`Synced`] says that sync went.
-pub(crate) struct Flushed<T> {
+pub struct Flushed<T> {
     files: std::vec::IntoIter<(WriteTarget, T)>,
     failure: Option<std::io::Error>,
 }
@@ -1031,7 +1418,7 @@ impl<T> Iterator for Flushed<T> {
 /// its caller shows for it.
 #[must_use]
 #[derive(Debug)]
-pub(crate) enum Synced<T> {
+pub enum Synced<T> {
     /// Its directory is synced: the caller shows the rewrite done.
     Durable(T),
     /// Its directory could not be synced — the one failure for every rewrite owed there — so
@@ -1053,7 +1440,7 @@ pub(crate) enum Synced<T> {
 ///
 /// [`NotRemoved`], the file left as it is, with a cause that names no path but the
 /// shown form of a refused directory, for the caller to word after the file's name.
-pub(crate) fn remove_proven(
+pub fn remove_proven(
     target: &WriteTarget,
     proof: impl FnOnce(&mut std::fs::File) -> std::io::Result<bool>,
 ) -> std::result::Result<Removal, NotRemoved> {
@@ -1064,7 +1451,7 @@ pub(crate) fn remove_proven(
 /// What [`remove_proven`] found at its file, and did.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Removal {
+pub enum Removal {
     /// The file was proven, and is removed.
     Removed,
     /// Nothing has its name, nor — below the anchor — a directory on its way.
@@ -1075,7 +1462,7 @@ pub(crate) enum Removal {
 
 /// Why [`remove_proven`] did not remove a file that is, or may be, there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NotRemoved {
+pub enum NotRemoved {
     /// Not a regular file — a directory, a FIFO, a socket or a device: never opened.
     NotAFile,
     /// A symlink, live or dangling: refused, never followed — mds writes none.
@@ -1092,13 +1479,13 @@ impl NotRemoved {
     /// The refusal of a removal below an out-dir that now leads to a different directory
     /// than the one the `mds watch` session started with, as [`out_dir_moved`] refuses a
     /// write there (#160).
-    pub(crate) fn out_dir_moved() -> Self {
+    pub fn out_dir_moved() -> Self {
         Self::Failed(OUT_DIR_MOVED.to_owned())
     }
 
     /// Why the file was not removed, as its caller's message gives it after the file's
     /// name.
-    pub(crate) fn cause(&self) -> &str {
+    pub fn cause(&self) -> &str {
         match self {
             Self::NotAFile => NOT_A_REGULAR_FILE,
             Self::Link => SYMLINK_REMOVAL_REFUSAL,
@@ -1127,6 +1514,9 @@ fn not_removed(target: &WriteTarget, failure: Failure) -> NotRemoved {
         Failure::Input => NotRemoved::Failed(INPUT_REFUSAL.to_owned()),
         Failure::UnprovenOutput => NotRemoved::Failed(MANIFEST_REFUSAL.to_owned()),
         Failure::UnreadMarkdown(e) | Failure::Io(e) => NotRemoved::Failed(cause(&e)),
+        Failure::TooLarge | Failure::NoSafeStep | Failure::Step(_) => {
+            NotRemoved::Failed(cause(&std::io::ErrorKind::Other.into()))
+        }
     }
 }
 
@@ -1167,12 +1557,16 @@ fn worded(target: &WriteTarget, failure: Failure) -> mds::MdsError {
         Failure::NotARegularFile => io_error(&target.shown, NOT_A_REGULAR_FILE.to_owned()),
         // Only a removal's look at its file, or its proof's read, fails as unreadable.
         Failure::Unreadable(e) | Failure::Io(e) => io_error(&target.shown, io_cause(&e)),
+        // Only the write of a live page fails so, and it words its failures itself.
+        Failure::TooLarge | Failure::NoSafeStep | Failure::Step(_) => {
+            io_error(&target.shown, io_cause(&std::io::ErrorKind::Other.into()))
+        }
     }
 }
 
 /// Why `mds init` refuses a target that is there — found by its own look, or met by
 /// [`create_new`]'s commit ([`NotCreated::Exists`]) — after the file's name.
-pub(crate) const ALREADY_EXISTS: &str = "already exists (use --force to overwrite)";
+pub const ALREADY_EXISTS: &str = "already exists (use --force to overwrite)";
 
 const MANIFEST_REFUSAL: &str = "the configured manifest target is not a prior MDS manifest";
 
@@ -1220,7 +1614,7 @@ const OUT_DIR_MOVED: &str = "the output directory now resolves to a different di
 /// now leads to a different directory than the one the `mds watch` session started with
 /// (#160): `cannot write <file>: …`, the file named by `target.shown`, as every failure
 /// to write it is.
-pub(crate) fn out_dir_moved(target: &WriteTarget) -> mds::MdsError {
+pub fn out_dir_moved(target: &WriteTarget) -> mds::MdsError {
     io_error(&target.shown, OUT_DIR_MOVED.to_owned())
 }
 
@@ -1291,6 +1685,14 @@ enum Failure {
     NotARegularFile,
     /// A file to be removed could not be looked at, or its proof could not read it.
     Unreadable(std::io::Error),
+    /// The file at a live page's name is over the limit of its look.
+    TooLarge,
+    /// A new live page, and no step that gives it its name without the write in place.
+    // Windows has a move that replaces no file.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    NoSafeStep,
+    /// A step of the caller of a live page's write said no.
+    Step(String),
     /// Anything else.
     Io(std::io::Error),
 }
@@ -1311,10 +1713,10 @@ impl From<rustix::io::Errno> for Failure {
 /// A target split at its anchor: the directory the write resolves by path, the directories
 /// below it in order, and the file's name.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Below<'a> {
-    pub(crate) anchor: PathBuf,
-    pub(crate) dirs: Vec<&'a OsStr>,
-    pub(crate) name: &'a OsStr,
+pub struct Below<'a> {
+    pub anchor: PathBuf,
+    pub dirs: Vec<&'a OsStr>,
+    pub name: &'a OsStr,
 }
 
 impl<'a> Below<'a> {
@@ -1329,7 +1731,7 @@ impl<'a> Below<'a> {
     /// it is not a name, or when the path has fewer components than the target says lie
     /// below its anchor; and on Windows "invalid filename" when the name is in stream
     /// syntax ([`names_a_stream`]).
-    pub(crate) fn of(target: &'a WriteTarget) -> std::io::Result<Self> {
+    pub fn of(target: &'a WriteTarget) -> std::io::Result<Self> {
         if ends_as_a_directory(&target.path) {
             return Err(std::io::ErrorKind::IsADirectory.into());
         }
@@ -1390,7 +1792,7 @@ fn ends_as_a_directory(path: &Path) -> bool {
 /// Whether `name` can be a `.md` file's: an MDS module when its frontmatter declares
 /// `type: mds` (#425). The extension is taken in any case, since on a case-insensitive
 /// volume `LIB.MD` is the file `lib.md`, which mds-core judges by its name on disk.
-pub(crate) fn names_markdown(name: &OsStr) -> bool {
+pub fn names_markdown(name: &OsStr) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
@@ -1418,6 +1820,16 @@ fn as_windows_opens<T: Copy + Into<u32>>(name: &[T]) -> &[T] {
         Some(last) => &name[..=last],
         None => name,
     }
+}
+
+/// Whether Windows can refuse a new file of `name` units in a folder of `dir` units when
+/// it gets the paths as they are: that of the file, or of the temporary file beside it.
+/// Windows refuses 260 units, and std adds its `\\?\` prefix from 248.
+#[cfg(any(windows, test))]
+fn too_long_as_typed(dir: usize, name: usize) -> bool {
+    const LIMIT: usize = 248;
+    const TEMPORARY: usize = TEMP_PREFIX.len() + TEMP_RANDOM_LEN + TEMP_SUFFIX.len();
+    dir + 1 + name.max(TEMPORARY) >= LIMIT
 }
 
 /// Whether `file`, opened at a `.md` file's name ([`names_markdown`]), is an MDS module an
@@ -1475,18 +1887,18 @@ fn is_mds_module(file: &mut std::fs::File) -> std::io::Result<bool> {
 /// as mds-core's own check takes one ([`mds::check_module_type`], #425). The check is given
 /// a constant `.md` key — mds-core judges a `.md` key by the text alone — so no path
 /// becomes text.
-pub(crate) fn declares_a_module(text: &str) -> bool {
+pub fn declares_a_module(text: &str) -> bool {
     const MARKDOWN_KEY: &str = "module.md";
     let key = mds::ModuleRef::keyed(MARKDOWN_KEY).typed(MARKDOWN_KEY);
     mds::check_module_type(key, text).is_ok()
 }
 
 /// The name every temporary file starts with, so a crash's leftover is recognisable.
-pub(crate) const TEMP_PREFIX: &str = ".mds-tmp-";
+pub const TEMP_PREFIX: &str = ".mds-tmp-";
 
 /// The extension every temporary file ends with: never `mds`, so no directory walk takes
 /// one for a source.
-pub(crate) const TEMP_SUFFIX: &str = ".tmp";
+pub const TEMP_SUFFIX: &str = ".tmp";
 
 #[cfg(unix)]
 const TEMP_RANDOM_LEN: usize = 16;
@@ -1495,7 +1907,7 @@ const TEMP_RANDOM_LEN: usize = 6;
 
 /// Create a plain file with the Windows writer's temporary name.
 #[cfg(windows)]
-pub(crate) fn create_temporary_file(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+pub fn create_temporary_file(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
         .suffix(TEMP_SUFFIX)
@@ -1509,7 +1921,7 @@ pub(crate) fn create_temporary_file(dir: &Path) -> std::io::Result<tempfile::Nam
 }
 
 /// Whether the name has the exact shape this platform uses for a temporary file.
-pub(crate) fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
+pub fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
     let Some(random) = name
         .as_encoded_bytes()
         .strip_prefix(TEMP_PREFIX.as_bytes())
@@ -1529,7 +1941,7 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 #[cfg(windows)]
-pub(crate) use windows::opened_name;
+pub use windows::opened_name;
 
 #[cfg(unix)]
 mod unix {
@@ -1539,13 +1951,13 @@ mod unix {
     use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::path::Path;
 
-    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, CWD};
+    use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, CWD};
     use rustix::io::Errno;
 
     use super::{
         prove_output, read_opened_capped, Access, Below, Beside, CappedRead, Commit, DirIdentity,
-        Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal, TEMP_PREFIX,
-        TEMP_RANDOM_LEN, TEMP_SUFFIX,
+        Durability, Failure, Inputs, Landed, LiveSteps, Parents, PrivateIo, Removal, TryLock,
+        TEMP_PREFIX, TEMP_RANDOM_LEN, TEMP_SUFFIX,
     };
 
     /// How the walk opens a directory: for search alone (`O_PATH`) on Linux and Android, so
@@ -1606,6 +2018,12 @@ mod unix {
     /// never readable by anyone the file it replaces did not allow.
     const OWNER_ONLY: Mode = Mode::RUSR.union(Mode::WUSR);
 
+    /// The mode of a copy of the program.
+    const PROGRAM: Mode = Mode::RWXU;
+
+    /// The mode of a live page: most editors then warn before a change.
+    const LIVE_PAGE: Mode = Mode::RUSR;
+
     /// The bits of its mode a replaced file lends the file that replaces it: read, write
     /// and execute for its owner, its group and others — never setuid, setgid or sticky.
     const PERMISSION_BITS: fs::RawMode = 0o777;
@@ -1618,13 +2036,15 @@ mod unix {
             match self {
                 Self::Shared => NEW_FILE,
                 Self::Private => OWNER_ONLY,
+                Self::Program => PROGRAM,
+                Self::LivePage => LIVE_PAGE,
             }
         }
 
         fn directory_mode(self) -> Mode {
             match self {
-                Self::Shared => NEW_DIR,
-                Self::Private => Mode::from_raw_mode(0o700),
+                Self::Shared | Self::LivePage => NEW_DIR,
+                Self::Private | Self::Program => Mode::from_raw_mode(0o700),
             }
         }
     }
@@ -1658,7 +2078,7 @@ mod unix {
         content: &[u8],
         inputs: &Inputs,
         cap: u64,
-        accepts: fn(&[u8]) -> bool,
+        accepts: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Landed, Failure> {
         let dir = walk(below, anchor, Parents::Create, Access::Shared)?;
         let stamp = open_regular(dir.as_fd(), below.name)
@@ -1677,6 +2097,50 @@ mod unix {
             Commit::proven_output(inputs, stamp.as_ref()),
             Access::Shared,
         )
+    }
+
+    pub(super) fn write_live(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        content: &[u8],
+        cap: u64,
+        steps: &mut dyn LiveSteps,
+    ) -> Result<(), Failure> {
+        let dir = walk(below, anchor, Parents::Create, Access::Shared)?;
+        let name = below.name;
+        let (mut temp, file) = create_temp(dir.as_fd(), LIVE_PAGE, temp_names())?;
+        // The umask narrows the mode of a new file, and a page has one mode.
+        fs::fchmod(&file, LIVE_PAGE)?;
+        fill(file, content, Durability::RenameOnly)?;
+        steps.beside().map_err(Failure::Step)?;
+        let stamp = match open_regular(dir.as_fd(), name)? {
+            None => None,
+            Some((file, stat)) => {
+                let size = u64::try_from(stat.st_size).map_err(|_| Failure::TooLarge)?;
+                super::look_at_live(file, size, cap, steps)?;
+                Some(Stamp::of(&stat))
+            }
+        };
+        steps.looked().map_err(Failure::Step)?;
+        match stamp {
+            Some(stamp) if !stamp.holds(dir.as_fd(), name) => Err(Failure::Changed),
+            Some(_) => rename_over(&mut temp, name),
+            None => commit_new(
+                temp,
+                name,
+                content,
+                Durability::RenameOnly,
+                Access::LivePage,
+                &NO_CLOBBER,
+            ),
+        }
+    }
+
+    /// Rename the file of `temp` over `name` in its directory.
+    fn rename_over(temp: &mut Temp<'_>, name: &OsStr) -> Result<(), Failure> {
+        fs::renameat(temp.dir, &temp.name, temp.dir, name)?;
+        temp.renamed = true;
+        Ok(())
     }
 
     /// Whether anything has `name` in `dir`, looked at without following a symlink: only a
@@ -1932,6 +2396,47 @@ mod unix {
         Ok(Some(read_opened_capped(file, size, cap, private)?))
     }
 
+    /// How a lock file is opened: never through a symlink, and not for a child program,
+    /// which would keep the lock.
+    const LOCK: OFlags = OFlags::RDWR
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK)
+        .union(OFlags::CLOEXEC);
+
+    pub(super) fn unlock(file: &File) {
+        // The close frees it too.
+        let _ = fs::flock(file, FlockOperation::Unlock);
+    }
+
+    pub(super) fn try_lock(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        create: bool,
+    ) -> Result<TryLock, Failure> {
+        let dir = match walk(below, anchor, Parents::Existing, Access::Private) {
+            Ok(dir) => dir,
+            Err(Failure::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TryLock::Missing)
+            }
+            Err(failure) => return Err(failure),
+        };
+        let flags = if create { LOCK | OFlags::CREATE } else { LOCK };
+        let file = match fs::openat(dir.as_fd(), below.name, flags, OWNER_ONLY) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) if !create => return Ok(TryLock::Missing),
+            Err(Errno::LOOP) => return Err(Failure::LinkAtTarget),
+            Err(e) => return Err(e.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(Failure::NotARegularFile);
+        }
+        match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(TryLock::Locked(super::Locked(file))),
+            Err(Errno::WOULDBLOCK) => Ok(TryLock::Held),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub(super) fn private_folder(
         below: &Below<'_>,
         anchor: Option<DirIdentity>,
@@ -2142,13 +2647,16 @@ mod unix {
             (Some(replaced), Access::Shared) => create_replacement(dir.as_fd(), replaced)?,
             _ => create_temp(dir.as_fd(), access.file_mode(), temp_names())?,
         };
+        if access == Access::Program {
+            // The umask of the run can take the right to run away.
+            fs::fchmod(&file, PROGRAM)?;
+        }
         fill(file, content, durability)?;
         match commit {
             Commit::Replace(_) | Commit::Output { .. } => {
                 // The temporary file is unlinked again as `temp` drops.
                 ready_to_replace(dir.as_fd(), name, commit)?;
-                fs::renameat(dir.as_fd(), &temp.name, dir.as_fd(), name)?;
-                temp.renamed = true;
+                rename_over(&mut temp, name)?;
                 drop(temp);
             }
             Commit::New => {
@@ -2366,9 +2874,13 @@ mod unix {
             }
             Err(errno) if no_such_rename(errno) => match (steps.link)(dir, &temp.name, name) {
                 Ok(()) => Ok(()),
-                Err(errno) if no_hard_links(errno) => {
-                    write_in_place(dir, name, content, durability, access, steps.fill)
-                }
+                Err(errno) if no_hard_links(errno) => match access {
+                    // A live page, and a program, are complete or not there.
+                    Access::LivePage | Access::Program => Err(Failure::NoSafeStep),
+                    Access::Shared | Access::Private => {
+                        write_in_place(dir, name, content, durability, access, steps.fill)
+                    }
+                },
                 Err(errno) => Err(refused_if_there(errno)),
             },
             Err(errno) => Err(refused_if_there(errno)),
@@ -2547,7 +3059,7 @@ mod unix {
     /// failure. Any other failure — the open's included — is the sync's: the rename has
     /// landed, and the caller says the file is written but not synced.
     fn sync_directory(dir: BorrowedFd<'_>) -> std::io::Result<()> {
-        #[cfg(test)]
+        #[cfg(debug_assertions)]
         super::sync_probe::directory_sync()?;
         let readable = open_directory_to_read(dir)?;
         settle_directory_sync(
@@ -2596,7 +3108,8 @@ mod windows {
 
     use super::{
         create_temporary_file, prove_output, read_opened_capped, Access, Below, Beside, CappedRead,
-        Commit, DirIdentity, Durability, Failure, Inputs, Landed, Parents, PrivateIo, Removal,
+        Commit, DirIdentity, Durability, Failure, Inputs, Landed, LiveSteps, Parents, PrivateIo,
+        Removal, TryLock,
     };
 
     /// `ERROR_PATH_NOT_FOUND`: a directory that is not there, in the operating system's
@@ -2618,8 +3131,7 @@ mod windows {
         commit: Commit<'_>,
         _access: Access,
     ) -> Result<Landed, Failure> {
-        let dir = walk(below, anchor, parents)?;
-        let target = dir.join(below.name);
+        let (dir, target) = movable(walk(below, anchor, parents)?, below.name)?;
         match (std::fs::symlink_metadata(&target), commit) {
             (Ok(meta), _) if meta.file_type().is_symlink() => return Err(Failure::LinkAtTarget),
             // A new file is never put where anything is.
@@ -2631,6 +3143,55 @@ mod windows {
         Ok(Landed {
             dir,
             not_synced: None,
+        })
+    }
+
+    /// The write of a live page. Windows gets no read-only attribute.
+    pub(super) fn write_live(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        content: &[u8],
+        cap: u64,
+        steps: &mut dyn LiveSteps,
+    ) -> Result<(), Failure> {
+        let (dir, target) = movable(walk(below, anchor, Parents::Create)?, below.name)?;
+        let mut temp = create_temporary_file(&dir)?;
+        temp.as_file_mut().write_all(content)?;
+        steps.beside().map_err(Failure::Step)?;
+        let stamp = match open_regular(&target)? {
+            None => None,
+            Some((file, meta)) => {
+                super::look_at_live(file, meta.len(), cap, steps)?;
+                Some(Stamp::of(&meta))
+            }
+        };
+        steps.looked().map_err(Failure::Step)?;
+        match stamp {
+            Some(stamp) if !stamp.holds(&target) => Err(Failure::Changed),
+            Some(_) => rename_over(temp, &target),
+            None => move_new(temp, &target),
+        }
+    }
+
+    /// Rename the file of `temp` over `target`.
+    fn rename_over(mut temp: tempfile::NamedTempFile, target: &Path) -> Result<(), Failure> {
+        std::fs::rename(temp.path(), target)?;
+        // Renamed: nothing is left at its temporary name to delete.
+        temp.disable_cleanup(true);
+        Ok(())
+    }
+
+    /// Move the file of `temp` to `target`, never over a file there.
+    fn move_new(temp: tempfile::NamedTempFile, target: &Path) -> Result<(), Failure> {
+        // A file that appears while the run pauses here is met by the move itself.
+        super::pause_before_replace();
+        // The temporary file is deleted again as the error drops.
+        temp.persist_noclobber(target).map(drop).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                Failure::Exists
+            } else {
+                Failure::from(e.error)
+            }
         })
     }
 
@@ -2660,6 +3221,53 @@ mod windows {
             return Ok(None);
         };
         Ok(Some(read_opened_capped(file, meta.len(), cap, true)?))
+    }
+
+    /// The close of the handle frees it: no child is given one.
+    pub(super) fn unlock(_: &std::fs::File) {}
+
+    pub(super) fn try_lock(
+        below: &Below<'_>,
+        anchor: Option<DirIdentity>,
+        create: bool,
+    ) -> Result<TryLock, Failure> {
+        use std::io::ErrorKind::NotFound;
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        /// `ERROR_SHARING_VIOLATION`: another open of the file is there.
+        const SHARING_VIOLATION: i32 = 32;
+
+        let dir = match walk(below, anchor, Parents::Existing) {
+            Ok(dir) => dir,
+            Err(Failure::Io(e)) if e.kind() == NotFound => return Ok(TryLock::Missing),
+            Err(failure) => return Err(failure),
+        };
+        // No share mode: while this handle is open, no other open for reading or writing
+        // passes, and the system closes the handle of a process that ends.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir.join(below.name));
+        match opened {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if meta.file_type().is_symlink() {
+                    return Err(Failure::LinkAtTarget);
+                }
+                if !meta.is_file() {
+                    return Err(Failure::NotARegularFile);
+                }
+                Ok(TryLock::Locked(super::Locked(file)))
+            }
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(TryLock::Held),
+            Err(e) if e.kind() == NotFound && !create => Ok(TryLock::Missing),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn open_regular(target: &Path) -> Result<Option<(std::fs::File, std::fs::Metadata)>, Failure> {
@@ -2726,7 +3334,7 @@ mod windows {
         content: &[u8],
         inputs: &Inputs,
         cap: u64,
-        accepts: fn(&[u8]) -> bool,
+        accepts: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Landed, Failure> {
         let dir = walk(below, anchor, Parents::Create)?;
         let target = dir.join(below.name);
@@ -2979,24 +3587,10 @@ mod windows {
             Commit::Replace(_) | Commit::Output { .. } => {
                 // The temporary file is deleted again as `temp` drops, until it is renamed.
                 ready_to_replace(target, commit)?;
-                std::fs::rename(temp.path(), target)?;
-                // Renamed: nothing is left at its temporary name to delete.
-                temp.disable_cleanup(true);
+                rename_over(temp, target)
             }
-            Commit::New => {
-                // A file that appears while the run pauses here is met by the move itself.
-                super::pause_before_replace();
-                // The temporary file is deleted again as the error drops.
-                temp.persist_noclobber(target).map_err(|e| {
-                    if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                        Failure::Exists
-                    } else {
-                        Failure::from(e.error)
-                    }
-                })?;
-            }
+            Commit::New => move_new(temp, target),
         }
-        Ok(())
     }
 
     /// Whether the move over `target` may go on, as `commit` says, looked at by path just
@@ -3063,7 +3657,7 @@ mod windows {
     /// The name of the file `target` opens: its last component less the dots and spaces
     /// it ends in, which Windows drops ([`super::as_windows_opens`]) — so `-o "lib.md."`
     /// and `-o "lib.md "`, which write `lib.md`, are judged as `lib.md` (#425).
-    pub(crate) fn opened_name(target: &Path) -> Option<OsString> {
+    pub fn opened_name(target: &Path) -> Option<OsString> {
         let name: Vec<u16> = target.file_name()?.encode_wide().collect();
         Some(OsString::from_wide(super::as_windows_opens(&name)))
     }
@@ -3093,6 +3687,22 @@ mod windows {
             super::is_mds_module(&mut file)
         };
         judge().map_err(Failure::UnreadMarkdown)
+    }
+
+    /// The folder in which the file `name` is made, and the path of that file.
+    /// [`move_new`] moves with tempfile, which gives its paths to `MoveFileExW` as they
+    /// are, so Windows refuses a long one with "path not found". std adds the `\\?\`
+    /// prefix in its own calls only. The canonical form of the folder has it.
+    fn movable(dir: PathBuf, name: &OsStr) -> std::io::Result<(PathBuf, PathBuf)> {
+        let folder = std::path::absolute(&dir)?.as_os_str().encode_wide().count();
+        if !super::too_long_as_typed(folder, name.encode_wide().count()) {
+            let target = dir.join(name);
+            return Ok((dir, target));
+        }
+        let dir = std::fs::canonicalize(dir)?;
+        // Windows takes a name in this form as it is, so drop what it drops elsewhere.
+        let target = dir.join(opened_name(Path::new(name)).unwrap_or_else(|| name.into()));
+        Ok((dir, target))
     }
 
     /// The directory `below.name` is in: the anchor, created first when `parents` says
@@ -3160,15 +3770,14 @@ mod windows {
 /// `MDS_TEST_PAUSE_BEFORE_REPLACE`: how a debug build is made to stop between a rewrite's
 /// read and its replace, so that a test can change the file, or swap its directory, in
 /// that window, and between [`create_new`]'s look at its target and its commit, so that a
-/// test can put a file there (`tests/anchored_writes.rs`) — [`write_over_own`] stops at
+/// test can put a file there (`anchored_writes.rs` of the command line's tests) — [`write_over_own`] stops at
 /// the same two places. A release build has none of it.
 #[cfg(debug_assertions)]
 mod pause_trigger {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use super::{atomic_write_file, Durability, Parents};
-    use crate::output::WriteTarget;
+    use super::{atomic_write_file, Durability, Parents, WriteTarget};
 
     /// The variable naming the file that ends the pause. The run writes the same name with
     /// `.paused` appended once it has stopped, for the test to wait for.
@@ -3215,9 +3824,10 @@ pub(crate) fn pause_before_replace() {}
 
 /// The unit tests' view of the directory syncs a rewrite makes on unix (#160): how many
 /// this thread has started, and an error for each to fail with instead, so that a test
-/// can count them and fail them without a filesystem that refuses one.
-#[cfg(all(test, unix))]
-pub(crate) mod sync_probe {
+/// can count them and fail them without a filesystem that refuses one. A debug build has
+/// it, so that the command line's unit tests can use it. A release build has none of it.
+#[cfg(all(debug_assertions, unix))]
+pub mod sync_probe {
     use std::cell::Cell;
 
     thread_local! {
@@ -3226,20 +3836,20 @@ pub(crate) mod sync_probe {
     }
 
     /// How many directory syncs this thread has started.
-    pub(crate) fn directory_syncs() -> usize {
+    pub fn directory_syncs() -> usize {
         STARTED.with(Cell::get)
     }
 
     /// Make this thread's directory syncs fail with the OS error `errno` until the guard
     /// it gives back drops.
-    pub(crate) fn failing_with(errno: i32) -> Failing {
+    pub fn failing_with(errno: i32) -> Failing {
         FAILING.with(|failing| failing.set(Some(errno)));
         Failing
     }
 
     /// While it lives, this thread's directory syncs fail ([`failing_with`]).
     #[must_use]
-    pub(crate) struct Failing;
+    pub struct Failing;
 
     impl Drop for Failing {
         fn drop(&mut self) {
@@ -3259,6 +3869,24 @@ pub(crate) mod sync_probe {
 
 #[cfg(test)]
 mod tests {
+    /// A child that another thread starts holds each open file until it runs its
+    /// program: a dropped lock must be free all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_lock_is_free_while_its_file_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("lock");
+        let target = super::WriteTarget::new(path, std::path::PathBuf::from("lock"));
+        let take = || super::try_lock_private(&target, true).unwrap();
+        let super::TryLock::Locked(held) = take() else {
+            panic!("a new lock is free");
+        };
+        let _still_open = held.0.try_clone().unwrap();
+        assert!(matches!(take(), super::TryLock::Held));
+        drop(held);
+        assert!(matches!(take(), super::TryLock::Locked(_)));
+    }
+
     use super::*;
 
     /// The cause of a write refused for an MDS module, as a user reads it: the refusal, and
@@ -3283,6 +3911,55 @@ mod tests {
 
     fn private_target(anchor: &Path, name: &str) -> WriteTarget {
         WriteTarget::below(anchor, anchor, Path::new(name))
+    }
+
+    /// A record is synced with its folder. An entry that can be made again is not.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn a_record_write_is_synced() {
+        use super::sync_probe::directory_syncs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = private_target(dir.path(), "record");
+        let before = directory_syncs();
+        write_private(&target, b"old").unwrap();
+        assert_eq!(directory_syncs() - before, 0);
+        replace_private_unsynced(&target, b"lost").unwrap();
+        assert_eq!(directory_syncs() - before, 0);
+        replace_private(&target, b"new").unwrap();
+        assert_eq!(directory_syncs() - before, 1);
+        assert_eq!(std::fs::read(&target.path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn only_a_long_path_is_given_to_the_move_in_long_form() {
+        // Control: a short path stays as it is.
+        assert!(!too_long_as_typed(100, 40));
+        // A kept edit below the state folder of a user.
+        assert!(too_long_as_typed(133, 143));
+        // A short name, where the temporary file beside it passes the limit.
+        assert!(too_long_as_typed(240, 1));
+    }
+
+    /// Windows refuses a path of 260 characters in a call that gets it with no `\\?\`
+    /// prefix, and the name of a kept edit alone has more than 140. Only Windows can
+    /// show a fault here.
+    #[test]
+    fn a_new_file_is_made_also_where_its_path_passes_260_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        // A long name in a short folder, as a kept edit has.
+        let long_name = private_target(dir.path(), &"e".repeat(240));
+        // A short name in a long folder, where the temporary file is long too.
+        let deep = dir.path().join("d".repeat(120)).join("d".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        for target in [long_name, private_target(&deep, "entry")] {
+            create_new_private(&target, b"text").unwrap();
+            assert!(matches!(
+                create_new_private(&target, b"other"),
+                Err(PrivateIo::Exists)
+            ));
+            assert_eq!(std::fs::read(&target.path).unwrap(), b"text");
+        }
     }
 
     #[test]
@@ -3555,7 +4232,7 @@ mod tests {
                     if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
                         && std::env::var_os("CI").is_none()
                     {
-                        crate::output::ewriteln!(
+                        eprintln!(
                             "skipping: symlink creation needs Developer Mode or an elevated process on Windows"
                         );
                         return false;
@@ -3814,7 +4491,7 @@ mod tests {
         mode(0o333).unwrap();
         if std::fs::read_dir(&drop_box).is_ok() {
             mode(0o755).unwrap();
-            crate::output::ewriteln!("running as root; mode 0o333 does not stop a listing");
+            eprintln!("running as root; mode 0o333 does not stop a listing");
             return;
         }
         let as_anchor = WriteTarget::as_typed(drop_box.join("anchor.md"));
@@ -3929,7 +4606,7 @@ mod tests {
 
         let (fsync, landed, listable) = rewrite_unlistable(Durability::Fsync);
         if listable {
-            crate::output::ewriteln!("running as root; mode 0o333 does not stop a listing");
+            eprintln!("running as root; mode 0o333 does not stop a listing");
             return;
         }
         assert_eq!(
@@ -4763,7 +5440,7 @@ mod tests {
         std::fs::write(&file, "first").unwrap();
         set_mode(0o200);
         let Err(denied) = std::fs::File::open(&file) else {
-            crate::output::ewriteln!("running as root; mode 0o200 does not stop a read");
+            eprintln!("running as root; mode 0o200 does not stop a read");
             return;
         };
 
@@ -5233,7 +5910,7 @@ mod tests {
         set_mode("locked.md", 0o000);
         set_mode("locked.json", 0o000);
         let Err(denied) = std::fs::File::open(path("locked.md")) else {
-            crate::output::ewriteln!("running as root; mode 0o000 does not stop a read");
+            eprintln!("running as root; mode 0o000 does not stop a read");
             return;
         };
 
@@ -5490,6 +6167,8 @@ mod tests {
             names: Vec<String>,
         }
 
+        // Whose commit it is.
+        let access = std::cell::Cell::new(Access::Shared);
         // `rename` and `link`: the answer each step gives in place of its own, if any.
         let commit = |rename: Option<Errno>, link: Option<Errno>, taken: bool| {
             let dir = tempfile::tempdir().unwrap();
@@ -5527,7 +6206,7 @@ mod tests {
                 OsStr::new("a.mds"),
                 b"new",
                 Durability::RenameOnly,
-                Access::Shared,
+                access.get(),
                 &steps,
             )
             .map_err(|failure| match failure {
@@ -5609,6 +6288,24 @@ mod tests {
             commit(Some(Errno::INVAL), Some(Errno::IO), false),
             failed(&["rename", "link"]),
             "a failed link is no reason to write in place"
+        );
+
+        // A live page is complete or not there: it is never written in place.
+        access.set(Access::LivePage);
+        assert_eq!(
+            commit(Some(Errno::INVAL), Some(Errno::PERM), false),
+            Outcome {
+                result: Err("NoSafeStep".to_owned()),
+                steps: vec!["rename", "link"],
+                file: None,
+                names: Vec::new(),
+            },
+            "a live page"
+        );
+        assert_eq!(
+            commit(Some(Errno::INVAL), None, false),
+            landed(&["rename", "link"]),
+            "a live page takes a hard link"
         );
     }
 
@@ -6126,9 +6823,7 @@ mod tests {
         let result = atomic_write_file(&target, "NEW", Durability::Fsync, Parents::Existing);
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
         if probe.is_ok() {
-            crate::output::ewriteln!(
-                "running as root; a read-only directory does not stop the write"
-            );
+            eprintln!("running as root; a read-only directory does not stop the write");
             return;
         }
 
@@ -6334,7 +7029,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         if std::fs::metadata(dir.path()).unwrap().uid() != 0 {
-            crate::output::ewriteln!("not running as root; cannot give a file to another user");
+            eprintln!("not running as root; cannot give a file to another user");
             return;
         }
         let target = dir.path().join("shared.md");
@@ -6547,7 +7242,7 @@ mod tests {
         if std::fs::metadata(&probe).is_ok() {
             // Root bypasses the mode bits; EACCES cannot be provoked here.
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            crate::output::ewriteln!("running as root; cannot exercise EACCES");
+            eprintln!("running as root; cannot exercise EACCES");
             return;
         }
 

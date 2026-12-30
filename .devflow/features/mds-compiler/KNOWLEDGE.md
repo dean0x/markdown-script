@@ -77,7 +77,7 @@ referencedFiles:
   - crates/mds-cli/tests/common/mod.rs
   - packages/mds/src/util/module-scanner.ts
 created: 2026-06-26
-updated: 2026-12-12
+updated: 2026-12-29
 ---
 
 # MDS Compiler Core (mds-core)
@@ -620,6 +620,11 @@ No export sends a request: the host sends the requests of a step and gives the r
 - Only the native CLI attaches a `DiskCache`. Its store hook holds eligible entries in memory. The CLI writes those entries only after the compile call succeeds. `NetRun` gives `Driver::with_offline` the fixed `mds::io` error from `build/cache.rs`. The driver prints nothing. See the [CLI knowledge base](../mds-cli/KNOWLEDGE.md) for flags, file operations and cache notices.
 - The core builds each message about a request. A `--secret` message names the index, the name and the variable, never the value or the flag text.
 - The panic gate (`tests/panic_hook.rs`): `each_catch_wraps_one_compile_call_and_nothing_else` and `compile_reach_findings` start from `COMPILE_CALLS` and follow each call BY NAME into every mds-cli function with that name; a reached call that ends with a `WRITES` name fails. A call whose path starts with an `OTHER_CRATES` prefix (`mds_fetch` too) is not followed, so the walk does not see the round driver and the sender: `print_scan.rs` in mds-fetch covers their writes, and `the_hook_writes_one_constant_and_nothing_about_the_panic` checks that the mds-fetch sources name no panic machinery (`FETCH_PANIC_MACHINERY` is empty). A helper in `build/net.rs` with the same name as a mds-cli function that writes (`start`, `compile_source`, the `failed` methods of the lint sinks) makes the gate fail: rename it, or write a core call with its `mds::` path (`mds::Response::failed`). A new compile call inside a catch must be added to `COMPILE_CALLS`.
+
+### What a live page sends (`data/sends.rs`, the closed list)
+- `list_sends_native_fs` and `list_sends_virtual_fs` list what each URL entry sends, with no request: an `EntrySends` record names the origin, the source of each value, and hashes of the fixed text (`EntrySends::fixed_text`: address, query, headers, body).
+- `NetworkPolicy::with_closed_list` refuses a request that no record covers, also with other fixed text, and a redirect to an origin that no record of the entry names. A record from `EntrySends::new` covers each fixed text. Only the live pages (`mds-runtime`, `policy.rs`) use a closed list.
+- `CompileResult::decides` is true for a page whose `@if`, `@elseif` or `@for` reads data, or that has `ask:`. A live page then has an end time.
 
 ## Severity has one parser, shared by every surface (#175, #418)
 

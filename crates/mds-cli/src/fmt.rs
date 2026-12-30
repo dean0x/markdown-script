@@ -318,7 +318,7 @@ fn format_one_file(
         // Replace-by-rename preserves file permissions and avoids truncate-then-write
         // data loss on crash or full disk — the same helpers as lint --fix — and writes
         // only over the bytes formatted, in the directory they were read in (#160).
-        let target = WriteTarget::walked_below(RootPaths::as_typed(root), file);
+        let target = RootPaths::as_typed(root).target(file);
         match read_stamped(&target, &source)
             .and_then(|read| replace_owing_sync(read, &result.formatted))
         {
@@ -508,7 +508,7 @@ mod tests {
     /// in `src` are one sync, and `src/sub`, with a rewrite of its own, one more — four
     /// rewrites, two syncs — and each file holds its rewrite. Control: the same four files
     /// given one at a time are a sync each.
-    #[cfg(unix)]
+    #[cfg(all(unix, debug_assertions))]
     #[test]
     fn a_directory_run_syncs_each_directory_once() {
         use crate::write::sync_probe::directory_syncs;

@@ -36,7 +36,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use miette::Result;
 
 use crate::build::{OutputKind, ProjectConfig};
-use crate::write::{DirIdentity, NotRemoved, Removal};
+use crate::write::{NotRemoved, Removal};
+pub(crate) use mds_runtime::text::{io_cause, safe_file_display, safe_inline, safe_path};
+pub(crate) use mds_runtime::write::WriteTarget;
 
 // ── Streams and the exit funnel (#157) ───────────────────────────────────────
 
@@ -59,6 +61,16 @@ macro_rules! ewriteln {
 }
 
 pub(crate) use ewriteln;
+
+/// [`ewriteln!`] with no line end, for a question that the answer follows. The print
+/// guard scans its arguments the same way.
+macro_rules! ewrite {
+    ($($arg:tt)+) => {
+        $crate::output::write_stderr_fmt(::std::format_args!($($arg)+))
+    };
+}
+
+pub(crate) use ewrite;
 
 /// Sticky facts about the CLI's output streams, read when the process exits.
 ///
@@ -478,12 +490,21 @@ const IO_FAILURE_EXIT: i32 = 2;
 const RESOURCE_LIMIT_EXIT: i32 = 3;
 pub(crate) const DIFFERENCE_EXIT: i32 = 4;
 pub(crate) const TOKEN_BUDGET_EXIT: i32 = 5;
+/// `mds read`: the page has no answer now.
+pub(crate) const NO_ANSWER_EXIT: i32 = 6;
+/// `mds read`: the page needs the yes of a person.
+pub(crate) const NEEDS_YES_EXIT: i32 = 7;
+/// `mds read`: the page needs a value for a question.
+pub(crate) const NEEDS_VALUE_EXIT: i32 = 8;
 
 /// Exit codes in order from lowest to highest rank. Failures outrank findings.
-const EXIT_CODES_BY_RANK: [i32; 7] = [
+const EXIT_CODES_BY_RANK: [i32; 10] = [
     0,
     TOKEN_BUDGET_EXIT,
     DIFFERENCE_EXIT,
+    NO_ANSWER_EXIT,
+    NEEDS_YES_EXIT,
+    NEEDS_VALUE_EXIT,
     1,
     IO_FAILURE_EXIT,
     RESOURCE_LIMIT_EXIT,
@@ -1214,143 +1235,6 @@ pub(crate) enum OutputBase {
     NextToSource,
 }
 
-/// One file the CLI writes, in the two forms fixed where its location is resolved —
-/// [`output_path_for`] in directory mode, `resolve_output_path_for_kind` for a single
-/// file (#390) — and the anchor its write resolves by path (#160).
-///
-/// `path` is where the bytes go. `shown` is the same file as the user named it: the path
-/// as typed, or the part below a directory they named — the directory argument,
-/// `--out-dir`, or the directory `mds.json` was reached by — joined to that directory as
-/// typed. A status line, a message the caller writes itself, and the error
-/// [`crate::write::write_compiled`] raises writing it name the file by `shown` alone,
-/// so display never resolves a path again.
-///
-/// The last `below_anchor` components of `path` — and of `shown`, which ends in the same
-/// names — lie below the write's anchor: the parent of a file argument or of `-o`,
-/// `--out-dir`, a directory argument's root, or, for `mds.json`'s `build.output_dir`, the
-/// directory `mds.json` is in, with `build.output_dir`'s own directories below it. The
-/// write resolves the anchor by path, in the form `path` holds it — as typed, or as
-/// resolved once when the run started: a directory-mode `--out-dir` ([`OutputBase::Dir`]'s
-/// `canonical`) and the entry's directory or directory argument of `mds watch` — and
-/// refuses a symlink at any of the components below it instead of writing through it.
-/// A write `mds watch` makes below its out-dir also names the directory its anchor must
-/// be ([`WriteTarget::below_checked_anchor`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WriteTarget {
-    pub(crate) path: PathBuf,
-    pub(crate) shown: PathBuf,
-    below_anchor: usize,
-    /// The directory the write must find its anchor to be, when its caller has just
-    /// checked which one that is; `None`: whatever directory the anchor's path leads to.
-    checked_anchor: Option<DirIdentity>,
-}
-
-impl WriteTarget {
-    /// A file named exactly as it is written: a path the user typed, or one built from a
-    /// typed path alone, so its two forms are one. Its anchor is its own directory.
-    pub(crate) fn as_typed(path: PathBuf) -> Self {
-        Self::new(path.clone(), path)
-    }
-
-    /// A file written at `path` and named as `shown`, anchored at the directory it is in:
-    /// the typed parent of a file argument, of `-o`, or of a file-mode output's directory.
-    pub(crate) fn new(path: PathBuf, shown: PathBuf) -> Self {
-        Self {
-            path,
-            shown,
-            below_anchor: 1,
-            checked_anchor: None,
-        }
-    }
-
-    /// The file `rel` below the anchor `anchor`, named below `shown_anchor`, the same
-    /// directory as the user named it: a directory-mode output below `--out-dir` or the
-    /// directory argument, or a directory's entry its walk found. `rel` is relative; the
-    /// write refuses a `..` in it.
-    pub(crate) fn below(anchor: &Path, shown_anchor: &Path, rel: &Path) -> Self {
-        Self {
-            path: anchor.join(rel),
-            shown: shown_anchor.join(rel),
-            // `components` keeps a `.` only at the start, which a join drops.
-            below_anchor: rel
-                .components()
-                .filter(|c| *c != std::path::Component::CurDir)
-                .count(),
-            checked_anchor: None,
-        }
-    }
-
-    /// The file `rel` below a directory-mode out-dir, `dir` in its two forms, whose own last
-    /// `dir_below_anchor` components lie below the anchor too — none for `--out-dir`,
-    /// `build.output_dir`'s below the directory `mds.json` is in ([`OutputBase::Dir`]).
-    pub(crate) fn below_out_dir(
-        dir: &Path,
-        shown_dir: &Path,
-        dir_below_anchor: usize,
-        rel: &Path,
-    ) -> Self {
-        let mut target = Self::below(dir, shown_dir, rel);
-        target.below_anchor += dir_below_anchor;
-        target
-    }
-
-    /// `file`, a path the walk of `root.walked` found, below that root as its anchor and
-    /// named below `root.typed`. A file not below the walked root has no typed form and is
-    /// anchored at its own directory.
-    pub(crate) fn walked_below(root: RootPaths<'_>, file: &Path) -> Self {
-        match file.strip_prefix(root.walked) {
-            Ok(rel) => Self::below(root.walked, root.typed, rel),
-            Err(_) => Self::as_typed(file.to_path_buf()),
-        }
-    }
-
-    /// How many of the last components of `path` lie below the anchor.
-    pub(crate) fn below_anchor(&self) -> usize {
-        self.below_anchor
-    }
-
-    /// The same file below `dir`, the directory its anchor is as its caller resolved and
-    /// checked it — `mds watch`'s out-dir, or the directory `mds.json` is in — written only
-    /// if the directory the write opens as its anchor is `identity` (#160). The last
-    /// `missing` components of `dir`, which were not there when it was checked, lie below
-    /// the anchor too: the write opens the directory above them, the one checked, and
-    /// creates them below it without following a symlink. Named as before.
-    pub(crate) fn below_checked_anchor(
-        &self,
-        dir: &Path,
-        missing: usize,
-        identity: DirIdentity,
-    ) -> Self {
-        let above = self
-            .path
-            .components()
-            .count()
-            .saturating_sub(self.below_anchor);
-        Self {
-            path: dir.join(self.path.components().skip(above).collect::<PathBuf>()),
-            shown: self.shown.clone(),
-            below_anchor: self.below_anchor + missing,
-            checked_anchor: Some(identity),
-        }
-    }
-
-    /// The directory the write must find its anchor to be, if its caller checked it.
-    pub(crate) fn checked_anchor(&self) -> Option<DirIdentity> {
-        self.checked_anchor
-    }
-
-    /// The file `edit` derives from this one, in both forms and below the same anchor —
-    /// the sidecar map beside an output, say. `edit` changes the file name alone.
-    pub(crate) fn sibling(&self, edit: impl Fn(&Path) -> PathBuf) -> Self {
-        Self {
-            path: edit(&self.path),
-            shown: edit(&self.shown),
-            below_anchor: self.below_anchor,
-            checked_anchor: self.checked_anchor,
-        }
-    }
-}
-
 /// A directory-mode root in the two forms its sources are walked in and named by, always
 /// in `(typed, walked)` order, so the two cannot be passed swapped (#390).
 ///
@@ -1372,6 +1256,16 @@ impl<'a> RootPaths<'a> {
         Self {
             typed: dir,
             walked: dir,
+        }
+    }
+
+    /// The target of `file`, a path the walk of `walked` found, below that root as its
+    /// anchor and named below `typed`. A file not below the walked root has no typed
+    /// form and is anchored at its own directory.
+    pub(crate) fn target(self, file: &Path) -> WriteTarget {
+        match file.strip_prefix(self.walked) {
+            Ok(rel) => WriteTarget::below(self.walked, self.typed, rel),
+            Err(_) => WriteTarget::as_typed(file.to_path_buf()),
         }
     }
 
@@ -2145,9 +2039,9 @@ pub(crate) fn output_stem_for(
             *below_anchor,
             &mirror_stem(source, root.walked).into_path(),
         ),
-        OutputBase::NextToSource => {
-            WriteTarget::walked_below(root, source).sibling(|source| source.with_extension(""))
-        }
+        OutputBase::NextToSource => root
+            .target(source)
+            .sibling(|source| source.with_extension("")),
     }
 }
 
@@ -2842,109 +2736,8 @@ pub(crate) fn colorize_unified_diff(unified: &str) -> String {
     out
 }
 
-/// Sanitize a filesystem path for terminal display (CWE-150 / CWE-117 guard).
-///
-/// Converts the path to a display string and escapes it with
-/// [`mds::escape_path_for_message`] — WIRE mode ([`mds::sanitize_control_chars_wire`])
-/// plus `\t`, i.e. every forbidden path character (#265) — so hostile filenames cannot
-/// inject ANSI terminal commands (e.g. `ESC[2J`) *or* forge additional status lines,
-/// and no status line shows a raw character that a path may not carry.
-///
-/// # Why WIRE and not HUMAN
-///
-/// Status lines are single-line by construction: `Clean: {path}`, `Fixed: {path}`,
-/// `Compiled to {path}` are emitted unframed and unindented, one per file. POSIX
-/// permits a newline inside a filename, and the user never types the name — `mds lint .`
-/// discovers it by directory walk. HUMAN mode preserves newlines (so that multi-line
-/// diagnostic *messages* keep rendering), which would let a file whose name embeds
-/// `<LF>Clean: real.mds<LF>OK: all-fine.mds` emit two attacker-authored lines
-/// byte-identical in form to genuine output. A filename is never legitimately
-/// multi-line, so escaping the newline to its six-character literal costs nothing and
-/// closes the forgery.
-///
-/// This matches the treatment `files[].file` already gets on the JSON wire surface
-/// (`LintResult::to_canonical_json`) and that miette frame headers get via
-/// [`mds::named_source_for_render`] — the human status path was the inconsistent one.
-///
-/// All status-line path interpolations (`Clean:`, `Fixed:`, `Compiled to:`, etc.) in
-/// `lint`, `fmt`, and `build` must route through this helper (avoids PF-004 /
-/// security-5: unsanitized filename vector in status output).
-///
-/// Also the CLI's single choke-point for stripping a Windows verbatim prefix
-/// (`\\?\C:\…`) before display (#409): a canonicalized `--out-dir` join, or any
-/// other canonical path, is passed through [`mds::display_native_path`] first.
-/// Off Windows that call is a no-op, so every call site gets the conventional
-/// form unconditionally, on every host.
-pub(crate) fn safe_path(p: &std::path::Path) -> String {
-    safe_file_display(&mds::display_native_path(p).display().to_string())
-}
-
-/// [`safe_path`] for a filename that is already a `&str` (e.g. a `LintDiagnostic::file`
-/// basename that never became a `Path`).
-///
-/// Exists so those sites cannot drift into open-coding a different escape mode — the
-/// exact PF-004 shape that left `Clean: {filename}` on HUMAN mode while every other
-/// status line was on WIRE.
-pub(crate) fn safe_file_display(name: &str) -> String {
-    mds::escape_path_for_message(name).into_owned()
-}
-
-/// WIRE-escape any untrusted value that is interpolated into a **single-line** status,
-/// warning, or error line.
-///
-/// This is the general form of [`safe_path`] / [`safe_file_display`]: the same WIRE
-/// escape (those two also escape `\t`, which a path may not carry), for values that are
-/// neither a `Path` nor a filename — the cause of an I/O or file-watcher error, with its
-/// paths dropped first ([`io_cause`], [`notify_cause`]), an `mds.json` rule name or config
-/// value, a `--format` argument, a fix-rejection reason.
-///
-/// # Why WIRE, on human surfaces too
-///
-/// Per the governing per-field rule (spec §7.5): **on the diagnostic surfaces — the
-/// `"version": 1` JSON wire, CLI status and warning lines, `[file:line:col]` frame
-/// headers — untrusted identifiers, filenames and causes are WIRE-escaped, human output
-/// included; only *prose* — a diagnostic message or help body — stays HUMAN.** (Source-map
-/// paths and `CompileResult.dependencies` are the named carve-out: not diagnostics, not
-/// escaped.) The discriminator is whether the
-/// value is legitimately multi-line. A rule name, a path, a `--format` value and an
-/// `io::Error` never are; a diagnostic body genuinely is. Leaving `\n` raw in the first
-/// group buys nothing and lets the value forge a standalone status line that is
-/// byte-identical in form to genuine output (CWE-117).
-///
-/// The surrounding warning prose stays HUMAN — pass the assembled string to
-/// [`eprint_warning`], and WIRE-escape each interpolated value with this helper.
-///
-/// Idempotent (a property of [`mds::sanitize_control_chars_wire`]), so wrapping a value
-/// that was already escaped at construction — e.g.
-/// `mds::fix::FixOutcome::Rejected.reason` — is a no-op rather than a double escape.
-/// That matters: it lets every call site apply the rule unconditionally instead of
-/// tracking which values arrived pre-escaped (PF-004).
-///
-/// Enforced mechanically by `tests/print_discipline.rs`.
-pub(crate) fn safe_inline(value: impl std::fmt::Display) -> String {
-    mds::sanitize_control_chars_wire(&value.to_string()).into_owned()
-}
-
 /// The text [`notify_cause`] shows for a file watcher's own message that names a path.
 const WATCHER_ERROR: &str = "file watcher error";
-
-/// The cause an [`std::io::Error`] gives, with any path it carries dropped (#390): what
-/// every message `mds` builds around an I/O error interpolates — through [`safe_inline`],
-/// like any other value a line interpolates.
-///
-/// An error the operating system raised displays as the system's description and code
-/// (`Permission denied (os error 13)`), and one made from a kind alone, or from a message
-/// of std's own, as that kind or message: none of them names a path, so each is shown as
-/// it displays. An error that carries a payload — text or an error a library attached —
-/// is shown by its kind alone (`permission denied`): the payload may quote a path, as
-/// tempfile's does (`… at path "<the temporary file>"`), and its cause chain need not lead
-/// back to the error it wraps (tempfile's skips it).
-pub(crate) fn io_cause(e: &std::io::Error) -> String {
-    match e.get_ref() {
-        None => e.to_string(),
-        Some(_) => e.kind().to_string(),
-    }
-}
 
 /// The cause a [`notify::Error`] gives, without the paths it lists (#390) — through
 /// [`safe_inline`] in a message, as [`io_cause`]'s is.
@@ -4053,51 +3846,6 @@ mod tests {
         );
     }
 
-    // ── safe_path: CWE-150 status-line guard (security-5/6) ──────────────────────
-
-    /// T-11a [security-5 / PF-013]: safe_path escapes a raw ESC byte in a filename
-    /// to the 6-char \\uXXXX literal so it cannot inject ANSI into a status line.
-    #[test]
-    fn safe_path_sanitizes_esc_byte() {
-        let raw = format!("dir/fo{}o.mds", '\x1b');
-        let p = std::path::Path::new(&raw);
-        let result = safe_path(p);
-        assert!(
-            !result.contains('\x1b'),
-            "raw ESC must be absent from safe_path output"
-        );
-        assert!(
-            result.contains("\\u001B"),
-            "ESC must be escaped to \\u001B; got: {result:?}"
-        );
-    }
-
-    /// T-11b [security-5 / PF-013]: safe_path passes a clean path through unchanged
-    /// (no unnecessary allocation or mutation).
-    #[test]
-    fn safe_path_passes_clean_path_unchanged() {
-        let p = std::path::Path::new("dir/normal.mds");
-        assert_eq!(safe_path(p), "dir/normal.mds");
-    }
-
-    /// #265: a path is escaped for the whole forbidden-path class, TAB included —
-    /// WIRE mode alone leaves a TAB raw, and a status line showing a path must carry
-    /// none of the 80 codepoints.
-    #[test]
-    fn safe_path_escapes_every_forbidden_char_tab_included() {
-        for ch in ['\t', '\n', '\x1b', '\u{202E}'] {
-            let raw = format!("out{ch}dir/in.md");
-            let got = safe_path(std::path::Path::new(&raw));
-            assert!(!got.contains(ch), "U+{:04X}: {got:?}", u32::from(ch));
-            assert_eq!(
-                got,
-                format!("out\\u{:04X}dir/in.md", u32::from(ch)),
-                "U+{:04X}",
-                u32::from(ch)
-            );
-        }
-    }
-
     // ── T-10a/b/c: neutralize_source_for_render + colour path (── PF-014) ────────
 
     /// T-10a [PF-014 / AC-F2]: neutralize_source_for_render removes C0 controls
@@ -4793,47 +4541,6 @@ mod tests {
         dir.path().join(SENTINEL_DIR).join("leaf")
     }
 
-    /// A library error that carries a path in its own text is shown by its kind alone:
-    /// tempfile's `at path "…"`, and any other payload. An error of the operating system's
-    /// keeps its text, which names no path. Controls: each error's own text carries the
-    /// sentinel, so its absence below means the helper dropped it.
-    #[test]
-    fn io_cause_drops_the_path_an_error_carries() {
-        let dir = tempfile::tempdir().unwrap();
-        let sentinel = sentinel(&dir);
-        let needle = SENTINEL_DIR;
-
-        // tempfile wraps the error creating its file in one that names the file.
-        let tempfile = tempfile::Builder::new()
-            .tempfile_in(sentinel.parent().unwrap())
-            .expect_err("no temporary file below a directory that does not exist");
-        assert!(
-            tempfile.to_string().contains(needle),
-            "control: tempfile's text names the path: {tempfile}"
-        );
-        let cause = io_cause(&tempfile);
-        assert!(!cause.contains(needle), "{cause}");
-        assert!(!cause.contains("at path"), "{cause}");
-        assert_eq!(cause, tempfile.kind().to_string(), "its kind's text");
-
-        let custom = std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("denied: {}", sentinel.display()),
-        );
-        assert!(custom.to_string().contains(needle), "control: {custom}");
-        assert_eq!(io_cause(&custom), "permission denied");
-
-        // The operating system's own error keeps its words and code.
-        let os = std::fs::File::open(&sentinel).expect_err("the sentinel does not exist");
-        assert!(os.raw_os_error().is_some(), "control: an OS error: {os:?}");
-        assert_eq!(io_cause(&os), os.to_string());
-        assert!(io_cause(&os).contains("(os error "), "{}", io_cause(&os));
-
-        // An error made from a kind alone is that kind's text.
-        let kind = std::io::Error::from(std::io::ErrorKind::NotFound);
-        assert_eq!(io_cause(&kind), std::io::ErrorKind::NotFound.to_string());
-    }
-
     /// A file watcher's error is shown by its kind's text, without the paths notify lists
     /// after it (` about ["…"]`): notify's own fixed texts as notify words them, an I/O
     /// error through [`io_cause`], and a backend's message as it gives it unless it names
@@ -5494,7 +5201,7 @@ mod tests {
 
     #[test]
     fn each_pair_of_exit_codes_gives_the_higher_rank() {
-        let highest_first = [101, 3, 2, 1, 4, 5, 0];
+        let highest_first = [101, 3, 2, 1, 8, 7, 6, 4, 5, 0];
         for (index, &higher) in highest_first.iter().enumerate() {
             for &lower in &highest_first[index..] {
                 assert_eq!(

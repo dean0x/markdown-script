@@ -5,8 +5,9 @@
 mod common;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Barrier};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,11 +17,11 @@ use common::{
 };
 use mds::{
     AllowItem, CompileOptions, CompileResult, CompiledOutput, FetchState, HeaderValue, MdsError,
-    Method, NetworkPolicy, Request, Response, Secret, SecretValue, Step, TransportFailure,
-    MAX_EFFECT_RECORD_BYTES, MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS,
+    Method, NetworkPolicy, Request, RequestId, Response, Secret, SecretValue, Step,
+    TransportFailure, MAX_EFFECT_RECORD_BYTES, MAX_EFFECT_SENDS_PER_SESSION, MAX_PARALLEL_SENDS,
     MAX_REQUESTS_PER_RUN, MAX_RESPONSE_BYTES,
 };
-use mds_fetch::{add_group, body_share, Driver, Fetcher, ResponseStore};
+use mds_fetch::{add_group, body_share, Driven, Driver, Fetcher, ResponseStore};
 
 fn code(error: &MdsError) -> String {
     error.serialize().code
@@ -904,4 +905,318 @@ fn a_mixed_round_of_a_repeated_build_sends_nothing() {
         assert!(matches!(result, Err(MdsError::Internal)), "{repeated}");
         assert_eq!(server.stop().connections, connections, "{repeated}");
     }
+}
+
+/// The period of the window tests. No test waits for it: the test moves the clock.
+const PERIOD: Duration = Duration::from_secs(600);
+
+/// A driver with a window of `limit` requests in [`PERIOD`], and the time of its clock.
+fn windowed(limit: usize) -> (Driver, Arc<Mutex<Instant>>) {
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let clock = Arc::clone(&now);
+    let run = driver(&["api.example"])
+        .with_window(limit, PERIOD)
+        .with_clock(move || *clock.lock().unwrap());
+    (run, now)
+}
+
+fn advance(now: &Mutex<Instant>, seconds: u64) {
+    *now.lock().unwrap() += Duration::from_secs(seconds);
+}
+
+/// The wait that the refusal of `count` requests names.
+fn wait_for(run: &Driver, count: usize) -> Option<Duration> {
+    run.try_reserve(count)
+        .expect_err("the window must refuse")
+        .free_in()
+}
+
+fn seconds(seconds: u64) -> Option<Duration> {
+    Some(Duration::from_secs(seconds))
+}
+
+#[test]
+fn the_window_refuses_one_over_the_limit_and_leaves_the_count() {
+    let (run, _) = windowed(600);
+    assert!(run.reserve(599).is_ok());
+    assert!(run.reserve(2).is_err());
+    assert!(run.reserve(1).is_ok(), "the last place must remain free");
+    let error = run.reserve(1).unwrap_err();
+    assert_eq!(code(&error), "mds::resource_limit");
+    assert_eq!(
+        error.to_string(),
+        "resource limit exceeded: at most 600 requests can start in 600s"
+    );
+    assert!(run.try_reserve(usize::MAX).is_err());
+    assert!(run.reserve(0).is_ok());
+}
+
+/// Old requests leave the window, and a refusal says when its count has room again.
+#[test]
+fn old_requests_leave_the_window_and_a_refusal_names_the_wait() {
+    let (run, now) = windowed(600);
+    assert!(run.reserve(400).is_ok());
+    advance(&now, 100);
+    assert!(run.reserve(200).is_ok());
+    assert_eq!(wait_for(&run, 1), seconds(500));
+    assert_eq!(wait_for(&run, 400), seconds(500));
+    // More than the first group frees: the second group must leave too.
+    assert_eq!(wait_for(&run, 401), seconds(600));
+    assert_eq!(wait_for(&run, 601), None, "no wait frees this many places");
+
+    advance(&now, 499);
+    assert_eq!(wait_for(&run, 1), seconds(1));
+    advance(&now, 1);
+    assert!(run.reserve(400).is_ok(), "the first group left the window");
+    assert_eq!(wait_for(&run, 1), seconds(100));
+}
+
+/// The window takes the place of the run cap: a long run sends more than 512 requests.
+/// Control: with no window, request 513 is refused and no wait helps.
+#[test]
+fn a_window_takes_the_place_of_the_run_cap() {
+    let (run, now) = windowed(MAX_REQUESTS_PER_RUN + 88);
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN + 88).is_ok());
+    advance(&now, PERIOD.as_secs());
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN + 88).is_ok());
+
+    let run = driver(&["api.example"]);
+    assert!(run.try_reserve(MAX_REQUESTS_PER_RUN).is_ok());
+    assert_eq!(wait_for(&run, 1), None);
+}
+
+/// The window keeps one record for each group that it counts, and none for a group of
+/// no requests or for a refusal. So the limit bounds its memory.
+#[test]
+fn the_window_keeps_no_record_of_an_empty_or_refused_group() {
+    let (run, _) = windowed(2);
+    for _ in 0..3 {
+        assert!(run.reserve(0).is_ok());
+        assert!(run.reserve(3).is_err());
+    }
+    let shown = format!("{run:?}");
+    assert!(shown.contains("groups: 0"), "{shown}");
+    assert!(run.reserve(2).is_ok());
+    let shown = format!("{run:?}");
+    assert!(shown.contains("groups: 1"), "{shown}");
+}
+
+/// A period of zero would count no request. The window then permits none.
+#[test]
+fn a_window_with_no_period_permits_no_request() {
+    let run = driver(&["api.example"]).with_window(10, Duration::ZERO);
+    assert!(run.reserve(1).is_err());
+    assert_eq!(wait_for(&run, 1), None);
+}
+
+/// A round over the window sends nothing. Control: with room, the round goes out.
+#[test]
+fn a_round_over_the_window_sends_nothing() {
+    let round = |limit: usize| {
+        let server = ok_server();
+        let item = format!("http://127.0.0.1:{}", server.port());
+        let run = driver(&[&item]).with_window(limit, PERIOD);
+        let source = format!(
+            "---\ndata:\n  a: {{url: '{item}/a'}}\n  b: {{url: '{item}/b'}}\n---\n{{{{a.n}}}} {{{{b.n}}}}\n"
+        );
+        let result = compile(&run, &source);
+        (result, server.stop().connections)
+    };
+    let (result, connections) = round(1);
+    assert_eq!(code(&result.unwrap_err()), "mds::resource_limit");
+    assert_eq!(connections, 0);
+    let (result, connections) = round(2);
+    assert!(result.is_ok(), "control: two places");
+    assert_eq!(connections, 2);
+}
+
+/// One compile of `source` on `run` from the given answers.
+fn from_answers(
+    run: &Driver,
+    answers: &HashMap<RequestId, Response>,
+    source: &str,
+) -> Result<Driven, MdsError> {
+    run.drive_from(answers, |ctx, state| try_step(source, ctx, state))
+}
+
+/// The missing requests of a compile from the given answers.
+fn missing(driven: Result<Driven, MdsError>) -> Vec<Request> {
+    match driven.expect("the compile must not fail") {
+        Driven::Missing(requests) => requests,
+        other => panic!("expected missing requests, got {other:?}"),
+    }
+}
+
+/// The output of a finished compile from the given answers.
+fn finished(driven: Result<Driven, MdsError>) -> CompiledOutput {
+    match driven.expect("the compile must not fail") {
+        Driven::Done(result) => result.output,
+        other => panic!("expected a finished compile, got {other:?}"),
+    }
+}
+
+fn paths(requests: &[Request]) -> Vec<&str> {
+    requests
+        .iter()
+        .map(|request| request.url().path())
+        .collect()
+}
+
+fn json(body: &str) -> Response {
+    Response::http(200, Vec::new(), body.as_bytes().to_vec())
+}
+
+/// Each missing round names its requests, and the given answers finish the compile. The
+/// driver sends nothing, counts nothing against its window and calls no store.
+#[test]
+fn a_compile_from_given_answers_sends_nothing_and_names_what_is_missing() {
+    let server = ok_server();
+    let item = format!("http://127.0.0.1:{}", server.port());
+    let store = Arc::new(TestStore {
+        hit: Some(json(r#"{"x": "stored", "n": 9}"#)),
+        ..TestStore::default()
+    });
+    let run = driver(&[&item])
+        .with_window(0, PERIOD)
+        .with_store(store.clone());
+    let source = format!(
+        "---\ndata:\n  a: {{url: '{item}/a', cache: 1h}}\n  b: {{url: '{item}/{{{{a.x}}}}', cache: 1h}}\n---\n{{{{b.n}}}}\n"
+    );
+    let mut answers = HashMap::new();
+    let first = missing(from_answers(&run, &answers, &source));
+    assert_eq!(paths(&first), ["/a"]);
+    answers.insert(first[0].id(), json(r#"{"x": "next"}"#));
+    let second = missing(from_answers(&run, &answers, &source));
+    assert_eq!(paths(&second), ["/next"]);
+    answers.insert(second[0].id(), json(r#"{"n": 1}"#));
+    assert_eq!(
+        finished(from_answers(&run, &answers, &source)),
+        CompiledOutput::Markdown("1\n".into())
+    );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(server.stop().connections, 0);
+}
+
+/// The missing requests are all those of the first round with a gap, each one time.
+#[test]
+fn the_missing_requests_are_the_whole_gap_of_one_round() {
+    let run = driver(&["api.example"]);
+    let source = "---\ndata:\n  a: https://api.example/a\n  b: https://api.example/b\n  c: https://api.example/c\n  d: https://api.example/c\n  e: 'https://api.example/{{a.x}}'\n---\n{{b.n}} {{c.n}} {{d.n}} {{e.n}}\n";
+    let all = missing(from_answers(&run, &HashMap::new(), source));
+    assert_eq!(paths(&all), ["/a", "/b", "/c"]);
+    let answers = HashMap::from([(all[1].id(), json(r#"{"n": 2}"#))]);
+    let rest = missing(from_answers(&run, &answers, source));
+    assert_eq!(paths(&rest), ["/a", "/c"]);
+    let driven = from_answers(&run, &answers, source).unwrap();
+    assert_eq!(format!("{driven:?}"), "Missing(2)");
+}
+
+/// The policy of the context and of the sender binds a given answer: an answer for a
+/// request that they refuse is not used. Control: the permitted driver finishes.
+#[test]
+fn the_policy_is_checked_before_a_given_answer_is_used() {
+    let source = entry("url: 'https://api.example/x'");
+    let permitted = driver(&["api.example"]);
+    let request = missing(from_answers(&permitted, &HashMap::new(), &source)).remove(0);
+    let answers = HashMap::from([(request.id(), json(r#"{"n": 1}"#))]);
+    assert_eq!(
+        finished(from_answers(&permitted, &answers, &source)),
+        CompiledOutput::Markdown("1\n".into()),
+        "control: the permitted driver uses the answer"
+    );
+
+    let allowed = policy(&["api.example"]);
+    let closed = Arc::unwrap_or_clone(allowed.clone()).with_closed_list(Vec::new());
+    let other = policy(&["other.example"]);
+    for (step_policy, send_policy) in [
+        (&closed, allowed.clone()),
+        (other.as_ref(), allowed.clone()),
+        (allowed.as_ref(), other.clone()),
+    ] {
+        let run = Driver::new(
+            context(step_policy),
+            Fetcher::new(send_policy, &[]).unwrap(),
+        );
+        let error = from_answers(&run, &answers, &source).unwrap_err();
+        assert_eq!(code(&error), "mds::network_denied", "{error}");
+    }
+}
+
+/// The given answers can hold the answer of a request with a secret.
+#[test]
+fn a_given_answer_of_a_request_with_a_secret_is_used() {
+    let item = AllowItem::parse("api.test").unwrap();
+    let value = SecretValue::new("fixture-value".into()).unwrap();
+    let secret = Secret::new("token", value, item.origin()).unwrap();
+    let policy = NetworkPolicy::new(vec![item])
+        .unwrap()
+        .with_secret(secret)
+        .unwrap();
+    let store = Arc::new(TestStore::default());
+    let run = Driver::new(
+        context(&policy),
+        Fetcher::new(Arc::new(policy), &[]).unwrap(),
+    )
+    .with_store(store.clone());
+    let source = entry(
+        "url: 'https://api.test/x', headers: {Authorization: {secret: token, prefix: 'Bearer '}}",
+    );
+    let request = missing(from_answers(&run, &HashMap::new(), &source)).remove(0);
+    let answers = HashMap::from([(request.id(), json(r#"{"n": 1}"#))]);
+    assert_eq!(
+        finished(from_answers(&run, &answers, &source)),
+        CompiledOutput::Markdown("1\n".into())
+    );
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+}
+
+/// A missing effect request is an error: this form can not send it. Control: a given
+/// answer of the request is used.
+#[test]
+fn a_missing_effect_request_is_an_error_of_a_compile_from_given_answers() {
+    let item = "http://127.0.0.1:9";
+    for repeated in [false, true] {
+        let run = post_driver(item, repeated);
+        let source = post(item, "x", "1");
+        let error = from_answers(&run, &HashMap::new(), &source).unwrap_err();
+        assert_eq!(code(&error), "mds::invalid_options");
+        assert!(error.to_string().contains("effect request"), "{error}");
+
+        let mut needed = Vec::new();
+        let policy = post_policy(&[item], repeated);
+        if let Ok(Step::Need(requests)) = try_step(&source, &context(&policy), &FetchState::new()) {
+            needed = requests;
+        }
+        let answers = HashMap::from([(needed[0].id(), json(r#"{"n": 1}"#))]);
+        assert_eq!(
+            finished(from_answers(&run, &answers, &source)),
+            CompiledOutput::Markdown("1\n".into()),
+            "control: {repeated}"
+        );
+    }
+}
+
+/// A host that starts a send only when there is room asks for the room first.
+#[test]
+fn a_driver_says_how_much_room_it_has_and_counts_nothing() {
+    let (run, now) = windowed(3);
+    assert_eq!(run.room(), Ok(3));
+    assert!(run.reserve(2).is_ok());
+    assert_eq!(run.room(), Ok(1));
+    advance(&now, 100);
+    assert!(run.reserve(1).is_ok());
+    let none = run.room().unwrap_err();
+    assert_eq!(none.free_in(), Some(PERIOD - Duration::from_secs(100)));
+    advance(&now, PERIOD.as_secs() - 100);
+    assert_eq!(run.room(), Ok(2), "the first group left the window");
+
+    // With no window it is the run cap, and no wait helps.
+    let run = driver(&["api.example"]);
+    assert_eq!(run.room(), Ok(MAX_REQUESTS_PER_RUN));
+    assert!(run.reserve(MAX_REQUESTS_PER_RUN).is_ok());
+    assert_eq!(run.room().unwrap_err().free_in(), None);
+
+    let closed = driver(&["api.example"]).with_window(10, Duration::ZERO);
+    assert_eq!(closed.room().unwrap_err().free_in(), None);
 }

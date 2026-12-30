@@ -8,7 +8,7 @@ publishes nothing.
 
 ## Packages
 
-- **Crates**: `mds-core`, `mds-fetch`, `mds-cli` (published to crates.io in dependency order)
+- **Crates**: `mds-core`, `mds-fetch`, `mds-runtime`, `mds-cli` (published to crates.io in dependency order)
 - **npm** (15 packages): `@mdscript/mds-napi` and its 7 platform packages, `@mdscript/mds-wasm`,
   `@mdscript/mds`, `@mdscript/bundler-utils`, `@mdscript/vite-plugin`, `@mdscript/rollup-plugin`,
   `@mdscript/webpack-loader`, `@mdscript/rspack-loader`

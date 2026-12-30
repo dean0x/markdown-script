@@ -9,9 +9,13 @@
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 use super::decl::is_credential_header;
 use super::request::Method;
+#[cfg(not(target_arch = "wasm32"))]
+use super::sends::EntrySends;
 use super::url::{self, CheckedUrl, Host, Origin, Scheme};
 use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_REDIRECTS, MAX_SECRETS};
 use crate::parser::is_valid_identifier;
@@ -44,12 +48,16 @@ pub enum Layer {
     /// With the strict origin option of the host, a request with a secret header or an
     /// effect method references a runtime value or a URL entry of another origin.
     ReferenceOrigin,
+    /// A request sends an item that is not in the closed list of the host, or the source
+    /// of one of its values is not known.
+    #[cfg(not(target_arch = "wasm32"))]
+    ClosedList,
 }
 
 impl Layer {
     /// The check's name: `allow-list`, `import-opt-in`, `url-parser`, `redirect-check`,
     /// `secret-binding`, `transport-address`, `response-check`, `method`,
-    /// `repeated-build` or `reference-origin`.
+    /// `repeated-build`, `reference-origin` or `closed-list`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -63,6 +71,8 @@ impl Layer {
             Layer::Method => "method",
             Layer::RepeatedBuild => "repeated-build",
             Layer::ReferenceOrigin => "reference-origin",
+            #[cfg(not(target_arch = "wasm32"))]
+            Layer::ClosedList => "closed-list",
         }
     }
 }
@@ -99,6 +109,25 @@ pub(crate) const SENDER_METHOD_REFUSED: Refusal = Refusal::new(
 pub(crate) const EFFECT_OUTSIDE_ENTRY_MODULE: Refusal = Refusal::new(
     Layer::Method,
     "an effect method is allowed in the entry module only",
+);
+
+/// The refusal of a request that a closed list does not permit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const NOT_LISTED: Refusal =
+    Refusal::new(Layer::ClosedList, "the request is not in the closed list");
+
+/// The refusal of a redirect hop that a closed list does not permit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REDIRECT_NOT_LISTED: Refusal = Refusal::new(
+    Layer::ClosedList,
+    "the redirect target is not in the closed list",
+);
+
+/// The refusal of a value with no known source.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const UNKNOWN_SOURCE: Refusal = Refusal::new(
+    Layer::ClosedList,
+    "the source of a value in the request is not known",
 );
 
 /// The refusal of the strict origin option: a request with a secret header or an effect
@@ -400,6 +429,9 @@ pub struct NetworkPolicy {
     repeated_methods: bool,
     /// The strict origin option.
     strict: bool,
+    /// The closed lists. Each one must permit each request.
+    #[cfg(not(target_arch = "wasm32"))]
+    closed: Vec<Arc<[EntrySends]>>,
 }
 
 impl NetworkPolicy {
@@ -416,6 +448,8 @@ impl NetworkPolicy {
             repeated: false,
             repeated_methods: false,
             strict: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            closed: Vec::new(),
         })
     }
 
@@ -495,6 +529,40 @@ impl NetworkPolicy {
         }
         self.secrets.push(secret);
         Ok(self)
+    }
+
+    /// Hold each request to a closed list: a request passes only when one record of the
+    /// list names its file, entry, origin and method, and each secret and source that it
+    /// sends, with the same fixed text when the record has its hashes
+    /// ([`EntrySends::covers`]). The core refuses each other request at the
+    /// `closed-list` check before any send and before a stored response is used, and,
+    /// before the hop is sent, a redirect hop to an origin that no such record of the
+    /// entry names. A list only narrows: each other check stays, and a policy with more
+    /// than one list needs each of them to permit a request. An empty list permits none.
+    ///
+    /// Get the records of a template from
+    /// [`list_sends_native_fs`](crate::list_sends_native_fs).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_closed_list(mut self, list: Vec<EntrySends>) -> Self {
+        self.closed.push(list.into());
+        self
+    }
+
+    /// The policy has a closed list ([`NetworkPolicy::with_closed_list`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_closed_list(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// Each closed list has a record that covers `sends`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn check_closed_list(&self, sends: &EntrySends) -> Result<(), Refusal> {
+        self.closed
+            .iter()
+            .all(|list| list.iter().any(|record| record.covers(sends)))
+            .then_some(())
+            .ok_or(NOT_LISTED)
     }
 
     /// A policy with only the grants of `items` and `imports`. Each item must permit no
@@ -737,38 +805,57 @@ pub(crate) enum HopError {
     TooMany,
 }
 
-/// The refused IPv4 ranges: the first address and the prefix length.
-const REFUSED_V4: [(Ipv4Addr, u32); 12] = [
-    (Ipv4Addr::new(0, 0, 0, 0), 8),
-    (Ipv4Addr::new(10, 0, 0, 0), 8),
-    (Ipv4Addr::new(100, 64, 0, 0), 10),
-    (Ipv4Addr::new(127, 0, 0, 0), 8),
-    (Ipv4Addr::new(169, 254, 0, 0), 16),
-    (Ipv4Addr::new(172, 16, 0, 0), 12),
-    (Ipv4Addr::new(192, 0, 0, 0), 24),
-    (Ipv4Addr::new(192, 168, 0, 0), 16),
-    (Ipv4Addr::new(198, 18, 0, 0), 15),
-    (Ipv4Addr::new(224, 0, 0, 0), 4),
-    (Ipv4Addr::new(240, 0, 0, 0), 4),
-    (Ipv4Addr::new(255, 255, 255, 255), 32),
+/// What an address that the default policy refuses is.
+///
+/// This enum is `#[non_exhaustive]`: new kinds may be added in minor releases.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressKind {
+    /// This computer.
+    ThisComputer,
+    /// The network of this computer.
+    OwnNetwork,
+    /// An address for a special use, not on the internet.
+    Special,
+}
+
+use AddressKind::{OwnNetwork, Special, ThisComputer};
+
+/// The refused IPv4 ranges: the first address, the prefix length and the kind. The first
+/// range that holds an address gives its kind.
+pub(super) const REFUSED_V4: [(Ipv4Addr, u32, AddressKind); 12] = [
+    (Ipv4Addr::new(0, 0, 0, 0), 8, ThisComputer),
+    (Ipv4Addr::new(10, 0, 0, 0), 8, OwnNetwork),
+    (Ipv4Addr::new(100, 64, 0, 0), 10, OwnNetwork),
+    (Ipv4Addr::new(127, 0, 0, 0), 8, ThisComputer),
+    (Ipv4Addr::new(169, 254, 0, 0), 16, OwnNetwork),
+    (Ipv4Addr::new(172, 16, 0, 0), 12, OwnNetwork),
+    (Ipv4Addr::new(192, 0, 0, 0), 24, Special),
+    (Ipv4Addr::new(192, 168, 0, 0), 16, OwnNetwork),
+    (Ipv4Addr::new(198, 18, 0, 0), 15, Special),
+    (Ipv4Addr::new(224, 0, 0, 0), 4, Special),
+    (Ipv4Addr::new(240, 0, 0, 0), 4, Special),
+    (Ipv4Addr::new(255, 255, 255, 255), 32, Special),
 ];
 
-/// The refused IPv6 ranges: the first address and the prefix length. `::/96` holds the
-/// unspecified and the loopback address. Each range that embeds an IPv4 address
-/// (IPv4-compatible, IPv4-mapped, IPv4-translated, the two NAT64 prefixes, Teredo and 6to4)
-/// is refused whole, so each IPv4 address that it embeds is too.
-const REFUSED_V6: [(Ipv6Addr, u32); 11] = [
-    (Ipv6Addr::UNSPECIFIED, 96),
-    (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
-    (Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96),
-    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
-    (Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
-    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32),
-    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
-    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
-    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
-    (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
-    (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+/// The refused IPv6 ranges, as [`REFUSED_V4`]. `::/96` holds the unspecified and the
+/// loopback address. Each range that embeds an IPv4 address (IPv4-compatible, IPv4-mapped,
+/// IPv4-translated, the two NAT64 prefixes, Teredo and 6to4) is refused whole, so each
+/// IPv4 address that it embeds is too.
+pub(super) const REFUSED_V6: [(Ipv6Addr, u32, AddressKind); 13] = [
+    (Ipv6Addr::UNSPECIFIED, 128, ThisComputer),
+    (Ipv6Addr::LOCALHOST, 128, ThisComputer),
+    (Ipv6Addr::UNSPECIFIED, 96, Special),
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96, Special),
+    (Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96, Special),
+    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96, Special),
+    (Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48, Special),
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32, Special),
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16, Special),
+    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7, OwnNetwork),
+    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10, OwnNetwork),
+    (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10, OwnNetwork),
+    (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8, Special),
 ];
 
 // Each range is a valid prefix: its length fits the address, and its first address has
@@ -776,14 +863,14 @@ const REFUSED_V6: [(Ipv6Addr, u32); 11] = [
 const _: () = {
     let mut at = 0;
     while at < REFUSED_V4.len() {
-        let (first, length) = REFUSED_V4[at];
+        let (first, length, _) = REFUSED_V4[at];
         assert!(length <= u32::BITS);
         assert!(u32::from_be_bytes(first.octets()) & !v4_mask(length) == 0);
         at += 1;
     }
     let mut at = 0;
     while at < REFUSED_V6.len() {
-        let (first, length) = REFUSED_V6[at];
+        let (first, length, _) = REFUSED_V6[at];
         assert!(length <= u128::BITS);
         assert!(u128::from_be_bytes(first.octets()) & !v6_mask(length) == 0);
         at += 1;
@@ -804,19 +891,32 @@ const fn v6_mask(length: u32) -> u128 {
     }
 }
 
-fn is_refused_address(address: IpAddr) -> bool {
+/// What `address` is, when the default policy refuses it; `None` for an address that it
+/// permits. An IPv4-mapped IPv6 address has the kind of the IPv4 address in it, and
+/// [`AddressKind::Special`] where that one has none, because its whole range is refused.
+#[must_use]
+pub fn address_kind(address: IpAddr) -> Option<AddressKind> {
     match address {
         IpAddr::V4(ip) => {
             let bits = u32::from(ip);
             REFUSED_V4
                 .iter()
-                .any(|&(first, length)| bits & v4_mask(length) == u32::from(first))
+                .find(|&&(first, length, _)| bits & v4_mask(length) == u32::from(first))
+                .map(|&(_, _, kind)| kind)
         }
         IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return Some(address_kind(IpAddr::V4(mapped)).unwrap_or(Special));
+            }
             let bits = u128::from(ip);
             REFUSED_V6
                 .iter()
-                .any(|&(first, length)| bits & v6_mask(length) == u128::from(first))
+                .find(|&&(first, length, _)| bits & v6_mask(length) == u128::from(first))
+                .map(|&(_, _, kind)| kind)
         }
     }
+}
+
+fn is_refused_address(address: IpAddr) -> bool {
+    address_kind(address).is_some()
 }

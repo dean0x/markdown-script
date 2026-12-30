@@ -12,9 +12,11 @@ mod git;
 mod input;
 mod lint;
 mod lint_sink;
+mod live;
 mod output;
+mod signals;
 mod watch;
-mod write;
+use mds_runtime::write;
 
 use build::{
     build_runtime_vars, emit_duplicate_var_warnings, exit_code, parse_key_value, resolve_input,
@@ -27,7 +29,7 @@ use build::{
 #[command(
     name = "mds",
     about = "MDS (Markdown Script) compiler",
-    long_about = "MDS (Markdown Script) compiler — composable LLM prompt templates\n\nCompile .mds template files into Markdown. Use variables, loops,\nconditionals, functions, and imports to build reusable prompts.\n\nQuick start:\n  mds init                       Create a starter template\n  mds build hello.mds            Compile to hello.md\n  mds build hello.mds -o -       Compile to stdout\n  mds build hello.mds -o out.md  Compile to a specific file\n  mds watch hello.mds            Watch and recompile on save",
+    long_about = "MDS (Markdown Script) compiler — composable LLM prompt templates\n\nCompile .mds template files into Markdown. Use variables, loops,\nconditionals, functions, and imports to build reusable prompts.\n\nQuick start:\n  mds init                       Create a starter template\n  mds build hello.mds            Compile to hello.md\n  mds build hello.mds -o -       Compile to stdout\n  mds build hello.mds -o out.md  Compile to a specific file\n  mds watch hello.mds            Watch and recompile on save\n\nLive pages (notes is the name of a folder):\n  mds start ./notes              Keep the pages of notes/ current\n  mds status ./notes             Show what the folder does\n  mds read ./notes/deploy.md     Print one page\n  mds allow ./notes              Say yes to the addresses that the pages read\n  mds stop ./notes               Stop the program of the folder",
     version
 )]
 struct Cli {
@@ -379,6 +381,65 @@ enum Commands {
         /// Non-zero values are clamped to a 50ms minimum.
         #[arg(long = "poll-interval", value_name = "MS", default_value = "1000")]
         poll_interval: u64,
+    },
+    /// Keep the pages of a folder current in this window until Ctrl-C
+    ///
+    /// The folder holds templates in `_templates/`, and `mds` keeps one page for each.
+    /// A person must say yes, at a terminal, before a template reads a network address.
+    #[command(
+        after_help = "Examples:\n  mds start                                Keep the pages of the current folder\n  mds start notes                          Keep the pages of notes/\n  mds start notes --allow-net api.example  Allow one address for this run; ask and store nothing\n  mds start notes --autostart              Start notes/ by itself after you restart the computer"
+    )]
+    Start {
+        /// The folder to keep [default: .]
+        folder: Option<PathBuf>,
+        /// Allow these addresses for this run only. Nothing is asked and nothing is stored.
+        #[arg(long = "allow-net", value_name = "ORIGINS", value_delimiter = ',')]
+        allow_net: Vec<String>,
+        /// Start this folder by itself after you restart the computer. No window is
+        /// necessary then. `mds stop` turns it off.
+        #[arg(long, conflicts_with = "allow_net")]
+        autostart: bool,
+    },
+    /// Say yes to the network addresses that the templates of a folder read
+    Allow {
+        /// The folder of the pages [default: .]
+        folder: Option<PathBuf>,
+        /// Take the yes away for the whole folder
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Stop the program that keeps a folder, and turn its start by itself off
+    Stop {
+        /// The folder of the pages [default: .]
+        folder: Option<PathBuf>,
+    },
+    /// Show what a live folder does now
+    #[command(
+        after_help = "Examples:\n  mds status           Show each live folder that this computer knows\n  mds status ./notes   Show the pages of notes/"
+    )]
+    Status {
+        /// The folder of the pages [default: each folder that this computer knows]
+        folder: Option<PathBuf>,
+    },
+    /// Print one live page, or say why it has no good text
+    ///
+    /// A program must keep the folder of the page: see `mds start`. The text goes to
+    /// standard output only when it is good, so a script never takes a bad text.
+    #[command(
+        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes or a new start, 8 needs a value.\n\nExamples:\n  mds read ./notes/deploy.md                           Print the page deploy.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
+    )]
+    Read {
+        /// The page file or its template
+        page: PathBuf,
+        /// Give a text answer (repeatable). If a name repeats, the last answer wins.
+        #[arg(long = "ask", value_name = "NAME=VALUE")]
+        answers: Vec<String>,
+    },
+    /// Keep each folder that starts by itself: the program of the entry of the system.
+    #[command(name = mds_runtime::autostart::entry_text::COMMAND, hide = true)]
+    AutostartRun {
+        /// The state folder that holds this program
+        state: PathBuf,
     },
 }
 
@@ -864,6 +925,16 @@ fn run(cli: Cli) -> Result<()> {
             quiet,
             poll_interval,
         }),
+        Commands::Start {
+            folder,
+            allow_net,
+            autostart,
+        } => output::exit(live::run_start(folder, &allow_net, autostart, quiet)?),
+        Commands::Allow { folder, remove } => output::exit(live::run_allow(folder, remove, quiet)?),
+        Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
+        Commands::Status { folder } => output::exit(live::run_status(folder)?),
+        Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
+        Commands::AutostartRun { state } => output::exit(live::run_autostart(&state)?),
     }
 }
 

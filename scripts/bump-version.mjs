@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Set a new version in the workspace Cargo.toml and its path+version
-// dependencies on mds-core and mds-fetch. Update publishable npm versions and internal
-// dependency ranges. Update only the workspace entries in both lockfiles.
+// dependencies on mds-core, mds-fetch and mds-runtime. Update publishable npm versions and
+// internal dependency ranges. Update only the workspace entries in both lockfiles.
 // Stamp CHANGELOG.md. Run locally before you tag a release.
 //
 // Usage: node scripts/bump-version.mjs <version>

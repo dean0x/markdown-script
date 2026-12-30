@@ -19,6 +19,7 @@ export const CRATE_CARGO_PATHS = Object.freeze([
   'crates/mds-wasm/Cargo.toml',
   'crates/mds-python/Cargo.toml',
   'crates/mds-fetch/Cargo.toml',
+  'crates/mds-runtime/Cargo.toml',
 ]);
 
 // Workspace crates with a path and version dependency on mds-fetch.
@@ -26,7 +27,11 @@ export const FETCH_DEP_PATHS = Object.freeze([
   'crates/mds-cli/Cargo.toml',
   'crates/mds-napi/Cargo.toml',
   'crates/mds-python/Cargo.toml',
+  'crates/mds-runtime/Cargo.toml',
 ]);
+
+// Workspace crates with a path and version dependency on mds-runtime.
+export const RUNTIME_DEP_PATHS = Object.freeze(['crates/mds-cli/Cargo.toml']);
 
 export const DEP_SETS = Object.freeze(['dependencies', 'optionalDependencies', 'peerDependencies']);
 export const PKG_DIRS = Object.freeze(PKG_PATHS.map(dirname));

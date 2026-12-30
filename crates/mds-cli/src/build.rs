@@ -40,7 +40,7 @@ pub(crate) use config::{
 };
 pub(crate) use entry::{auto_detect_mds_file, resolve_input};
 pub(crate) use manifest::check_relative_key;
-pub(crate) use net::{NetFlags, NetRun};
+pub(crate) use net::{parse_allow_items, NetFlags, NetRun};
 pub(crate) use out_paths::{
     reject_forbidden_output_flags, resolve_output_path_for_kind, OutputKind,
 };
@@ -50,8 +50,9 @@ pub(crate) use stdio::{read_stdin, write_output};
 pub(crate) use tokens::warn_over_budget;
 pub(crate) use vars::{
     build_runtime_vars, build_runtime_vars_for_variants, build_runtime_vars_logged,
-    emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings, parse_key_value, runtime_error,
-    vars_file_error, FolderQuestions, RuntimeInputs, RuntimeVarArgs, RuntimeVars,
+    emit_duplicate_answer_warnings, emit_duplicate_var_warnings, emit_duplicate_vars_file_warnings,
+    parse_key_value, runtime_error, vars_file_error, FolderQuestions, RuntimeInputs,
+    RuntimeVarArgs, RuntimeVars,
 };
 
 /// The current build does not match the lock manifest.

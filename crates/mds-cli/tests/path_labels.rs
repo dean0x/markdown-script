@@ -2366,6 +2366,23 @@ const LABEL_TABLE: &[&[&str]] = &[
         "dir_build_out_dir_status_line_has_no_verbatim_prefix_on_windows",
     ],
     &["watch_banner_and_recompiled_lines_carry_no_verbatim_prefix"],
+    &["a_folder_that_this_computer_does_not_know_is_said_and_nothing_is_made"],
+    &["a_folder_with_no_address_needs_no_terminal_and_stops_from_another_window"],
+    &[
+        "each_state_of_a_page_and_each_note_of_a_folder_has_its_line",
+        "with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes",
+    ],
+    &["with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes"],
+    &["with_no_folder_each_known_folder_has_one_line_by_path"],
+    &[
+        "a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers",
+        "the_printed_command_works_for_a_page_with_a_space_in_its_path",
+    ],
+    &[
+        "with_no_program_and_after_a_stop_read_exits_6_and_names_start",
+        "a_page_that_needs_a_yes_exits_7",
+        "wrong_use_and_a_path_in_no_live_folder_exit_2",
+    ],
 ];
 
 /// One body row of the table: the spec.md line it is on (from 1) and the tests it cites.

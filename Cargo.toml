@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mds-core", "crates/mds-cli", "crates/mds-wasm", "crates/mds-napi", "crates/mds-python", "crates/mds-fetch"]
+members = ["crates/mds-core", "crates/mds-cli", "crates/mds-wasm", "crates/mds-napi", "crates/mds-python", "crates/mds-fetch", "crates/mds-runtime"]
 resolver = "2"
 
 [workspace.package]
@@ -19,7 +19,7 @@ serde_json = "1"
 miette = { version = "7" }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
-# tempfile: mds-cli's Windows replace (#160) makes its temporary file with
+# tempfile: the Windows replace of the file writer (#160) makes its temporary file with
 # `Builder::make_in` (3.4.0) and keeps it with `disable_cleanup` (3.20.0).
 tempfile = "3.20"
 wasm-bindgen = "0.2"
@@ -55,19 +55,19 @@ pythonize = "=0.29.0"
 # All three families are explicitly accepted here.
 # See deny.toml for the license policy that CI applies (#136).
 notify = "8"
-ctrlc = "3.5"
+ctrlc = { version = "3.5", features = ["termination"] }
 # similar: pure-Rust diffing (mds-cli `fmt --diff`). Apache-2.0 (MIT-compatible, no
 # copyleft). 3.2.0 released 2026-08-17 (20d soak at 2026-09-06) — within the one-off
 # 14-day flush rule for this batch. rust-version = "1.85" in its published Cargo.toml,
 # within the workspace MSRV (1.88). Only the default features ("std", "text") are used.
 similar = "3.1"
-# rustix: the directory-relative calls mds-cli's unix write primitive walks below an
+# rustix: the directory-relative calls the unix file writer walks below an
 # output's anchor with, never following a symlink there (#160): `openat`, `mkdirat`,
 # `statat`, `fstat`, `fchmod`, `fsync`, `unlinkat`, `linkat`, `renameat` and `renameat_with`
 # with `RenameFlags::NOREPLACE`. `geteuid` checks the owner of a private file or folder.
 # `OFlags::PATH` permits the search-only open of a directory
 # on Linux and Android. `renameat_with` and `RenameFlags` exist only on the targets rustix
-# cfgs as `apple` or `linux_kernel`; `rename_noreplace` in `crates/mds-cli/src/write.rs`
+# cfgs as `apple` or `linux_kernel`; `rename_noreplace` in `crates/mds-runtime/src/write.rs`
 # repeats that target list in its own `cfg` attributes, and its `SEARCH` constant repeats a
 # subset of the targets that define `OFlags::PATH`. On every rustix bump, check that each
 # call above still exists and that both target lists still match rustix's.
@@ -75,6 +75,14 @@ similar = "3.1"
 # dependency edge and no package. Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT;
 # rust-version 1.63, within the workspace MSRV.
 rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
+# windows-sys: file calls of `mds-core`, and the console window and the start by itself in
+# `mds-cli` and `mds-runtime`. Already in Cargo.lock through
+# ctrlc, at the version here, so it adds a dependency edge and no package. MIT OR
+# Apache-2.0.
+windows-sys = "=0.61.2"
+# libc: the unix tests of mds-cli and mds-runtime send signals with it, and mds-runtime
+# reads the home folder of the account with it.
+libc = "0.2"
 # The sender of URL data entries (crates/mds-fetch). Pins are exact and soak-checked on
 # the crates.io API (2026-11-25; cut-off 2026-10-26). mds-core and mds-wasm never depend
 # on these crates (crates/mds-core/tests/supply_chain.rs).

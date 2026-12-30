@@ -2007,7 +2007,7 @@ function assertPublishEnv(section, names, binding) {
 }
 
 function assertCargoPublishEnv(section) {
-  assertPublishEnv(section, ['Publish mds-core', 'Publish mds-fetch', 'Publish mds-cli'],
+  assertPublishEnv(section, ['Publish mds-core', 'Publish mds-fetch', 'Publish mds-runtime', 'Publish mds-cli'],
     'CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}');
   assert.doesNotMatch(stripCommentLines(section), /\bcargo publish[^\n]*\s--token\b/,
     'cargo publish must not use a token flag');
@@ -2066,6 +2066,8 @@ const CRATE_PUBLISH_STEPS = [
   ['Wait for crates.io index to update (mds-core)', 'mds-core'],
   ['Publish mds-fetch', 'mds-fetch'],
   ['Wait for crates.io index to update (mds-fetch)', 'mds-fetch'],
+  ['Publish mds-runtime', 'mds-runtime'],
+  ['Wait for crates.io index to update (mds-runtime)', 'mds-runtime'],
   ['Publish mds-cli', 'mds-cli'],
 ];
 
@@ -2093,43 +2095,52 @@ function assertCratePublishOrder(section) {
   }
   assert.ok(/^ {10}MAX=20$/m.test(polls[0]) && /for i in \$\(seq 1 "\$MAX"\); do/.test(polls[0]),
     'the index poll must be bounded');
-  assert.equal(polls[1], polls[0], 'both index polls must run the same block');
+  for (const poll of polls) {
+    assert.equal(poll, polls[0], 'each index poll must run the same block');
+  }
 }
 
 test('S34: the crates publish in dependency order after each index poll', () => {
   const section = extractJobSection(yml, 'publish-crates');
   assertCratePublishOrder(section);
   const name = step => `      - name: ${step}\n`;
-  const fetchPublish = name('Publish mds-fetch');
-  const fetchPoll = name('Wait for crates.io index to update (mds-fetch)');
-  const cliPublish = name('Publish mds-cli');
-  const start = section.indexOf(fetchPublish);
-  const end = section.indexOf(cliPublish);
-  assert.ok(start > 0 && end > start, 'non-vacuity: the mds-fetch steps precede Publish mds-cli');
-  const coreStart = section.indexOf(name('Publish mds-core'));
-  assert.ok(coreStart > 0 && coreStart < start, 'non-vacuity: Publish mds-core comes first');
-  const moved = section.slice(0, coreStart) + section.slice(start, end) +
-    section.slice(coreStart, start) + section.slice(end);
-  assert.throws(() => assertCratePublishOrder(moved), /dependency order/);
-  const noPoll = section.replace(fetchPoll, name('Wait for the mds-fetch index'));
-  assert.throws(() => assertCratePublishOrder(noPoll), /\(mds-fetch\) must exist/);
-  const wrongCrate = section.replace('cargo publish -p mds-fetch 2>&1', 'cargo publish -p mds-cli 2>&1');
-  assert.throws(() => assertCratePublishOrder(wrongCrate), /Publish mds-fetch must publish mds-fetch/);
-  const notIdempotent = section.replace(
-    /(Publish mds-fetch\n(?:.*\n)*?.*)grep -qE "already \(uploaded\|exists\|published\)"/,
-    '$1grep -qE "already uploaded"');
-  assert.notEqual(notIdempotent, section, 'non-vacuity: the re-run guard plant changes the section');
-  assert.throws(() => assertCratePublishOrder(notIdempotent), /Publish mds-fetch must pass on a re-run/);
-  const otherCrate = section.replace('          CRATE: mds-fetch\n', '          CRATE: mds-core\n');
-  assert.throws(() => assertCratePublishOrder(otherCrate), /must poll mds-fetch/);
+  const at = crate => {
+    const found = section.indexOf(name(`Publish ${crate}`));
+    assert.ok(found > 0, `non-vacuity: Publish ${crate} exists`);
+    return found;
+  };
+  const [core, fetch, runtime, cli] = ['mds-core', 'mds-fetch', 'mds-runtime', 'mds-cli'].map(at);
+  assert.ok(core < fetch && fetch < runtime && runtime < cli, 'non-vacuity: the publish steps are in order');
+  const coreAfterFetch = section.slice(0, core) + section.slice(fetch, runtime) +
+    section.slice(core, fetch) + section.slice(runtime);
+  assert.throws(() => assertCratePublishOrder(coreAfterFetch), /dependency order/);
+  const runtimeBeforeFetch = section.slice(0, fetch) + section.slice(runtime, cli) +
+    section.slice(fetch, runtime) + section.slice(cli);
+  assert.throws(() => assertCratePublishOrder(runtimeBeforeFetch), /dependency order/);
+  for (const [crate, other] of [['mds-fetch', 'mds-cli'], ['mds-runtime', 'mds-fetch']]) {
+    const noPublish = section.replace(name(`Publish ${crate}`), name(`Skip ${crate}`));
+    assert.throws(() => assertCratePublishOrder(noPublish), new RegExp(`Publish ${crate} must exist`));
+    const noPoll = section.replace(name(`Wait for crates.io index to update (${crate})`),
+      name(`Wait for the ${crate} index`));
+    assert.throws(() => assertCratePublishOrder(noPoll), new RegExp(`\\(${crate}\\) must exist`));
+    const wrongCrate = section.replace(`cargo publish -p ${crate} 2>&1`, `cargo publish -p ${other} 2>&1`);
+    assert.throws(() => assertCratePublishOrder(wrongCrate), new RegExp(`Publish ${crate} must publish ${crate}`));
+    const notIdempotent = section.replace(
+      new RegExp(`(Publish ${crate}\\n(?:.*\\n)*?.*)grep -qE "already \\(uploaded\\|exists\\|published\\)"`),
+      '$1grep -qE "already uploaded"');
+    assert.notEqual(notIdempotent, section, 'non-vacuity: the re-run guard plant changes the section');
+    assert.throws(() => assertCratePublishOrder(notIdempotent), new RegExp(`Publish ${crate} must pass on a re-run`));
+    const otherCrate = section.replace(`          CRATE: ${crate}\n`, '          CRATE: mds-core\n');
+    assert.throws(() => assertCratePublishOrder(otherCrate), new RegExp(`must poll ${crate}`));
+    const drifted = section.replace(new RegExp(`(CRATE: ${crate}\\n(?:.*\\n)*?.*)--max-time 20`), '$1--max-time 99');
+    assert.notEqual(drifted, section, 'non-vacuity: the drift plant changes the section');
+    assert.throws(() => assertCratePublishOrder(drifted), /same block/);
+  }
   const unbounded = section.replaceAll('          MAX=20\n', '          MAX=\n');
   assert.throws(() => assertCratePublishOrder(unbounded), /must be bounded/);
-  const drifted = section.replace(/(CRATE: mds-fetch\n(?:.*\n)*?.*)--max-time 20/, '$1--max-time 99');
-  assert.notEqual(drifted, section, 'non-vacuity: the drift plant changes the section');
-  assert.throws(() => assertCratePublishOrder(drifted), /same block/);
 });
 
-test('S24: only the three Cargo publish steps bind registry values', () => {
+test('S24: only the four Cargo publish steps bind registry values', () => {
   const section = extractJobSection(yml, 'publish-crates');
   assertCargoPublishEnv(section);
   const withFlag = section.replace('cargo publish -p mds-core ',

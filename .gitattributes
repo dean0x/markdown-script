@@ -2,3 +2,6 @@
 /NOTICE text eol=lf
 /crates/mds-python/NOTICE text eol=lf
 /about.hbs text eol=lf
+# The program holds these two texts. They must be the same on each system.
+/crates/mds-runtime/src/folder/live.md text eol=lf
+/crates/mds-cli/src/live/node.mds text eol=lf

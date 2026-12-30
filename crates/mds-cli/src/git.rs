@@ -1,16 +1,15 @@
 //! Read revision trees without a checkout.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::process::Stdio;
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mds::{FileSystem, MdsError, VirtualFs};
+use mds_runtime::repo::{git_error, GitProcess, PIPE_ERROR};
 
 use crate::build::check_relative_key;
 use crate::output::safe_file_display;
@@ -18,9 +17,8 @@ use crate::output::safe_file_display;
 #[cfg(test)]
 mod fixture_env;
 
-pub(crate) const GIT_PHASE_BOUND: Duration = Duration::from_secs(30);
-const CHILD_POLL: Duration = Duration::from_millis(5);
-const READER_GRACE: Duration = Duration::from_secs(2);
+pub(crate) use mds_runtime::repo::GIT_PHASE_BOUND;
+
 const MAX_REVISION_BYTES: usize = 256;
 const MAX_NAME_PREVIEW_BYTES: usize = 256;
 const MAX_SHORT_OUTPUT_BYTES: u64 = 64 * 1024;
@@ -30,11 +28,7 @@ const MAX_BLOB_BYTES: u64 = mds::MAX_FILE_SIZE;
 const MAX_TOTAL_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BLOB_COUNT: usize = 10_000;
 
-const GIT_REQUIRED: &str = "git executable not found";
 const LAZY_FETCH_REQUIRED: &str = "git 2.45 or later is required";
-const TIME_LIMIT: &str = "git phase exceeded its time limit";
-const PROCESS_ERROR: &str = "cannot run git";
-const PIPE_ERROR: &str = "cannot read or write git process data";
 const OUTPUT_LIMIT: &str = "git output exceeds its byte limit";
 const REVISION_ERROR: &str = "cannot resolve git revision";
 const ROOT_ERROR: &str = "cannot determine git work tree root";
@@ -129,22 +123,14 @@ impl FileSystem for RevisionFiles {
 
 /// Run all Git reads against one deadline.
 pub(crate) struct GitRunner {
-    program: OsString,
-    since: Instant,
-    bound: Duration,
-    #[cfg(test)]
-    fixture_home: Option<PathBuf>,
+    git: GitProcess,
 }
 
 impl GitRunner {
     #[must_use]
     pub(crate) fn new(program: impl AsRef<OsStr>, bound: Duration) -> Self {
         Self {
-            program: program.as_ref().to_owned(),
-            since: Instant::now(),
-            bound: bound.min(GIT_PHASE_BOUND),
-            #[cfg(test)]
-            fixture_home: None,
+            git: GitProcess::new(program, bound),
         }
     }
 
@@ -174,7 +160,7 @@ impl GitRunner {
             return Err(git_error(ROOT_ERROR));
         }
         let files = [self.read_tree(&dir, &left)?, self.read_tree(&dir, &right)?];
-        self.time_left()?;
+        self.git.time_left()?;
         Ok(RevisionTrees {
             root: root.into(),
             files,
@@ -217,7 +203,7 @@ impl GitRunner {
         if entries.is_empty() {
             return Ok(RevisionFiles::new(HashMap::new(), HashSet::new()));
         }
-        self.run_git(
+        self.git.run_git(
             Some(dir),
             &["cat-file", "--batch-command"],
             Stdio::piped(),
@@ -241,7 +227,7 @@ impl GitRunner {
         cap: u64,
         status_error: &'static str,
     ) -> Result<Vec<u8>, MdsError> {
-        self.run_git(
+        self.git.run_git(
             dir,
             args,
             Stdio::null(),
@@ -258,152 +244,6 @@ impl GitRunner {
                 Ok(output)
             },
         )
-    }
-
-    fn run_git<T: Send + 'static>(
-        &self,
-        dir: Option<&Path>,
-        args: &[&str],
-        stdin: Stdio,
-        status_error: &'static str,
-        read: impl FnOnce(ChildStdout, Option<ChildStdin>) -> Result<T, MdsError> + Send + 'static,
-    ) -> Result<T, MdsError> {
-        self.time_left()?;
-        let mut cmd = Command::new(&self.program);
-        #[cfg(test)]
-        if let Some(home) = &self.fixture_home {
-            fixture_env::git_fixture_env(&mut cmd, home);
-        }
-        cmd.args(["--no-lazy-fetch", "-c", "core.fsmonitor=false"]);
-        if let Some(dir) = dir {
-            cmd.arg("-C").arg(dir);
-        }
-        cmd.args(args)
-            .envs([
-                ("GIT_TERMINAL_PROMPT", "0"),
-                ("GIT_OPTIONAL_LOCKS", "0"),
-                ("GIT_NO_REPLACE_OBJECTS", "1"),
-                ("GIT_NO_LAZY_FETCH", "1"),
-                ("GIT_TRACE", "0"),
-                ("GIT_TRACE2", "0"),
-                ("GIT_TRACE2_EVENT", "0"),
-                ("GIT_TRACE2_PERF", "0"),
-            ])
-            // Keep the selected handles on Git for Windows.
-            .env_remove("GIT_REDIRECT_STDIN")
-            .env_remove("GIT_REDIRECT_STDOUT")
-            .env_remove("GIT_REDIRECT_STDERR")
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // Git can open a trace file even for a read command.
-        for (key, _) in std::env::vars_os() {
-            if key
-                .as_encoded_bytes()
-                .get(..10)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_TRACE_"))
-            {
-                cmd.env_remove(key);
-            }
-        }
-        let child = cmd.spawn().map_err(|error| {
-            git_error(if error.kind() == io::ErrorKind::NotFound {
-                GIT_REQUIRED
-            } else {
-                PROCESS_ERROR
-            })
-        })?;
-        self.collect_child(child, status_error, read)
-    }
-
-    fn collect_child<T: Send + 'static>(
-        &self,
-        mut child: Child,
-        status_error: &'static str,
-        read: impl FnOnce(ChildStdout, Option<ChildStdin>) -> Result<T, MdsError> + Send + 'static,
-    ) -> Result<T, MdsError> {
-        let mut worker = None;
-        let result = (|| {
-            let child_out = child.stdout.take().ok_or_else(|| git_error(PIPE_ERROR))?;
-            let child_in = child.stdin.take();
-            let (tx, rx) = mpsc::sync_channel(1);
-            worker = Some(
-                thread::Builder::new()
-                    .spawn(move || {
-                        // The receiver can go away at the deadline.
-                        let _ = tx.send(read(child_out, child_in));
-                    })
-                    .map_err(|_| git_error(PROCESS_ERROR))?,
-            );
-            let result = rx.recv_timeout(self.time_left()?).map_err(|error| {
-                git_error(match error {
-                    RecvTimeoutError::Timeout => TIME_LIMIT,
-                    RecvTimeoutError::Disconnected => PIPE_ERROR,
-                })
-            })??;
-            if !self.wait_for_git(&mut child)?.success() {
-                return Err(git_error(status_error));
-            }
-            Ok(result)
-        })();
-        let reaped = if result.is_err() {
-            // Git may have exited already. Wait in either case to reap the child.
-            let _ = child.kill();
-            child
-                .wait()
-                .map(|_| ())
-                .map_err(|_| git_error(PROCESS_ERROR))
-        } else {
-            Ok(())
-        };
-        if let Some(worker) = worker {
-            finish_reader(worker)?;
-        }
-        reaped?;
-        result
-    }
-
-    fn time_left(&self) -> Result<Duration, MdsError> {
-        self.bound
-            .checked_sub(self.since.elapsed())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| git_error(TIME_LIMIT))
-    }
-
-    fn wait_for_git(&self, child: &mut Child) -> Result<ExitStatus, MdsError> {
-        // EOF does not mean that the child has exited.
-        let attempts = self.time_left()?.as_nanos().div_ceil(CHILD_POLL.as_nanos());
-        for _ in 0..=attempts {
-            let remaining = self.time_left()?;
-            if let Some(status) = child.try_wait().map_err(|_| git_error(PROCESS_ERROR))? {
-                return Ok(status);
-            }
-            thread::sleep(remaining.min(CHILD_POLL));
-        }
-        Err(git_error(TIME_LIMIT))
-    }
-}
-
-/// A helper can still own the pipe after the direct child exits.
-fn finish_reader(worker: thread::JoinHandle<()>) -> Result<(), MdsError> {
-    let start = Instant::now();
-    let polls = READER_GRACE.as_nanos().div_ceil(CHILD_POLL.as_nanos());
-    for _ in 0..=polls {
-        if worker.is_finished() {
-            return worker.join().map_err(|_| git_error(PIPE_ERROR));
-        }
-        let remaining = READER_GRACE.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            break;
-        }
-        thread::sleep(remaining.min(CHILD_POLL));
-    }
-    Err(git_error(TIME_LIMIT))
-}
-
-fn git_error(message: &'static str) -> MdsError {
-    MdsError::Io {
-        message: message.into(),
     }
 }
 
@@ -568,6 +408,13 @@ fn blob_size(header: &[u8], oid: &str) -> Result<u64, MdsError> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use mds_runtime::repo::{PROCESS_ERROR, READER_GRACE, TIME_LIMIT};
+
     use super::*;
     use crate::build::exit_code;
 
@@ -797,6 +644,13 @@ mod tests {
         assert!(output.status.success(), "fixture Git failed: {args:?}");
     }
 
+    fn set_up_fixture(runner: &mut GitRunner, home: &Path) {
+        let home = home.to_path_buf();
+        runner
+            .git
+            .set_up(move |cmd| fixture_env::git_fixture_env(cmd, &home));
+    }
+
     #[test]
     fn git_reads_raw_text_from_two_revisions() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -846,7 +700,7 @@ mod tests {
         std::fs::remove_file(source).unwrap();
 
         let mut runner = GitRunner::new("git", GIT_PHASE_BOUND);
-        runner.fixture_home = Some(dir.into());
+        set_up_fixture(&mut runner, dir);
         let trees = runner
             .read_revisions(
                 dir,
@@ -903,14 +757,16 @@ mod tests {
         let (verdict_tx, verdict_rx) = mpsc::channel();
         let (bytes_tx, bytes_rx) = mpsc::channel();
         let runner = GitRunner::new("git", bound);
-        let start = runner.since;
+        let start = runner.git.since();
         let supervisor = thread::spawn(move || {
-            let result = runner.collect_child(child, PROCESS_ERROR, move |mut child_out, _| {
-                let mut bytes = Vec::new();
-                child_out.read_to_end(&mut bytes).unwrap();
-                bytes_tx.send(bytes).unwrap();
-                Ok(())
-            });
+            let result = runner
+                .git
+                .collect_child(child, PROCESS_ERROR, move |mut child_out, _| {
+                    let mut bytes = Vec::new();
+                    child_out.read_to_end(&mut bytes).unwrap();
+                    bytes_tx.send(bytes).unwrap();
+                    Ok(())
+                });
             verdict_tx.send((result, start.elapsed())).unwrap();
         });
         let maximum = bound + READER_GRACE + margin;
@@ -991,7 +847,7 @@ mod tests {
         // Capture real Git's stderr before the runner discards it.
         let program = shim(dir, "capture-git", r#"exec git "$@" 2>"$0.stderr""#);
         let mut runner = GitRunner::new(&program, GIT_PHASE_BOUND);
-        runner.fixture_home = Some(dir.into());
+        set_up_fixture(&mut runner, dir);
         let bytes = runner
             .read_stdout(Some(dir), &args, MAX_SHORT_OUTPUT_BYTES, REVISION_ERROR)
             .unwrap();
@@ -1012,8 +868,9 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = rustix::process::Pid::from_raw(child.id().try_into().unwrap()).unwrap();
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let error = GitRunner::new("git", GIT_PHASE_BOUND)
+            .git
             .collect_child::<()>(child, PROCESS_ERROR, |_, _| Err(git_error(BATCH_ERROR)))
             .unwrap_err();
         assert_eq!(io_message(error), BATCH_ERROR);

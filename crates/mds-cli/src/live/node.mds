@@ -1,0 +1,13 @@
+---
+data:
+  n:
+    url: https://endoflife.date/api/v1/products/nodejs
+    cache: 1h
+---
+# Node.js
+
+@for r in n.result.releases:
+@if r.isLts && !r.isEol:
+- Node {{r.name}}: newest version {{r.latest.name}}, security fixes until {{r.eolFrom}}
+@end
+@end

@@ -5,7 +5,7 @@ description: "Use when changing release.yml or ci.yml jobs, required contexts, t
 category: architecture
 directories: [.github/workflows, .github/actions, scripts, scripts/__test__]
 created: 2026-09-07
-updated: 2026-12-12
+updated: 2026-12-29
 ---
 
 # Release Pipeline Gates
@@ -314,6 +314,14 @@ The first successful crates.io publish is the first permanent registry change.
 poll has a bound of 20 attempts. In `publish-npm`, `napi prepublish` skips
 published platform packages and stops on each other error, and `publish_if_absent` skips versions that npm can
 already find. After a partial release, rerun the failed jobs on the same tag.
+
+`mds-runtime` is a published crate. The order is `mds-core`, `mds-fetch`, `mds-runtime`,
+`mds-cli`, each after the index poll of the one before it.
+
+In `ci.yml`, the three system jobs (`rust`, `rust-windows`, `rust-macos`) each have one step that
+registers a start by itself with the real systemd, Task Scheduler or launchd, and removes it in
+all cases. These tests are ignored elsewhere: never run them on your own computer. The
+`examples/ gitignore coverage` job also builds `examples/knowledge`, with an answer for its question.
 
 ### build-python — wheel cache setup (#351)
 

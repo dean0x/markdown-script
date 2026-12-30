@@ -1,7 +1,7 @@
 ---
 feature: mds-cli
 name: MDS CLI (mds-cli)
-description: "Use when you change build, diff, check --pages, watch, mds.json, exit codes, the manifest, --locked, run admission, or OKF page collections. Keywords: readset, PageReadSet, walked collection, rule 3, GitRunner."
+description: "Use when you change build, diff, check --pages, watch, live pages (mds start), mds.json, exit codes, the manifest, --locked, run admission, or OKF page collections. Keywords: readset, PageReadSet, walked collection, rule 3, GitRunner."
 category: component-patterns
 directories: ["crates/mds-cli/src", "crates/mds-cli/src/build", "crates/mds-cli/src/watch", "crates/mds-cli/tests"]
 referencedFiles:
@@ -50,7 +50,7 @@ referencedFiles:
   - crates/mds-cli/tests/cli_watch_truncate.rs
   - crates/mds-cli/Cargo.toml
 created: 2026-06-26
-updated: 2026-12-12
+updated: 2026-12-29
 ---
 
 # MDS CLI (mds-cli)
@@ -107,7 +107,7 @@ updated: 2026-12-12
 
 ## Overview
 
-The `mds` binary has these top-level subcommands: `build`, `cache`, `check`, `diff`, `fmt`, `lint`, `watch` and `init`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Only `mds build --allow-net` can send requests. Only `mds build --cache` can store responses; `mds build --cache` and `mds diff --from-cache` can reuse them. Only `mds build` can write a manifest (`--manifest` or `build.manifest`) or check one (`--locked`). Named variants (`variants` in `mds.json`) feed `mds build` and `mds diff --variant`. Only `mds diff --rev` runs `git`, and only to read.
+The `mds` binary has these top-level subcommands: `build`, `cache`, `check`, `diff`, `fmt`, `lint`, `watch`, `init`, and the live page commands `start`, `allow`, `stop`, `status` and `read`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Of the other commands, only `mds build --allow-net` can send requests; live pages send what a yes or `--allow-net` covers. Only `mds build --cache` can store responses; `mds build --cache` and `mds diff --from-cache` can reuse them. Only `mds build` can write a manifest (`--manifest` or `build.manifest`) or check one (`--locked`). Named variants (`variants` in `mds.json`) feed `mds build` and `mds diff --variant`. Only `mds diff --rev` runs `git`, and only to read.
 
 The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary. A directory `build` first passes a run admission (see Run admission): a preflight failure stops the run before any write, so the continue-on-error summary holds only after admission passes. Pages of an OKF knowledge base that a source reads are inputs of the run: the read set covers them.
 
@@ -319,6 +319,22 @@ Four tests in `crates/mds-cli/tests/` scan the crate. A new subcommand fails eac
 - `has_sidecar_head`/`verify_then_delete_map` (stale **source-map** cleanup, not `probe_and_remove_stale`): before deleting an old `.map`, read only its first bytes (the length of `{"version":3,"file":<name>,`) via `mds::read_at_most(reader, len, len)` and compare. Never read the whole file or open a non-regular file (a FIFO with no writer would block).
 - `MAX_TRAVERSAL_DEPTH`: `mds.json` upward walk cap (from `mds-core`)
 - `MAX_DEPTH = 64`: local cap in `setup_walk` (`build/directory.rs`) for directory recursion
+
+### Live pages (`live/`: `mds start`, `allow`, `stop`, `status`, `read`)
+
+The CLI is the front of `mds-runtime`, which owns the folder, the yes, the publisher, the writer of
+the pages, the address and the autostart entry. `live/window.rs` runs a folder and its signals,
+`live/ask_person.rs` asks at a terminal, `live/read_page.rs` and `live/status.rs` ask a running
+program, `live/service.rs` and `live/background.rs` are `--autostart`. User docs:
+`docs/runtime.md`, `docs/cli-reference.md` ("Live pages"), spec §7.14.
+
+- A command in a message or a page goes through `mds_runtime::text::command_word` or
+  `command_path`, so a person can copy it into each shell.
+- Tests give the yes at a pseudo terminal (`tests/live_support`), each with its own state folder.
+- `--autostart` runs no system program when `HOME` (`LOCALAPPDATA`) is not the folder of the
+  account. Only the CI runners register a real entry (the ignored test in `cli_service.rs`).
+- Choice names of an answer page are `a-z`, `0-9`, `_`, `-`; other choices get no file.
+- No file of the runtime may be named `git.rs` or `watch.rs`: the CLI gates find files by base name.
 
 ## Dependency Patterns
 
