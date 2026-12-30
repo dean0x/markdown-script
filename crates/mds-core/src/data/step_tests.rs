@@ -11,7 +11,8 @@ use indexmap::IndexMap;
 use super::encode::{check_header_value, encode_path_segment, encode_query, EncodeRefusal};
 use super::encode_tests::{vectors, Vector};
 use super::policy::{AllowItem, NetworkPolicy, Secret, SecretValue};
-use super::request::{HeaderValue, Method, Request, RequestId, RunKey};
+use super::request::{DeclaredCache, HeaderValue, Method, Request, RequestId, RunKey};
+use super::sends::EntrySends;
 use super::step::{FetchState, Outcome, RemoteInput, Response, StepCtx, TransportFailure};
 use super::{convert, Accept, DataInput, DataLabel};
 use crate::evaluator::budget::MemBudget;
@@ -2112,4 +2113,112 @@ fn the_engine_scan_reports_each_planted_reach() {
         .flat_map(|(path, text)| engine_reach_findings(path, text))
         .collect();
     assert_eq!(findings, ["resolver/nested/planted.rs:2: scan_secrets"]);
+}
+
+/// With a closed list that misses one entry, the compile needs no request at all: the
+/// listed entry is not in the needed list either. Control: a list of both entries gives
+/// both requests.
+#[test]
+fn a_closed_list_refusal_adds_no_request() {
+    let main = "---\ndata:\n  a: https://a.example/a\n  b: https://a.example/b\n---\n{{a}}{{b}}\n";
+    let base = policy(&["a.example"]);
+    let origin = AllowItem::parse("a.example").unwrap().origin();
+    let record = |entry: &str| EntrySends::new("main.mds", entry, origin.clone(), Method::Get);
+    let run = |list: Vec<EntrySends>| {
+        run_round(
+            &[("main.mds", main)],
+            &Runtime::new(),
+            &base.clone().with_closed_list(list),
+            &Responses::new(),
+        )
+    };
+    let (result, needed) = run(vec![record("a")]);
+    assert!(result.unwrap_err().to_string().contains("closed-list"));
+    assert!(needed.is_empty(), "{needed:?}");
+    let (result, needed) = run(vec![record("a"), record("b")]);
+    assert!(result.is_ok());
+    assert_eq!(needed.len(), 2);
+}
+
+/// The requests of the first round of a compile of `main` with the secret `KEY`, and
+/// the requests after `location` answers each of them.
+fn declared(main: &str, location: Option<&str>) -> Vec<(CacheRule, DeclaredCache)> {
+    let policy = with_secret(policy(&["a.example"]), "KEY", PLANTED, "a.example");
+    let run = |responses: &Responses| {
+        run_round(&[("main.mds", main)], &Runtime::new(), &policy, responses).1
+    };
+    let mut needed = run(&Responses::new());
+    if let Some(location) = location {
+        let answer = Response::http(
+            302,
+            vec![("location".into(), location.as_bytes().to_vec())],
+            Vec::new(),
+        );
+        let responses = needed
+            .iter()
+            .map(|request| (request.id(), answer.clone()))
+            .collect();
+        needed = run(&responses);
+    }
+    needed
+        .iter()
+        .map(|request| (request.cache(), request.declared_cache()))
+        .collect()
+}
+
+fn hour() -> CacheRule {
+    CacheRule::Ttl(Duration::from_secs(3600))
+}
+
+/// A request with a secret has a declared rule, also on a redirect hop, and its store
+/// rule stays off. A request with no `cache` key says so.
+#[test]
+fn a_request_has_its_declared_rule_apart_from_its_store_rule() {
+    let secret = "---\ndata:\n  u: {url: 'https://a.example/a', cache: 1h, headers: {authorization: {secret: KEY, prefix: ''}}}\n---\n{{u}}\n";
+    let written = DeclaredCache::new(Some(hour()), false);
+    assert_eq!(declared(secret, None), [(CacheRule::Off, written)]);
+    assert_eq!(
+        declared(secret, Some("https://a.example/next")),
+        [(CacheRule::Off, written)]
+    );
+    let plain = "---\ndata:\n  u: {url: 'https://a.example/a', cache: 1h}\n---\n{{u}}\n";
+    assert_eq!(declared(plain, None), [(hour(), written)]);
+    assert_eq!(
+        declared(plain, Some("https://a.example/next")),
+        [(CacheRule::Off, written)]
+    );
+    for main in [
+        "---\ndata:\n  u: https://a.example/a\n---\n{{u}}\n",
+        "---\ndata:\n  u: {url: 'https://a.example/a'}\n---\n{{u}}\n",
+    ] {
+        assert_eq!(
+            declared(main, None),
+            [(CacheRule::Off, DeclaredCache::new(None, true))]
+        );
+    }
+    let off = "---\ndata:\n  u: {url: 'https://a.example/a', cache: off}\n---\n{{u}}\n";
+    assert_eq!(
+        declared(off, None),
+        [(
+            CacheRule::Off,
+            DeclaredCache::new(Some(CacheRule::Off), false)
+        )]
+    );
+}
+
+/// Two entries with one request give the strictest written rule, and say when one of
+/// them wrote none.
+#[test]
+fn a_shared_request_joins_the_declared_rules() {
+    let both = "---\ndata:\n  u: {url: 'https://a.example/a', cache: 1h}\n  v: {url: 'https://a.example/a', cache: 5m}\n---\n{{u}}{{v}}\n";
+    let minutes = CacheRule::Ttl(Duration::from_secs(300));
+    assert_eq!(
+        declared(both, None),
+        [(minutes, DeclaredCache::new(Some(minutes), false))]
+    );
+    let one = "---\ndata:\n  u: {url: 'https://a.example/a', cache: 1h}\n  v: https://a.example/a\n---\n{{u}}{{v}}\n";
+    assert_eq!(
+        declared(one, None),
+        [(CacheRule::Off, DeclaredCache::new(Some(hour()), true))]
+    );
 }

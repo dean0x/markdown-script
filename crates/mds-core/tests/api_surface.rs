@@ -3733,3 +3733,28 @@ fn effect_method_api_exists() {
     .unwrap_err();
     assert_eq!(err.serialize().code, "mds::invalid_options");
 }
+
+/// The functions that a Rust host uses to write a live page.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn page_text_helpers_exist() {
+    let _: fn(&str) -> Result<String, mds::MdsError> = mds::safe_line;
+    let _: fn(&str) -> Option<usize> = mds::header_end;
+    let source = "---\nask: {s: {from: catalog.items}}\n---\n";
+    assert_eq!(
+        mds::ask_list_entry(source).unwrap().as_deref(),
+        Some("catalog")
+    );
+    for none in ["ask: {s: [a]}", "ask: {s: text, t: {from: c}}", "title: x"] {
+        let source = format!("---\n{none}\n---\n");
+        assert_eq!(mds::ask_list_entry(&source).unwrap(), None, "{none}");
+    }
+    let _: fn(std::time::SystemTime) -> Option<mds::Date> = mds::Date::of_time;
+    let _: fn(mds::Date) -> Option<std::time::SystemTime> = mds::Date::start;
+}
+
+/// The function that a Rust host uses to say where an address is.
+#[test]
+fn address_kind_exists() {
+    let _: fn(std::net::IpAddr) -> Option<mds::AddressKind> = mds::address_kind;
+}

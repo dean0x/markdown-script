@@ -207,6 +207,14 @@ impl<'a> Questions<'a> {
         Some(source_path(self.rules.get(name)?).map(root))
     }
 
+    /// The question has no choice list and no `from:`, so the reader writes the answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_free(self, name: &str) -> bool {
+        self.rules
+            .get(name)
+            .is_some_and(|rule| rule.as_sequence().is_none() && source_path(rule).is_none())
+    }
+
     pub(crate) fn sources(self) -> impl Iterator<Item = &'a str> {
         self.rules.values().filter_map(source_path).map(root)
     }
@@ -471,11 +479,7 @@ pub struct RuntimeHeader {
 /// # Errors
 /// Returns an error if the source is too large or its header is invalid.
 pub fn inspect_runtime_header(source: &str) -> Result<RuntimeHeader, MdsError> {
-    crate::ModuleCache::check_source_size(source)?;
-    let header = crate::lexer::header(source)?;
-    let (mapping, _) =
-        crate::resolver::parse_frontmatter_mapping(header.as_ref(), &mut MemBudget::default())?;
-    let Some(map) = mapping else {
+    let Some(map) = header_mapping(source)? else {
         return Ok(RuntimeHeader::default());
     };
     let on_fault = map.get(FAULT).map(|value| {
@@ -489,4 +493,26 @@ pub fn inspect_runtime_header(source: &str) -> Result<RuntimeHeader, MdsError> {
         has_ask: map.contains_key(NAME),
         on_fault,
     })
+}
+
+fn header_mapping(source: &str) -> Result<Option<Mapping>, MdsError> {
+    crate::ModuleCache::check_source_size(source)?;
+    let header = crate::lexer::header(source)?;
+    let (mapping, _) =
+        crate::resolver::parse_frontmatter_mapping(header.as_ref(), &mut MemBudget::default())?;
+    Ok(mapping)
+}
+
+/// The data entry that gives the choices of the only question of the header.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn list_entry(source: &str) -> Result<Option<String>, MdsError> {
+    let mapping = header_mapping(source)?;
+    let Some(questions) = Questions::new(mapping.as_ref(), "") else {
+        return Ok(None);
+    };
+    let mut names = questions.names();
+    let (Some(name), None) = (names.next(), names.next()) else {
+        return Ok(None);
+    };
+    Ok(questions.source(name).flatten().map(str::to_owned))
 }

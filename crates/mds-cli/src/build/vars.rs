@@ -421,7 +421,15 @@ pub(crate) fn emit_duplicate_var_warnings(resolved: &RuntimeVars, quiet: bool) {
             crate::output::safe_inline(key)
         ));
     }
-    for key in &resolved.runtime.duplicate_answers {
+    emit_duplicate_answer_warnings(&resolved.runtime, quiet);
+}
+
+/// The warning of each name that `--ask` gives more than one time.
+pub(crate) fn emit_duplicate_answer_warnings(runtime: &RuntimeInputs, quiet: bool) {
+    if quiet {
+        return;
+    }
+    for key in &runtime.duplicate_answers {
         crate::output::eprint_warning(&format!(
             "warning: answer '{}' is set more than once in --ask; the last value wins",
             crate::output::safe_inline(key)

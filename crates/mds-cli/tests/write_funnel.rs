@@ -1,14 +1,18 @@
 //! Write-funnel guard (#227, #160): every artifact `mds` writes from production code must
-//! go through the single atomic choke point in `crate::write` — `atomic_write_file`, or,
-//! for a compiled output or a sidecar, which never replaces an MDS module (#425),
-//! `write_compiled`, or `write_compiled_and_look`, for a directory build's outputs below
-//! an out-dir, or, for a rewrite of a file just read, `replace_if_unchanged` — or, in a
-//! directory run, `replace_owing_sync`, which leaves its directory's sync to the run — or,
-//! for a new file that must never replace one, `create_new`, or, for `mds watch`'s output after
-//! a change of kind, `write_over_own`, which share its tail — and every file it removes
-//! through `remove_proven`, below the same anchor. The one carve-out is the readiness
-//! marker a debug build's `mds watch` creates for the test suite (`MDS_TEST_READY`), whose
-//! raw writes are licensed in its own module alone ([`LICENCE_SCOPES`]).
+//! go through the single atomic choke point, the writer in `mds_runtime::write` —
+//! `atomic_write_file`, or, for a compiled output or a sidecar, which never replaces an MDS
+//! module (#425), `write_compiled`, or `write_compiled_and_look`, for a directory build's
+//! outputs below an out-dir, or, for a rewrite of a file just read, `replace_if_unchanged`
+//! — or, in a directory run, `replace_owing_sync`, which leaves its directory's sync to
+//! the run — or, for a new file that must never replace one, `create_new`, or, for
+//! `mds watch`'s output after a change of kind, `write_over_own`, which share its tail —
+//! and every file it removes through `remove_proven`, below the same anchor. The one
+//! carve-out is the readiness marker a debug build's `mds watch` creates for the test
+//! suite (`MDS_TEST_READY`), whose raw writes are licensed in its own module alone
+//! ([`LICENCE_SCOPES`]).
+//!
+//! The writer is in `crates/mds-runtime`, where `tests/write_funnel.rs` holds its sources
+//! to the same rule, with its licences, and pins the tail of the primitive.
 //!
 //! # Why this exists
 //!
@@ -29,12 +33,6 @@
 //! `crates/mds-cli/src/**` is a failure unless it appears in [`ALLOWED_RAW_WRITES`] with a
 //! written justification — and, in a file [`LICENCE_SCOPES`] names, inside the module it
 //! names.
-//!
-//! It also pins the tail of the primitive itself ([`primitive_pin_violations`]): the unix
-//! arm syncs the temporary file and then its directory, renames with `renameat` and
-//! restores a mode with `fchmod`; the Windows arm syncs the temporary file and renames it
-//! with std's `fs::rename` — write.rs's one rename by path — which replaces a file another
-//! program holds open, where tempfile's `persist` fails (#160).
 //!
 //! # Scope and lexical limits (what this guard does NOT see)
 //!
@@ -161,115 +159,6 @@ const ALLOWED_RAW_WRITES: &[(&str, &str, usize, &str)] = &[
          link, the entry itself and never what a link points to — removed before the \
          marker is created new once more; no file mds writes",
     ),
-    (
-        "write.rs",
-        "create_dir_all(",
-        2,
-        "the primitive creates a missing anchor by path, as the user typed it, in its unix \
-         and its Windows arm (#160); nothing below the anchor is created this way",
-    ),
-    (
-        "write.rs",
-        "create_dir(",
-        1,
-        "the primitive's Windows arm creates a missing directory below the anchor by path, \
-         once its parent is checked not to be a link — the residual SECURITY.md documents \
-         (#160)",
-    ),
-    (
-        "write.rs",
-        "mkdirat(",
-        1,
-        "the primitive's unix walk creates a missing directory below the anchor in the one \
-         above it (#160)",
-    ),
-    (
-        "write.rs",
-        "openat(",
-        6,
-        "the primitive's unix walk: the anchor, and each directory below it without \
-         following a symlink — one call each, made again once the directory is created, \
-         or to read where a search-only open is refused — the directory a rewrite's \
-         rename was made in, opened again to read so it can be synced, the temporary \
-         file, created new without following one, and one read-only open for a rewrite, \
-         a removal's proof, or a capped cache read, without following a symlink; also \
-         the file a new file's commit writes in \
-         place on a filesystem without hard links, created new without following one \
-         (#160)",
-    ),
-    (
-        "write.rs",
-        "renameat(",
-        1,
-        "the primitive's unix tail: the temporary file renamed over the target in the \
-         directory the walk opened (#160)",
-    ),
-    (
-        "write.rs",
-        "renameat_with(",
-        1,
-        "a new file's commit (`mds init` without `--force`): the temporary file renamed \
-         onto the target in the directory the walk opened, never over a file there \
-         (#160)",
-    ),
-    (
-        "write.rs",
-        "fs::linkat(",
-        1,
-        "a new file's commit where no rename that never replaces is to be had: the \
-         temporary file linked to the target in the directory the walk opened, which \
-         fails on a file there (#160)",
-    ),
-    (
-        "write.rs",
-        "unlinkat(",
-        3,
-        "the temporary file's guard: a temporary file not renamed over its target — a \
-         failed write's, or a linked one's — removed from the directory the walk opened; \
-         `remove_proven`'s unix arm: a file proven, removed from the directory the walk \
-         opened while its name is still that file; and a new file written in place whose \
-         write failed part-way, removed from that directory while its name is still the \
-         file it created (#160)",
-    ),
-    (
-        "write.rs",
-        "remove_file(",
-        1,
-        "`remove_proven`'s Windows arm: a file proven, removed by path once each directory \
-         below the anchor is checked not to be a link — the residual SECURITY.md documents \
-         (#160)",
-    ),
-    (
-        "write.rs",
-        "make_in(",
-        1,
-        "the primitive's Windows arm: the temporary file, given a name of tempfile's beside \
-         the target in the directory the walk checked (#160)",
-    ),
-    (
-        "write.rs",
-        ".create_new(",
-        1,
-        "the primitive's Windows arm: the temporary file `make_in` names, created new — a \
-         plain file, never one tempfile marks temporary, which a rename by std would leave \
-         marked (#160)",
-    ),
-    (
-        "write.rs",
-        "fs::rename(",
-        1,
-        "the primitive's Windows arm: the temporary file renamed over the target by path, \
-         once the target is checked, when the commit may replace it — std's rename, which \
-         replaces a file another program holds open where tempfile's `persist` fails; the \
-         primitive pin holds it in `mod windows` (#160)",
-    ),
-    (
-        "write.rs",
-        "persist_noclobber(",
-        1,
-        "a new file's commit on Windows: the temporary file moved onto the target by path \
-         without replacing, which fails on a file there (#160)",
-    ),
 ];
 
 /// Files whose licences cover one module alone: `(file basename, module)`. A raw write in
@@ -295,7 +184,6 @@ fn write_sites_are_funnelled() {
     let mut violations: Vec<String> = Vec::new();
     // Hits observed per allow-list entry, indexed in step with ALLOWED_RAW_WRITES.
     let mut allowed_seen = vec![0usize; ALLOWED_RAW_WRITES.len()];
-    let mut durability_pin_checked = false;
 
     for file in &files {
         let name = file
@@ -305,26 +193,8 @@ fn write_sites_are_funnelled() {
         let raw = std::fs::read_to_string(file).expect("source must be readable");
         let code = blank_cfg_test_items(&mask_comments_and_strings(&raw));
 
-        // Lexical pin for the tail of the primitive itself: the funnel is only worth
-        // enforcing while what sits at the end of it still syncs and renames.
-        if name == "write.rs" {
-            let pins = primitive_pin_violations(&code);
-            assert!(
-                pins.is_empty(),
-                "the write primitive's tail moved — the funnel guard is pointless if the \
-                 choke point stops being durable or anchored:\n{}",
-                pins.join("\n")
-            );
-            durability_pin_checked = true;
-        }
-
         violations.extend(file_violations(name, &code, &mut allowed_seen));
     }
-
-    assert!(
-        durability_pin_checked,
-        "non-vacuity: write.rs was never scanned — the walk did not reach the choke point"
-    );
 
     // Anti-rot: an allow-list entry whose site is gone would licence a future raw write.
     let dead: Vec<String> = ALLOWED_RAW_WRITES
@@ -344,7 +214,7 @@ fn write_sites_are_funnelled() {
     assert!(
         violations.is_empty(),
         "raw write sites outside the atomic funnel ({} found).\n{}\n\n\
-         Route the write through `crate::write::atomic_write_file` — `Parents::Create` \
+         Route the write through `mds_runtime::write::atomic_write_file` — `Parents::Create` \
          makes it create the directories an output goes in. If a site genuinely must \
          stay raw, add it to ALLOWED_RAW_WRITES with a written justification.",
         violations.len(),
@@ -557,138 +427,12 @@ fn a_licence_scoped_to_a_module_covers_that_module_alone() {
         1,
         "a rename in a module of another name is not"
     );
-    let unscoped = "fn f(p: &Path) { let _ = std::fs::remove_file(p); }";
+    let unlicensed = "fn f(p: &Path) { let _ = std::fs::remove_file(p); }";
     assert_eq!(
-        violations("write.rs", unscoped),
-        Vec::<String>::new(),
-        "write.rs's licences have no scope"
-    );
-}
-
-/// The primitive's tail, pinned on synthetic sources: a unix arm that syncs the temporary
-/// file and its directory, renames with `renameat` and restores a mode with `fchmod`, and
-/// a Windows arm that syncs the temporary file and renames it with std's `fs::rename`,
-/// pass; each one dropped, alone, fails, and so does a Windows arm that moves the file
-/// with tempfile's `persist` in place of that rename, or renames it twice.
-#[test]
-fn the_primitive_pins_flag_a_tail_that_stopped_syncing() {
-    let unix = |body: &str| {
-        format!("mod unix {{ fn w() {{ {body} }} }}\nmod windows {{ fn w() {{ t.as_file().sync_all(); std::fs::rename(t.path(), p); }} }}")
-    };
-    let complete =
-        unix("fs::fchmod(&f, m); f.sync_all(); fs::renameat(d, t, d, n); dir.sync_all();");
-    assert_eq!(primitive_pin_violations(&complete), Vec::<String>::new());
-
-    for (dropped, body) in [
-        (
-            "the directory sync",
-            "fs::fchmod(&f, m); f.sync_all(); fs::renameat(d, t, d, n);",
-        ),
-        (
-            "renameat",
-            "fs::fchmod(&f, m); f.sync_all(); std::fs::rename(t, n); dir.sync_all();",
-        ),
-        (
-            "fchmod",
-            "f.sync_all(); fs::renameat(d, t, d, n); dir.sync_all();",
-        ),
-    ] {
-        assert_eq!(
-            primitive_pin_violations(&unix(body)).len(),
-            1,
-            "dropping {dropped} must be flagged"
-        );
-    }
-    let windows = complete.replace("t.as_file().sync_all();", "");
-    assert_eq!(
-        primitive_pin_violations(&windows).len(),
+        violations("other.rs", unlicensed).len(),
         1,
-        "the Windows sync"
+        "a file with no licence has none"
     );
-    let windows = complete.replace("std::fs::rename(t.path(), p);", "");
-    assert_eq!(
-        primitive_pin_violations(&windows).len(),
-        1,
-        "the Windows rename"
-    );
-    let windows = complete.replace("std::fs::rename(t.path(), p);", "t.persist(p);");
-    assert_eq!(
-        primitive_pin_violations(&windows).len(),
-        1,
-        "tempfile's persist in place of the Windows rename"
-    );
-    let windows = complete.replace(
-        "std::fs::rename(t.path(), p);",
-        "std::fs::rename(t.path(), p); std::fs::rename(p, q);",
-    );
-    assert_eq!(
-        primitive_pin_violations(&windows).len(),
-        1,
-        "a second Windows rename"
-    );
-    assert_eq!(
-        primitive_pin_violations("fn f() {}").len(),
-        2,
-        "a primitive with neither arm"
-    );
-}
-
-/// What the primitive's masked source `code` no longer does at its tail: one line per
-/// pin missed. The unix arm (`mod unix`) must call `.sync_all()` exactly twice — the
-/// temporary file before the rename and its directory after it, the durable tier's two
-/// syncs — rename with `renameat(` and restore a replaced file's mode with `fchmod(`;
-/// the Windows arm (`mod windows`) must call `.sync_all()` exactly once and `fs::rename(`
-/// exactly once — std's rename, never tempfile's `persist`, which fails over a file
-/// another program holds open (#160). With write.rs's one `fs::rename(` licence, that
-/// rename is the only one write.rs makes by path.
-fn primitive_pin_violations(code: &str) -> Vec<String> {
-    let mut missed = Vec::new();
-    match module_block(code, "unix") {
-        Some(unix) => {
-            let syncs = count_occurrences(unix, ".sync_all()");
-            if syncs != 2 {
-                missed.push(format!(
-                    "  mod unix: {syncs} .sync_all() call(s); the temporary file and its \
-                     directory need one each"
-                ));
-            }
-            for (needle, why) in [
-                (
-                    "renameat(",
-                    "the rename relative to the directory it walked to",
-                ),
-                (
-                    "fchmod(",
-                    "the mode restored on the temporary file's own descriptor",
-                ),
-            ] {
-                if !unix.contains(needle) {
-                    missed.push(format!("  mod unix: no {needle}: {why}"));
-                }
-            }
-        }
-        None => missed.push("  no mod unix".to_owned()),
-    }
-    match module_block(code, "windows") {
-        Some(windows) => {
-            let syncs = count_occurrences(windows, ".sync_all()");
-            let renames = count_occurrences(windows, "fs::rename(");
-            if syncs != 1 || renames != 1 {
-                missed.push(format!(
-                    "  mod windows: {syncs} .sync_all() call(s) and {renames} fs::rename( \
-                     call(s); the temporary file needs one sync, and one rename by std, which \
-                     replaces a file another program holds open"
-                ));
-            }
-        }
-        None => missed.push("  no mod windows".to_owned()),
-    }
-    missed
-}
-
-/// The body of `mod name { … }` in already-masked source, brace-matched.
-fn module_block<'a>(code: &'a str, name: &str) -> Option<&'a str> {
-    module_range(code, name).map(|range| &code[range])
 }
 
 /// The byte range of `mod name { … }` in already-masked source, from `mod` to the brace

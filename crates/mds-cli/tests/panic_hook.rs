@@ -1722,6 +1722,13 @@ fn the_hook_writes_one_constant_and_nothing_about_the_panic() {
         ),
         (
             machinery_findings(
+                &plant(&cli, "write.rs", "let _ = std::panic::catch_unwind(|| ());"),
+                CLI_PANIC_MACHINERY,
+            ),
+            "a `catch_unwind` in the file writer",
+        ),
+        (
+            machinery_findings(
                 &plant(
                     &cli,
                     "output.rs",
@@ -1886,7 +1893,7 @@ fn the_trigger_is_compiled_only_into_debug_builds() {
 /// something, and no release stub are each reported.
 #[test]
 fn the_pause_before_a_replace_is_compiled_only_into_debug_builds() {
-    let write = read_source("src/write.rs");
+    let write = read_source("../mds-runtime/src/write.rs");
     let sources = crate_sources();
     let found = gate_findings(&sources, &PAUSE_TRIGGER);
     assert!(
@@ -2734,9 +2741,20 @@ fn read_source(relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Every `.rs` file under `crates/mds-cli/src/`, by its path below `src/`, with its text.
+/// Every `.rs` file of the CLI's own code, by its path below `src/`, with its text:
+/// `crates/mds-cli/src/`, and the file writer of `crates/mds-runtime/src/`, whose code
+/// runs in the CLI and is held to the same rules.
 fn crate_sources() -> Vec<(String, String)> {
-    rust_sources("src", "main.rs", 8)
+    let mut sources = rust_sources("src", "main.rs", 8);
+    for (name, text) in rust_sources("../mds-runtime/src", "lib.rs", 3) {
+        assert!(
+            !sources.iter().any(|(cli, _)| *cli == name),
+            "a file of the writer has the name of a file of the CLI: {name}"
+        );
+        sources.push((name, text));
+    }
+    sources.sort();
+    sources
 }
 
 /// Every `.rs` file under `crates/mds-core/src/`, by its path below `src/` (`lib.rs`,
@@ -2810,8 +2828,8 @@ fn rust_sources(relative: &str, root_file: &str, at_least: usize) -> Vec<(String
 /// panic, or unwind without calling the hook at all.
 const PANIC_MACHINERY: &[&str] = &["set_hook", "take_hook", "catch_unwind", "resume_unwind"];
 
-/// Where mds-cli's sources name the [`PANIC_MACHINERY`], as (function, file, the `fn` it
-/// is named in): the hook is set in one place and a panic is caught in one place, so no
+/// Where the CLI's own code ([`crate_sources`]) names the [`PANIC_MACHINERY`], as
+/// (function, file, the `fn` it is named in): the hook is set in one place and a panic is caught in one place, so no
 /// catch site reports a panic a second time. `resume_unwind` has no place: it unwinds
 /// without calling the hook, so its panic prints nothing and records nothing for the
 /// exit code, and on a thread that nothing catches it ends that thread alone.
@@ -2890,6 +2908,8 @@ const COMPILE_CATCHES: &[(&str, &str)] = &[
     ("fmt.rs", "format_one_file"),
     ("lint.rs", "lint_dir_entry"),
     ("lint.rs", "lint_input"),
+    // The guard of each compile of a live folder, which `mds-runtime` calls.
+    ("live.rs", "run"),
     ("main.rs", "run_check_directory"),
     ("watch.rs", "compile_caught"),
 ];
@@ -2909,6 +2929,8 @@ const COMPILE_CALLS: &[(&str, Option<&str>)] = &[
     ("format_source_named", Some("fmt.rs")),
     ("mds::lint_native_fs", None),
     ("run_fix_pipeline", Some("lint.rs")),
+    // One round of a live page: `mds-runtime` compiles it and writes no page there.
+    ("live_round", None),
 ];
 
 /// What a compile a catch wraps must never reach, through the functions of mds-cli it
@@ -2973,6 +2995,8 @@ const STATE_CHANGES: &[&str] = &[
 
 /// Where mds-cli calls `catch_panic` outside its test modules, as (file, function).
 const PANIC_CATCHES: &[(&str, &str)] = &[
+    // A connection of the address of a live folder, which is no page.
+    ("live.rs", "run"),
     ("main.rs", "main"),
     ("output.rs", "catch_compile"),
     READ_SET_CATCHES[0].0,

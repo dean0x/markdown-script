@@ -355,6 +355,7 @@ fn the_network_denied_row_names_every_policy_layer() {
         mds::Layer::Method,
         mds::Layer::RepeatedBuild,
         mds::Layer::ReferenceOrigin,
+        mds::Layer::ClosedList,
     ];
     let missing = |row: &str| -> Vec<&'static str> {
         layers

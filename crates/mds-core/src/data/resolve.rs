@@ -28,6 +28,27 @@ pub(crate) struct State {
     /// The step context of a step compile. Only `ModuleCache::stepping` sets it, so a
     /// compile without it sends nothing and a frontier stays a refusal.
     pub(crate) net: Option<super::step::StepCtx>,
+    /// What each URL entry sends. Only `ModuleCache::listing` sets it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) listed: Option<Vec<super::sends::EntrySends>>,
+    /// What the conditions of the parsed files read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) conditions: super::decides::Conditions,
+}
+
+impl State {
+    /// The compile names the source of each value that a request sends, so each file of
+    /// a scope keeps the names of its frontmatter keys.
+    pub(crate) fn traces_sources(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.listed.is_some()
+            || self
+                .net
+                .as_ref()
+                .is_some_and(|ctx| ctx.policy().has_closed_list());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
 }
 
 /// Per-file declarations and names, in a shared chain from child to base.
@@ -38,7 +59,8 @@ pub(crate) struct DeclarationSite<'a> {
     pub(crate) module: &'a str,
     pub(crate) dir: &'a str,
     pub(crate) is_md: bool,
-    pub(crate) preflight: bool,
+    /// Keep the names of the frontmatter keys of the file.
+    pub(crate) keep_keys: bool,
 }
 
 pub(crate) enum FrontmatterNames<'a> {
@@ -95,7 +117,7 @@ impl Declarations {
         }
         let keys = || {
             mapping
-                .filter(|_| site.preflight)
+                .filter(|_| site.keep_keys)
                 .into_iter()
                 .flatten()
                 .filter_map(|(key, _)| {
@@ -269,6 +291,19 @@ impl Declarations {
         mem.release_to(mark);
         result
     }
+}
+
+/// The files of `chain` that declare the frontmatter key `name`, the last child first.
+/// Only a chain that keeps the key names ([`DeclarationSite::keep_keys`]) has them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn frontmatter_modules<'a>(
+    chain: &'a Chain,
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(chain.as_deref(), |link| link.base.as_deref())
+        .take(crate::limits::MAX_MODULE_COUNT + 1)
+        .filter(move |link| has_name(&link.keys, name))
+        .map(|link| link.module.as_str())
 }
 
 // SYNC POINT: a reserved frontmatter key is not a scope name. Audit

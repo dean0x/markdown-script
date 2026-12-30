@@ -280,8 +280,9 @@ The compiler enforces several defense-in-depth controls:
   containment check vacuous.
 - **Replace-by-rename writes, below an anchor**: `mds fmt`, `mds lint --fix`, `mds init`,
   and `mds build`/`mds watch` outputs and `.map` sidecars are written to a
-  same-directory temp file and renamed over the target (`mds-cli/src/write.rs`,
-  `atomic_write_file`; enforced by `crates/mds-cli/tests/write_funnel.rs`), so on a
+  same-directory temp file and renamed over the target (`mds-runtime/src/write.rs`,
+  `atomic_write_file`; enforced by the `write_funnel.rs` tests of `mds-cli` and
+  `mds-runtime`), so on a
   local filesystem a crash or kill of the run never leaves a truncated target (a
   network or FUSE filesystem can report a full disk only when the file is closed, which
   the write does not check). Every write is made below an anchor —
@@ -625,6 +626,46 @@ help, no span) instead of a result, and the module is not cached. `mds build`, `
 and `mds lint` exit 101. `mds fmt` does not: when its safety gate's compile of the
 original source fails the check, the gate compares the tokens of the two sources. A live
 `mds watch` session keeps its exit code.
+
+## Live pages
+
+`mds start` keeps the pages of a folder current and can read network addresses for them.
+[Live pages](docs/runtime.md) describes their use. These controls apply.
+
+- **A private state folder.** The yes, the values, the kept texts and the address of a folder are in
+  the state folder of your account, not in your project. On macOS and Linux, `mds` uses it only if
+  your account owns it and no other user has a right to it. So another user can not read or change
+  what is in it, with one limit on macOS: `mds` does not read access lists. A list that new folders
+  inherit from a folder above can give another user a right, and `mds` does not see it. On Windows
+  the state folder is below `%LOCALAPPDATA%`, and `mds` does not read its access list.
+- **The yes.** Only a person at a terminal can give it, and no flag gives it. It names each origin
+  and each value that a request sends. It stores SHA-256 hashes of the fixed text of each request
+  (address, query, headers and body), not the text. A request that no yes covers is not sent, also
+  after an edit of a template. A live page follows a redirect only to the same origin; each other
+  redirect is refused. Only `GET` and `HEAD` requests can get a yes. `mds` reads the yes before each request
+  and again when the answer comes. If the system can not read it then, `mds` sends nothing and keeps
+  no answer.
+- **`--allow-net`.** It permits the named addresses for one run and stores nothing, and only for
+  what the templates read at the start of the run. A new template, entry or address needs a new
+  start. A free text answer never goes into a URL or a header in such a run.
+- **The address of a folder.** It listens on `127.0.0.1` only, on a random port, and each request
+  must name a random path. It takes only `GET` and `HEAD`, with a `Host` of exactly that address and
+  port, with no `Origin` and no `Sec-Fetch-` header. It only reads. So another computer can not
+  connect to it, and a web page in a browser can not read a page from it.
+- **Values from outside.** A value in a page is [one safe line](spec.md#the-safe-line). It can not
+  add a heading or a list to the page. Its words still reach a model that reads the page.
+- **Your files.** `mds` does not replace a file that it did not write. In a Git repository, Git does
+  not report a live page as a new file, and a page that Git tracks is not written. On macOS and
+  Linux, only your account can read a live page, with the same limit on access lists on macOS.
+- **Start by itself.** It is off until you turn it on for a folder. The entry of the system names
+  only a private copy of the program, and holds no address and no value. `mds` changes the entry
+  with `launchctl`, `systemctl` or `schtasks` only, with no shell, and does not change an entry that
+  it did not write. On macOS and Linux, it adds no entry if another user or a group can write a
+  folder above the copy. Linux permits your own group if only you are in it. The program that
+  starts by itself never asks and never stores a yes.
+
+These controls are no border inside your account: a program that runs as you can change the state
+folder.
 
 ## ⚠️ The `debug-panics` feature must never ship enabled
 

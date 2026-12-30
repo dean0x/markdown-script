@@ -1,7 +1,8 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::policy::*;
 use super::request::Method;
+use super::sends::{EntrySends, SentSource};
 use super::url::{parse_absolute, CheckedUrl, Origin};
 use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_REDIRECTS, MAX_SECRETS};
 
@@ -611,6 +612,7 @@ fn layer_names_are_distinct_kebab_case_words() {
         Layer::Method,
         Layer::RepeatedBuild,
         Layer::ReferenceOrigin,
+        Layer::ClosedList,
     ]
     .map(Layer::name);
     assert_eq!(
@@ -626,6 +628,7 @@ fn layer_names_are_distinct_kebab_case_words() {
             "method",
             "repeated-build",
             "reference-origin",
+            "closed-list",
         ]
     );
 }
@@ -820,4 +823,133 @@ fn narrow_can_not_add_a_method_or_the_second_grant() {
     assert_eq!(method_refusal(&narrowed, Method::Post), Ok(()));
     let closed = narrowed.for_repeated_build(false);
     assert_eq!(method_refusal(&closed, Method::Post), Err(NO_SECOND_GRANT));
+}
+
+/// A closed list permits a request when one record of the same file, entry, origin and
+/// method names each of its secrets and sources. Fewer names pass, one more name or
+/// another file, entry, origin or method does not. No list permits each request, an
+/// empty list none, and each list of a policy must permit the request.
+#[test]
+fn a_closed_list_permits_only_what_one_record_names() {
+    let origin = |item: &str| AllowItem::parse(item).unwrap().origin();
+    let file = |path: &str| SentSource::DataFile { path: path.into() };
+    let record = EntrySends::new("main.mds", "u", origin("a.example"), Method::Get)
+        .with_secrets(vec!["KEY".into()])
+        .with_sources(vec![file("a.json"), file("b.json")]);
+    let base = policy(&["a.example"]);
+    assert!(base.check_closed_list(&record).is_ok());
+    let listed = base.clone().with_closed_list(vec![record.clone()]);
+    assert!(listed.check_closed_list(&record).is_ok());
+    let fewer = record
+        .clone()
+        .with_secrets(Vec::new())
+        .with_sources(vec![file("b.json")]);
+    assert!(listed.check_closed_list(&fewer).is_ok());
+    let outside = [
+        record.clone().with_secrets(vec!["OTHER".into()]),
+        record.clone().with_sources(vec![file("c.json")]),
+        EntrySends::new("lib.mds", "u", origin("a.example"), Method::Get),
+        EntrySends::new("main.mds", "v", origin("a.example"), Method::Get),
+        EntrySends::new("main.mds", "u", origin("b.example"), Method::Get),
+        EntrySends::new("main.mds", "u", origin("a.example"), Method::Head),
+    ];
+    for (row, sends) in outside.iter().enumerate() {
+        let refusal = listed.check_closed_list(sends).unwrap_err();
+        assert_eq!(refusal.layer(), Layer::ClosedList, "row {row}");
+    }
+    let empty = base.clone().with_closed_list(Vec::new());
+    assert!(empty.check_closed_list(&fewer).is_err());
+    assert!(listed
+        .clone()
+        .with_closed_list(vec![fewer.clone()])
+        .check_closed_list(&record)
+        .is_err());
+    assert!(empty
+        .with_closed_list(vec![record.clone()])
+        .check_closed_list(&record)
+        .is_err());
+}
+
+/// The first and the last address of a range of `bits` bits, and its two neighbours.
+fn edges(first: u128, length: u32, bits: u32) -> (u128, u128, Option<u128>, Option<u128>) {
+    let max = u128::MAX >> (u128::BITS - bits);
+    let last = first | max.checked_shr(length).unwrap_or(0);
+    let after = (last < max).then(|| last + 1);
+    (first, last, first.checked_sub(1), after)
+}
+
+#[test]
+fn each_refused_range_has_a_kind_and_ends_where_its_prefix_says() {
+    let v4 = |bits: u128| IpAddr::V4(Ipv4Addr::from(u32::try_from(bits).unwrap()));
+    let v6 = |bits: u128| IpAddr::V6(Ipv6Addr::from(bits));
+    let rows_v4 = REFUSED_V4
+        .map(|(first, length, kind)| (edges(u32::from(first).into(), length, u32::BITS), kind));
+    let rows_v6 = REFUSED_V6
+        .map(|(first, length, kind)| (edges(u128::from(first), length, u128::BITS), kind));
+    for (rows, address) in [
+        (&rows_v4[..], &v4 as &dyn Fn(u128) -> IpAddr),
+        (&rows_v6[..], &v6),
+    ] {
+        for (at, &((first, last, before, after), _)) in rows.iter().enumerate() {
+            for inside in [first, last] {
+                assert!(
+                    address_kind(address(inside)).is_some(),
+                    "{}",
+                    address(inside)
+                );
+            }
+            for outside in [before, after].into_iter().flatten() {
+                let Some(kind) = address_kind(address(outside)) else {
+                    continue;
+                };
+                let another = rows
+                    .iter()
+                    .enumerate()
+                    .any(|(other, &((from, to, ..), of))| {
+                        other != at && (from..=to).contains(&outside) && of == kind
+                    });
+                assert!(another, "{}: {kind:?}", address(outside));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_address_has_the_kind_of_its_range() {
+    use AddressKind::{OwnNetwork, Special, ThisComputer};
+
+    for (address, kind) in [
+        ("0.1.2.3", Some(ThisComputer)),
+        ("127.9.9.9", Some(ThisComputer)),
+        ("::", Some(ThisComputer)),
+        ("::1", Some(ThisComputer)),
+        ("::ffff:127.0.0.1", Some(ThisComputer)),
+        ("10.0.0.1", Some(OwnNetwork)),
+        ("100.64.0.1", Some(OwnNetwork)),
+        ("169.254.1.1", Some(OwnNetwork)),
+        ("172.16.0.1", Some(OwnNetwork)),
+        ("192.168.1.1", Some(OwnNetwork)),
+        ("fd00::1", Some(OwnNetwork)),
+        ("fe80::1", Some(OwnNetwork)),
+        ("fec0::1", Some(OwnNetwork)),
+        ("::ffff:10.0.0.1", Some(OwnNetwork)),
+        ("192.0.0.1", Some(Special)),
+        ("198.18.0.5", Some(Special)),
+        ("224.0.0.1", Some(Special)),
+        ("240.0.0.1", Some(Special)),
+        ("255.255.255.255", Some(Special)),
+        ("::2", Some(Special)),
+        ("::ffff:0:808:808", Some(Special)),
+        ("64:ff9b::a00:1", Some(Special)),
+        ("64:ff9b:1::1", Some(Special)),
+        ("2001::1", Some(Special)),
+        ("2002::1", Some(Special)),
+        ("ff02::1", Some(Special)),
+        ("::ffff:8.8.8.8", Some(Special)),
+        ("8.8.8.8", None),
+        ("100.128.0.1", None),
+        ("2001:4860:4860::8888", None),
+    ] {
+        assert_eq!(address_kind(address.parse().unwrap()), kind, "{address}");
+    }
 }

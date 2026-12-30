@@ -1,4 +1,9 @@
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(not(target_arch = "wasm32"))]
+const DAY_SECONDS: u64 = 86_400;
 
 /// One day in the proleptic Gregorian calendar, from year 0001 to 9999.
 #[non_exhaustive]
@@ -11,6 +16,12 @@ pub struct Date {
 
 impl Date {
     pub(crate) const TEXT_LEN: usize = 10;
+    #[cfg(not(target_arch = "wasm32"))]
+    const EPOCH: Self = Self {
+        year: 1970,
+        month: 1,
+        day: 1,
+    };
 
     /// Parse a day in `YYYY-MM-DD` form. Return `None` for an invalid day.
     #[must_use]
@@ -25,6 +36,46 @@ impl Date {
             return None;
         }
         Some(Self { year, month, day })
+    }
+
+    /// The UTC day of `time`; `None` before 1970 or after the year 9999.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn of_time(time: SystemTime) -> Option<Self> {
+        let since = time.duration_since(UNIX_EPOCH).ok()?.as_secs() / DAY_SECONDS;
+        let ordinal = i32::try_from(since)
+            .ok()?
+            .checked_add(Self::EPOCH.ordinal())?;
+        let new_year = |year| Self {
+            year,
+            month: 1,
+            day: 1,
+        };
+        // A year has at most 366 days, so the first guess is never too late.
+        let guess = u16::try_from(1970 + since / 366).ok()?.min(9999);
+        let year = (guess..=9999)
+            .take_while(|&year| new_year(year).ordinal() <= ordinal)
+            .last()?;
+        let mut rest = ordinal - new_year(year).ordinal();
+        for month in 1..=12 {
+            let length = month_length(year, month)?;
+            if rest < i32::from(length) {
+                let day = u8::try_from(rest + 1).ok()?;
+                return Some(Self { year, month, day });
+            }
+            rest -= i32::from(length);
+        }
+        None
+    }
+
+    /// The moment at which the day starts, 00:00:00 UTC; `None` before 1970.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn start(self) -> Option<SystemTime> {
+        let days = u64::try_from(self.ordinal() - Self::EPOCH.ordinal()).ok()?;
+        UNIX_EPOCH.checked_add(Duration::from_secs(days.checked_mul(DAY_SECONDS)?))
     }
 
     /// Count days before this date. The greatest result fits in an `i32`.
@@ -110,5 +161,56 @@ fn month_length(year: u16, month: u8) -> Option<u8> {
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::Date;
+
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    fn day(text: &str) -> Date {
+        Date::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_moment_has_its_utc_day_and_a_day_has_its_start() {
+        for (seconds, text) in [
+            (0, "1970-01-01"),
+            (951_782_400, "2000-02-29"),
+            (951_868_800, "2000-03-01"),
+            (1_798_416_000, "2026-12-28"),
+            (1_830_297_599, "2027-12-31"),
+            (253_402_214_400, "9999-12-31"),
+        ] {
+            assert_eq!(Date::of_time(at(seconds)), Some(day(text)), "{text}");
+            let start = seconds - seconds % 86_400;
+            assert_eq!(day(text).start(), Some(at(start)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_moment_outside_the_calendar_has_no_day() {
+        assert_eq!(Date::of_time(UNIX_EPOCH - Duration::from_secs(1)), None);
+        assert_eq!(Date::of_time(at(253_402_300_800)), None);
+        assert_eq!(day("1969-12-31").start(), None);
+    }
+
+    /// Each day of 401 years starts one day after the day before it.
+    #[test]
+    fn the_days_follow_each_other() {
+        let mut before = day("1970-01-01");
+        for n in 1..146_462u64 {
+            let next = Date::of_time(at(n * 86_400)).unwrap();
+            assert!(next > before, "{n}");
+            assert_eq!(next.start(), Some(at(n * 86_400)), "{n}");
+            assert_eq!(Date::of_time(at(n * 86_400 - 1)), Some(before), "{n}");
+            before = next;
+        }
     }
 }

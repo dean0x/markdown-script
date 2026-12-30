@@ -1579,3 +1579,19 @@ fn braces_stay_literal_unless_the_template_proves_a_heading_tail() {
         check(body, json!("{#id}"), expected);
     }
 }
+
+/// A Rust host writes a value into a text of its own: the place in the line is not known,
+/// so the value gets the safe form.
+#[test]
+fn a_host_gets_the_safe_line_of_a_value() {
+    for (raw, safe) in [
+        (" \t\n# New\r\nline", SAFE),
+        ("- Item", r"\- Item"),
+        ("a\n\n<b>b</b>", "a  &lt;b>b&lt;/b>"),
+        ("[x](http://y)", r"[x]\(http://y)"),
+        ("a | b", r"a \| b"),
+        ("gate", "gate"),
+    ] {
+        assert_eq!(mds::safe_line(raw).unwrap(), safe, "{raw:?}");
+    }
+}

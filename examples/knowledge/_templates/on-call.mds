@@ -1,0 +1,8 @@
+---
+data:
+  rota: ./rota.yaml
+---
+# On call
+
+- This week: {{rota.now.name}}, {{rota.now.phone}}
+- Next week: {{rota.next.name}}, {{rota.next.phone}}

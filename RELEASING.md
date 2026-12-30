@@ -12,7 +12,7 @@ The [version-consistency gate](scripts/verify-versions.mjs) (run in CI and local
 asserts these are all equal before anything publishes:
 
 - Workspace crate version — `Cargo.toml` `[workspace.package] version` (covers
-  `mds-core`, `mds-fetch`, `mds-cli`, `mds-wasm`, `mds-napi`, and `mds-python`)
+  `mds-core`, `mds-fetch`, `mds-runtime`, `mds-cli`, `mds-wasm`, `mds-napi`, and `mds-python`)
 - Workspace member versions in `Cargo.lock` and `package-lock.json`. The gate
   checks the members in `scripts/release-manifest.mjs`, not transitive versions.
 - Every publishable `package.json`: `@mdscript/mds-napi`, `@mdscript/mds`,
@@ -53,13 +53,17 @@ These are **not** automated and must be done before the first release:
      new package, publish it once by hand. Then make its record.
    - `repository.url` in each `package.json` must name this repository exactly.
 3. **Add the `CARGO_REGISTRY_TOKEN` repo secret** with publish rights to
-   `mds-core`, `mds-fetch` and `mds-cli` on crates.io. The workflow cannot probe this token
+   `mds-core`, `mds-fetch`, `mds-runtime` and `mds-cli` on crates.io. The workflow cannot probe this token
    (crates.io has no read-only endpoint that accepts a scoped token — see the
    credential probe under Pre-flight); verify it in the crates.io UI before
    tagging (PF-023).
    - The first release with `mds-fetch` publishes a new crate name. Before that tag,
      give the token the scope to publish a new crate, or publish `mds-fetch` once by
-     hand. After the first publish, limit the token to the three crates again.
+     hand. After the first publish, limit the token to the four crates again.
+   - The same applies to the first release with `mds-runtime`. It publishes a new crate
+     name. Before that tag, give the token the scope to publish a new crate, or publish
+     `mds-runtime` once by hand. After the first publish, limit the token to the four
+     crates again.
 4. **Enable GitHub private vulnerability reporting** (Settings → Code security →
    Private vulnerability reporting) so the SECURITY.md flow works.
 5. **Configure PyPI trusted publisher** for `markdown-script` at
@@ -290,11 +294,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 # all miss broken private intra-doc links; only this command catches them.
 RUSTDOCFLAGS="-D warnings" cargo doc -p mds-core --no-deps
 cargo publish -p mds-core --dry-run
-# NOTE: `cargo publish -p mds-fetch --dry-run` and `cargo publish -p mds-cli --dry-run`
-# fail locally with "no matching package named `mds-core` found" until mds-core is
-# on crates.io — each has a path+version dep on it. This is expected; the release
-# workflow publishes mds-core first (and waits for the index), then mds-fetch (and
-# waits for the index), then mds-cli.
+# NOTE: `cargo publish --dry-run` for mds-fetch, mds-runtime and mds-cli fails locally
+# with "no matching package named `mds-core` found" until mds-core is on crates.io —
+# each has a path+version dep on it. This is expected; the release workflow publishes
+# mds-core, then mds-fetch, then mds-runtime (and waits for the index after each), then
+# mds-cli.
 
 # JS
 node scripts/check-wasm-tools.mjs --strict  # Match the WASM tool pins in CI
@@ -629,8 +633,8 @@ The `credential-probe` job checks the registry inputs first. After it passes,
    9. **publish-crates** — blocked until `stage-and-verify-napi`, `build-npm`,
       `load-test-musl-arm64`, `build-python`, `install-test`, AND `rehearse-publish-python`
       succeed. `cargo publish` `mds-core`, polls the crates.io index for up to
-      5 min (bounded, max 20 × 15 s), then publishes `mds-fetch` with the same
-      bounded poll, then `mds-cli`. Spec S34 in
+      5 min (bounded, max 20 × 15 s), then publishes `mds-fetch` and `mds-runtime`, each
+      with the same bounded poll, then `mds-cli`. Spec S34 in
       `scripts/__test__/release-auth-probe.spec.mjs` pins this order.
   10. **publish-npm**, then **publish-python** (`publish-python` `needs` `publish-npm`).
       The npm job only installs the pinned npm, checks the manifest in each tarball of `build-npm`, and uploads them.
@@ -659,8 +663,9 @@ the failed job tells you what has already happened: nothing publishes before
 | `build-napi`, `build-program`, `build-python`, `Stage + verify platform packages`, `Build npm packages`, `Alpine load test (linux-arm64-musl)`, `Install test`, `Rehearse PyPI publish (no upload)` | Nothing | Transient (runner, Docker Hub pull, registry outage): `gh run rerun <run-id> --failed` — re-runs the failed jobs and their dependents; upstream artifacts are reused. Genuine defect: land the fix, bump to the next patch version, tag that. Do not move a tag that a defect was found on. |
 | `Publish to crates.io` at `Publish mds-core` — the v0.4.0 case: HTTP 403 from a revoked token, run 33569514359 | Nothing | Fix the secret or cause, then `gh run rerun <run-id> --failed`. |
 | `Publish to crates.io` after `mds-core` is live — index poll timeout, `Publish mds-fetch` failure | `mds-core@X.Y.Z` on crates.io (cannot be deleted; `cargo yank` only hides it from new resolutions) | Transient: `gh run rerun <run-id> --failed` — the `mds-core` step treats "already uploaded" as success and proceeds to `mds-fetch`. A new-crate scope error on the first `mds-fetch` release: fix the token scope (prerequisite 3), then rerun. Defect in `mds-fetch`: the version is consumed for the whole workspace (one coordinated version); land the fix, bump to the next patch, optionally `cargo yank --version X.Y.Z mds-core`, and say so in the GitHub Release body. |
-| `Publish to crates.io` after `mds-fetch` is live — index poll timeout, `Publish mds-cli` failure | `mds-core@X.Y.Z` and `mds-fetch@X.Y.Z` on crates.io | Transient: `gh run rerun <run-id> --failed` — the `mds-core` and `mds-fetch` steps treat "already uploaded" as success and proceed to `mds-cli`. Defect in `mds-cli`: land the fix, bump to the next patch, optionally yank both crates at X.Y.Z, and say so in the GitHub Release body. |
-| `Publish to npm` — any point | All three crates on crates.io. Zero or more `@mdscript/*` packages at X.Y.Z can be on npm. If a tarball is missing, the run makes no new npm writes. | `gh run rerun <run-id> --failed`: the job skips each version that npm already has. Each other error stops the step. An E403 can mean that a trusted publisher does not allow `npm publish`: make the record again with `--allow-publish`, then rerun. If packages stay unpublished for 2 days after you made their records, make those records again before the rerun. **Do not publish from a workstation** — a laptop `npm publish` carries no OIDC provenance attestation, and that gap is permanent for the version. If a code or workflow change is required for the re-run to succeed: bump to the next patch; npm unpublish is restricted by registry policy and leaves the version number consumed either way, so retire a partial set with `npm deprecate` rather than trying to remove it. |
+| `Publish to crates.io` after `mds-fetch` is live — index poll timeout, `Publish mds-runtime` failure | `mds-core@X.Y.Z` and `mds-fetch@X.Y.Z` on crates.io | Transient: `gh run rerun <run-id> --failed` — the `mds-core` and `mds-fetch` steps treat "already uploaded" as success and proceed to `mds-runtime`. A new-crate scope error on the first `mds-runtime` release: fix the token scope (prerequisite 3), then rerun. Defect in `mds-runtime`: land the fix, bump to the next patch, optionally yank both crates at X.Y.Z, and say so in the GitHub Release body. |
+| `Publish to crates.io` after `mds-runtime` is live — index poll timeout, `Publish mds-cli` failure | `mds-core@X.Y.Z`, `mds-fetch@X.Y.Z` and `mds-runtime@X.Y.Z` on crates.io | Transient: `gh run rerun <run-id> --failed` — the steps of the three libraries treat "already uploaded" as success and proceed to `mds-cli`. Defect in `mds-cli`: land the fix, bump to the next patch, optionally yank the three crates at X.Y.Z, and say so in the GitHub Release body. |
+| `Publish to npm` — any point | All four crates on crates.io. Zero or more `@mdscript/*` packages at X.Y.Z can be on npm. If a tarball is missing, the run makes no new npm writes. | `gh run rerun <run-id> --failed`: the job skips each version that npm already has. Each other error stops the step. An E403 can mean that a trusted publisher does not allow `npm publish`: make the record again with `--allow-publish`, then rerun. If packages stay unpublished for 2 days after you made their records, make those records again before the rerun. **Do not publish from a workstation** — a laptop `npm publish` carries no OIDC provenance attestation, and that gap is permanent for the version. If a code or workflow change is required for the re-run to succeed: bump to the next patch; npm unpublish is restricted by registry policy and leaves the version number consumed either way, so retire a partial set with `npm deprecate` rather than trying to remove it. |
 | `Publish to PyPI` — the v0.4.1 case: `manifest unknown` on an annotated-tag-object pin (#350) | crates.io and the npm packages at X.Y.Z; `GitHub Release` was skipped | Transient: `gh run rerun <run-id> --failed` (`skip-existing: true` makes the upload re-run safe). Workflow or pin defect: per the tag-immutability rule above, the fix goes to a new commit rather than the tagged one, so land it and bump to the next patch (v0.4.2 was that release), then create the partial version's GitHub Release by hand so the tag is not left bare — `gh release create vX.Y.Z --title vX.Y.Z --generate-notes --latest=false` — with a body line naming which registries the version reached (v0.4.1 was backfilled this way on 2026-09-04). |
 | `GitHub Release` | Everything is published | `gh run rerun <run-id> --failed`, or by hand: `gh release create vX.Y.Z --title vX.Y.Z --generate-notes` (the job itself falls back to `gh release edit`). |
 
@@ -860,5 +865,5 @@ with a new fixture that proves the check rejects the control. Never merge withou
   To match CI, put the exact versions from the setup action on `PATH`.
   A local size result does not replace the CI size check.
 - Platform packages are generated in CI only — they cannot be validated with a local npm pack; use the dry-run workflow instead.
-- `atomic_write_file` (`crates/mds-cli/src/write.rs`, the write funnel) is replace-by-rename: it does not preserve hard links, ACLs, extended attributes (xattrs), or owner/group of the original file (permission bits are restored on Unix). This applies to `mds fmt`, `mds lint --fix`, `mds init --force`'s starter file (without `--force`, `create_new` writes a starter that never replaces a file) and — since #227 — `mds build`/`mds watch` compiled outputs and `.map` sidecars (source rewrites fsync before the rename; compiled outputs, sidecars and the starter file rely on the rename alone). The user-facing contract lives in spec §7.2 ("Output writing") and `SECURITY.md`; hard-link preservation is won't-fix by construction, the rest is not planned (#226).
+- `atomic_write_file` (`crates/mds-runtime/src/write.rs`, the write funnel) is replace-by-rename: it does not preserve hard links, ACLs, extended attributes (xattrs), or owner/group of the original file (permission bits are restored on Unix). This applies to `mds fmt`, `mds lint --fix`, `mds init --force`'s starter file (without `--force`, `create_new` writes a starter that never replaces a file) and — since #227 — `mds build`/`mds watch` compiled outputs and `.map` sidecars (source rewrites fsync before the rename; compiled outputs, sidecars and the starter file rely on the rename alone). The user-facing contract lives in spec §7.2 ("Output writing") and `SECURITY.md`; hard-link preservation is won't-fix by construction, the rest is not planned (#226).
 - `Swatinem/rust-cache` computes its key as `v0-rust[-<key>]-<job>-<runner.os>-<runner.arch>-<envhash>-<lockhash>`; the env hash covers `rustc -vV` (the HOST triple) plus `CARGO*`/`CC*`/`CFLAGS` env. The cross TARGET is not in it, so without `key:` all four ubuntu legs in `build-napi` and both macOS legs share one blob. Both matrix jobs carry per-leg keys: `build-napi` uses `key: ${{ matrix.settings.target }}` (#352, PF-041); `build-python` uses `key: ${{ matrix.target }}-${{ matrix.manylinux }}` (#347) so a containerised Linux leg never restores host-built build scripts or proc-macro `.so` files written by another leg. `publish-crates` and `build-npm` are single-leg and use the automatic key. Spec S20 in `scripts/__test__/release-auth-probe.spec.mjs` pins this — dropping `with: key:` from a matrix job's rust-cache step causes S20 to fail `Version gate`. Validation: two runs in the SAME cache scope — first run shows `No cache found.`; second shows `Restored from cache key "v0-rust-<target>-build-napi-…" full match: true.` for every leg with the readelf gates green. `pull_request` caches live under `refs/pull/N/merge` and are invisible to a branch dispatch, so warm evidence comes from a second dispatch on the same branch (or a PR-run rerun), never from a dispatch that follows a PR run.

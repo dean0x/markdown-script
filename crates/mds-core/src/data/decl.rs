@@ -52,8 +52,8 @@ pub(crate) struct RequestTemplate {
     pub(crate) url: String,
     /// GET when the map does not name a method.
     pub(crate) method: Method,
-    /// Off when the declaration does not name a cache rule.
-    pub(crate) cache: CacheRule,
+    /// `None` when the declaration does not name a cache rule.
+    pub(crate) cache: Option<CacheRule>,
     /// `json` when the declaration does not name a format.
     pub(crate) accept: Accept,
     /// Bind the status, the headers and the body of the response, not the body only.
@@ -322,7 +322,7 @@ impl DataLabel<'_> {
                 RequestTemplate {
                     url: owned(url, mem)?,
                     method: Method::Get,
-                    cache: CacheRule::Off,
+                    cache: None,
                     accept: Accept::Json,
                     envelope: false,
                     headers: Vec::new(),
@@ -479,7 +479,7 @@ impl DataLabel<'_> {
         Ok(RequestTemplate {
             url: owned(url, mem)?,
             method,
-            cache: cache.unwrap_or(CacheRule::Off),
+            cache,
             accept,
             envelope,
             headers,

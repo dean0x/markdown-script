@@ -270,14 +270,8 @@ fn exact_method_accept_and_cache_grammars() {
 
 #[test]
 fn cache_field_keeps_distinct_rules_and_normalizes_zero() {
-    assert_eq!(
-        template(&format!("{{item: '{URL}'}}")).cache,
-        CacheRule::Off
-    );
-    assert_eq!(
-        template(&format!("{{item: {{url: '{URL}'}}}}")).cache,
-        CacheRule::Off
-    );
+    assert_eq!(template(&format!("{{item: '{URL}'}}")).cache, None);
+    assert_eq!(template(&format!("{{item: {{url: '{URL}'}}}}")).cache, None);
     for (text, rule) in [
         ("off", CacheRule::Off),
         ("0s", CacheRule::Off),
@@ -293,7 +287,7 @@ fn cache_field_keeps_distinct_rules_and_normalizes_zero() {
     ] {
         assert_eq!(
             template(&format!("{{item: {{url: '{URL}', cache: {text}}}}}")).cache,
-            rule,
+            Some(rule),
             "{text}"
         );
     }

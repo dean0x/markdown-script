@@ -103,22 +103,11 @@ fn user_base(mut var: impl FnMut(&str) -> Option<OsString>) -> Result<PathBuf, M
 }
 
 fn absolute_base(name: &'static str, value: Option<OsString>) -> Result<PathBuf, MdsError> {
-    let unavailable = |why: &str| {
+    mds_runtime::base::absolute_base(name, value).map_err(|why| {
         refusal(format!(
             "--cache: the per-user cache folder is unavailable: {name} {why}"
         ))
-    };
-    let path = PathBuf::from(
-        value
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| unavailable("is unset"))?,
-    );
-    mds::reject_forbidden_path("cache environment path", &path, name)
-        .map_err(|_| unavailable("holds a forbidden character"))?;
-    if !path.is_absolute() {
-        return Err(unavailable("is relative"));
-    }
-    Ok(path)
+    })
 }
 
 fn folder_cause(failure: &PrivateIo) -> String {

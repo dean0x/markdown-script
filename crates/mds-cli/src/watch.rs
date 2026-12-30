@@ -59,7 +59,8 @@
 //! - All status / warnings / errors → stderr (pipe-safe).
 //! - `--quiet` suppresses status + warnings but NOT compile errors.
 //! - Exit 0 on clean Ctrl+C, or 101 if a compile panicked during the session, which
-//!   keeps watching until it is stopped; a panic anywhere else ends the session with
+//!   keeps watching until it is stopped. Terminate and hang-up end it as Ctrl+C does,
+//!   and each "Ctrl+C" in this file stands for the three; a panic anywhere else ends the session with
 //!   101 (#389). Otherwise non-zero only on startup failure.
 //! - Streams (#157): with `-o -`, stdout's reader going away ends the session with
 //!   `Stopped watching (stdout closed).` and verdict 0, since nothing can receive its
@@ -94,6 +95,7 @@ use miette::Result;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use mds::MdsError;
+use mds_runtime::burst::{is_content_event, DebounceWindow, EmptyHold, HoldVerdict, WindowEnd};
 
 use crate::build::{
     admit_output, auto_detect_mds_file, build_runtime_vars_logged, compile_inputs,
@@ -200,26 +202,6 @@ pub(crate) fn files_of_interest(
         set.insert(vf.to_path_buf());
     }
     set
-}
-
-/// Return `true` for filesystem event kinds that represent **content changes**.
-///
-/// `EventKind::Access(_)` covers inotify `IN_ACCESS`, `IN_OPEN`, and
-/// `IN_CLOSE_NOWRITE` — events emitted when a file is merely *read*, not
-/// written.  On Linux the compile step reads `.mds` source files, which causes
-/// inotify to emit Access events for those same files.  Without this filter the
-/// watcher ingests those events, re-compiles, reads again, emits more Access
-/// events, and enters a busy-loop (thousands of recompiles per second).
-///
-/// macOS FSEvents does not report reads, so this bug was invisible locally and
-/// only manifested in CI on `ubuntu-latest`.
-///
-/// Kept conservative: `Modify`, `Create`, `Remove`, `Any`, `Other` all return
-/// `true`.  `Access(Close(AccessMode::Write))` is technically a write-close but
-/// those paths also produce a `Modify` event on Linux, so excluding all Access
-/// variants is safe and simpler.
-pub(crate) fn is_content_event(kind: &notify::EventKind) -> bool {
-    !matches!(kind, notify::EventKind::Access(_))
 }
 
 /// Return `true` when an fs event is relevant to the current watch set.
@@ -685,17 +667,6 @@ fn emit_ready_marker() {}
 
 // ── Empty-file hold (#380) ────────────────────────────────────────────────────
 
-/// How long, at most, a rebuild is held while a watched file is empty (#380), counted
-/// from the rebuild that first found it emptied and never extended.
-///
-/// An editor that saves by truncating the file and then writing it leaves it empty in
-/// between, and a rebuild in that moment would publish an empty output nobody wrote. A
-/// file still empty this long after is taken to be empty on purpose, and is compiled as it
-/// is. One second is far past any editor's truncate-to-write gap and short enough that a
-/// file really emptied is published promptly. It is its own constant, not the debounce
-/// cap's floor: the two answer different questions and may change apart.
-const EMPTY_HOLD_DEADLINE: Duration = Duration::from_secs(1);
-
 /// Whether a watched file went from non-empty to empty: the baseline saw bytes in it
 /// (`before`), and it has none `now` (#380). A file the baseline never saw, saw missing or
 /// saw empty — one empty from the start, or one compiled since it was emptied — has not,
@@ -783,91 +754,6 @@ fn baseline_over<'a>(
 /// does between the wake and the rebuild (#380).
 fn not_before(now: Instant, due: Option<Instant>) -> Instant {
     due.map_or(now, |due| now.max(due))
-}
-
-/// A rebuild held while a watched file is empty, and the **absolute** deadline at which it
-/// runs anyway (#380).
-///
-/// The deadline is set by the rebuild that first finds a watched file emptied, and never
-/// moves: a later event, another truncation of the same file and an idle tick each find
-/// the hold running and leave it as it is. A deadline that moved with them would let a
-/// stream of events postpone the rebuild forever — the starvation #319 removed from the
-/// idle tick. The hold ends at the first rebuild that finds no watched file emptied, the
-/// content having been written, or at the deadline, when the files are compiled as they
-/// are. Either rebuild takes the baseline again, so a file that stays empty is not
-/// emptied any more, and a later truncation starts a hold of its own.
-///
-/// A file the rebuild's compile read can also be found emptied after the rebuild looked —
-/// a truncation that began between the look and the read ([`Self::on_late_empty`]). That
-/// rebuild is held as one the look found is, unless the deadline ended the hold in it: a
-/// rebuild the deadline runs compiles the files as they are, and nothing found after its
-/// look holds it again.
-///
-/// The hold never reads the clock: every instant is an argument. The rebuild that looks
-/// at the files passes the instant it looked — never earlier than the deadline it is run
-/// for ([`not_before`]); the watch loop's driver, [`TickClock`], waits for
-/// [`Self::deadline`] and wakes the session there — under `--poll-interval 0` too, where
-/// no tick would.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum EmptyHold {
-    /// No rebuild is held.
-    #[default]
-    Off,
-    /// Rebuilds are held until this instant.
-    Until(Instant),
-    /// The deadline ended the hold in the rebuild now running, which compiles the files as
-    /// they are; no rebuild is held. The next rebuild's look decides afresh.
-    Expired,
-}
-
-/// What a rebuild does, as [`EmptyHold::on_rebuild`] decides it.
-#[must_use]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HoldVerdict {
-    /// Compile: no watched file is emptied, or the hold's deadline has come.
-    Compile,
-    /// Hold the rebuild back: a watched file is emptied and the deadline is still ahead.
-    Hold,
-}
-
-impl EmptyHold {
-    /// A rebuild at `now` found a watched file emptied (`emptied`), or found none.
-    fn on_rebuild(&mut self, emptied: bool, now: Instant) -> HoldVerdict {
-        match (*self, emptied) {
-            (_, false) => {
-                *self = Self::Off;
-                HoldVerdict::Compile
-            }
-            (Self::Off | Self::Expired, true) => {
-                *self = Self::Until(now + EMPTY_HOLD_DEADLINE);
-                HoldVerdict::Hold
-            }
-            (Self::Until(until), true) if now < until => HoldVerdict::Hold,
-            (Self::Until(_), true) => {
-                *self = Self::Expired;
-                HoldVerdict::Compile
-            }
-        }
-    }
-
-    /// A rebuild that compiled found, at `now`, a file its compile read emptied since the
-    /// rebuild looked. It is held as [`Self::on_rebuild`] holds one the look found — the
-    /// deadline set by the first such finding and never moved — unless the deadline ended
-    /// the hold in this rebuild, which compiles the files as they are.
-    fn on_late_empty(&mut self, now: Instant) -> HoldVerdict {
-        match *self {
-            Self::Expired => HoldVerdict::Compile,
-            Self::Off | Self::Until(_) => self.on_rebuild(true, now),
-        }
-    }
-
-    /// When the held rebuild runs anyway, if a rebuild is held.
-    fn deadline(&self) -> Option<Instant> {
-        match *self {
-            Self::Off | Self::Expired => None,
-            Self::Until(until) => Some(until),
-        }
-    }
 }
 
 /// The files of `reads` — the byte counts a rebuild's `--vars` load and compile read
@@ -1122,24 +1008,6 @@ impl TickClock {
 /// any editor save burst.
 const MAX_DEBOUNCE_MS: u64 = 60_000;
 
-/// Absolute cap on one debounce window, as a multiple of the window.
-const DEBOUNCE_CAP_FACTOR: u32 = 10;
-
-/// Floor under the absolute cap.
-///
-/// Matches the default `--poll-interval`: while a window is open the loop never
-/// reaches `TickClock::recv_next`, so this floor is also the bound on how late the
-/// idle-tick backstop can run under a continuous event stream.
-const DEBOUNCE_CAP_FLOOR: Duration = Duration::from_millis(1_000);
-
-/// Upper bound on the messages one window will drain.
-///
-/// The cap bounds the window's DURATION; this bounds its work and its memory. A
-/// sender faster than the drain would otherwise grow `paths` without limit inside a
-/// single window. Messages left in the channel are not lost: the caller's next
-/// event opens a new window and drains them.
-const MAX_DEBOUNCE_MESSAGES: usize = 10_000;
-
 /// Why a debounce window ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DebounceEnd {
@@ -1151,17 +1019,6 @@ enum DebounceEnd {
     Interrupted,
     /// The watcher's sender was dropped.
     Disconnected,
-}
-
-/// Why an open [`DebounceWindow`] closed on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowEnd {
-    /// A full window passed with no further content event: the intended exit.
-    Quiet,
-    /// The absolute cap elapsed while events were still arriving.
-    Cap,
-    /// `MAX_DEBOUNCE_MESSAGES` messages were drained in this window.
-    MessageLimit,
 }
 
 /// Result of one debounce window.
@@ -1192,105 +1049,6 @@ fn clamp_debounce(debounce_ms: u64) -> Option<Duration> {
         None
     } else {
         Some(Duration::from_millis(debounce_ms.min(MAX_DEBOUNCE_MS)))
-    }
-}
-
-/// Absolute bound on one debounce window: `max(10 x window, 1s)`.
-///
-/// `window * DEBOUNCE_CAP_FACTOR` cannot overflow `Duration`: [`clamp_debounce`] caps
-/// the window at 60s, so the product is at most 600s.
-fn debounce_cap(window: Duration) -> Duration {
-    (window * DEBOUNCE_CAP_FACTOR).max(DEBOUNCE_CAP_FLOOR)
-}
-
-/// One open debounce window: a quiet period with an absolute cap and a message limit
-/// (see [`drain_debounce`] for why each rule exists).
-///
-/// It never reads the clock: every instant is an argument. [`drain_debounce`] is the
-/// driver that reads it and waits on the channel.
-struct DebounceWindow {
-    /// The quiet period every content event restarts.
-    window: Duration,
-    /// `start + debounce_cap(window)`: no event extends the window past it.
-    cap_end: Instant,
-    /// When the window closes unless a content event extends it; never past `cap_end`.
-    deadline: Instant,
-    /// Messages drained so far, of every kind.
-    messages: usize,
-    /// Every path seen in a content event.
-    paths: BTreeSet<PathBuf>,
-    /// Whether an event said events were lost.
-    rescan: bool,
-}
-
-impl DebounceWindow {
-    /// A window opened at `start`: it closes one window later unless a content event
-    /// extends it, and never after `start + debounce_cap(window)`.
-    fn open(window: Duration, start: Instant) -> Self {
-        Self {
-            window,
-            cap_end: start + debounce_cap(window),
-            deadline: start + window,
-            messages: 0,
-            paths: BTreeSet::new(),
-            rescan: false,
-        }
-    }
-
-    /// A filesystem event drained at `now`. It counts toward the message limit; a
-    /// content event also contributes its paths and whether it says events were lost, and
-    /// extends the window ([`Self::on_content`]). An `Access` event does neither (inotify
-    /// IN_ACCESS/IN_OPEN/IN_CLOSE_NOWRITE — reads must not trigger recompiles; see
-    /// [`is_content_event`]).
-    fn on_event(&mut self, event: notify::Event, now: Instant) {
-        self.messages += 1;
-        if !is_content_event(&event.kind) {
-            return;
-        }
-        self.rescan |= event.need_rescan();
-        self.paths.extend(event.paths);
-        self.on_content(now);
-    }
-
-    /// A watch error was drained: it counts toward the message limit and extends
-    /// nothing.
-    fn on_watch_error(&mut self) {
-        self.messages += 1;
-    }
-
-    /// A content event at `now`: the window now closes one window after it, but never
-    /// after the cap end.
-    fn on_content(&mut self, now: Instant) {
-        self.deadline = (now + self.window).min(self.cap_end);
-    }
-
-    /// When the window closes unless a content event extends it.
-    fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
-    /// Whether the window has closed by `now`, and why. `None`: it is still open, so
-    /// wait for a message until [`Self::deadline`].
-    fn classify(&self, now: Instant) -> Option<WindowEnd> {
-        // The bound, enforced in release too: a window may be extended by further
-        // events, never past `start + cap`. Pure arithmetic: a descheduled runner
-        // cannot trip it, only a defect can. Asserting on MEASURED elapsed time
-        // instead would panic a shipped watcher whenever `recv_timeout` overshoots.
-        assert!(
-            self.deadline <= self.cap_end,
-            "debounce deadline escaped its cap: a file written to continuously would \
-             postpone its own rebuild (and the idle-tick backstop behind it) for as \
-             long as the writing lasts"
-        );
-        if self.messages >= MAX_DEBOUNCE_MESSAGES {
-            Some(WindowEnd::MessageLimit)
-        } else if now < self.deadline {
-            None
-        } else if self.deadline == self.cap_end {
-            Some(WindowEnd::Cap)
-        } else {
-            Some(WindowEnd::Quiet)
-        }
     }
 }
 
@@ -2245,9 +2003,9 @@ mod live {
     fn go_live(tx: &mpsc::Sender<Msg>) {
         // ── Ctrl+C: install LAST, immediately before the loop that can service it ──
         //
-        // Installing a handler converts SIGINT from "terminate now" into "enqueue
-        // `Msg::Interrupt`", and that message is only ever read by the watch loop. So
-        // every instruction between `set_handler` and the loop is a stretch of startup
+        // Installing a handler converts SIGINT, SIGTERM and SIGHUP from "end now" into
+        // "enqueue `Msg::Interrupt`", and that message is only ever read by the watch loop.
+        // So every instruction between `take_stop_signals` and the loop is a stretch of startup
         // during which Ctrl+C does nothing at all — the process keeps compiling and keeps
         // writing output, then exits 0 as if the user had never pressed it. Repeat
         // presses do not help; only SIGKILL does. The cost scales with the size of the
@@ -2255,7 +2013,7 @@ mod live {
         // but the loop after it. Nothing before it needs the handler: arming the watcher
         // only needs the sender, which is cloned here just as well.
         let tx_ctrlc = tx.clone();
-        let _ = ctrlc::set_handler(move || {
+        let _ = crate::signals::take_stop_signals(move || {
             crate::output::panic_in_handler("ctrlc");
             let _ = tx_ctrlc.send(Msg::Interrupt);
         });
@@ -7012,6 +6770,7 @@ fn pause_before_late_look() {}
 mod tests {
     use super::*;
     use crate::output::child_process;
+    use mds_runtime::burst::{debounce_cap, EMPTY_HOLD_DEADLINE, MAX_DEBOUNCE_MESSAGES};
     use std::path::PathBuf;
 
     /// #265: a `--vars` path carrying a forbidden character is refused before the

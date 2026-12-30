@@ -95,6 +95,11 @@ mds fmt [FILE|DIR] [OPTIONS]    Reformat MDS file(s) in place (opinionated, safe
 mds lint [FILE|DIR] [OPTIONS]   Static-analysis lint (15 rules; --fix, --format json)
 mds init [FILENAME]             Create a starter MDS file
 mds cache clear [--cache-dir <DIR>]  Remove recognized response cache entries
+mds start [FOLDER] [--allow-net ORIGINS | --autostart]  Keep the pages of a live folder current
+mds allow [FOLDER] [--remove]   Say yes to the network addresses of a live folder
+mds stop [FOLDER]               Stop the program that keeps a live folder
+mds status [FOLDER]             Show what a live folder does
+mds read PAGE [--ask NAME=VALUE]  Print one live page
 
 Global options:
   -q, --quiet                 Suppress status and diagnostic output; errors always print; exit codes unaffected
@@ -222,11 +227,14 @@ For `--locked`, see the [manifest and lock rules](../spec.md#712-build-manifest)
       any of its files exceeds one)
   4   `mds build --locked` found a difference from the manifest
   5   An output of `mds build` is over `build.token_budget`
+  6   `mds read`: the page has no answer now
+  7   `mds read`: the page needs a yes of a person, or a new start of its live folder
+  8   `mds read`: the page needs a value for a question
   101 Internal compiler error: a panic, a bug in mds. It wins over every other code. A panic
       while one file of a directory run or a watch session compiles fails that file alone:
       the run goes on, and `mds watch` keeps watching; both exit 101 when they end
 
-When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 4 > 5 > 0.
+When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 8 > 7 > 6 > 4 > 5 > 0.
 ```
 
 `mds lint` uses its own table: see [its exit codes](#lint-exit-codes).
@@ -400,8 +408,9 @@ shared partial rebuilds **all transitive importers** automatically.
 - `--quiet` suppresses status lines and the warnings of a compile. Compile errors and failure
   reports still print (`warning: could not remove …`, `warning: failed to watch …`,
   `warning: watch error …`), and the watcher keeps running.
-- Ctrl+C exits with code 0 and prints `Stopped watching.` The exit code is 101 when a compile
-  panicked during the session: the watcher takes that as a failed compile and keeps watching.
+- Ctrl+C, terminate and hang-up exit with code 0 and print `Stopped watching.` The exit code is
+  101 when a compile panicked during the session: the watcher takes that as a failed compile and
+  keeps watching. With `nohup`, the watcher goes on after a hang-up.
 - With `-o -`, a reader that goes away ends the session: `mds watch page.mds -o - | head -n 1`
   prints `Stopped watching (stdout closed).` (not under `--quiet`) and exits 0 at the next write,
   unless that is the startup write and stderr has also failed for another reason than a closed
@@ -411,6 +420,266 @@ shared partial rebuilds **all transitive importers** automatically.
   continues; the next rebuild writes again, even when its output has not changed. A closed stderr
   does not stop the watcher, and once it is watching, no output failure changes its exit code.
 - `--vars` file is reloaded from disk on every rebuild; edits to it trigger a recompile.
+
+## Live pages
+
+A template is a Markdown file with places for values, and MDS writes a finished page from it.
+A live folder holds templates in `_templates/`, and `mds` keeps one page current for each.
+In the examples, `notes` is the name of a folder. Its template `_templates/deploy.mds` has the
+question `service`, with the choice `billing`.
+
+```bash
+mds start ./notes
+```
+
+This command runs in its window until you stop it. The page of `_templates/deploy.mds` is
+`deploy.md`. For a folder with no template, the command offers one example page. It also writes
+`LIVE.md`, which says how to make a page. In a Git repository, Git does not report the pages as
+new files.
+
+The command sees a change of a file in about 2 seconds or less, also when the system gives no
+event for it.
+
+Use these commands in another window:
+
+```bash
+mds status
+mds status ./notes
+mds read ./notes/deploy.md --ask service=billing
+mds allow ./notes
+mds stop ./notes
+```
+
+In a message or in a page, a command of `mds` can name your folder or your page. It has double
+quotes where a shell needs them, so you can copy it into sh, zsh, PowerShell or cmd.exe. Some
+names have no form that all of them read, for example a name with `$` or `%`. Then `mds` gives
+the name in a sentence, with no ready command.
+
+The yes:
+
+- Before a template reads a network address, a person must say yes. The question shows the
+  address (origin) and what each request sends.
+- A yes is also for the fixed text of each request: the address (the URL up to the first `?`),
+  the query (after it), the headers and the body. When a template changes this text, the request
+  needs a new yes, and nothing of the new request leaves before it. The reason: a program that
+  can edit a template must not be able to send other text with an old yes.
+- A change of the text of the page, of `cache`, `accept` or `envelope`, or of spaces and
+  comments in the frontmatter needs no new yes.
+- A yes names each value that a request takes from a file, from the frontmatter or from a
+  question. The content of these values can change with no new question.
+- When a request needs a new yes, the question says what changed:
+  `was: https://old.example, now: https://new.example` for another origin, or for example
+  `changed since your yes: the query`. It does not print the text, which can hold a key. Look
+  at the template that the question names.
+- A page that waits for a yes says so, and keeps its last good values with their time. A page
+  that shows no old value, for example one that decides or has a question, says only that it
+  waits. `mds read` gives exit code 7 and no text on standard output.
+- The question needs a person at a terminal. No flag says yes.
+- `--allow-net` is for one run, and MDS does not store it. It names addresses, so it covers
+  each fixed text of a request to them. The run permits only what the templates read at its
+  start. After a new template, a new entry or a new address, start it again. Until then, the
+  page says that it waits for a new start, and `mds read` gives exit code 7.
+- A live page follows a redirect only on the same address. Write the final address in the
+  template.
+- On Windows, wait 15 seconds before you make a new folder with the name of a live folder that
+  you deleted, or the old yes stays.
+
+The stop:
+
+- Ctrl-C, terminate and a closed terminal or console window write the stop texts. Each page
+  then says that it is not kept current. With `nohup`, the command goes on when the terminal
+  closes.
+- The command names each page that did not get the stop text and can still look current. It does
+  not name a file of your own. If it saw that you moved or removed the folder, it says that in one
+  sentence. If no page got the stop text, it says so.
+- When you close a console window, Windows gives the command about 5 seconds. A page that the
+  stop does not reach in this time keeps its end time or its day.
+- A sign-out or a shutdown of Windows is not covered: the stop texts can be missing.
+- A kill does not write them. Then the end time or the day on the page is the only safety.
+
+### `mds start [FOLDER]`
+
+Keeps the pages of the folder current. The default folder is `.`.
+
+| Flag | Meaning |
+|------|---------|
+| `--allow-net <ORIGINS>` | Allow these addresses for this run only. Nothing is asked and nothing is stored. The form is that of `mds build --allow-net`. |
+| `--autostart` | Start the folder by itself after you restart the computer. See [below](#start-by-itself-after-a-restart). |
+| `-q`, `--quiet` | Hide the status lines. A page that is not good is still reported. |
+
+The form of `--allow-net` is that of `mds build`, but the rule for a redirect is not: the build
+follows a redirect between two named addresses, and a live page does not.
+
+With no `--allow-net`, the command asks for each address that the stored yes does not cover.
+If you say no, the folder starts, and each page that needs the address waits for it.
+With no terminal and something to ask, the command starts nothing.
+
+```bash
+mds start ./notes --allow-net endoflife.date
+```
+
+Exit codes: `0` after a stop, or after a "no" to the example; `2` for a folder that another
+program keeps, a question with no terminal, or a fault; `101` after a panic. A second Ctrl-C,
+1 second or more after the first, ends the program at once with `1`, and pages can then lack the
+stop text.
+
+After its first pages, the command prints the command that turns on the start by itself. It does
+not print it with `--quiet` or `--allow-net`.
+
+#### Start by itself after a restart
+
+```bash
+mds start ./notes --autostart
+```
+
+The command asks for the same yes as `mds start`. Then your computer starts a program that keeps
+the folder, and the command ends. No window is necessary. The program starts when you sign in to
+the computer. Before that, it does not run. This is off for each folder until you turn it on.
+
+- The command waits at most 30 seconds for the first pages. Then it says which pages are live, or
+  why the folder does not start by itself.
+- One program keeps all these folders. It never asks and it never stores a yes. A new address or
+  a changed request waits for `mds allow`.
+- The program is a copy of `mds` in the state folder of `mds`. An update or a removal of `mds`
+  does not change it. After an update, run the command with `--autostart` again.
+- For a folder that starts by itself already, the command switches the entry on again, also
+  after `systemctl --user disable` or `launchctl disable`. If the entry is gone or old, the
+  command makes it again.
+- `mds stop` stops a folder and turns this off, also when no program runs. With the last folder,
+  it removes the entry and the copy.
+- `mds status` shows which folders start by themselves, if the entry is still there, and why the
+  last start of one failed.
+- If a window keeps the folder, stop that window first. `--autostart` does not go with
+  `--allow-net`, which is for one run.
+
+If the system refuses the start, the folders that started by themselves before stay in the list:
+
+- After an update of `mds`, the command puts the earlier entry back. The earlier version keeps
+  its folders again, and the command says so.
+- If that fails too, the command names each folder that is stopped now. For each one, run
+  `mds start <folder> --autostart` again.
+- On macOS, the command can wait up to 25 seconds for the earlier program to end.
+
+`mds` adds one entry for your account and no other thing to the system:
+
+| System | Entry | If the program ends |
+|--------|-------|---------------------|
+| macOS | the agent `~/Library/LaunchAgents/io.github.dean0x.mdscript.autostart.plist` | The system starts it again after a short pause. |
+| Linux | the systemd user unit `mds-autostart` | The system starts it again after 5 seconds. |
+| Windows | the task `mds-autostart-<account name>` of the Task Scheduler | The system starts it again within about a minute. |
+
+The command registers nothing and says why in these cases:
+
+- Linux has no systemd user manager.
+- Linux has systemd older than version 244. It refuses the unit, and the command says so.
+- On macOS or Linux, another user or a group can write a folder above the copy. Linux permits
+  your own group: your primary group, with your name and no other user, on a folder with no
+  access list. mds reads the users and groups of this computer only, not those of a network
+  directory.
+- `HOME` (on Windows `LOCALAPPDATA`) is not the folder of your account.
+- A path holds a character that the entry can not keep, for example `%` on Windows.
+- An entry with this name is there, and this state folder did not write it. It stays.
+- On Windows, the task is gone and its program still runs. Sign out of Windows, sign in again,
+  then run the command again.
+
+On Linux, the program ends when you sign out for the last time, and the pages then say that they
+are not live. On a server that nobody signs in to, it does not start. `loginctl enable-linger`
+changes both.
+
+These are not tested: a sign-out, a restart of a real computer, a folder in Documents on macOS,
+and a Windows account that is not an administrator.
+
+Exit codes with `--autostart`: `0` when the folder starts by itself, also when it did before; `2`
+when it does not, or when `mds` can not check the entry of a folder that it keeps already.
+
+### `mds allow [FOLDER]`
+
+Asks for each address that the stored yes does not cover.
+
+| Flag | Meaning |
+|------|---------|
+| `--remove` | Take the yes away for the whole folder. It asks nothing and needs no terminal. |
+| `-q`, `--quiet` | Hide the status lines. |
+
+```bash
+mds allow ./notes --remove
+```
+
+After `--remove`, `mds` sends no more requests for the folder.
+Each page that reads a network address then waits for a yes, as above, in about 2 seconds.
+
+A program that runs with `--allow-net` does not read the stored yes. `mds allow` then says that
+the yes, or the removal, counts from the next start without `--allow-net`.
+
+Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed; `1` for "no";
+`2` with no terminal, or for a fault.
+
+### `mds stop [FOLDER]`
+
+Asks the program that keeps the folder to stop, and waits until it did. It also turns off the
+[start by itself](#start-by-itself-after-a-restart) of the folder, also when no program runs, or
+the folder or a folder above it is gone. For a folder that is gone, type its path as before, or
+as `mds status` shows it. `-q`, `--quiet` hides the status line.
+
+With the last folder that starts by itself, it also removes the entry and the copy of the
+program. If the system refuses that, both stay and the command says why. Run `mds stop` again,
+for any folder that is there, to try once more.
+
+On Windows, the Task Scheduler can refuse to show the task. If `mds` can not check that the task
+is there, it says so, and keeps the entry and the copy for the next `mds stop`.
+
+When no program keeps the folder any more, it also brings the exclude file of Git up to date:
+Git then reports each file again that is [not a live page now](runtime.md#make-a-live-page-ordinary-again).
+If that fails, the command prints why, and the exit code stays.
+
+Exit codes: `0` when the program stopped, or no program keeps the folder; `2` when it did not
+stop in 30 seconds, is another version of `mds`, when the system refuses to remove the entry, or
+for a fault.
+
+### `mds status [FOLDER]`
+
+With a folder, shows the program that keeps it, each page with its state, what is not written,
+the edits that were kept, and the addresses of the stored yes. With no folder, shows one line for
+each live folder that this computer knows. In both forms, it says if a folder starts by itself,
+and why its last start failed. It only reads. `--quiet` hides nothing of it.
+
+It does not name answer pages, because a name holds a value. The line of a list page says how
+many of its answer pages have an error, and `mds read` of such a page shows the error. For a
+page with no answer because of a redirect to another address, it names that address.
+
+For a folder that is in the list of the start by itself, it says one of these:
+
+- It starts by itself after you restart the computer.
+- It does not start by itself now, because the entry of the system is missing or off. The line
+  names the command that repairs this.
+- `mds` can not check the entry, with the reason.
+
+On macOS and Linux, `mds status` reads files only. On macOS it does not see an agent that
+`launchctl disable` switched off. On Windows it asks the Task Scheduler for the task.
+
+Exit codes: `0` when the status was read, also if a page has an error or no program runs; `2`
+when it could not be read, for example when the program of the folder gives no answer.
+
+### `mds read <PAGE>`
+
+Prints one live page. `PAGE` is the page file or its template. A program must keep the folder.
+The text goes to standard output only with exit code 0, so `$(mds read ./notes/deploy.md)` never
+holds a text that is not good. Each other text goes to standard error.
+
+| Flag | Meaning |
+|------|---------|
+| `--ask <NAME=VALUE>` | Give a text answer (repeatable). If a name repeats, the last answer wins. |
+| `-q`, `--quiet` | Hide the warning of a name that repeats. |
+
+| Exit code | When |
+|-----------|------|
+| `0` | The page is on standard output. It is live, or it is old and says so. |
+| `1` | The template has an error, which the command prints, or the live folder has no such page. |
+| `2` | Wrong use (an answer in a wrong form, answers that are too large), a path in no live folder, or a fault of the state folder or of the output. |
+| `6` | No answer now. Also: no program keeps the folder, the program stops or gives no answer, or too many readers wait. |
+| `7` | The page needs a yes, or a new start of its live folder. A person must run `mds allow` in a terminal, or start the folder again. A program must not do it for them. |
+| `8` | The page needs a value. The message names each question and gives the command that answers it. |
+| `101` | Internal compiler error: a panic. |
 
 ## Formatting with `mds fmt`
 

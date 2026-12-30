@@ -4,6 +4,9 @@
 //! - [`NativeFs`] — OS filesystem with symlink rejection and traversal prevention
 //! - [`VirtualFs`] — in-memory HashMap-backed filesystem for testing and WASM
 
+// The file ID is `()` on a target with no file identity, such as WASM.
+#![cfg_attr(not(any(unix, windows)), allow(clippy::let_unit_value))]
+
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -1353,6 +1356,9 @@ impl EntryPin {
 #[derive(Debug)]
 pub struct NativeFs {
     root_dir: OnceLock<PathBuf>,
+    /// The root of an entry inside it that no marker covers.
+    #[cfg(not(target_arch = "wasm32"))]
+    default_root: Option<PathBuf>,
     resolved: Mutex<HashMap<String, ResolvedRead>>,
     #[cfg(any(unix, windows))]
     listing_pins: Mutex<listed::ListingPins>,
@@ -1566,6 +1572,8 @@ impl NativeFs {
     pub fn new() -> Self {
         Self {
             root_dir: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            default_root: None,
             resolved: Mutex::new(HashMap::new()),
             #[cfg(any(unix, windows))]
             listing_pins: Mutex::default(),
@@ -1624,6 +1632,29 @@ impl NativeFs {
             retry_source_reads: cfg!(unix),
             ..self
         }
+    }
+
+    /// Set the root of an entry that has no project marker: when no folder of the entry
+    /// or above it holds `.git` or `.mdsroot`, and the entry is inside `root`, `root` is
+    /// the project root. So an entry of a plain folder can import from its parents
+    /// inside `root`. A marker wins, and an entry outside `root` has its own folder as
+    /// the root, as with no default root. The checks of containment and links do not
+    /// change.
+    ///
+    /// # Errors
+    /// Fails when `root` is not a directory or is a symlink.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_default_root(self, root: impl AsRef<Path>) -> Result<Self, MdsError> {
+        let path = root.as_ref();
+        let shown = path.display().to_string();
+        let canonical = Self::canonical_dir(path, &shown)?;
+        if !canonical.is_dir() {
+            return Err(not_a_directory(&shown));
+        }
+        Ok(Self {
+            default_root: Some(canonical),
+            ..self
+        })
     }
 
     /// Record the byte count and, if enabled, the digest of every file this filesystem reads.
@@ -1783,21 +1814,32 @@ impl NativeFs {
         }
     }
 
-    /// Walk up from a directory to find the project root.
-    ///
-    /// Looks for `.git` or `.mdsroot` markers.
-    /// Falls back to the given directory if no marker is found.
-    fn find_project_root(start: &Path) -> PathBuf {
+    /// Walk up from a directory to find the folder with a `.git` or `.mdsroot` marker.
+    fn find_marked_root(start: &Path) -> Option<PathBuf> {
         let mut dir = start.to_path_buf();
         for _ in 0..MAX_TRAVERSAL_DEPTH {
             for marker in [".git", ".mdsroot"] {
                 if dir.join(marker).exists() {
-                    return dir;
+                    return Some(dir);
                 }
             }
             if !dir.pop() {
-                return start.to_path_buf();
+                return None;
             }
+        }
+        None
+    }
+
+    /// The root of an entry in `start` that no marker covers: the default root that
+    /// holds it, else `start`.
+    fn unmarked_root(&self, start: &Path) -> PathBuf {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(root) = self
+            .default_root
+            .as_ref()
+            .filter(|root| start.starts_with(root))
+        {
+            return root.clone();
         }
         start.to_path_buf()
     }
@@ -2131,7 +2173,8 @@ impl NativeFs {
             return;
         }
         // OnceLock: set() silently no-ops if another thread raced here.
-        let root = Self::find_project_root(canonical_dir);
+        let root = Self::find_marked_root(canonical_dir)
+            .unwrap_or_else(|| self.unmarked_root(canonical_dir));
         let _ = self.root_dir.set(root);
     }
 }
@@ -4919,6 +4962,100 @@ mod tests {
         );
     }
 
+    // ── The default root ──────────────────────────────────────────────────────
+
+    /// `style.md` and `notes/sub/main.mds` in a folder with no marker.
+    fn unmarked_folder() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("notes").join("sub")).unwrap();
+        std::fs::write(root.join("notes").join("style.md"), "Be brief.\n").unwrap();
+        std::fs::write(root.join("outside.md"), "No.\n").unwrap();
+        std::fs::write(root.join("notes").join("sub").join("main.mds"), "x\n").unwrap();
+        (dir, root)
+    }
+
+    /// Resolve `notes/sub/main.mds` under `root`, then the import `relative` from it.
+    fn import_from_sub(fs: &NativeFs, root: &Path, relative: &str) -> Result<String, MdsError> {
+        let sub = root.join("notes").join("sub");
+        let entry = fs.resolve_entry(sub.join("main.mds").to_str().unwrap())?;
+        fs.normalize_in_dir(&fs.parent_dir(&entry), relative)
+    }
+
+    fn assert_escapes(result: Result<String, MdsError>) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("escapes project directory"), "{error}");
+    }
+
+    /// With a default root, a folder with no marker imports from a parent inside that
+    /// root and no further. Control: without one, the entry folder is the root.
+    #[test]
+    fn a_default_root_holds_the_imports_of_an_unmarked_folder() {
+        let (_guard, root) = unmarked_folder();
+        assert_escapes(import_from_sub(&NativeFs::new(), &root, "../style.md"));
+        let fs = || {
+            NativeFs::new()
+                .with_default_root(root.join("notes"))
+                .unwrap()
+        };
+        assert!(import_from_sub(&fs(), &root, "../style.md").is_ok());
+        assert_escapes(import_from_sub(&fs(), &root, "../../outside.md"));
+        let anchored = fs();
+        let sub = anchored
+            .anchor_base_dir(root.join("notes").join("sub").to_str().unwrap())
+            .unwrap();
+        assert!(anchored.normalize_in_dir(&sub, "../style.md").is_ok());
+        assert_escapes(anchored.normalize_in_dir(&sub, "../../outside.md"));
+    }
+
+    /// A marker wins over the default root: a wider default root does not widen the
+    /// marked root, and a narrower one does not narrow it.
+    #[test]
+    fn a_marker_wins_over_the_default_root() {
+        let (_guard, root) = unmarked_folder();
+        std::fs::write(root.join("notes").join("sub").join(".mdsroot"), "").unwrap();
+        let fs = NativeFs::new().with_default_root(&root).unwrap();
+        assert_escapes(import_from_sub(&fs, &root, "../style.md"));
+
+        let (_guard, root) = unmarked_folder();
+        std::fs::write(root.join(".mdsroot"), "").unwrap();
+        let fs = NativeFs::new()
+            .with_default_root(root.join("notes").join("sub"))
+            .unwrap();
+        assert!(import_from_sub(&fs, &root, "../../outside.md").is_ok());
+    }
+
+    /// A default root that does not hold the entry changes nothing.
+    #[test]
+    fn a_default_root_elsewhere_is_not_used() {
+        let (_guard, root) = unmarked_folder();
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let fs = NativeFs::new().with_default_root(&other).unwrap();
+        assert_escapes(import_from_sub(&fs, &root, "../style.md"));
+    }
+
+    /// A default root is a directory that exists. Control: the folder itself is one.
+    #[test]
+    fn a_default_root_must_be_a_directory() {
+        let (_guard, root) = unmarked_folder();
+        for path in [root.join("outside.md"), root.join("absent")] {
+            assert!(NativeFs::new().with_default_root(path).is_err());
+        }
+        assert!(NativeFs::new().with_default_root(&root).is_ok());
+    }
+
+    /// A symlink is no default root, so it can not move the root elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_no_default_root() {
+        let (_guard, root) = unmarked_folder();
+        std::os::unix::fs::symlink(root.join("notes"), root.join("link")).unwrap();
+        assert!(NativeFs::new()
+            .with_default_root(root.join("link"))
+            .is_err());
+    }
+
     // ── ModuleCache::resolve_key on NativeFs (#155) ───────────────────────────
 
     /// A project directory with a `.mdsroot` marker (so the root walk-up stops
@@ -5224,7 +5361,7 @@ mod tests {
         // fall back to the entry-point directory itself (not a parent).
         //
         // Exact equality is required: an ancestor check (starts_with) would
-        // pass even if find_project_root walked up to /tmp or /, which would
+        // pass even if the marker walk went up to /tmp or /, which would
         // silently widen the containment envelope the security guard rests on.
         let dir = TempDir::new().unwrap();
         let file = make_temp_file(&dir, "main.mds", "hello");
@@ -5320,7 +5457,7 @@ mod tests {
     fn r3_read_display_project() -> (TempDir, PathBuf, NativeFs) {
         let dir = TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        // Deterministic walk-up anchor: without a marker, find_project_root
+        // Deterministic walk-up anchor: without a marker, the root walk
         // would scan every ancestor for .git/.mdsroot.
         std::fs::write(root.join(".mdsroot"), "").unwrap();
         std::fs::create_dir_all(root.join("sub")).unwrap();

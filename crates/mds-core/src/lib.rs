@@ -73,16 +73,30 @@ pub(crate) mod vars_json;
 pub(crate) mod verbatim;
 
 pub use ask::{inspect_runtime_header, OnFault, RuntimeHeader};
+
+/// The SHA-256 of `parts`, as hex. The runtime names a folder with it, so it needs no hash
+/// crate of its own.
+#[doc(hidden)]
+#[must_use]
+pub fn sha256_hex(parts: &[&[u8]]) -> String {
+    data::digest::hex(&data::digest::sha256(parts))
+}
 pub use ask::{AskChoices, AskQuestion};
 pub use data::envelope::envelope_keeps_header;
 pub use data::policy::{
-    AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal, Secret, SecretValue,
-    METHOD_GRANT_GRAMMAR,
+    address_kind, AddressKind, AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal,
+    Secret, SecretValue, METHOD_GRANT_GRAMMAR,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use data::request::DeclaredCache;
 pub use data::request::{
     CacheRule, HeaderValue, Method, Request, RequestHeader, RequestId, RequestIdError, RunKey,
     USER_AGENT,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use data::sends::{EntrySends, FixedText, SentSource};
+#[cfg(not(target_arch = "wasm32"))]
+pub use data::step::{BadAnswer, UsedRequest};
 pub use data::step::{FetchContext, FetchState, RemoteInput, Response, Step, TransportFailure};
 pub use data::url::{CheckedUrl, Host, Origin, Scheme, UrlError};
 pub use data::wire::{NetworkKeys, NetworkOptions, RunKeyRule};
@@ -146,6 +160,43 @@ pub use date::Date;
 pub use error::{module_count_exceeded, MdsError, SerializedError, SerializedSpan};
 
 pub use value::Value;
+
+/// One line that holds `value` as data, with no Markdown block, link or HTML mark: the
+/// safe form of a printed value from outside, for a Rust host that writes a value into a
+/// text of its own. The place of the value in that line is not known.
+///
+/// # Errors
+/// Returns `mds::resource_limit` if the line is longer than the output limit.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn safe_line(value: &str) -> Result<String, MdsError> {
+    let text = safe_text::SafeText::new(value, false, safe_text::Place::default());
+    let len = text.render(false, limits::MAX_OUTPUT_SIZE, None)?;
+    let mut line = String::with_capacity(len);
+    text.render(false, len, Some(&mut line))?;
+    Ok(line)
+}
+
+/// The byte length of the header of `source`, its closing line included, by the rule of
+/// the lexer; `None` with no header. For a Rust host that adds text to a compiled page.
+#[doc(hidden)]
+#[must_use]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn header_end(source: &str) -> Option<usize> {
+    lexer::header_end(source)
+}
+
+/// The `data:` entry that gives the list of the only question of the header of `source`;
+/// `None` with another number of questions or with a list in the header. For a Rust host
+/// that keeps a page for each answer: the lifetime of that entry is that of the list.
+///
+/// # Errors
+/// Returns an error if the source is too large or its header is invalid.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ask_list_entry(source: &str) -> Result<Option<String>, MdsError> {
+    ask::list_entry(source)
+}
 
 /// The output of a compiled MDS template — either Markdown or structured messages.
 ///
@@ -264,6 +315,27 @@ pub struct CompileResult {
     /// The names of the entry's questions in header order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<String>,
+    /// The page decides: a condition of an `@if` or `@elseif`, or the list of a `@for`,
+    /// reads data, or the entry has `ask:`. Data is a URL entry, a data file, a page
+    /// collection, an answer, or a runtime value that replaces one of these. The rule
+    /// reads each parsed file, not the branches that the output takes, so it can mark a
+    /// page whose output does not depend on the data. It does not miss one that has such
+    /// a condition or list. Not serialized.
+    #[serde(skip)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub decides: bool,
+    /// The output read the built-in `today`, so it can be another one on the next UTC
+    /// day. A variable of the template with the name `today` does not set it. Not
+    /// serialized.
+    #[serde(skip)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub read_today: bool,
+    /// The requests whose responses a step compile read, in the order of their first
+    /// use, also one whose value the output skips. Empty for a compile that is not a
+    /// step compile. Not serialized.
+    #[serde(skip)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub used_requests: Vec<UsedRequest>,
     /// Absent bundle-root `index.md` probes, in the same path form as `dependencies`.
     /// Watchers can use these paths to detect a new bundle root. Not serialized.
     #[serde(skip)]
@@ -282,7 +354,14 @@ impl CompileResult {
         entry: Option<&str>,
         path_form: fn(&str) -> String,
     ) -> Self {
+        let asked = cache.take_asked();
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            decides: !asked.is_empty() || cache.data_decides(),
+            #[cfg(not(target_arch = "wasm32"))]
+            read_today: cache.read_today(),
+            #[cfg(not(target_arch = "wasm32"))]
+            used_requests: Vec::new(),
             output,
             warnings,
             dependencies: cache
@@ -304,7 +383,7 @@ impl CompileResult {
                     )
                 })
                 .collect(),
-            asked: cache.take_asked(),
+            asked,
             watch_paths: cache.absent_page_probes().map(path_form).collect(),
             dependency_dirs: cache.take_walked_directories(path_form),
         }
@@ -1981,10 +2060,14 @@ pub fn compile_step_native_fs(
 fn finish_step(cache: &mut ModuleCache, result: CompileResult) -> Result<Step, MdsError> {
     let pending = cache.has_pending_data();
     let step = cache.take_step().ok_or_else(MdsError::internal)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let used_requests = step.used_requests();
     Ok(match step.finish(pending)? {
         data::step::Outcome::Need(requests) => Step::Need(requests),
         data::step::Outcome::Done(remote_inputs) => Step::Done(Box::new(CompileResult {
             remote_inputs,
+            #[cfg(not(target_arch = "wasm32"))]
+            used_requests,
             ..result
         })),
     })
@@ -2233,6 +2316,42 @@ pub fn compile_step_virtual_fs(
     let mut cache = ModuleCache::stepping(Box::new(fs), ctx.start(state));
     let result = compile_virtual_in(&mut cache, entry, runtime_vars, opts)?;
     finish_step(&mut cache, result)
+}
+
+/// What the request of each URL entry of a native entry sends, without a request. The
+/// compile is a check: it reads the templates, reads no data file and takes no
+/// response. An entry that a runtime value replaces sends nothing and is not listed.
+///
+/// # Errors
+/// Returns the errors of a check, and `mds::network_denied` for a value whose source is
+/// not known.
+#[must_use = "the list is the result"]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn list_sends_native_fs(
+    fs: NativeFs,
+    entry: impl AsRef<Path>,
+    runtime_vars: Option<HashMap<String, Value>>,
+) -> Result<Vec<EntrySends>, MdsError> {
+    let path_str = path_to_str(entry.as_ref())?;
+    let mut cache = ModuleCache::listing(Box::new(fs));
+    cache.resolve_path_intrinsic(path_str, &runtime_vars.unwrap_or_default(), &mut vec![])?;
+    Ok(cache.take_sends())
+}
+
+/// [`list_sends_native_fs`] for an entry of a virtual or a custom filesystem.
+///
+/// # Errors
+/// Returns the errors of [`list_sends_native_fs`].
+#[must_use = "the list is the result"]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn list_sends_virtual_fs(
+    fs: impl FileSystem + 'static,
+    entry: &str,
+    runtime_vars: Option<HashMap<String, Value>>,
+) -> Result<Vec<EntrySends>, MdsError> {
+    let mut cache = ModuleCache::listing(Box::new(fs));
+    cache.resolve_virtual_intrinsic(entry, &runtime_vars.unwrap_or_default(), &mut vec![])?;
+    Ok(cache.take_sends())
 }
 
 fn compile_virtual_in(

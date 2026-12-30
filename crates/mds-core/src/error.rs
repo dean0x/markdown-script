@@ -64,6 +64,8 @@ fn refusal_help(layer: crate::Layer) -> &'static str {
         Layer::ReferenceOrigin => {
             "move the value into the request from its own origin, or turn off the strict origin option of the host"
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Layer::ClosedList => "add the request to the closed list of the host",
     }
 }
 

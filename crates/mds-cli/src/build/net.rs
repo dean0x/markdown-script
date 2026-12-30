@@ -270,6 +270,21 @@ fn network_config(config: &ProjectConfig) -> Option<(&NetworkConfig, String)> {
     Some((section, safe_path(&config.shown_file())))
 }
 
+/// The items of `--allow-net`.
+pub(crate) fn parse_allow_items(texts: &[String]) -> Result<Vec<AllowItem>, MdsError> {
+    texts
+        .iter()
+        .map(|text| {
+            AllowItem::parse(text).map_err(|reason| {
+                refused(format!(
+                    "--allow-net item \"{}\": {reason}",
+                    safe_inline(text)
+                ))
+            })
+        })
+        .collect()
+}
+
 /// The policy of a run: `None` with no flag grant. Otherwise the flag grant,
 /// narrowed by the `network` section of `config`.
 fn effective_policy(
@@ -280,18 +295,7 @@ fn effective_policy(
     if flags.allow.is_empty() {
         return Ok(None);
     }
-    let mut items = Vec::with_capacity(flags.allow.len());
-    for text in &flags.allow {
-        match AllowItem::parse(text) {
-            Ok(item) => items.push(item),
-            Err(reason) => {
-                return Err(refused(format!(
-                    "--allow-net item \"{}\": {reason}",
-                    safe_inline(text)
-                )))
-            }
-        }
-    }
+    let items = parse_allow_items(&flags.allow)?;
     let mut policy = NetworkPolicy::new(items.clone())
         .map_err(|reason| refused(format!("--allow-net: {reason}")))?
         .with_imports(flags.allow_imports)

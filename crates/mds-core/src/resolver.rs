@@ -332,6 +332,33 @@ impl ModuleCache {
         cache
     }
 
+    /// A tooling cache that also lists what each URL entry sends. It reads no data
+    /// file and takes no response.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn listing(fs: Box<dyn FileSystem>) -> Self {
+        let mut cache = Self::tooling(fs);
+        cache.data.listed = Some(Vec::new());
+        cache
+    }
+
+    /// Take the list of a listing cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_sends(&mut self) -> Vec<crate::data::sends::EntrySends> {
+        self.data.listed.take().unwrap_or_default()
+    }
+
+    /// A condition of a parsed file reads data.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn data_decides(&self) -> bool {
+        self.data.conditions.read_data()
+    }
+
+    /// The compile took the built-in `today`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_today(&self) -> bool {
+        self.budget.read_today
+    }
+
     /// Take the step context back after a step compile.
     pub(crate) fn take_step(&mut self) -> Option<crate::data::step::StepCtx> {
         self.data.net.take()
