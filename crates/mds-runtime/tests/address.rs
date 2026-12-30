@@ -615,6 +615,17 @@ fn the_address_gives_the_text_of_the_file_for_each_state() {
     let live = Folder::new();
     let down = Server::replying(reply("500 Internal Server Error", &[], ""));
     let entry = |server: &Server| format!("g: {{url: '{}', cache: 1h}}", server.url("/g"));
+    let gone = Arc::new(AtomicBool::new(false));
+    let failing = Arc::clone(&gone);
+    let kept = Server::scripted(move |_| {
+        if failing.load(Ordering::SeqCst) {
+            reply("500 Internal Server Error", &[], "")
+        } else {
+            let headers = [("content-type", "application/json")];
+            reply("200 OK", &headers, r#"{"id":"1"}"#)
+        }
+    });
+    live.template("old", &page(&[entry(&kept)], "id {{g.id}}"));
     live.template("now", "---\ndata:\n  d: ./d.json\n---\n{{d.n}}\n");
     live.put("_templates/d.json", r#"{"n": "one"}"#);
     live.template("silent", &page(&[entry(&down)], "id {{g.id}}"));
@@ -625,10 +636,18 @@ fn the_address_gives_the_text_of_the_file_for_each_state() {
     );
     live.template("broken", "@if nothing:\ny\n");
     allow(&live, "silent");
+    allow(&live, "old");
     let running = live.start_with(still(&live));
+    // The source answers, then fails, and the clock passes the end of its value.
+    live.holds("old.md", "id 1");
+    assert!(running.settle(LIMIT));
+    gone.store(true, Ordering::SeqCst);
+    live.clock.pass(2 * 3600);
+    assert!(running.look_now(LIMIT));
 
     let rows = [
         ("now", "now", "one"),
+        ("old", "old", "OLD:"),
         ("silent", "no_answer", "No answer now."),
         ("closed", "needs_yes", "waits for a yes"),
         ("asks", "needs_value", "mds read"),

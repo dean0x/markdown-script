@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
@@ -1439,4 +1439,38 @@ fn a_program_that_does_not_answer_holds_a_call_for_a_short_time() {
     });
     ask_at(&live, slow.port);
     assert_eq!(reads(&engine(&live), "deploy", &[]).text, "slow-value");
+}
+
+/// A source that answered and then fails leaves its last value, which a reader gets as old.
+#[test]
+fn a_reader_gets_the_last_value_of_a_source_that_fails_as_old() {
+    let gone = Arc::new(AtomicBool::new(false));
+    let failing = Arc::clone(&gone);
+    let server = Server::scripted(move |_| {
+        if failing.load(Ordering::SeqCst) {
+            reply("500 Internal Server Error", &[], "")
+        } else {
+            let headers = [("content-type", "application/json")];
+            reply("200 OK", &headers, r#"{"id":"1"}"#)
+        }
+    });
+    let template = format!(
+        "---\ndata:\n  v: {{url: '{}', cache: 5m}}\n---\nid {{{{v.id}}}}\n",
+        server.url("/d")
+    );
+    let live = folder(&[("deploy", &template)]);
+    allow(&live, "deploy");
+    let program = running(&live);
+    live.holds("deploy.md", "id 1");
+    let library = engine(&live);
+    assert_eq!(reads(&library, "deploy", &[]).state, Freshness::Now);
+
+    gone.store(true, Ordering::SeqCst);
+    live.clock.pass(3600);
+    assert!(program.look_now(LIMIT), "the look did not end");
+
+    let old = comes(&library, "deploy", |got| {
+        got.ok().filter(|got| got.state == Freshness::Old)
+    });
+    assert!(old.text.contains("id 1"), "{}", old.text);
 }

@@ -887,3 +887,35 @@ fn a_program_that_does_not_answer_holds_a_wait_for_a_short_time() {
     std::fs::write(file, real).unwrap();
     stopped(&home, start);
 }
+
+/// A source that answered and then fails leaves its last value, which an agent gets as old.
+#[test]
+fn a_source_that_fails_gives_the_last_value_as_old() {
+    let home = Home::new();
+    let gone = Arc::new(Mutex::new(false));
+    let failing = Arc::clone(&gone);
+    let server = Server::plain(move |_| {
+        let headers = "Content-Type: application/json\r\n";
+        Some(if *failing.lock().unwrap() {
+            answer("500 Internal Server Error", "", "")
+        } else {
+            answer("200 OK", headers, r#"{"id":"seven"}"#)
+        })
+    });
+    home.template("kept", &changing(server.port));
+    home.allow_all();
+    let start = started(&home);
+    until("no page", || home.page("kept").contains("id seven"));
+    let mut agent = Client::start(&home, "notes");
+    assert_eq!(shape(&agent.read("kept.md"))["state"], "now");
+
+    *gone.lock().unwrap() = true;
+    until("no old value", || home.page("kept").contains("OLD:"));
+
+    let old = agent.read("kept.md");
+    assert!(!is_error(&old), "{old}");
+    assert_eq!(shape(&old)["state"], "old", "{old}");
+    assert!(text(&old).contains("id seven"), "{old}");
+    assert_eq!(agent.close().0, Some(0));
+    stopped(&home, start);
+}
