@@ -1497,12 +1497,13 @@ fn a_task_that_schtasks_does_not_show_is_not_taken_as_gone() {
 fn a_good_list_without_the_name_says_that_there_is_no_task() {
     let other_form = "\"\\mds-autostart-Zo?\",\"N/A\",\"Ready\"\r\n";
     let longer = LISTED_TASK.replace("sam", "sam2");
-    for (account, list, gone) in [
+    let cases = [
         ("PC\\sam", LISTED_OTHER.to_owned(), true),
         ("PC\\sam", longer, true),
         ("PC\\Zoë", LISTED_OTHER.to_owned(), true),
         ("PC\\Zoë", other_form.to_owned(), false),
-    ] {
+    ];
+    for (case, (account, list, gone)) in cases.into_iter().enumerate() {
         let home = home();
         let state = state(&home);
         let fake = Fake {
@@ -1519,14 +1520,14 @@ fn a_good_list_without_the_name_says_that_there_is_no_task() {
             autostart::unlist(&state, &notes(&home)).unwrap();
             fake.taken();
             let torn = autostart::tear_down(&system, &state, VERSION).unwrap();
-            assert_eq!(torn.entry, Found::Nothing, "{account} {list}");
-            assert_eq!(fake.taken().len(), 2, "{account} {list}");
-            assert!(!entry_at(&home, &system).exists(), "{account} {list}");
-            assert!(copies(&home).is_empty(), "{account} {list}");
+            assert_eq!(torn.entry, Found::Nothing, "case {case}: {list}");
+            assert_eq!(fake.taken().len(), 2, "case {case}: {list}");
+            assert!(!entry_at(&home, &system).exists(), "case {case}: {list}");
+            assert!(copies(&home).is_empty(), "case {case}: {list}");
         } else {
             let error = autostart::turn_on(&system, &state, &notes(&home), BYTES, VERSION);
             let error = error.unwrap_err().to_string();
-            assert!(error.contains("could not check"), "{account}: {error}");
+            assert!(error.contains("could not check"), "case {case}: {error}");
         }
     }
 }
@@ -2287,7 +2288,7 @@ fn told(system: &System<'_>, runner: &SystemRunner, args: &[&str]) -> String {
         args: args.iter().map(Into::into).collect(),
     };
     let ran = runner.run(&call).unwrap();
-    assert!(ran.ok, "{args:?}: {}{}", said(&ran.out), said(&ran.err));
+    assert!(ran.ok, "{}{}", said(&ran.out), said(&ran.err));
     said(&ran.out)
 }
 
