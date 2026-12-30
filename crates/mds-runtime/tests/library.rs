@@ -4,6 +4,9 @@
 //! Each test gives its own state folder, never that of the user. A test of "no request"
 //! counts the requests of a server of its own.
 
+// The error of a read is large by its fields; a test returns it as it is.
+#![allow(clippy::result_large_err)]
+
 mod support;
 
 use std::collections::BTreeMap;
@@ -23,7 +26,7 @@ use mds_runtime::read::{read_from, ReadLimits};
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::{LiveFolder, Starter};
 use mds_runtime::trust::{self, give, PersonAtTerminal};
-use mds_runtime::{Engine, Freshness, ReadError, Reading};
+use mds_runtime::{Engine, Freshness, Question, QuestionKind, ReadError, Reading};
 use support::live::Hands;
 use support::running::{until, Folder};
 use support::site::LIMIT;
@@ -286,7 +289,7 @@ fn an_answer_sends_only_the_requests_of_that_answer() {
 
     // The page of the list asks for an answer, and reads no address.
     match fails(&library, "deploy", &[]) {
-        ReadError::NeedsValue { questions, .. } => assert_eq!(questions, ["service"]),
+        ReadError::NeedsValue { questions, .. } => assert_eq!(questions[0].name, "service"),
         other => panic!("{other:?}"),
     }
     assert_eq!(server.count(), 1);
@@ -857,4 +860,124 @@ fn a_slice_ends_in_its_time_while_the_first_text_is_not_there() {
         assert_eq!(server.count(), 1, "program: {with_program}");
         drop(program);
     }
+}
+
+// ── What a question needs ───────────────────────────────────────────────────
+
+/// A page with a value from outside and two questions.
+fn ticket(url: &str) -> String {
+    format!(
+        "---\ndata:\n  t: {{url: '{url}', cache: 1m}}\nask:\n  team: {{from: t.teams}}\n  \
+         who: text\n---\n# Ticket note\n\nTicket {{{{t.id}}}} for {{{{ask.who}}}}.\n\n\
+         Review team: {{{{ ask.team }}}}\n"
+    )
+}
+
+/// What a reader that must answer sees of a page: its title and its questions.
+#[track_caller]
+fn asked_of(got: Result<Reading, ReadError>) -> (String, Vec<Question>) {
+    match got {
+        Err(ReadError::NeedsValue {
+            title, questions, ..
+        }) => (title, questions),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Each use of `question` as its line and its text.
+fn uses(question: &Question) -> Vec<(u32, &str)> {
+    let uses = question.uses.iter();
+    uses.map(|used| (used.line, used.text.as_str())).collect()
+}
+
+#[test]
+fn a_page_that_needs_a_value_gives_its_title_and_the_uses_of_each_question() {
+    let server = Server::replying(reply(
+        "200 OK",
+        &[("content-type", "application/json")],
+        r#"{"id":"zq-outside-value","teams":["Support","Operations"]}"#,
+    ));
+    let live = folder(&[("note", &ticket(&server.url("/t")))]);
+    allow(&live, "note");
+    let answers = [("who", "zq-other-answer")];
+    let library = engine(&live);
+
+    let (title, questions) = asked_of(library.read("note", &answers));
+
+    assert_eq!(title, "Ticket note");
+    let [team, who] = questions.as_slice() else {
+        panic!("{questions:?}");
+    };
+    assert_eq!(team.name, "team");
+    assert_eq!(team.kind, QuestionKind::List);
+    assert_eq!(team.choices, ["Support", "Operations"]);
+    assert_eq!(uses(team), [(12, "Review team: {{ ask.team }}")]);
+    assert_eq!(team.more_uses, 0);
+    assert_eq!((who.kind, who.choices.len()), (QuestionKind::FreeText, 0));
+    assert_eq!(uses(who), [(10, "Ticket {{t.id}} for {{ask.who}}.")]);
+    // The compile had the value and the other answer, and the lines have neither.
+    assert!(server.count() > 0, "no value was read");
+    let texts = questions.iter().flat_map(|question| &question.uses);
+    for text in texts.map(|used| &used.text).chain([&title]) {
+        assert!(!text.contains("zq-"), "{text}");
+    }
+
+    // A program gives the same, and the engine then takes it from the program.
+    let program = running(&live);
+    let of_program = asked_of(from_program(&live, "note.md", &answers));
+    assert_eq!(of_program, (title, questions));
+    assert_eq!(asked_of(library.read("note", &answers)), of_program);
+
+    // A change of the prose alone keeps the text of the page file, and counts still.
+    let moved = ticket(&server.url("/t")).replace("Review team:", "Then ask");
+    live.template("note", &moved);
+    assert!(program.look_now(LIMIT), "the look did not end");
+    assert!(program.settle(LIMIT), "the publisher did not end");
+    for got in [
+        from_program(&live, "note.md", &answers),
+        library.read("note", &answers),
+    ] {
+        let (_, questions) = asked_of(got);
+        assert_eq!(uses(&questions[0]), [(12, "Then ask {{ ask.team }}")]);
+    }
+}
+
+#[test]
+fn a_page_with_no_heading_has_its_name_as_the_title() {
+    let live = folder(&[("ops/deploy", TWO)]);
+    let library = engine(&live);
+
+    let (title, questions) = asked_of(library.read("ops/deploy.md", &[]));
+
+    assert_eq!(title, "ops/deploy");
+    let line = (6, "{{ask.service}} in {{ask.env}}.");
+    assert_eq!(uses(&questions[0]), [line]);
+    assert_eq!(uses(&questions[1]), [line]);
+}
+
+#[test]
+fn a_list_that_waits_for_another_answer_says_so_and_the_data_entry_is_named() {
+    let server = counting();
+    let template = format!(
+        "---\ndata:\n  h: {{url: '{}/{{{{ask.region}}}}'}}\nask:\n  region: [eu, us]\n  \
+         host: {{from: h.hosts}}\n---\n{{{{ask.host}}}}\n",
+        server.url("")
+    );
+    let live = folder(&[("deploy", &template)]);
+    allow(&live, "deploy");
+    let library = engine(&live);
+
+    let (_, questions) = asked_of(library.read("deploy", &[]));
+
+    let [region, host] = questions.as_slice() else {
+        panic!("{questions:?}");
+    };
+    assert_eq!(uses(region), [(3, "data entry `h`")]);
+    assert_eq!(
+        (host.kind, host.choices.len()),
+        (QuestionKind::Pending, 0),
+        "{host:?}"
+    );
+    assert_eq!(uses(host), [(8, "{{ask.host}}")]);
+    assert_eq!(server.count(), 0, "a request with no answer");
 }

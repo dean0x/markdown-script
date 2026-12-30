@@ -206,11 +206,28 @@ A folder that is at its [limit of pages](#limits) gets no more answer files.
 For each such choice, the list says that there is no file, and `mds read` still gives the answer.
 
 A page with two questions or a free text question has one file with no answer.
-That file names the questions and the command that reads one answer:
+For example, put this template in `notes/_templates/note.mds`:
+
+```mds
+---
+ask:
+  ticket: text
+  team: [support, operations]
+---
+# Ticket note
+
+Ticket {{ask.ticket}} goes to the {{ask.team}} team.
+
+@if ask.team == "operations":
+Open an incident for it.
+@end
+```
+
+The file of this page names the questions and the command that reads one answer:
 
 ```console
 $ cat ./notes/note.md
-This page has the question `ticket`. This file holds no answer. Run this command to read one answer: `mds read note.md --ask ticket=VALUE`
+This page has the questions `ticket` and `team`. This file holds no answer. Run this command to read one answer: `mds read note.md --ask ticket=VALUE --ask team=VALUE`
 
 <!-- live page, made by mds start from _templates/note.mds -->
 ```
@@ -234,16 +251,34 @@ Open an incident, then call Ana on ext. 204.
 
 <!-- live page, made by mds start from _templates/escalate.mds -->
 $ mds read ./notes/note.md
-./notes/note.md: needs a value for a question.
-  ask `ticket`: the answer is missing
+./notes/note.md: "Ticket note" needs a value for a question.
+  ask `ticket`: free text
+    line 8: Ticket {{ask.ticket}} goes to the {{ask.team}} team.
+  ask `team`: support | operations
+    line 8: Ticket {{ask.ticket}} goes to the {{ask.team}} team.
+    line 10: @if ask.team == "operations":
+    line 11: Open an incident for it.
 To answer, put a value in the place of each VALUE:
-  mds read ./notes/note.md --ask ticket=VALUE
+  mds read ./notes/note.md --ask ticket=VALUE --ask team=VALUE
 ```
 
 - `0`: the page is on standard output. It is current, or it is old and says so.
 - `6`: there is no answer now, for example because no program keeps the folder.
 - `7`: the page needs a yes, or a new start of its live folder. A person must run `mds allow`, or start the folder again. A program must not do it for them.
-- `8`: the page needs a value. The message gives the command that answers the question.
+- `8`: the page needs a value. The message shows the questions and the command that answers them.
+
+With code `8`, the message gives what a person or a model needs to answer:
+
+- The title of the page: its first heading, else its name.
+- Each question without a good answer, with all its choices.
+- The lines of the template that use the question, with their line numbers.
+
+The lines are the source text of the template. No value and no answer is in them.
+A condition shows its line and the first line of text below it.
+A use in a `data:` entry shows only the name of the entry.
+Each question shows at most 5 uses, of at most 200 characters each, then the number of the others.
+In the body, write one sentence that uses each question.
+If no line uses a question, `mds read` and `mds status` say so.
 
 With each code but `0`, standard output is empty. The other codes are in the [CLI reference](cli-reference.md#mds-read-page).
 

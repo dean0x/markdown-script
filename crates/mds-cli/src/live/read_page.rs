@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use mds_runtime::client;
 use mds_runtime::read::{holding_folder, read_program, ReadError};
 use mds_runtime::text::{command_path, command_word};
+use mds_runtime::{Question, QuestionKind};
 
 use super::{environment, tell_other_version, Folder};
 use crate::build::{emit_duplicate_answer_warnings, RuntimeInputs};
@@ -150,6 +151,7 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             NEEDS_YES_EXIT
         }
         ReadError::NeedsValue {
+            title,
             questions,
             why,
             list,
@@ -160,7 +162,11 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
                 Some(list) => folder().typed.join(format!("{list}.md")),
                 None => page.to_owned(),
             };
-            ewriteln!("{}: needs a value for a question.", safe_inline(&shown));
+            ewriteln!(
+                "{}: \"{}\" needs a value for a question.",
+                safe_inline(&shown),
+                safe_inline(title)
+            );
             tell_questions(&asked, questions, why.as_deref(), answers);
             NEEDS_VALUE_EXIT
         }
@@ -199,17 +205,61 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
     }
 }
 
-/// Name each question that has no good answer in `answers`, and print the command that
+/// The question with its choices, and the lines of the template that use it.
+fn tell_question(question: &Question, problem: Option<&str>) {
+    let choices = match question.kind {
+        QuestionKind::List => question.choices.join(" | "),
+        QuestionKind::FreeText => "free text".to_owned(),
+        QuestionKind::Pending => "the choices come after the other answers".to_owned(),
+        // A kind of a newer program: its name says all that is known.
+        _ => String::new(),
+    };
+    let mut rest = problem.map_or_else(String::new, |problem| format!(" ({problem})"));
+    if !choices.is_empty() {
+        rest.push_str(": ");
+        rest.push_str(&choices);
+    }
+    ewriteln!(
+        "  ask `{}`{}",
+        safe_inline(&question.name),
+        safe_inline(rest)
+    );
+    for used in &question.uses {
+        ewriteln!(
+            "    line {}: {}",
+            safe_inline(used.line),
+            safe_inline(&used.text)
+        );
+    }
+    if question.more_uses > 0 {
+        ewriteln!("    and {} more", safe_inline(question.more_uses));
+    }
+    // Of a list with no choice the program told the name only.
+    let told = question.kind != QuestionKind::List || !question.choices.is_empty();
+    if told && question.uses.is_empty() {
+        ewriteln!("    no line of the template uses this question");
+    }
+}
+
+/// Show each question that has no good answer in `answers`, and print the command that
 /// reads `page` with an answer for each.
-fn tell_questions(page: &Path, questions: &[String], why: Option<&str>, answers: &[(&str, &str)]) {
-    let not_known = answers
+fn tell_questions(
+    page: &Path,
+    questions: &[Question],
+    why: Option<&str>,
+    answers: &[(&str, &str)],
+) {
+    let names: Vec<&str> = questions
         .iter()
-        .any(|(name, _)| !questions.iter().any(|question| question == name));
+        .map(|question| question.name.as_str())
+        .collect();
+    let not_known = answers.iter().any(|(name, _)| !names.contains(name));
     // Each word of the command; `None` when one of them can not be in a ready command.
     let mut command = command_path(page).map(|page| format!("mds read {page}"));
     let mut open = 0;
-    for question in questions {
-        let given = answers.iter().find(|(name, _)| name == question);
+    for asked in questions {
+        let question = asked.name.as_str();
+        let given = answers.iter().find(|(name, _)| *name == question);
         // The reason names one answer, or none when it is not known which one is wrong.
         let wrong = why.and_then(|why| {
             if why == format!("the answer to `{question}` is wrong") {
@@ -218,18 +268,14 @@ fn tell_questions(page: &Path, questions: &[String], why: Option<&str>, answers:
                 (why == "an answer is wrong").then_some("an answer is wrong")
             }
         });
-        let (value, problem) = match (given, wrong) {
-            (None, _) => ("VALUE", Some("the answer is missing")),
-            (Some(_), Some(wrong)) => ("VALUE", Some(wrong)),
-            (Some((_, value)), None) => (*value, None),
+        let (value, is_open, problem) = match (given, wrong) {
+            (None, _) => ("VALUE", true, None),
+            (Some(_), Some(wrong)) => ("VALUE", true, Some(wrong)),
+            (Some((_, value)), None) => (*value, false, None),
         };
-        if let Some(problem) = problem {
+        if is_open {
             open += 1;
-            ewriteln!(
-                "  ask `{}`: {}",
-                safe_inline(question),
-                safe_inline(problem)
-            );
+            tell_question(asked, problem);
         }
         let answer = command_word(&format!("{question}={value}"));
         command = command
@@ -243,7 +289,7 @@ fn tell_questions(page: &Path, questions: &[String], why: Option<&str>, answers:
         ewriteln!(
             "To answer, run `mds read` for the page {} with `--ask name=VALUE` for each of: {}.",
             safe_inline(safe_path(page)),
-            safe_inline(questions.join(", "))
+            safe_inline(names.join(", "))
         );
         return;
     };

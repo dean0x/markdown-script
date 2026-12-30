@@ -157,6 +157,7 @@ fn view(name: &str, text: &str, revision: u64) -> PageView {
         }),
         error: None,
         of_list: None,
+        asks: None,
     }
 }
 

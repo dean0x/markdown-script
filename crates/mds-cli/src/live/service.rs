@@ -502,6 +502,7 @@ mod tests {
             end: None,
             error: None,
             answer_errors: 0,
+            no_use: Vec::new(),
         }
     }
 

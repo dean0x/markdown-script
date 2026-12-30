@@ -33,7 +33,7 @@ use crate::folder::Status;
 use crate::notice::utc;
 use crate::page::State;
 use crate::publisher::{Answered, Guard, Unanswered};
-use crate::snapshot::{PageView, Published, Waited};
+use crate::snapshot::{Asks, PageView, Published, Waited};
 use crate::state::{read_private, write_json, FolderLock, LiveFolder, Owner};
 use crate::wire::{
     FolderAnswer, KeptText, Kind, PageAnswer, PageStatus, RefusedPage, ShownPage, PROGRAM,
@@ -981,16 +981,19 @@ fn answered_page(
 }
 
 pub(crate) fn of_view(view: &PageView) -> PageAnswer {
-    let shown = view.shown.as_ref().map(|shown| ShownPage {
-        state: Kind::of(&shown.state),
-        version: shown.version.clone(),
-        revision: shown.revision,
-        end: shown.end.map(utc),
-        text: shown.text.to_string(),
-        questions: match &shown.state {
-            State::NeedsAnswers { questions, .. } => questions.clone(),
-            _ => Vec::new(),
-        },
+    let shown = view.shown.as_ref().map(|shown| {
+        let state = Kind::of(&shown.state);
+        let asks = view.asks.as_deref();
+        let asks = asks.filter(|_| matches!(state, Kind::NeedsValue | Kind::Left));
+        ShownPage {
+            state,
+            version: shown.version.clone(),
+            revision: shown.revision,
+            end: shown.end.map(utc),
+            text: shown.text.to_string(),
+            title: asks.map(|asks| asks.title.clone()),
+            questions: asks.map(|asks| asks.questions.clone()).unwrap_or_default(),
+        }
     });
     PageAnswer {
         program: PROGRAM.to_owned(),
@@ -998,6 +1001,13 @@ pub(crate) fn of_view(view: &PageView) -> PageAnswer {
         shown,
         error: view.error.clone(),
     }
+}
+
+/// The names of the questions of a page that no line of its template uses.
+fn no_use(asks: Option<&Asks>) -> Vec<String> {
+    let questions = asks.map_or(&[][..], |asks| asks.questions.as_slice());
+    let unused = questions.iter().filter(|question| question.uses.is_empty());
+    unused.map(|question| question.name.clone()).collect()
 }
 
 fn folder_answer(shared: &Shared) -> FolderAnswer {
@@ -1028,6 +1038,7 @@ fn folder_answer(shared: &Shared) -> FolderAnswer {
                 answer_errors: answer_errors
                     .get(spec.name.as_str())
                     .map_or(0, |count| *count),
+                no_use: no_use(view.and_then(|view| view.asks.as_deref())),
                 page: spec.name,
                 template: spec.template,
             }

@@ -57,10 +57,11 @@ use crate::page::{
     Refused, Source, State, CRASH_CODE,
 };
 use crate::policy::folder_policy;
+use crate::question::asks_of;
 use crate::refresh::{
     same, Change, Clock, Form, Given, Mark, Outcome, StartError, ValueError, Values,
 };
-use crate::snapshot::{Files, PageView, Published, Shown, Sights, Snapshot, Watched};
+use crate::snapshot::{Asks, Files, PageView, Published, Shown, Sights, Snapshot, Watched};
 use crate::state::LiveFolder;
 use crate::store::is_demand;
 use crate::text::safe_inline;
@@ -343,6 +344,8 @@ struct Page {
     basis: Basis,
     /// What the page says now, written or not.
     state: Option<State>,
+    /// For a page with questions: what a reader that must answer is told.
+    asks: Option<Arc<Asks>>,
     shown: Option<Shown>,
     error: Option<String>,
     unsaid: Option<Unsaid>,
@@ -397,6 +400,7 @@ impl Page {
             checks: HashSet::new(),
             basis: Basis::Nothing,
             state: None,
+            asks: None,
             shown: None,
             error: None,
             unsaid: None,
@@ -445,6 +449,7 @@ impl Page {
                 .or_else(|| self.error.clone())
                 .or_else(|| Some(self.unstarted.as_ref()?.error.clone())),
             of_list: self.answer.as_ref().map(|answer| answer.list.clone()),
+            asks: self.asks.clone(),
         }
     }
 
@@ -1024,6 +1029,7 @@ impl Core {
             values,
             template,
             header,
+            outline,
             list_entry,
             mut sights,
             sends,
@@ -1033,6 +1039,12 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
+        // A page that compiles, or that has another fault, asks no question now.
+        if matches!(round, Round::Done(_))
+            || matches!(&round, Round::Failed(error) if !matches!(error, MdsError::Ask { .. }))
+        {
+            page.asks = None;
+        }
         // A compile that is over did not end the program.
         if page.suspect && matches!(round, Round::Done(_) | Round::Failed(_) | Round::Panicked) {
             page.suspect = false;
@@ -1122,13 +1134,14 @@ impl Core {
                 if page.demand.is_some() && !questions.is_empty() =>
             {
                 let failed_with = values.into_keys().collect();
-                return self.not_answered(name, revision, error, questions, failed_with);
+                return self.not_answered(name, revision, error, questions, &outline, failed_with);
             }
             Round::Failed(MdsError::Ask { questions, .. })
                 if page.answer.is_none() && !questions.is_empty() =>
             {
                 // A newer compile of the page is on its way.
                 if let Some(drive) = page.drive.take_if(|_| current) {
+                    page.asks = Some(asks_of(name, &questions, &outline));
                     self.asked(Asked {
                         name: name.to_owned(),
                         revision,

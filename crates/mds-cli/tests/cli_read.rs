@@ -247,9 +247,11 @@ fn a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers() {
     let missing = refused(&home, &["notes/two.md"], 8);
     assert_eq!(
         missing,
-        "notes/two.md: needs a value for a question.\n  \
-         ask `service`: the answer is missing\n  \
-         ask `env`: the answer is missing\n\
+        "notes/two.md: \"two\" needs a value for a question.\n  \
+         ask `service`: billing | search\n    \
+         line 6: {{ask.service}} in {{ask.env}}.\n  \
+         ask `env`: prod | test\n    \
+         line 6: {{ask.service}} in {{ask.env}}.\n\
          To answer, put a value in the place of each VALUE:\n  \
          mds read notes/two.md --ask service=VALUE --ask env=VALUE\n"
     );
@@ -259,8 +261,9 @@ fn a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers() {
     let one = refused(&home, &["notes/two.md", "--ask", "env=test"], 8);
     assert_eq!(
         one,
-        "notes/two.md: needs a value for a question.\n  \
-         ask `service`: the answer is missing\n\
+        "notes/two.md: \"two\" needs a value for a question.\n  \
+         ask `service`: billing | search\n    \
+         line 6: {{ask.service}} in {{ask.env}}.\n\
          To answer, put a value in the place of each VALUE:\n  \
          mds read notes/two.md --ask service=VALUE --ask env=test\n"
     );
@@ -275,8 +278,9 @@ fn a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers() {
     let wrong = refused(&home, &wrong, 8);
     assert_eq!(
         wrong,
-        "notes/two.md: needs a value for a question.\n  \
-         ask `service`: the answer is wrong\n\
+        "notes/two.md: \"two\" needs a value for a question.\n  \
+         ask `service` (the answer is wrong): billing | search\n    \
+         line 6: {{ask.service}} in {{ask.env}}.\n\
          To answer, put a value in the place of each VALUE:\n  \
          mds read notes/two.md --ask service=VALUE --ask env=prod\n"
     );
@@ -295,13 +299,58 @@ fn a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers() {
     let not_known = refused(&home, &not_known, 8);
     assert_eq!(
         not_known,
-        "notes/two.md: needs a value for a question.\n  \
+        "notes/two.md: \"two\" needs a value for a question.\n  \
          the page has no question `colour`\n\
          To answer, run:\n  \
          mds read notes/two.md --ask service=search --ask env=prod\n"
     );
     let page = answered(&home, &not_known, &[]);
     assert!(page.contains("search in prod."), "{page}");
+    stopped(&home, start);
+}
+
+/// The reader sees the title of the page, each choice and the lines that use a question,
+/// and hears of a question that no line uses.
+#[test]
+fn a_question_comes_with_the_title_of_its_page_and_the_lines_that_use_it() {
+    let home = Home::new();
+    let team = "Review team: {{ask.team}}\n".repeat(7);
+    home.template(
+        "note",
+        &format!(
+            "---\nask:\n  team: [Support, Operations]\n  who: text\n  colour: [red]\n---\n\
+             # Ticket note\n\n{team}@if ask.who == \"x\":\nWrite to them.\n@end\n"
+        ),
+    );
+    let start = started(&home);
+
+    let errors = refused(&home, &["notes/note.md"], 8);
+
+    let lines: String = (9..14)
+        .map(|line| format!("    line {line}: Review team: {{{{ask.team}}}}\n"))
+        .collect();
+    assert_eq!(
+        errors,
+        format!(
+            "notes/note.md: \"Ticket note\" needs a value for a question.\n  \
+             ask `team`: Support | Operations\n{lines}    and 2 more\n  \
+             ask `who`: free text\n    \
+             line 16: @if ask.who == \"x\":\n    \
+             line 17: Write to them.\n  \
+             ask `colour`: red\n    \
+             no line of the template uses this question\n\
+             To answer, put a value in the place of each VALUE:\n  \
+             mds read notes/note.md --ask team=VALUE --ask who=VALUE --ask colour=VALUE\n"
+        )
+    );
+    let (code, status, errors) = outputs(home.mds(&["status", "notes"]));
+    assert_eq!((code, errors.as_str()), (Some(0), ""), "{status}");
+    let line = status.lines().find(|line| line.contains("note.md"));
+    let line = line.unwrap_or_else(|| panic!("{status}"));
+    assert!(
+        line.ends_with(": needs a value; no line of the template uses `colour`"),
+        "{line}"
+    );
     stopped(&home, start);
 }
 
@@ -448,6 +497,16 @@ fn a_fault_of_the_state_folder_exits_2() {
 
 /// The answer of a false program for the page `plain` in the state `state`.
 fn page_answer(state: &str, text: &str, questions: &[&str], error: Option<&str>) -> String {
+    let asked = matches!(state, "needs_value");
+    // A false program puts its words in each field.
+    let of = |name: &&str| {
+        serde_json::json!({
+            "name": name, "kind": "list", "choices": [name], "more_uses": 0,
+            "uses": [{"line": 1, "text": name}],
+        })
+    };
+    let title = asked.then(|| questions.first().copied().unwrap_or("t"));
+    let questions: Vec<serde_json::Value> = questions.iter().map(of).collect();
     serde_json::json!({
         "program": env!("CARGO_PKG_VERSION"),
         "page": "plain",
@@ -457,6 +516,7 @@ fn page_answer(state: &str, text: &str, questions: &[&str], error: Option<&str>)
             "revision": 1,
             "end": null,
             "text": text,
+            "title": title,
             "questions": questions,
         },
         "error": error,
@@ -500,9 +560,9 @@ fn a_false_program_gets_no_line_of_its_own_and_no_old_values() {
     let questions = [forged, "a; echo b"];
     let body = page_answer("needs_value", "t", &questions, Some(forged));
     let errors = ask(body, 8);
-    // The first line, one line for each question, and the sentence: a name that is shown
+    // The first line, two lines for each question, and the sentence: a name that is shown
     // in another way gets no ready command.
-    assert_eq!(errors.lines().count(), 4, "{errors:?}");
+    assert_eq!(errors.lines().count(), 6, "{errors:?}");
     assert!(
         errors.contains("To answer, run `mds read` for the page"),
         "{errors:?}"

@@ -24,6 +24,7 @@ use mds::{CompileResult, Date, DirEntry, FileSystem, MdsError, NativeFs};
 
 use crate::page::State;
 use crate::publisher::Answered;
+use crate::question::Question;
 use crate::refresh::Clock;
 use crate::repo::FileStamp;
 use crate::text::safe_inline;
@@ -623,6 +624,13 @@ pub struct Shown {
     pub revision: u64,
 }
 
+/// The title of a page with questions, and its questions.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Asks {
+    pub title: String,
+    pub questions: Vec<Question>,
+}
+
 /// One page of a [`Snapshot`].
 #[derive(Clone)]
 pub struct PageView {
@@ -633,6 +641,9 @@ pub struct PageView {
     pub error: Option<String>,
     /// For the page of one answer: the page with the list of its question.
     pub of_list: Option<String>,
+    /// What a reader that must answer is told, for a page with questions; also for an
+    /// answer whose name left its list.
+    pub asks: Option<Arc<Asks>>,
 }
 
 impl PageView {

@@ -8,6 +8,10 @@
 //! program keeps for a folder. Each module is hidden, and it can change in any release. The
 //! crate writes to no standard stream.
 
+// The error of a read carries what its reader needs, such as the questions of a page. A
+// read does file and network work, so the size of its error costs nothing that counts.
+#![allow(clippy::result_large_err)]
+
 #[doc(hidden)]
 pub mod address;
 #[doc(hidden)]
@@ -42,9 +46,11 @@ pub mod policy;
 pub mod publish;
 #[doc(hidden)]
 pub mod publisher;
+mod question;
 #[doc(hidden)]
 pub mod read;
 pub use engine::{read, Engine};
+pub use question::{Question, QuestionKind, Use};
 pub use read::{Freshness, ReadError, Reading};
 #[doc(hidden)]
 pub mod refresh;

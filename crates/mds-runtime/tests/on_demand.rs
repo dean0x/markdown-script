@@ -115,6 +115,12 @@ fn text_of(answer: &PageAnswer) -> ShownPage {
     }
 }
 
+/// The names of the questions of `shown`.
+fn names(shown: &ShownPage) -> Vec<&str> {
+    let questions = shown.questions.iter();
+    questions.map(|question| question.name.as_str()).collect()
+}
+
 /// The lines of `text` that hold something.
 fn lines(text: &str) -> Vec<&str> {
     text.lines()
@@ -202,7 +208,7 @@ fn a_free_answer_takes_200_characters_and_not_201() {
     let error = refused.error.unwrap();
 
     assert_eq!(shown.state, Kind::NeedsValue);
-    assert_eq!(shown.questions, ["who"]);
+    assert_eq!(names(&shown), ["who"]);
     assert!(error.contains("the answer to `who` is wrong"), "{error}");
     assert!(!error.contains(&longer) && !shown.text.contains(&longer));
 }
@@ -322,7 +328,7 @@ fn a_missing_wrong_or_unknown_answer_says_which_and_repeats_no_answer() {
         let shown = text_of(&answer);
         assert_eq!(answer.page, "deploy");
         assert_eq!(shown.state, Kind::NeedsValue, "{why}");
-        assert_eq!(shown.questions, ["service", "env"], "{why}");
+        assert_eq!(names(&shown), ["service", "env"], "{why}");
         assert!(
             answer.error.as_deref().is_some_and(|e| e.contains(why)),
             "{why}: {:?}",

@@ -238,7 +238,8 @@ fn is_right(answer: &PageAnswer) -> bool {
         shown.version.len() == 64
             && shown.version.bytes().all(|b| b.is_ascii_hexdigit())
             && shown.end.as_deref().is_none_or(is_time)
-            && (shown.questions.is_empty() || shown.state == Kind::NeedsValue)
+            && (shown.questions.is_empty() && shown.title.is_none()
+                || matches!(shown.state, Kind::NeedsValue | Kind::Left))
     });
     is_version(&answer.program) && shown
 }

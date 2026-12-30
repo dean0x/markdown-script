@@ -45,6 +45,8 @@ data:
 - `ask:` in the header: the page needs an answer. With one question and a list of choices, each
   choice has a page if it has only `a-z`, `0-9`, `_` and `-`, and starts with a letter or a digit.
   A device name of Windows, such as `con`, gets no page.
+  Write one sentence in the body that uses each question, such as
+  `The team of this page is {{ask.team}}.` A reader sees that sentence when it must answer.
 - `@if condition:` to `@end`: the text shows only when the condition is true.
 
 ## Make an ordinary page live

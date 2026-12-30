@@ -230,6 +230,11 @@ fn page_line(folder: &Folder, page: &PageStatus) -> String {
         line.push_str(": ");
         line.push_str(error);
     }
+    if !page.no_use.is_empty() {
+        let names: Vec<String> = page.no_use.iter().map(|name| format!("`{name}`")).collect();
+        line.push_str("; no line of the template uses ");
+        line.push_str(&names.join(", "));
+    }
     match page.answer_errors {
         0 => {}
         1 => line.push_str("; 1 answer page has an error"),

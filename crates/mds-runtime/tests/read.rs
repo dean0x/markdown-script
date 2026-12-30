@@ -4,6 +4,9 @@
 //! Each test gives its own state folder, never that of the user. A rule of time is proven
 //! by a gate or by the clock of the reader, never by a sleep.
 
+// The error of a read is large by its fields; a test returns it as it is.
+#![allow(clippy::result_large_err)]
+
 mod support;
 
 use std::ffi::OsString;
@@ -22,6 +25,7 @@ use mds_runtime::refresh::Clock as _;
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
 use mds_runtime::trust::{give, Grant, PersonAtTerminal};
+use mds_runtime::Question;
 use support::live::Hands;
 use support::running::{until, Folder};
 use support::site::LIMIT;
@@ -29,8 +33,15 @@ use support::{reply, Server, World};
 
 const TWO: &str = "---\nask:\n  service: [billing, search]\n  env: [prod, test]\n---\n\
                    {{ask.service}} in {{ask.env}}.\n";
-const ONE: &str = "---\nask:\n  service: [billing, search]\n---\n{{ask.service}} now.\n";
+const ONE: &str =
+    "---\nask:\n  service: [billing, search]\n---\n# Deploy\n\n{{ask.service}} now.\n";
 const FREE: &str = "---\nask:\n  who: text\n---\nHello {{ask.who}}.\n";
+
+/// The names of `questions`.
+fn names(questions: &[Question]) -> Vec<&str> {
+    let questions = questions.iter();
+    questions.map(|question| question.name.as_str()).collect()
+}
 
 fn still(folder: &Folder) -> Setup {
     let mut setup = folder.setup();
@@ -299,7 +310,7 @@ fn each_state_of_a_page_without_an_answer_is_its_own_error_with_its_text() {
         ReadError::NeedsValue {
             questions, text, ..
         } => {
-            assert_eq!(questions, ["service", "env"]);
+            assert_eq!(names(&questions), ["service", "env"]);
             assert!(!text.is_empty());
         }
         other => panic!("{other:?}"),
@@ -329,10 +340,17 @@ fn a_name_that_left_its_list_needs_a_value() {
 
     match fails(&live, "deploy/service-search.md", &[]) {
         ReadError::NeedsValue {
-            questions, list, ..
+            title,
+            questions,
+            list,
+            ..
         } => {
-            assert_eq!(questions, ["service"]);
+            assert_eq!(names(&questions), ["service"]);
             assert_eq!(list.as_deref(), Some("deploy"));
+            // The reader sees what the list page asks.
+            assert_eq!(title, "Deploy");
+            assert_eq!(questions[0].choices, ["billing"]);
+            assert_eq!(questions[0].uses[0].text, "{{ask.service}} now.");
         }
         other => panic!("{other:?}"),
     }

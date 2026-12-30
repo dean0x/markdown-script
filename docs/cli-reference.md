@@ -644,7 +644,8 @@ each live folder that this computer knows. In both forms, it says if a folder st
 and why its last start failed. It only reads. `--quiet` hides nothing of it.
 
 It does not name answer pages, because a name holds a value. The line of a list page says how
-many of its answer pages have an error, and `mds read` of such a page shows the error. For a
+many of its answer pages have an error, and `mds read` of such a page shows the error. The line
+of a page with questions names each question that no line of its template uses. For a
 page with no answer because of a redirect to another address, it names that address.
 
 For a folder that is in the list of the start by itself, it says one of these:
@@ -678,7 +679,7 @@ holds a text that is not good. Each other text goes to standard error.
 | `2` | Wrong use (an answer in a wrong form, answers that are too large), a path in no live folder, or a fault of the state folder or of the output. |
 | `6` | No answer now. Also: no program keeps the folder, the program stops or gives no answer, or too many readers wait. |
 | `7` | The page needs a yes, or a new start of its live folder. A person must run `mds allow` in a terminal, or start the folder again. A program must not do it for them. |
-| `8` | The page needs a value. The message names each question and gives the command that answers it. |
+| `8` | The page needs a value. The message shows the title of the page and each question without a good answer, with its choices and the template lines that use it. Then it gives the command that answers. See [How a program or an agent reads a page](runtime.md#how-a-program-or-an-agent-reads-a-page). |
 | `101` | Internal compiler error: a panic. |
 
 ## Formatting with `mds fmt`

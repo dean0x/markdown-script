@@ -239,6 +239,7 @@ fn view(name: &str, text: &str) -> PageView {
         }),
         error: None,
         of_list: None,
+        asks: None,
     }
 }
 
@@ -575,6 +576,7 @@ fn a_page_that_was_never_written_has_no_text() {
             shown: None,
             error: Some("why".to_owned()),
             of_list: None,
+            asks: None,
         }],
     );
 
@@ -645,7 +647,9 @@ fn the_address_gives_the_text_of_the_file_for_each_state() {
         } else {
             serde_json::json!([])
         };
-        assert_eq!(page["shown"]["questions"], questions, "{name}");
+        let asked = page["shown"]["questions"].as_array().unwrap().iter();
+        let asked: Vec<&serde_json::Value> = asked.map(|question| &question["name"]).collect();
+        assert_eq!(serde_json::json!(asked), questions, "{name}");
     }
 
     // A stopped page is read by the reader that waits for it.
@@ -1389,7 +1393,7 @@ fn ok(body: &str) -> String {
 fn an_answer_that_is_not_right_is_no_answer() {
     let held = held_folder();
     let shown = format!(
-        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","questions":[]}}"#,
+        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","title":null,"questions":[]}}"#,
         "a".repeat(64)
     );
     let body = format!(r#"{{"program":"1.2.3","page":"a","shown":{shown},"error":null}}"#);
@@ -1414,7 +1418,17 @@ fn an_answer_that_is_not_right_is_no_answer() {
             "an end that is no time",
             change("\"end\":null", "\"end\":\"soon\""),
         ),
-        ("questions of a page with none", change("[]", "[\"q\"]")),
+        (
+            "questions of a page with none",
+            change(
+                "[]",
+                r#"[{"name":"q","kind":"list","choices":[],"uses":[],"more_uses":0}]"#,
+            ),
+        ),
+        (
+            "a title of a page with none",
+            change("\"title\":null", "\"title\":\"q\""),
+        ),
         (
             "too large",
             change("\"t\"", &format!("\"{}\"", "t".repeat(5000))),
@@ -1695,7 +1709,7 @@ fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
 fn a_reader_ignores_a_field_that_it_does_not_know() {
     let held = held_folder();
     let shown = format!(
-        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","questions":[],"title":"T"}}"#,
+        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","title":null,"questions":[],"more":"T"}}"#,
         "a".repeat(64)
     );
     let body =

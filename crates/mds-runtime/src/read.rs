@@ -14,6 +14,7 @@ use crate::answers::parts_of;
 use crate::client::{self, AskError, AskLimits, Kind, ShownPage, PROGRAM};
 use crate::folder::TEMPLATES;
 use crate::notice::utc;
+use crate::question::Question;
 use crate::refresh::{Clock, SystemClock};
 use crate::state::{LiveFolder, StateError, StateFolder};
 
@@ -121,7 +122,11 @@ pub enum ReadError {
     },
     /// A question of the page has no answer, or a wrong one.
     NeedsValue {
-        questions: Vec<String>,
+        /// The first heading of the template, as its source has it, else the name of the
+        /// page.
+        title: String,
+        /// Each question of the page.
+        questions: Vec<Question>,
         /// Which answer is missing, wrong or not known.
         why: Option<String>,
         /// The page of the list, when the page that was read is an answer that left it:
@@ -202,7 +207,9 @@ impl fmt::Display for ReadError {
             Self::NeedsYes { .. } => f.write_str("the page needs a yes"),
             Self::NeedsStart { .. } => f.write_str("the page needs a new start of its folder"),
             Self::NeedsValue { questions, why, .. } => {
-                write!(f, "the page needs a value for: {}", questions.join(", "))?;
+                let names = questions.iter().map(|question| question.name.as_str());
+                let names = names.collect::<Vec<_>>().join(", ");
+                write!(f, "the page needs a value for: {names}")?;
                 why.as_ref().map_or(Ok(()), |why| write!(f, " ({why})"))
             }
             Self::Template { .. } => f.write_str("the template of the page has an error"),
@@ -434,11 +441,13 @@ pub(crate) fn reading(
 /// The error of a page of the kind `kind`, which gives no answer.
 fn no_text(kind: Kind, name: &str, shown: ShownPage, why: Option<String>) -> ReadError {
     let (text, version) = (shown.text, shown.version);
+    let (title, questions) = (shown.title, shown.questions);
     match kind {
         Kind::NeedsYes => ReadError::NeedsYes { text, version },
         Kind::NeedsStart => ReadError::NeedsStart { why, text, version },
         Kind::NeedsValue => ReadError::NeedsValue {
-            questions: shown.questions,
+            title: title.unwrap_or_else(|| name.to_owned()),
+            questions,
             why,
             list: None,
             text,
@@ -449,13 +458,18 @@ fn no_text(kind: Kind, name: &str, shown: ShownPage, why: Option<String>) -> Rea
             let parts = name
                 .rsplit_once('/')
                 .and_then(|(list, _)| Some((list, parts_of(list, name)?.0)));
+            let list = parts.map(|(list, _)| list.to_owned());
+            let questions = match parts {
+                Some((_, question)) if questions.is_empty() => vec![Question::name_only(question)],
+                _ => questions,
+            };
             ReadError::NeedsValue {
-                questions: parts
-                    .iter()
-                    .map(|(_, question)| (*question).to_owned())
-                    .collect(),
+                title: title
+                    .or_else(|| list.clone())
+                    .unwrap_or_else(|| name.to_owned()),
+                questions,
                 why: None,
-                list: parts.map(|(list, _)| list.to_owned()),
+                list,
                 text,
                 version,
             }

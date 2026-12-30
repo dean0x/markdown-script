@@ -4359,6 +4359,13 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 
 `mds read` writes to standard output only with exit code 0.
 
+With exit code 8, the message on standard error shows the title of the page: its first heading,
+else its name. For each question without a good answer, it shows the choices and at most 5
+lines of the template that use the question, then the number of the other uses. These lines are
+source text: no value and no answer is filled in. A condition shows its line and the first line
+of text below it, and a use in a `data:` entry shows only the name of the entry. `mds read` and
+`mds status` name a question that no line uses.
+
 The code-by-code classification behind these tables is the "Error Codes" registry in §5.
 
 ### 7.10 Path labels

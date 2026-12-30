@@ -11,12 +11,13 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mds::{inspect_runtime_header, AskQuestion, FileSystem as _, MdsError, RequestId};
+use mds::{inspect_runtime_header, AskOutline, AskQuestion, FileSystem as _, MdsError, RequestId};
 
 use super::{fixed, Basis, Core, Event, Page, CRASHED};
 use crate::answers::MAX_PAGES;
 use crate::jobs::{entry_of, entry_text};
 use crate::page::{Body, State, CRASH_CODE};
+use crate::question::asks_of;
 use crate::refresh::Clock;
 use crate::snapshot::PageView;
 use crate::store::DEMAND_MARK;
@@ -377,7 +378,13 @@ impl Core {
             Some(demand) => (&mut self.shelf.views, demand.of.as_str()),
             None => (&mut self.views, name),
         };
-        views.insert(name.to_owned(), Arc::new(page.view(shown_as)));
+        let mut view = page.view(shown_as);
+        // An answer whose name left is asked for as its list asks.
+        if let Some(answer) = page.answer.as_ref().filter(|answer| answer.left.is_some()) {
+            let list = self.pages.get(&answer.list);
+            view.asks = list.and_then(|list| list.asks.clone());
+        }
+        views.insert(name.to_owned(), Arc::new(view));
     }
 
     /// The compile of the answer on demand `key` had a missing, wrong or unknown answer:
@@ -388,6 +395,7 @@ impl Core {
         revision: u64,
         error: &MdsError,
         questions: &[AskQuestion],
+        outline: &AskOutline,
         failed_with: HashSet<RequestId>,
     ) {
         let Some(demand) = self.pages.get(key).and_then(|page| page.demand.as_ref()) else {
@@ -402,6 +410,10 @@ impl Core {
             more: Body(String::new()),
         };
         let why = why_not(error, questions, &demand.answers);
+        let asks = asks_of(&demand.of, questions, outline);
+        if let Some(page) = self.pages.get_mut(key) {
+            page.asks = Some(asks);
+        }
         self.failed(key, revision, state, why, failed_with);
     }
 }
