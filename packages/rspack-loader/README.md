@@ -88,6 +88,8 @@ of an address, also reaches a page with `cache: { type: 'persistent' }`. With no
 until one of their files changes. A new file in a `pages:` folder is not such a change.
 Rspack does not see the first `options` object of a rule by itself: name the config file in
 `cache.buildDependencies`. Rspack CLI does this for you.
+After an upgrade from version 0.14.0 or earlier, delete the folder of the persistent cache one time.
+Rspack does not drop the old pages by itself.
 
 `today` is a fixed UTC day. If a dev server or watch process runs past midnight UTC, restart it with the new day.
 

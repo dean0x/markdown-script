@@ -638,9 +638,10 @@ original source fails the check, the gate compares the tokens of the two sources
   what is in it, with one limit on macOS: `mds` does not read access lists. A list that new folders
   inherit from a folder above can give another user a right, and `mds` does not see it. On Windows
   the state folder is below `%LOCALAPPDATA%`, and `mds` does not read its access list.
-- **The yes.** Only a person at a terminal can give it, and no flag gives it. It names each origin
+- **The yes.** `mds` stores it. Only a person at a terminal can give it, and no flag gives it. The
+  one other way to permit an address is `--allow-net`, for one run (see below). The yes names each origin
   and each value that a request sends. It stores SHA-256 hashes of the fixed text of each request
-  (address, query, headers and body), not the text. A request that no yes covers is not sent, also
+  (address, query, headers and body), not the text. A request that neither the yes nor `--allow-net` covers is not sent, also
   after an edit of a template. A live page follows a redirect only to the same origin; each other
   redirect is refused. Only `GET` and `HEAD` requests can get a yes. `mds` reads the yes before each request
   and again when the answer comes. If the system can not read it then, `mds` sends nothing and keeps

@@ -1792,7 +1792,9 @@ fn a_start_writes_each_page_and_the_two_files_beside_them() {
     let guide = live.read("LIVE.md").unwrap();
     assert!(guide.lines().count() <= 60, "{}", guide.lines().count());
     for part in [
+        "until when it is good, on which day it was confirmed",
         "npx @mdscript/mds start",
+        "Node.js 22.12 or later",
         "cargo install mds-cli",
         "_templates/node.mds",
         "cache:",

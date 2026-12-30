@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Start `mds` once for a folder. Then each program that reads the Markdown files of this folder gets fresh facts.
 Your editor, a search tool and your agent read these pages as ordinary files, with no setting and no plugin.
-Each live page says until when it is good, or on which day it was confirmed, so an old page does not look new.
+A current page says until when it is good, or on which day it was confirmed. So a reader can see an old page, also after a crash. A page with no answer says so.
 
 ```bash
 npx @mdscript/mds start ./notes
@@ -29,7 +29,7 @@ See [live pages](docs/runtime.md).
 
 ### Added
 
-- Live pages: `mds start ./notes` keeps the pages of a folder current. You write templates in `_templates/`, and each reader reads the pages as ordinary Markdown files. Each page says until when it is good, or on which day it was confirmed, and a stop writes on it that it is not kept current. A template reads a network address only after a yes of a person, and a change of the fixed text of a request needs a new yes. `mds read` prints one page or answers its question, `mds status` shows a folder, `mds allow` gives or takes away the yes, and `mds stop` stops it. With `--autostart`, a folder starts by itself after you restart the computer, when you sign in. See [live pages](docs/runtime.md) and the [CLI reference](docs/cli-reference.md#live-pages).
+- Live pages: `mds start ./notes` keeps the pages of a folder current. You write templates in `_templates/`, and each reader reads the pages as ordinary Markdown files. A current page says until when it is good, or on which day it was confirmed, and a stop writes on it that it is not kept current. A page that needs an answer first says so. A template reads a network address only after a yes of a person, or for one run with `--allow-net`, and a change of the fixed text of a request needs a new yes. `mds read` prints one page or answers its question, `mds status` shows a folder, `mds allow` gives or takes away the yes, and `mds stop` stops it. With `--autostart`, a folder starts by itself after you restart the computer, when you sign in. See [live pages](docs/runtime.md) and the [CLI reference](docs/cli-reference.md#live-pages).
 - For Rust hosts: `list_sends_native_fs` and `list_sends_virtual_fs` name what each URL entry sends,
   and `NetworkPolicy::with_closed_list` refuses each other request. See [the closed list](spec.md#network-access).
 - For Rust hosts: an `EntrySends` record from `list_sends_native_fs` or `list_sends_virtual_fs` holds hashes of the fixed text of its request (`EntrySends::fixed_text`).
