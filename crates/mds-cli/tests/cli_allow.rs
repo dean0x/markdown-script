@@ -416,6 +416,57 @@ mod at_a_terminal {
         assert_eq!(server.connections() + other.connections(), 0);
     }
 
+    /// The yes is for what the question showed, not for what the template says at the
+    /// time of the answer.
+    #[test]
+    fn a_template_that_changes_while_the_question_is_open_gets_no_yes() {
+        const CHANGED: &str = "      changed since your yes: the query";
+        let server = server();
+        let home = Home::new();
+        let shown = fixed(server.port, "a", "b", "c");
+        let other = fixed(server.port, "a", "d", "c");
+        home.template("node", &shown);
+        let mut allow = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+        allow.run.wait("[y/N]");
+        home.template("node", &other);
+        allow.type_now("y\n");
+        let (code, text) = allow.run.finish();
+        assert_eq!(code, Some(0), "{text}");
+
+        let mut allow = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+        allow.answer("n\n");
+        let (code, text) = allow.run.finish();
+        assert_eq!(code, Some(1), "{text}");
+        has_line(&text, CHANGED);
+        assert_eq!(server.connections(), 0);
+
+        // Control: the text that was shown has its yes.
+        home.template("node", &shown);
+        let (code, text) = live_support::run(home.mds(&["allow", "notes"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.starts_with("Nothing new to allow.\n"), "{text}");
+    }
+
+    /// The same at the question of `mds start`: the page of the new text waits.
+    #[test]
+    fn a_template_that_changes_at_the_question_of_start_waits_for_a_yes() {
+        let server = server();
+        let home = Home::new();
+        home.template("node", &fixed(server.port, "a", "b", "c"));
+        let mut start = Terminal::start(home.mds(&["start", "notes"]), On::Both);
+        start.run.wait("[y/N]");
+        home.template("node", &fixed(server.port, "a", "d", "c"));
+        start.type_now("y\n");
+        start
+            .run
+            .wait("notes/node.md: needs your yes. Run `mds allow notes`.");
+        let page = home.page("node");
+        assert!(page.contains("This page waits for a yes"), "{page}");
+        assert!(!page.contains("id seven"), "{page}");
+        stopped(&home, start.run);
+        assert_eq!(server.connections(), 0);
+    }
+
     #[test]
     fn a_changed_template_waits_with_its_last_text_and_prints_no_fixed_text() {
         let server = server();
