@@ -364,6 +364,30 @@ pub fn read_from(
     reading(&name, shown, why, clock.wall())
 }
 
+/// One request for the page `name` of `folder`, for a program that serves readers: at
+/// most `wait` for the first text, or for a version other than `seen`. `name` is the page
+/// as its folder names it, such as `ops/deploy`. `None` when the page has no text yet.
+///
+/// # Errors
+///
+/// [`ReadError`].
+#[doc(hidden)]
+pub fn ask_reading(
+    folder: &LiveFolder,
+    name: &str,
+    answers: &[(&str, &str)],
+    seen: Option<&str>,
+    wait: Duration,
+) -> Result<Option<Reading>, ReadError> {
+    let limits = AskLimits::default();
+    let answer = client::ask_page(folder, name, answers, seen, Some(wait), &limits)?;
+    let now = SystemClock.wall();
+    let shown = answer.shown;
+    shown
+        .map(|shown| reading(name, shown, answer.error, now))
+        .transpose()
+}
+
 /// The recorded live folder that holds `path`, for a message about a read that failed.
 /// `var` gives the state folder. Nothing is made.
 #[must_use]

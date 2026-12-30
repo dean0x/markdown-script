@@ -8,6 +8,8 @@ mod changes_list;
 #[cfg(windows)]
 mod console_close;
 mod example;
+mod mcp;
+mod mcp_wire;
 mod read_page;
 mod service;
 mod status;
@@ -34,6 +36,7 @@ pub(crate) use self::ask_person::typed_yes;
 use self::ask_person::{Answer, Question, Review};
 pub(crate) use self::background::run_autostart;
 pub(crate) use self::changes_list::run_changes;
+pub(crate) use self::mcp::run_mcp;
 pub(crate) use self::read_page::run_read;
 pub(crate) use self::status::run_status;
 use crate::build::parse_allow_items;
@@ -45,6 +48,7 @@ const STOP_WAIT: Duration = Duration::from_secs(30);
 const STOP_STEP: Duration = Duration::from_millis(100);
 
 /// The live folder that a command names.
+#[derive(Clone)]
 struct Folder {
     /// The folder as typed, which pages and commands are shown with.
     typed: PathBuf,
@@ -131,6 +135,11 @@ fn kept_by_another_version(live: &LiveFolder, folder: &Folder) -> bool {
 }
 
 fn tell_other_version(version: &str, folder: &Folder) {
+    ewriteln!("{}", safe_inline(other_version(version, folder)));
+}
+
+/// The words for a program of another version that keeps `folder`.
+fn other_version(version: &str, folder: &Folder) -> String {
     let owner = recorded_state(folder)
         .ok()
         .flatten()
@@ -140,14 +149,12 @@ fn tell_other_version(version: &str, folder: &Folder) {
         Some(Starter::Autostart) => ("Run", " --autostart"),
         _ => ("Stop it with Ctrl-C in its window, then run", ""),
     };
-    ewriteln!(
-        "{} is kept by mds {}, and this is mds {}. {} {} again.",
-        safe_inline(folder.name()),
-        safe_inline(version),
-        safe_inline(client::PROGRAM),
-        safe_inline(first),
-        safe_inline(folder.command("start", options))
-    );
+    format!(
+        "{} is kept by mds {version}, and this is mds {}. {first} {} again.",
+        folder.name(),
+        client::PROGRAM,
+        folder.command("start", options)
+    )
 }
 
 /// The guard of each compile and of each connection of a live folder.

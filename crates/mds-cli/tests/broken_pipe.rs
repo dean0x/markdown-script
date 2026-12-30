@@ -631,6 +631,28 @@ fn assert_closing_keeps_the_verdict_in_a_home(row: &Row<'_>) {
 }
 
 #[test]
+fn mcp_with_stdout_closed_exits_0() {
+    assert_closing_keeps_the_verdict_in_a_home(&Row {
+        args: &["mcp", "."],
+        stdin: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+        verdict: 0,
+        closed: Stream::Stdout,
+        open_contains: "\"result\":{}",
+    });
+}
+
+#[test]
+fn mcp_with_stderr_closed_exits_2() {
+    assert_closing_keeps_the_verdict_in_a_home(&Row {
+        args: &["mcp", "missing"],
+        stdin: "",
+        verdict: 2,
+        closed: Stream::Stderr,
+        open_contains: "no folder at missing",
+    });
+}
+
+#[test]
 fn changes_with_stdout_closed_exits_0() {
     assert_closing_keeps_the_verdict_in_a_home(&Row {
         args: &["changes"],
@@ -1206,6 +1228,18 @@ const TABLE: &[Cell] = &[
         stream: Stream::Stderr,
         file: "broken_pipe.rs",
         test: "status_with_stderr_closed_exits_2",
+    },
+    Cell {
+        subcommand: "mcp",
+        stream: Stream::Stdout,
+        file: "broken_pipe.rs",
+        test: "mcp_with_stdout_closed_exits_0",
+    },
+    Cell {
+        subcommand: "mcp",
+        stream: Stream::Stderr,
+        file: "broken_pipe.rs",
+        test: "mcp_with_stderr_closed_exits_2",
     },
     Cell {
         subcommand: "changes",

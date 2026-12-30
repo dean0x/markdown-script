@@ -443,6 +443,18 @@ enum Commands {
         #[arg(value_name = "PAGE or FOLDER")]
         place: Option<PathBuf>,
     },
+    /// Serve the live pages of a folder to an agent (MCP)
+    ///
+    /// It speaks the Model Context Protocol on standard input and output, with two tools
+    /// that only read. It asks the program that keeps the folder, and it starts none.
+    #[command(
+        after_help = "It gives no yes and sets no secret: a page that needs one says what a person must do.\n\nExamples:\n  mds mcp ./notes   Serve the pages of notes to one agent"
+    )]
+    Mcp {
+        /// The live folder
+        #[arg(value_name = "FOLDER")]
+        folder: PathBuf,
+    },
     /// Print one live page, or say why it has no good text
     ///
     /// A program must keep the folder of the page: see `mds start`. The text goes to
@@ -972,6 +984,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
         Commands::Status { folder } => output::exit(live::run_status(folder)?),
         Commands::Changes { place } => output::exit(live::run_changes(place)?),
+        Commands::Mcp { folder } => output::exit(live::run_mcp(folder)?),
         Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
         Commands::AutostartRun { state } => output::exit(live::run_autostart(&state)?),
     }
