@@ -362,6 +362,17 @@ type Landed = dyn Fn(RequestId, &Result<Outcome, ValueError>) + Send + Sync;
 
 type MakeFetcher = dyn Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync;
 
+/// Where the store has an answer that a page showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Holding {
+    /// In a file.
+    File,
+    /// In memory only, or nowhere.
+    Memory,
+    /// A newer answer took its place, so what it was is not known.
+    Replaced,
+}
+
 /// The values of one live folder. A drop stops it, and waits at most as long as one
 /// send may take, [`mds::REQUEST_TIMEOUT`].
 pub struct Values {
@@ -606,6 +617,26 @@ impl Values {
         state
             .given(id, form, self.shared.clock.wall())
             .map_err(|fault| state.no_answer(id, fault))
+    }
+
+    /// The answer of the value `id` that the store has in a file.
+    pub(crate) fn answer_on_disk(&self, id: RequestId) -> Option<Response> {
+        let state = self.shared.held();
+        let answer = state.store.answer_on_disk(id)?;
+        Some(answer.response.clone())
+    }
+
+    /// Where the store has `response`, an answer of the value `id`.
+    pub(crate) fn holding(&self, id: RequestId, response: &Response) -> Holding {
+        let state = self.shared.held();
+        let newer = state.store.answer(id);
+        if newer.is_some_and(|answer| !same(&answer.response, response)) {
+            return Holding::Replaced;
+        }
+        match state.store.answer_on_disk(id) {
+            Some(_) => Holding::File,
+            None => Holding::Memory,
+        }
     }
 
     /// Whether the policy of `mark` still is the one of now, with no look at the disk.

@@ -34,6 +34,8 @@ pub mod engine;
 pub mod exclude;
 #[doc(hidden)]
 pub mod folder;
+#[doc(hidden)]
+pub mod history;
 mod jobs;
 mod notes;
 #[doc(hidden)]

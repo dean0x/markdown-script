@@ -49,6 +49,7 @@ use mds::{
 };
 use mds_fetch::Driver;
 
+use crate::history::{History, UsedValue};
 use crate::jobs::{entry_of, Finished, Jobs, Round, Work};
 use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
@@ -59,7 +60,7 @@ use crate::page::{
 use crate::policy::folder_policy;
 use crate::question::asks_of;
 use crate::refresh::{
-    same, Change, Clock, Form, Given, Mark, Outcome, StartError, ValueError, Values,
+    same, Change, Clock, Form, Given, Holding, Mark, Outcome, StartError, ValueError, Values,
 };
 use crate::secrets::Needed;
 use crate::snapshot::{Asks, Files, PageView, Published, Shown, Sights, Snapshot, Watched};
@@ -616,6 +617,8 @@ struct Core {
     published: Arc<Published>,
     jobs: Arc<Jobs>,
     notes: Arc<Notes>,
+    /// The records of changes; `None` for a reader that writes nothing.
+    history: Option<History>,
     /// What earlier runs say about pages that are not listed yet.
     earlier: HashMap<String, Earlier>,
     /// The list pages that this round makes.
@@ -1808,6 +1811,7 @@ impl Core {
             page.withdraw(&state, &text, revision);
             return self.show(name);
         }
+        let mut new_text = false;
         let on_demand = page.demand.is_some();
         let same_text = page
             .shown
@@ -1827,6 +1831,7 @@ impl Core {
                 Ok(()) => {
                     // A text that is written again is shown as it was.
                     if !same_text {
+                        new_text = true;
                         page.opened_shown =
                             page.secret && matches!(state, State::Now { .. } | State::Old { .. });
                         page.shown = Some(Shown {
@@ -1870,6 +1875,45 @@ impl Core {
             }
         }
         self.show(name);
+        if new_text {
+            self.record_changes(name, now);
+        }
+    }
+
+    /// Record what the new text of the file of the page changed. An answer on demand is
+    /// in no file, so it has no record.
+    fn record_changes(&mut self, name: &str, now: SystemTime) {
+        let (Some(history), Some(page)) = (&mut self.history, self.pages.get(name)) else {
+            return;
+        };
+        if page.demand.is_some() {
+            return;
+        }
+        let Basis::Compiled(kept) = &page.basis else {
+            return;
+        };
+        let Some(State::Now { body, .. } | State::Old { body, .. }) = &page.state else {
+            return;
+        };
+        let mut used = Vec::with_capacity(kept.used.len());
+        for value in &kept.used {
+            let entry = &value.source.name;
+            let holding = self.values.holding(value.id, &value.given.response);
+            // The page is made again with the newer value, and that text has the change.
+            if holding == Holding::Replaced {
+                return;
+            }
+            used.push(UsedValue {
+                entry,
+                origin: &value.source.origin,
+                id: value.id,
+                form: value.given.form,
+                response: &value.given.response,
+                open: holding == Holding::File
+                    && !self.rights.grant.opened_by_secret(&page.sends, entry),
+            });
+        }
+        history.take_text(name, body.text(), page.secret, &used, now);
     }
 
     /// Switch the snapshot to the page as it is now, and wake the waiters.
@@ -2448,6 +2492,12 @@ impl Publisher {
         let notes = Arc::new(notes);
         let jobs = Arc::new(Jobs::default());
         let published = Arc::new(Published::new());
+        // Read before any send, so a value of an earlier run is still the one of its text.
+        // A reader that writes nothing records nothing.
+        let history = match asked_only {
+            true => None,
+            false => History::of_folder(&folder, host.clock.wall(), |id| values.answer_on_disk(id)),
+        };
         let files = Files::new(folder.path(), Arc::clone(&host.clock));
         let watched = files.watched();
         let too_many = Arc::new(AtomicBool::new(false));
@@ -2467,6 +2517,7 @@ impl Publisher {
             jobs: Arc::clone(&jobs),
             notes: Arc::clone(&notes),
             earlier,
+            history,
             outstanding: 0,
             settles: Vec::new(),
             stale: false,

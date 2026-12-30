@@ -235,8 +235,9 @@ fn write_sites_are_funnelled() {
 
 /// The files that may call the write with no sync, and how often. What they write may be
 /// lost in a crash, and their reader takes a damaged file as no entry: a value, which is
-/// asked for again, and the kept text of a page. Records, a yes and pages are synced.
-const UNSYNCED_CALLERS: &[(&str, usize)] = &[("publish.rs", 1), ("store.rs", 1)];
+/// asked for again, the kept text of a page, and the record of changes of a page. The
+/// records of the pages, a yes and pages are synced.
+const UNSYNCED_CALLERS: &[(&str, usize)] = &[("history.rs", 1), ("publish.rs", 1), ("store.rs", 1)];
 
 #[test]
 fn only_what_may_be_lost_is_written_with_no_sync() {

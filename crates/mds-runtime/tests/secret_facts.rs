@@ -15,10 +15,11 @@ use mds::{list_sends_virtual_fs, AllowItem, EntrySends, NetworkPolicy, Origin, S
 use mds_fetch::{Fetcher, SetupError};
 use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
+use mds_runtime::history::{changes_of, Change};
 use mds_runtime::policy::folder_policy;
 use mds_runtime::publisher::{Host, Permits, Publisher};
 use mds_runtime::read::{read_from, ReadError, ReadLimits, Reading};
-use mds_runtime::refresh::{SystemClock, ValueError, Values};
+use mds_runtime::refresh::{Clock as _, SystemClock, ValueError, Values};
 use mds_runtime::secrets::{https_origin, SecretError, SecretStore, MAX_SECRETS};
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
@@ -1495,4 +1496,89 @@ fn readers_of_a_plain_page_keep_its_text_when_it_can_not_be_written() {
     let (text, error) = of_a_reader(&publisher);
     assert!(text.contains(MARKER), "the text of before stays");
     assert!(error.contains("not written"), "{error}");
+}
+
+// ── The record of changes ───────────────────────────────────────────────────
+
+/// A source whose first answer has another `id` than each later one; both hold the marker.
+fn changing() -> Api {
+    let calls = AtomicUsize::new(0);
+    Api::scripted(move |_| {
+        let call = calls.fetch_add(1, Ordering::SeqCst).min(1);
+        answer(&format!("{{\"id\":\"{MARKER}-{call}\"}}"))
+    })
+}
+
+/// The one change of the page `page`, after its text shows the second answer.
+#[track_caller]
+fn the_change(site: &Site) -> Change {
+    wait_until("the second answer never showed", || {
+        shows(site).contains(&format!("{MARKER}-1"))
+    });
+    let now = site.clock.wall();
+    wait_until("no change is recorded", || {
+        !changes_of(&site.folder, now).unwrap().is_empty()
+    });
+    let mut got = changes_of(&site.folder, now).unwrap();
+    assert_eq!(got.len(), 1, "a count of changes");
+    got.remove(0)
+}
+
+/// No record of changes holds the marker.
+#[track_caller]
+fn no_record_holds_the_marker(world: &World) {
+    let records = world.state_files().into_iter().filter(|path| {
+        path.parent()
+            .is_some_and(|folder| folder.ends_with("history"))
+    });
+    assert!(records.count() > 0, "no record to look at");
+    let holds = holding(world, MARKER).into_iter().any(|path| {
+        path.parent()
+            .is_some_and(|folder| folder.ends_with("history"))
+    });
+    assert!(!holds, "a record of changes holds the answer");
+}
+
+/// A value that a secret opened changes: the record says only that it changed, and holds
+/// no part of either answer.
+#[test]
+fn a_value_that_a_secret_opened_gives_only_changed() {
+    let (world, api) = (World::new(), changing());
+    let site = allowed(&world, &api);
+    set_for(&world, &api.origin(), VALUE);
+    let publisher = publisher(&site, &api, Grant::stored(&site.folder));
+    wait_until("no answer", || shows_the_answer(&site));
+    pass(&site, &publisher, 700);
+    let change = the_change(&site);
+    assert_eq!((change.entry.as_str(), change.fields.len()), ("u", 0));
+    no_record_holds_the_marker(&world);
+    assert_eq!(holding(&world, MARKER), Vec::<PathBuf>::new());
+    drop(publisher);
+}
+
+/// A value that was plain has its text in the store. When a secret opens it, the change
+/// names no field, and the record holds neither answer.
+#[test]
+fn a_plain_value_that_a_secret_opens_now_gives_only_changed() {
+    let (world, api) = (World::new(), changing());
+    let site = Site::new(&world, "notes");
+    let url = format!("{}/a", api.origin());
+    site.template(
+        "page",
+        &format!("---\ndata:\n  u: {{url: '{url}'}}\n---\n{{{{u.id}}}}\n"),
+    );
+    site.allow(&["page"]);
+    let publisher = publisher(&site, &api, Grant::stored(&site.folder));
+    wait_until("no answer", || shows_the_answer(&site));
+    settle(&publisher);
+
+    set_for(&world, &api.origin(), VALUE);
+    site.template("page", &sending(&url));
+    site.allow(&["page"]);
+    publisher.grant(Grant::stored(&site.folder));
+    publisher.files_changed(vec![site.path("_templates/page.mds")]);
+    let change = the_change(&site);
+    assert_eq!((change.entry.as_str(), change.fields.len()), ("u", 0));
+    no_record_holds_the_marker(&world);
+    drop(publisher);
 }

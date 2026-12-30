@@ -605,6 +605,12 @@ impl Store {
         Some(&self.values.get(&id)?.held.as_ref()?.answer)
     }
 
+    /// The answer of the value `id` when its file has it.
+    pub(crate) fn answer_on_disk(&self, id: RequestId) -> Option<&Answer> {
+        let held = self.values.get(&id)?.held.as_ref();
+        held.filter(|held| held.on_disk).map(|held| &held.answer)
+    }
+
     /// When the value `id` ends; `None` with no answer or no end.
     #[must_use]
     pub fn end(&self, id: RequestId) -> Option<SystemTime> {

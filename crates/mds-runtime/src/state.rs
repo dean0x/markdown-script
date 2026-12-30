@@ -596,6 +596,17 @@ impl LiveFolder {
         self.state.child("texts")
     }
 
+    /// The folder of the records of changes, made when it is missing.
+    pub(crate) fn history_folder(&self) -> Result<Dir, StateError> {
+        self.state.child("history")
+    }
+
+    /// The folder of the records of changes when it is there; for a reader, so nothing is
+    /// made.
+    pub(crate) fn found_history_folder(&self) -> Result<Option<Dir>, StateError> {
+        Dir::found(&self.state.file("history"), self.state.path.join("history"))
+    }
+
     /// The folder of the kept edits, made when it is missing.
     pub(crate) fn edits_folder(&self) -> Result<Dir, StateError> {
         self.state.child("edits")
