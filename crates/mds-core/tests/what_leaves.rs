@@ -704,3 +704,64 @@ fn a_native_list_names_files_from_the_project_root() {
     );
     assert_eq!(need(step).len(), 1);
 }
+
+/// `u` and `w` send the headers `u` and `w`, `v` takes a value of `u`, and `e` takes one
+/// of `v` and one of `w`.
+fn chain(u: &str, w: &str) -> String {
+    format!(
+        "---\ndata:\n  u: {{url: 'https://a.example/u'{u}}}\n  w: {{url: \
+         'https://a.example/w'{w}}}\n  v: {{url: 'https://b.example/v?i={{{{u.id}}}}'}}\n  e: \
+         {{url: 'https://b.example/e?i={{{{v.id}}}}&j={{{{w.id}}}}'}}\n---\n{{{{e}}}}\n"
+    )
+}
+
+const BY_KEY: &str = ", headers: {x-key: {secret: KEY, prefix: ''}}";
+const BY_OTHER: &str = ", headers: {x-key: {secret: OTHER, prefix: ''}}";
+
+/// A yes for a request with no secret does not cover it once a secret opens a value of
+/// it, also through another entry. The closed list stops it: a yes for the entries that
+/// send the secrets is not enough. A yes with the secret still covers the request with
+/// none.
+#[test]
+fn a_value_that_a_new_secret_opens_is_not_covered() {
+    let plain = listed(&chain("", ""));
+    let keyed = listed(&chain(BY_KEY, BY_OTHER));
+    for name in ["v", "e"] {
+        let (before, now) = (entry(&plain, name), entry(&keyed, name));
+        assert!(!before.covers(now), "{name}");
+        assert!(now.covers(before), "{name}");
+    }
+    let senders_only: Vec<EntrySends> = [(&keyed, "u"), (&keyed, "w"), (&plain, "v")]
+        .into_iter()
+        .chain([(&plain, "e")])
+        .map(|(list, name)| entry(list, name).clone())
+        .collect();
+    let main = chain(BY_KEY, BY_OTHER);
+    assert_not_listed(
+        step(
+            &main,
+            policy().with_closed_list(senders_only),
+            &FetchState::new(),
+        ),
+        NOT_LISTED,
+    );
+    assert_eq!(
+        need(step(&main, closed(&main), &FetchState::new())).len(),
+        2
+    );
+}
+
+/// The names are sorted and each once, and only the secrets of the entries that a request
+/// takes a value from: its own are in `secrets`.
+#[test]
+fn a_record_names_the_secrets_that_open_its_values() {
+    let list = listed(&chain(BY_OTHER, BY_KEY));
+    let opened_by = |name: &str| entry(&list, name).opened_by.clone();
+    assert_eq!(opened_by("e"), ["KEY", "OTHER"]);
+    assert_eq!(opened_by("v"), ["OTHER"]);
+    for name in ["u", "w"] {
+        assert!(opened_by(name).is_empty(), "{name}");
+    }
+    let twice = listed(&chain(BY_KEY, BY_KEY));
+    assert_eq!(entry(&twice, "e").opened_by, ["KEY"]);
+}

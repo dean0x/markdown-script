@@ -33,8 +33,9 @@ const MAX_RECORDS: usize = 1024;
 /// The most origins of a yes and of the list of one run: the most that one policy of the
 /// core holds. A yes with more would stop each page of the folder.
 const MAX_ORIGINS: usize = 64;
-/// The most secrets that the pages of a folder name: the most that one policy of the core
-/// holds.
+/// The most secrets that the requests of a folder send: the most that one policy of the
+/// core holds. The names of [`EntrySends::opened_by`] are not in a policy; the largest yes
+/// file bounds them.
 const MAX_SECRETS: usize = 16;
 
 /// The statement that a person at a terminal answered. The check of the terminal is the
@@ -128,6 +129,9 @@ pub enum SinceYes {
     Origin(Origin),
     /// The yes was for this origin, with other text in these parts.
     Text(Vec<TextPart>),
+    /// The yes was for this origin and text, and a secret that it does not name opens a
+    /// value of the request now.
+    Opened,
 }
 
 /// Why a yes was not changed.
@@ -264,7 +268,8 @@ impl Grant {
     }
 
     /// What `record` changes against the stored yes of its entry. `None` when the entry
-    /// has no yes, or when its yes has the origin and the fixed text of the record.
+    /// has no yes, or when its yes has the origin and the fixed text of the record, and
+    /// names each secret that opens a value of it.
     #[must_use]
     pub fn since_yes(&self, record: &EntrySends) -> Option<SinceYes> {
         let mut of_entry = self
@@ -280,8 +285,21 @@ impl Grant {
             .min_by_key(Vec::len);
         match parts {
             None => Some(SinceYes::Origin(other)),
-            Some(parts) => (!parts.is_empty()).then_some(SinceYes::Text(parts)),
+            Some(parts) if !parts.is_empty() => Some(SinceYes::Text(parts)),
+            Some(_) => self.opens_more(record).then_some(SinceYes::Opened),
         }
+    }
+
+    /// A secret opens a value of `record` that no yes of its entry and origin names.
+    fn opens_more(&self, record: &EntrySends) -> bool {
+        record.opened_by.iter().any(|name| {
+            !self.records.iter().any(|yes| {
+                yes.module == record.module
+                    && yes.entry == record.entry
+                    && yes.origin == record.origin
+                    && yes.opened_by.contains(name)
+            })
+        })
     }
 
     /// The yes of one run with `--allow-net`: the records of the start list `start`
@@ -679,6 +697,10 @@ struct StoredRecord {
     method: String,
     secrets: Vec<String>,
     sources: Vec<StoredSource>,
+    /// Not written when no secret opens a value, so a file with no such field stays good:
+    /// it names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opened_by: Vec<String>,
     /// Required: a file without it is no yes.
     fixed_text: StoredText,
 }
@@ -828,6 +850,7 @@ fn stored(record: &EntrySends) -> Option<StoredRecord> {
         method: record.method.as_str().to_owned(),
         secrets: record.secrets.clone(),
         sources,
+        opened_by: record.opened_by.clone(),
         fixed_text: StoredText {
             address: hex(&fixed.address),
             query: hex(&fixed.query),
@@ -875,6 +898,7 @@ fn loaded(record: StoredRecord) -> Option<EntrySends> {
         EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)
             .with_secrets(record.secrets)
             .with_sources(sources)
+            .with_opened_by(record.opened_by)
             .with_fixed_text(fixed),
     )
 }

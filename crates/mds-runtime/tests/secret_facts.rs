@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mds::{list_sends_virtual_fs, AllowItem, NetworkPolicy, Origin, SecretValue};
+use mds::{list_sends_virtual_fs, AllowItem, EntrySends, NetworkPolicy, Origin, SecretValue};
 use mds_fetch::{Fetcher, SetupError};
 use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
@@ -19,7 +19,7 @@ use mds_runtime::refresh::{SystemClock, ValueError, Values};
 use mds_runtime::secrets::{https_origin, SecretError, SecretStore, MAX_SECRETS};
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
-use mds_runtime::trust::{give, Grant, PersonAtTerminal};
+use mds_runtime::trust::{give, Check, Grant, PersonAtTerminal};
 use rustls::pki_types::CertificateDer;
 
 mod support;
@@ -389,7 +389,15 @@ fn sending(url: &str) -> String {
 
 /// The publisher of `site`, whose sender trusts `api`. It has no look of its own.
 fn publisher(site: &Site, api: &Api, grant: Grant) -> Publisher {
-    let values = Values::open(Arc::clone(&site.folder), site.clock.clone(), api.sender()).unwrap();
+    publisher_with(site, api.sender(), grant)
+}
+
+fn publisher_with(
+    site: &Site,
+    sender: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
+    grant: Grant,
+) -> Publisher {
+    let values = Values::open(Arc::clone(&site.folder), site.clock.clone(), sender).unwrap();
     let host = Host {
         clock: site.clock.clone(),
         writer: site.writer.clone(),
@@ -1030,4 +1038,116 @@ fn an_answer_that_holds_the_value_is_not_used() {
         assert!(!said.contains(VALUE), "the value is said");
         program.stop();
     }
+}
+
+// ── What a secret opens ─────────────────────────────────────────────────────
+
+/// What the request of each entry of the page `page` sends now.
+fn records_of(site: &Site) -> Vec<EntrySends> {
+    let files = Files::new(site.folder.path(), site.clock.clone());
+    let entry = site.path("_templates/page.mds");
+    list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None).unwrap()
+}
+
+/// The records that the question of `mds allow` asks about now.
+fn asked(site: &Site) -> Vec<EntrySends> {
+    match Grant::stored(&site.folder).check(&records_of(site), 1) {
+        Check::Allowed => Vec::new(),
+        Check::Needs(records) => records,
+        Check::Refused(refused) => panic!("{refused}"),
+    }
+}
+
+fn entries(records: &[EntrySends]) -> Vec<&str> {
+    records.iter().map(|record| record.entry.as_str()).collect()
+}
+
+/// Say yes to exactly what the question asks about.
+fn answer_yes(site: &Site) {
+    let person = PersonAtTerminal::stated_by_the_caller();
+    give(&site.folder, person, &asked(site)).unwrap();
+}
+
+/// `u` asks `account`, with the secret `KEY` when `keyed`; `e` sends what `u` gives to
+/// `other`.
+fn passing_on(account: &Api, other: &Api, keyed: bool, with_e: bool) -> String {
+    let header = if keyed {
+        ", headers: {authorization: {secret: KEY, prefix: 'Bearer '}}"
+    } else {
+        ""
+    };
+    let (account, other) = (account.origin(), other.origin());
+    let (e, shown) = if with_e {
+        let e = format!("  e: {{url: '{other}/log/{{{{u.id}}}}'}}\n");
+        (e, "[{{e.id}}]")
+    } else {
+        (String::new(), "")
+    };
+    format!("---\ndata:\n  u: {{url: '{account}/me'{header}}}\n{e}---\n{{{{u.id}}}} {shown}\n")
+}
+
+/// A yes for a request that passes a value on does not cover it once a secret opens that
+/// value: the person is asked again. The other server gets nothing of it before that yes.
+#[test]
+fn a_secret_that_opens_a_value_of_an_allowed_request_asks_again() {
+    passes_a_value_on(false);
+}
+
+/// The same for a request that was not in the folder while the person said yes to the
+/// secret.
+#[test]
+fn a_request_that_was_away_for_the_yes_of_a_secret_is_asked_again() {
+    passes_a_value_on(true);
+}
+
+/// The person allows `e`, then `u` sends a secret; with `taken_out`, `e` is not there
+/// while they say yes to that.
+fn passes_a_value_on(taken_out: bool) {
+    let account = Api::scripted(|head| {
+        let keyed = head.to_lowercase().contains("authorization:");
+        let id = if keyed { MARKER } else { "open" };
+        answer(&format!("{{\"id\":\"{id}\"}}"))
+    });
+    let (other, world) = (Api::new(), World::new());
+    let site = Site::new(&world, "notes");
+    let opened = format!("/log/{}", MARKER.to_lowercase());
+    let passed_on = || {
+        let heads = other.server.heads();
+        heads.iter().filter(|head| head.contains(&opened)).count()
+    };
+    site.template("page", &passing_on(&account, &other, false, true));
+    answer_yes(&site);
+    set_for(&world, &account.origin(), VALUE);
+
+    site.template("page", &passing_on(&account, &other, true, !taken_out));
+    let expected: &[&str] = if taken_out { &["u"] } else { &["u", "e"] };
+    assert_eq!(entries(&asked(&site)), expected, "{taken_out}");
+    if taken_out {
+        answer_yes(&site);
+        site.template("page", &passing_on(&account, &other, true, true));
+        assert_eq!(entries(&asked(&site)), ["e"]);
+    } else {
+        // A yes for the request with the secret alone, as the question was before.
+        let person = PersonAtTerminal::stated_by_the_caller();
+        give(&site.folder, person, &asked(&site)[..1]).unwrap();
+    }
+
+    let roots = [account.root.clone(), other.root.clone()];
+    let sender = move |policy| Fetcher::new(policy, &roots);
+    let grant = Grant::stored(&site.folder);
+    let publisher = publisher_with(&site, sender, grant);
+    wait_until("the page does not wait for a yes", || {
+        shows(&site).contains("waits for a yes")
+    });
+    settle(&publisher);
+    assert_eq!(other.server.count(), 0, "{taken_out}: a request went");
+    drop(publisher);
+
+    // The control: the yes that the question asks for lets the value go.
+    answer_yes(&site);
+    let roots = [account.root.clone(), other.root.clone()];
+    let sender = move |policy| Fetcher::new(policy, &roots);
+    let publisher = publisher_with(&site, sender, Grant::stored(&site.folder));
+    wait_until("nothing was passed on", || passed_on() == 1);
+    drop(publisher);
 }

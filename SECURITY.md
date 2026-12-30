@@ -158,7 +158,8 @@ The compiler enforces several defense-in-depth controls:
     exact bytes only, so a server that returns the value in a changed form (for example
     base64 or percent encoding) is not detected.
   - A secret of a live page (`mds secret set NAME --for ORIGIN`) binds to one `https` origin too
-    and fills a header value only. A folder sends it only after a yes that names it. The value is
+    and fills a header value only. A folder sends it only after a yes that names it. A request that
+    takes a value from an answer that it opened needs a yes that names this too. The value is
     never a command argument, and no output shows it. It is in `secrets.json` of the state
     folder, not encrypted, so a program that runs as you can read it. On macOS and Linux, only
     your account can read the file.

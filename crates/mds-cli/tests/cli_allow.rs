@@ -659,3 +659,43 @@ mod at_a_terminal {
         }
     }
 }
+
+/// A yes for a request that passes a value on, then a secret opens that value: the
+/// question shows the request again and says why, also after the yes to the secret.
+#[test]
+fn a_request_that_a_new_secret_opens_a_value_of_is_shown_again() {
+    let home = Home::new();
+    let pages = |header: &str| {
+        format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{k.id}}}}'}}\n---\n{{{{u.id}}}}\n"
+        )
+    };
+    let records = |header: &str| {
+        home.template("pass", &pages(header));
+        let live = home.live();
+        let pages = scan(&home.notes(), &Default::default()).pages;
+        let mut listed = list_pages(live.path(), &pages, &Unguarded);
+        (live, listed.remove(0).sends.unwrap().records)
+    };
+    let person = || PersonAtTerminal::stated_by_the_caller();
+    let (live, plain) = records("");
+    give(&live, person(), &plain).unwrap();
+
+    let (live, keyed) = records(", headers: {x-key: {secret: KEY, prefix: ''}}");
+    let sender: Vec<_> = keyed.into_iter().filter(|one| one.entry == "k").collect();
+    give(&live, person(), &sender).unwrap();
+
+    let (code, text) = run(home.mds(&["allow", "notes"]));
+    assert_eq!(code, Some(2), "{text}");
+    assert!(
+        text.contains(
+            "    _templates/pass.mds, entry `u`: the request sends the address and the headers \
+             in the template, with a value from the entry `k` of `_templates/pass.mds` \
+             (https://a.test), which your secret `KEY` opens.\n      since your yes: a secret \
+             opens a value of it now\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("entry `k`:"), "{text}");
+}

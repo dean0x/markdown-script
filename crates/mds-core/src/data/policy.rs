@@ -532,8 +532,9 @@ impl NetworkPolicy {
     }
 
     /// Hold each request to a closed list: a request passes only when one record of the
-    /// list names its file, entry, origin and method, and each secret and source that it
-    /// sends, with the same fixed text when the record has its hashes
+    /// list names its file, entry, origin and method, each secret and source that it
+    /// sends, and each secret that opens a value of it, with the same fixed text when the
+    /// record has its hashes
     /// ([`EntrySends::covers`]). The core refuses each other request at the
     /// `closed-list` check before any send and before a stored response is used, and,
     /// before the hop is sent, a redirect hop to an origin that no such record of the

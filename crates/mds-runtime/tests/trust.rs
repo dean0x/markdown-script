@@ -1268,3 +1268,103 @@ fn another_secret_header_prefix_or_origin_needs_a_new_yes() {
         assert_eq!(needs(check(&folder, &other)).len(), 1);
     }
 }
+
+/// `u` and `w` send the secret that is named for them, if one is; `v` takes a value of
+/// `u`, and `e` takes one of `v` and one of `w`.
+fn chain(u: Option<&str>, w: Option<&str>) -> Vec<EntrySends> {
+    let header = |secret: Option<&str>| match secret {
+        Some(name) => format!(", headers: {{x-key: {{secret: {name}, prefix: ''}}}}"),
+        None => String::new(),
+    };
+    let (u, w) = (header(u), header(w));
+    list(&page(&format!(
+        "---\ndata:\n  u: {{url: 'https://a.test/u'{u}}}\n  w: {{url: 'https://a.test/w'{w}}}\n  \
+         v: {{url: 'https://b.test/v?i={{{{u.id}}}}'}}\n  e: {{url: \
+         'https://c.test/e?i={{{{v.id}}}}&j={{{{w.id}}}}'}}\n---\n{{{{e}}}}\n"
+    )))
+}
+
+fn entry_names(records: &[EntrySends]) -> Vec<&str> {
+    let mut names: Vec<&str> = records.iter().map(|record| record.entry.as_str()).collect();
+    names.sort_unstable();
+    names
+}
+
+/// Each request that a new secret opens a value of is asked again, through a chain of
+/// entries too, and once more for each other secret. A yes with a secret still covers the
+/// request with none.
+#[test]
+fn a_new_secret_asks_again_for_each_request_that_it_opens_a_value_of() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    yes(&folder, &chain(None, None));
+
+    let one = chain(Some("A"), None);
+    let asked = needs(check(&folder, &one));
+    assert_eq!(entry_names(&asked), ["e", "u", "v"]);
+    yes(&folder, &asked);
+    assert_eq!(check(&folder, &one), Check::Allowed);
+    // `u` has other text with no secret, so only the requests of the same text stay.
+    let mut passed_on = chain(None, None);
+    passed_on.retain(|record| record.entry == "v" || record.entry == "e");
+    assert_eq!(passed_on.len(), 2);
+    assert_eq!(check(&folder, &passed_on), Check::Allowed);
+
+    let two = chain(Some("A"), Some("B"));
+    let asked = needs(check(&folder, &two));
+    assert_eq!(entry_names(&asked), ["e", "w"]);
+    yes(&folder, &asked);
+    assert_eq!(check(&folder, &two), Check::Allowed);
+    let mut fewer = one;
+    fewer.retain(|record| record.entry != "w");
+    assert_eq!(fewer.len(), 3);
+    assert_eq!(check(&folder, &fewer), Check::Allowed);
+}
+
+/// The question says why it asks again: a secret opens a value of a request whose text is
+/// that of the yes.
+#[test]
+fn a_yes_of_the_same_text_says_that_a_secret_opens_a_value_now() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    yes(&folder, &chain(None, None));
+    let now = chain(Some("A"), None);
+    let stored = Grant::stored(&folder);
+    let since = |name: &str| {
+        let record = now.iter().find(|record| record.entry == name).unwrap();
+        stored.since_yes(record).map(|since| format!("{since:?}"))
+    };
+    for name in ["v", "e"] {
+        assert_eq!(since(name).as_deref(), Some("Opened"), "{name}");
+    }
+    assert_eq!(since("w"), None, "control: no secret opens it");
+    assert!(since("u").unwrap().starts_with("Text"), "{:?}", since("u"));
+}
+
+/// A run approves what the pages send at its start: a secret that a template gets after
+/// that does not open a value of one of those requests.
+#[test]
+fn a_run_does_not_cover_what_a_later_secret_opens() {
+    let items = ["https://a.test", "https://b.test", "https://c.test"].map(str::to_owned);
+    let run = run(&items, &chain(None, None));
+    let asked = needs(run.check(&chain(Some("A"), None), OWN));
+    assert_eq!(entry_names(&asked), ["e", "u", "v"]);
+}
+
+/// A yes file from before records named what opens a value holds no secret: it stays good
+/// for requests with none, and does not cover a value that a secret opens now.
+#[test]
+fn a_yes_file_that_names_no_opening_secret_stays_good_for_no_secret() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    yes(&folder, &chain(None, None));
+    let written = || fs::read_to_string(subfolder(&world).join("yes.json")).unwrap();
+    assert!(!written().contains("opened_by"), "an empty list is written");
+    assert_eq!(check(&folder, &chain(None, None)), Check::Allowed);
+    let now = chain(Some("A"), None);
+    yes(&folder, &needs(check(&folder, &now))[..1]);
+    assert_eq!(entry_names(&needs(check(&folder, &now))), ["e", "v"]);
+    yes(&folder, &needs(check(&folder, &now)));
+    assert!(written().contains("\"opened_by\""), "it is not kept");
+    assert_eq!(check(&folder, &now), Check::Allowed);
+}

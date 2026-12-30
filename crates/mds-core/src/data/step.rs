@@ -1271,7 +1271,12 @@ fn add_reader(
         listed.get(&(node.module.to_owned(), node.entry.name.clone()))
     };
     if let Some(sends) = sends {
-        let names = sends.secrets.iter().map(String::len).sum::<usize>();
+        let names = sends
+            .secrets
+            .iter()
+            .chain(&sends.opened_by)
+            .map(String::len)
+            .sum::<usize>();
         mem.charge(
             Part::Buffers,
             Some(

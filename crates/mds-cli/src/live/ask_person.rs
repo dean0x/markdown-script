@@ -333,6 +333,7 @@ pub(super) fn grant_of_run(items: &[AllowItem], listed: &[PageSends]) -> Result<
 fn changed(since: &SinceYes, now: &Origin) -> String {
     match since {
         SinceYes::Origin(was) => format!("was: {was}, now: {now}"),
+        SinceYes::Opened => "since your yes: a secret opens a value of it now".to_owned(),
         SinceYes::Text(parts) => {
             let names: Vec<&str> = parts
                 .iter()
@@ -380,7 +381,8 @@ fn sent(record: &EntrySends, page: &[EntrySends]) -> String {
     format!("{fixed}, with {}", all.join(", "))
 }
 
-/// The secrets of the entry that `value` comes from, each once.
+/// The secrets that open the entry that `value` comes from: those that it sends and those
+/// that open a value of it, each once.
 fn opened_by<'a>(value: &SentSource, page: &'a [EntrySends]) -> Vec<&'a str> {
     let SentSource::UrlEntry { module, entry, .. } = value else {
         return Vec::new();
@@ -388,7 +390,8 @@ fn opened_by<'a>(value: &SentSource, page: &'a [EntrySends]) -> Vec<&'a str> {
     let mut names: Vec<&str> = page
         .iter()
         .filter(|record| record.module == *module && record.entry == *entry)
-        .flat_map(|record| record.secrets.iter().map(String::as_str))
+        .flat_map(|record| record.secrets.iter().chain(&record.opened_by))
+        .map(String::as_str)
         .collect();
     names.sort_unstable();
     names.dedup();
