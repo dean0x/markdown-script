@@ -24,7 +24,7 @@ use mds_runtime::client::{self, AskError, AskLimits, Kind, PageAnswer, ShownPage
 use mds_runtime::folder::{Running, Setup, Status};
 use mds_runtime::publisher::{
     Answered, Guard, PageSpec, Publisher, Unanswered, LEASE_AFTER, MAX_DEMAND_COMPILES,
-    MAX_ON_DEMAND,
+    MAX_ON_DEMAND, MAX_QUEUED_REQUESTS,
 };
 use mds_runtime::refresh::{MAX_DEMAND_SENDS, WINDOW};
 use mds_runtime::snapshot::{Files, Waited};
@@ -651,6 +651,7 @@ fn the_limits_are_the_stated_numbers() {
     assert_eq!(MAX_DEMAND_COMPILES, 1);
     assert_eq!(FIRST_TEXT, Duration::from_secs(8));
     assert_eq!(MAX_ASKED, 8);
+    assert_eq!(MAX_QUEUED_REQUESTS, 256);
     assert_eq!(Limits::default().first_text, FIRST_TEXT);
 }
 
@@ -672,6 +673,43 @@ fn at_most_32_answers_are_there_and_the_oldest_without_a_reader_goes() {
     assert!(text.contains("said more"));
     assert!(!is_there(&publisher, &second), "the older one stays");
     assert!(is_there(&publisher, &fifth), "the newer one went");
+}
+
+/// A request that waits to be seen is no answer on demand, so the limit of the answers
+/// does not hold for it.
+#[test]
+fn readers_of_a_page_wait_to_be_seen_up_to_the_limit_of_the_queue() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("deploy", "a page\n");
+    let publisher = Arc::new(site.start_unlisted());
+    let (said, heard) = std::sync::mpsc::channel();
+    let readers: Vec<_> = (0..=MAX_QUEUED_REQUESTS)
+        .map(|_| {
+            let (publisher, said) = (Arc::clone(&publisher), said.clone());
+            thread::spawn(move || {
+                let got = publisher.ask_answer("deploy", &[], soon()).map(drop);
+                said.send(got).unwrap();
+            })
+        })
+        .collect();
+
+    // With no list of pages, only a reader that the queue refuses is answered.
+    let first = heard.recv_timeout(LIMIT).unwrap();
+    assert_eq!(first, Err(Unanswered::NoPlace));
+    let second = heard.recv_timeout(Duration::from_millis(500));
+    assert!(second.is_err(), "a second reader was answered: {second:?}");
+    publisher.set_pages(specs(&["deploy"]));
+    let got: Vec<_> = readers
+        .iter()
+        .skip(1)
+        .map(|_| heard.recv_timeout(LIMIT).unwrap())
+        .collect();
+
+    assert_eq!(got, vec![Ok(()); MAX_QUEUED_REQUESTS]);
+    for reader in readers {
+        reader.join().unwrap();
+    }
 }
 
 #[test]

@@ -451,12 +451,23 @@ impl Site {
         self.launch(&Permits::new(), writer, pages)
     }
 
+    /// A publisher with no list of pages yet: each reader waits for the first one.
+    pub fn start_unlisted(&self) -> Publisher {
+        self.launch_unlisted(&Permits::new(), self.writer.clone())
+    }
+
     fn launch(
         &self,
         permits: &Arc<Permits>,
         writer: Arc<dyn PageWriter>,
         pages: &[&str],
     ) -> Publisher {
+        let publisher = self.launch_unlisted(permits, writer);
+        publisher.set_pages(specs(pages));
+        publisher
+    }
+
+    fn launch_unlisted(&self, permits: &Arc<Permits>, writer: Arc<dyn PageWriter>) -> Publisher {
         let values = Values::open(Arc::clone(&self.folder), self.clock.clone(), |policy| {
             Fetcher::new(policy, &[])
         })
@@ -468,15 +479,13 @@ impl Site {
             permits: Arc::clone(permits),
             own_port: 1,
         };
-        let publisher = Publisher::launch(
+        Publisher::launch(
             Arc::clone(&self.folder),
             values,
             Grant::stored(&self.folder),
             host,
         )
-        .unwrap();
-        publisher.set_pages(specs(pages));
-        publisher
+        .unwrap()
     }
 }
 

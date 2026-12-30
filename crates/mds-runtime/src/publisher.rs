@@ -73,7 +73,7 @@ mod family;
 use self::demand::{Demand, Shelf, Wanted};
 use self::family::{AnswerOf, Asked, Family, Listing};
 
-pub use self::demand::{Answered, Unanswered, LEASE_AFTER, MAX_ON_DEMAND};
+pub use self::demand::{Answered, Unanswered, LEASE_AFTER, MAX_ON_DEMAND, MAX_QUEUED_REQUESTS};
 pub use crate::jobs::{Guard, Permits, MAX_COMPILES, MAX_COMPILES_OF_FOLDER, MAX_DEMAND_COMPILES};
 
 /// The error of a page whose compile ended the program.

@@ -24,6 +24,9 @@ use crate::store::DEMAND_MARK;
 
 /// The most answers on demand of one folder at one time.
 pub const MAX_ON_DEMAND: usize = 32;
+/// The most requests of readers that wait to be answered at one time: a request waits
+/// until the publisher sees it, or until the first list of the pages.
+pub const MAX_QUEUED_REQUESTS: usize = 256;
 /// How long an answer on demand stays after its last reader left.
 pub const LEASE_AFTER: Duration = Duration::from_secs(10);
 /// The longest name of a question that an error repeats.
@@ -114,7 +117,8 @@ impl Drop for Answered {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unanswered {
     NoSuchPage,
-    /// [`MAX_ON_DEMAND`] answers are there, each with a reader.
+    /// [`MAX_ON_DEMAND`] answers are there, each with a reader, or
+    /// [`MAX_QUEUED_REQUESTS`] requests wait.
     NoPlace,
     Stopped,
     /// The publisher did not answer in time.
@@ -134,7 +138,7 @@ enum Found {
 
 impl Core {
     pub(super) fn want(&mut self, wanted: Wanted) {
-        if self.shelf.wanted.len() >= MAX_ON_DEMAND {
+        if self.shelf.wanted.len() >= MAX_QUEUED_REQUESTS {
             // A reader that left needs no answer.
             let _ = wanted.reply.send(Err(Unanswered::NoPlace));
         } else {
