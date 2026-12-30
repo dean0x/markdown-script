@@ -1362,6 +1362,18 @@ impl Core {
                 .drive
                 .as_mut()
                 .is_some_and(|drive| drive.waiting.remove(&id) && drive.waiting.is_empty());
+            // The newest check of the value on the page is kept: when another value comes,
+            // the text stays as it is until the page is made again.
+            let used = match &mut page.basis {
+                Basis::Compiled(kept) => kept.used.iter_mut(),
+                Basis::List(listing) => listing.used.iter_mut(),
+                _ => [].iter_mut(),
+            };
+            for used in used.filter(|used| used.id == id) {
+                if let Some(given) = same_value(&self.values, self.rights.mark, used) {
+                    used.given = given;
+                }
+            }
             let uses = match &page.basis {
                 Basis::Missing(absent, _) => {
                     let missing = absent.iter().any(|value| value.id == id);
@@ -2044,6 +2056,12 @@ fn kept_value(values: &Values, mark: Mark, basis: &Basis, id: RequestId) -> Opti
         }),
         _ => None,
     }
+}
+
+/// What the newest check says of the value of `used`, while it is the same value.
+fn same_value(values: &Values, mark: Mark, used: &Used) -> Option<Given> {
+    let now = values.peek(mark, used.id, used.given.form).ok()??;
+    same(&now.response, &used.given.response).then_some(now)
 }
 
 /// The store has another answer of the value `id` than `given`.

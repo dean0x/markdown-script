@@ -5,6 +5,9 @@
 //! reference of a request is followed to the source of its value, also through other
 //! entries.
 
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+
 use super::decl::{BodyNode, BodyTemplate, HeaderSource, RequestTemplate, Source};
 use super::digest::Sha256;
 use super::graph::{Graph, Node};
@@ -13,7 +16,7 @@ use super::resolve::{self, Chain};
 use super::step::literal_origin;
 use super::url::Origin;
 use super::DataLabel;
-use crate::ask::Questions;
+use crate::ask::{ChoiceSource, Questions};
 use crate::evaluator::budget::{MemBudget, Part};
 use crate::scope::VarLayer;
 use crate::{FileSystem, MdsError};
@@ -46,10 +49,11 @@ pub enum SentSource {
 }
 
 /// The SHA-256 hashes of the fixed text of a request, one for each part: the text of its
-/// declaration as it is written, with its `{{…}}` references. A hash is never the text.
+/// declaration as it is written, with its `{{…}}` references, and which source each value
+/// comes from. A hash is never the text.
 ///
-/// This type is `#[non_exhaustive]`: obtain values from [`FixedText::new`] and the list
-/// functions.
+/// This type is `#[non_exhaustive]`: obtain values from [`FixedText::new`],
+/// [`FixedText::with_value_sources`] and the list functions.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixedText {
@@ -62,10 +66,15 @@ pub struct FixedText {
     pub headers: [u8; 32],
     /// The body.
     pub body: [u8; 32],
+    /// Which source each value comes from: for each question that the request itself uses
+    /// and that is not free text, a written list or the `from:` path and `each:`; and the
+    /// file or pages of each data entry that it refers to. `None` when there is neither.
+    pub value_sources: Option<[u8; 32]>,
 }
 
 impl FixedText {
-    /// Hashes that a host kept, as a record of the list functions gave them.
+    /// Hashes that a host kept, as a record of the list functions gave them, with none of
+    /// the value sources.
     #[must_use]
     pub fn new(address: [u8; 32], query: [u8; 32], headers: [u8; 32], body: [u8; 32]) -> Self {
         Self {
@@ -73,6 +82,16 @@ impl FixedText {
             query,
             headers,
             body,
+            value_sources: None,
+        }
+    }
+
+    /// The same hashes with the hash of the value sources.
+    #[must_use]
+    pub fn with_value_sources(self, value_sources: [u8; 32]) -> Self {
+        Self {
+            value_sources: Some(value_sources),
+            ..self
         }
     }
 
@@ -102,6 +121,7 @@ impl FixedText {
                 }
             }
             .end(),
+            value_sources: None,
         }
     }
 }
@@ -295,6 +315,10 @@ pub(crate) struct Scope<'a, 'g> {
     pub(crate) fs: &'a dyn FileSystem,
 }
 
+/// Each data file and page collection entry that a request itself refers to, by name, with
+/// its file, or its declaring file and pages.
+type DataEntries<'g> = BTreeMap<&'g str, (Option<&'g str>, String)>;
+
 /// What the URL entry of `node` sends. `None` when the source of a value is not known.
 /// The bytes of the record are charged as temporaries.
 pub(crate) fn entry_sends<'g>(
@@ -304,6 +328,9 @@ pub(crate) fn entry_sends<'g>(
     mem: &mut MemBudget,
 ) -> Result<Option<EntrySends>, MdsError> {
     let origin = literal_origin(&template.url, mem)?;
+    // Where the choices of each question that the request itself uses come from, by name.
+    let mut chosen = BTreeMap::new();
+    let mut data = DataEntries::new();
     let mut sends = EntrySends::new(node.module, &node.entry.name, origin, template.method)
         .with_fixed_text(FixedText::of(template));
     charge(
@@ -339,6 +366,14 @@ pub(crate) fn entry_sends<'g>(
                     free: questions.is_free(name),
                 };
                 push(&mut sends.sources, question, name.len(), mem)?;
+                // An entry that the request takes a value from has its own record, and
+                // that record asks for its questions.
+                if next == 1 && !chosen.contains_key(name) {
+                    if let Some(source) = questions.choice_source(name) {
+                        charge(mem, size_of::<(&str, ChoiceSource<'_>)>() + name.len())?;
+                        chosen.insert(name, source);
+                    }
+                }
                 let Some(from) = from else { continue };
                 root = from;
             }
@@ -372,6 +407,10 @@ pub(crate) fn entry_sends<'g>(
                     };
                     let (key, _) = resolve::canonical_file(scope.fs, other.dir, written, label)?;
                     let path = crate::source_path::display_path_for(scope.fs, &key);
+                    // An entry that the request takes a value from has its own record.
+                    if next == 1 {
+                        note(&mut data, &other.entry.name, None, &path, mem)?;
+                    }
                     let bytes = path.len();
                     push(
                         &mut sends.sources,
@@ -381,6 +420,9 @@ pub(crate) fn entry_sends<'g>(
                     )?;
                 }
                 Source::Collection { pages, .. } => {
+                    if next == 1 {
+                        note(&mut data, &other.entry.name, Some(other.module), pages, mem)?;
+                    }
                     let bytes = other.module.len() + pages.len();
                     let value = SentSource::Pages {
                         module: other.module.into(),
@@ -407,7 +449,58 @@ pub(crate) fn entry_sends<'g>(
             }
         }
     }
+    if let Some(hash) = value_sources_hash(&chosen, &data) {
+        sends.fixed_text = sends.fixed_text.map(|fixed| fixed.with_value_sources(hash));
+    }
     Ok(Some(sends))
+}
+
+/// Note the data entry `name` once, with its file, or its declaring file and pages.
+fn note<'g>(
+    data: &mut DataEntries<'g>,
+    name: &'g str,
+    module: Option<&'g str>,
+    text: &str,
+    mem: &mut MemBudget,
+) -> Result<(), MdsError> {
+    if let Entry::Vacant(slot) = data.entry(name) {
+        charge(mem, size_of::<(&str, Option<&str>, String)>() + text.len())?;
+        slot.insert((module, text.to_owned()));
+    }
+    Ok(())
+}
+
+/// The hash of the kind of source of each question of `chosen` and of the source of each
+/// entry of `data`. `None` when there is neither.
+fn value_sources_hash(
+    chosen: &BTreeMap<&str, ChoiceSource<'_>>,
+    data: &DataEntries<'_>,
+) -> Option<[u8; 32]> {
+    if chosen.is_empty() && data.is_empty() {
+        return None;
+    }
+    let mut hashed = Hashed::part(b"mds fixed value sources 1\0").count(chosen.len());
+    for (name, source) in chosen {
+        hashed = hashed.text(name);
+        hashed = match source {
+            ChoiceSource::List => hashed.tag(0),
+            ChoiceSource::From { path, each: None } => hashed.tag(1).text(path).tag(0),
+            ChoiceSource::From {
+                path,
+                each: Some(each),
+            } => hashed.tag(1).text(path).tag(1).text(each),
+        };
+    }
+    hashed = hashed.count(data.len());
+    for (name, (module, text)) in data {
+        hashed = hashed.text(name);
+        hashed = match module {
+            None => hashed.tag(0),
+            Some(module) => hashed.tag(1).text(module),
+        }
+        .text(text);
+    }
+    Some(hashed.end())
 }
 
 fn push(
@@ -450,6 +543,16 @@ mod tests {
         add(&mut list, record(2, "C"));
         let secrets: Vec<&[String]> = list.iter().map(|sends| &sends.secrets[..]).collect();
         assert_eq!(secrets, [&["A", "B"][..], &["C"][..]]);
+
+        // Other value sources are other fixed text too.
+        let mut list = Vec::new();
+        let fixed = FixedText::new([1; 32], [0; 32], [0; 32], [0; 32]);
+        let chosen =
+            |byte: u8| record(1, "A").with_fixed_text(fixed.with_value_sources([byte; 32]));
+        for one in [record(1, "A"), chosen(1), chosen(2), chosen(1)] {
+            add(&mut list, one);
+        }
+        assert_eq!(list, [record(1, "A"), chosen(1), chosen(2)]);
     }
 
     /// A name that the graph accepts as a frontmatter value, but that no file of the

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-12-31
+
+Live pages: a changed source no longer shows as a source with no answer, and a yes says more exactly what a request sends.
+
+### Before you upgrade
+
+- A folder can ask for your yes one time more. This occurs when a request sends a value of a local data file or uses a question with a list or `from:`. Until you run `mds allow`, its page says that it waits.
+- After the upgrade, press Ctrl-C in each window that runs `mds start`, and start it again. For a folder that starts by itself, run `mds start <folder> --autostart` again.
+
+### Changed
+
+- A yes now names which source each value of a request comes from: the file of a data entry, and the list or the `from:` path of a question. `mds` asks again when a page sends other data than you allowed. See [what a yes covers](docs/runtime.md#what-a-yes-covers).
+- For Rust hosts: `FixedText` has the field `value_sources` and the builder `with_value_sources`. A host that keeps the hashes of its records must keep this one too.
+
+### Fixed
+
+- A live page no longer first says that a source gives no answer when the source gives a new value after an equal answer, when it comes back, or while a second source is slow.
+- The question of `mds allow` and `mds start` names each address that you allowed before and that can get a new answer.
+
 ## [0.15.0] — 2026-12-30
 
 Start `mds` once for a folder. Then each program that reads the Markdown files of this folder gets fresh facts.
@@ -2743,7 +2762,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/dean0x/markdown-script/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/dean0x/markdown-script/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/dean0x/markdown-script/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/dean0x/markdown-script/compare/v0.13.0...v0.13.1

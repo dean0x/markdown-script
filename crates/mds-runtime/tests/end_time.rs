@@ -1,15 +1,17 @@
 //! What a live page is at a given time: its state, its end time, its day and its version.
 //! All functions are pure: the tests give each time.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mds::{BadAnswer, CheckedUrl, CompiledOutput, Date, OnFault, TransportFailure};
 use mds_runtime::page::{
     new_day_at, Broken, Compiled, Good, Held, PageValue, Refused, Source, State,
 };
+use mds_runtime::publisher::Publisher;
 use mds_runtime::refresh::{Clock as _, Fault, ValueError};
+use mds_runtime::snapshot::Waited;
 
 mod support;
 use support::live::page;
@@ -706,6 +708,157 @@ fn an_unchanged_answer_gives_a_new_end_with_no_compile() {
     settle(&publisher);
 
     assert_eq!(site.checks.of("p"), compiles);
+}
+
+/// The pages of the next tests: one shows the value `a`, the other decides by it.
+fn shows_and_decides(site: &Site, data: &[(&str, String, &str)]) {
+    site.template("shows", &network(data, "value {{a.id}}"));
+    let body = "@if a.id == \"1\":\nopen\n@end\nvalue {{a.id}}";
+    site.template("decides", &network(data, body));
+    site.allow(&["shows", "decides"]);
+}
+
+/// Let `seconds` pass, in which `a` gets another value, and hold both pages while they
+/// are made again. Until then the file and a reader have the text of before; the next text
+/// of each is the new one.
+#[track_caller]
+fn the_next_text_has_the_new_value(site: &Site, publisher: &Publisher, seconds: u64) {
+    let pages = ["shows", "decides"];
+    let before = pages.map(|page| {
+        let snapshot = publisher.published().snapshot();
+        let shown = snapshot.page(page).unwrap().shown.clone().unwrap();
+        (site.writer.calls(page).len(), shown)
+    });
+    let holds = pages.map(|page| site.checks.hold(page));
+    site.clock.pass(seconds);
+    publisher.wake();
+    for (at, page) in pages.into_iter().enumerate() {
+        holds[at].entered();
+        let (_, old) = &before[at];
+        assert_eq!(site.writer.file(page).unwrap(), &*old.text, "{page}");
+        let waited = publisher.published().wait(
+            page,
+            Some(&old.version),
+            Instant::now() + Duration::from_millis(50),
+        );
+        assert!(matches!(waited, Waited::Same), "{page}: {waited:?}");
+    }
+    holds.iter().for_each(|held| held.open());
+    for (at, page) in pages.into_iter().enumerate() {
+        site.writer.wait_for(page, "value 2");
+        let (calls, _) = before[at];
+        for text in &site.writer.calls(page)[calls..] {
+            assert!(text.contains("value 2"), "{page}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_new_value_after_an_equal_answer_is_the_next_text_of_its_page() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let server = telling(&value);
+    let site = Site::new(&world, "docs");
+    shows_and_decides(&site, &[("a", server.url("/a"), "1m")]);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+    // The same answer gives a new end, with no compile.
+    pass(&site, &publisher, 50);
+    site.writer
+        .wait_for("decides", "Valid until 2030-03-17T17:48:30Z");
+    settle(&publisher);
+
+    // After the end that the compile gave, and before the newest one.
+    *value.lock().unwrap() = "2".to_owned();
+    the_next_text_has_the_new_value(&site, &publisher, 50);
+}
+
+#[test]
+fn a_source_that_comes_back_with_a_new_value_changes_the_page_one_time() {
+    let world = World::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let back = Arc::new(AtomicBool::new(false));
+    let (counted, answers) = (Arc::clone(&count), Arc::clone(&back));
+    let server = Server::scripted(move |_| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            json("1")
+        } else if answers.load(Ordering::SeqCst) {
+            json("2")
+        } else {
+            reply("500 Internal Server Error", &[], "")
+        }
+    });
+    let site = Site::new(&world, "docs");
+    shows_and_decides(&site, &[("a", server.url("/a"), "1m")]);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+    pass(&site, &publisher, 50);
+    server.wait_for(2);
+    settle(&publisher);
+    pass(&site, &publisher, 11);
+    site.writer.wait_for("shows", "OLD:");
+    site.writer.wait_for("decides", "No answer now.");
+    settle(&publisher);
+
+    back.store(true, Ordering::SeqCst);
+    the_next_text_has_the_new_value(&site, &publisher, 600);
+}
+
+#[test]
+fn a_page_keeps_its_good_text_while_a_slow_source_takes_the_new_value() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let server = telling(&value);
+    let gate = Gate::default();
+    let held = gate.clone();
+    let slow = Server::scripted(move |head| {
+        if head.contains("of=2") {
+            held.pass();
+        }
+        json("b")
+    });
+    let site = Site::new(&world, "docs");
+    let data = [
+        ("a", server.url("/a"), "1m"),
+        ("b", slow.url("/b?of={{a.id}}"), "1h"),
+    ];
+    shows_and_decides(&site, &data);
+    for page in ["shows", "decides"] {
+        let text = std::fs::read_to_string(site.path(&format!("_templates/{page}.mds"))).unwrap();
+        site.template(page, &format!("{text}\n{{{{b.id}}}}"));
+    }
+    site.allow(&["shows", "decides"]);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+    pass(&site, &publisher, 50);
+    site.writer
+        .wait_for("decides", "Valid until 2030-03-17T17:48:30Z");
+    settle(&publisher);
+    let before = ["shows", "decides"].map(|page| site.writer.file(page).unwrap());
+
+    *value.lock().unwrap() = "2".to_owned();
+    site.clock.pass(50);
+    publisher.wake();
+    slow.wait_for(2);
+
+    for (page, before) in ["shows", "decides"].into_iter().zip(before) {
+        assert_eq!(site.writer.file(page).unwrap(), before, "{page}");
+    }
+    pass(&site, &publisher, 11);
+    // The end of its last check still ends the text, as the file says.
+    for (page, part) in [("shows", "OLD:"), ("decides", "No answer now.")] {
+        let ended = site.writer.file(page).unwrap();
+        assert!(ended.contains(part), "{page}: {ended}");
+    }
+    gate.open();
+    site.writer.wait_for("shows", "value 2");
+    site.writer.wait_for("decides", "value 2");
 }
 
 #[test]

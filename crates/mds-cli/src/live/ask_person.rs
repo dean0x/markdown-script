@@ -224,6 +224,7 @@ impl Review {
             ),
         };
         ewriteln!("{} has {}", safe_inline(folder.name()), safe_inline(what));
+        let seen = self.records();
         for origin in origins {
             ewriteln!("  {}{}", safe_inline(origin), safe_inline(place(origin)));
             let mut shown: Vec<(&str, &EntrySends)> = Vec::new();
@@ -248,6 +249,9 @@ impl Review {
                 if let Some(since) = stored.since_yes(&asked.record) {
                     ewriteln!("      {}", safe_inline(changed(&since, origin)));
                 }
+                for line in goes_on(stored, &asked.record, &seen) {
+                    ewriteln!("      {}", safe_inline(line));
+                }
             }
         }
         let before = if had_a_yes {
@@ -260,6 +264,30 @@ impl Review {
             safe_inline(before)
         );
     }
+}
+
+/// A line for each request that was allowed before, stays allowed with a yes to `seen`
+/// and takes a value from the entry of `asked`, also through other entries: its address
+/// can get a value of the new answer. A request of a page that gives no list now counts.
+fn goes_on(stored: &Grant, asked: &EntrySends, seen: &[EntrySends]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for record in stored.kept_takers(asked, seen) {
+        let from = if record.module == asked.module {
+            String::new()
+        } else {
+            format!(" from `{}`", record.module)
+        };
+        let line = format!(
+            "A value that comes from its answer can also go to {} (entry `{}`{from}), which \
+             you allowed before.",
+            record.origin, record.entry
+        );
+        // One entry can have several stored requests.
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// The yes of a run with a list of addresses, and a line for each page that the list does
@@ -317,9 +345,13 @@ fn changed(since: &SinceYes, now: &Origin) -> String {
                     TextPart::Query => "the query",
                     TextPart::Headers => "the headers",
                     TextPart::Body => "the body",
+                    TextPart::ValueSources => "which source a value comes from",
                 })
                 .collect();
             format!("changed since your yes: {}", names.join(", "))
+        }
+        SinceYes::SourcesNotNamed => {
+            "not in your yes: which source each value comes from".to_owned()
         }
     }
 }
@@ -466,10 +498,16 @@ mod tests {
             TextPart::Query,
             TextPart::Headers,
             TextPart::Body,
+            TextPart::ValueSources,
         ]);
         assert_eq!(
             changed(&parts, &origin("new.test")),
-            "changed since your yes: the address, the query, the headers, the body"
+            "changed since your yes: the address, the query, the headers, the body, which \
+             source a value comes from"
+        );
+        assert_eq!(
+            changed(&SinceYes::SourcesNotNamed, &origin("new.test")),
+            "not in your yes: which source each value comes from"
         );
         assert_eq!(
             changed(&SinceYes::Origin(origin("old.test")), &origin("new.test")),

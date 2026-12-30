@@ -185,6 +185,18 @@ impl AskQuestion {
     }
 }
 
+/// Where the choices of a question come from.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum ChoiceSource<'a> {
+    /// A list that the header writes.
+    List,
+    /// The `from:` path as it is written, and `each:`.
+    From {
+        path: &'a str,
+        each: Option<&'a str>,
+    },
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Questions<'a> {
     rules: &'a Mapping,
@@ -205,6 +217,19 @@ impl<'a> Questions<'a> {
 
     pub(crate) fn source(self, name: &str) -> Option<Option<&'a str>> {
         Some(source_path(self.rules.get(name)?).map(root))
+    }
+
+    /// Where the choices of a question come from. `None` for free text.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn choice_source(self, name: &str) -> Option<ChoiceSource<'a>> {
+        let rule = self.rules.get(name)?;
+        match source_path(rule) {
+            Some(path) => Some(ChoiceSource::From {
+                path,
+                each: rule.get("each").and_then(Value::as_str),
+            }),
+            None => rule.as_sequence().map(|_| ChoiceSource::List),
+        }
     }
 
     /// The question has no choice list and no `from:`, so the reader writes the answer.

@@ -137,6 +137,8 @@ pub enum TextPart {
     Query,
     Headers,
     Body,
+    /// Which source a value comes from.
+    ValueSources,
 }
 
 /// How a record differs from the stored yes of its entry.
@@ -146,6 +148,9 @@ pub enum SinceYes {
     Origin(Origin),
     /// The yes was for this origin, with other text in these parts.
     Text(Vec<TextPart>),
+    /// The yes was for this origin and the same text, and does not name which source
+    /// each value comes from.
+    SourcesNotNamed,
 }
 
 /// Why a yes was not changed.
@@ -278,14 +283,37 @@ impl Grant {
             .peekable();
         let other = of_entry.peek()?.origin.clone();
         // Of several yes of the origin, the one that is nearest says what changed.
-        let parts = of_entry
+        let nearest = of_entry
             .filter(|yes| yes.origin == record.origin)
-            .map(|yes| other_parts(yes.fixed_text, record.fixed_text))
-            .min_by_key(Vec::len);
-        match parts {
+            .map(|yes| {
+                (
+                    other_parts(yes.fixed_text, record.fixed_text),
+                    names_no_source(yes.fixed_text, record.fixed_text),
+                )
+            })
+            .min_by_key(|(parts, not_named)| (parts.len(), *not_named));
+        match nearest {
             None => Some(SinceYes::Origin(other)),
-            Some(parts) => (!parts.is_empty()).then_some(SinceYes::Text(parts)),
+            Some((parts, not_named)) if parts.is_empty() => {
+                not_named.then_some(SinceYes::SourcesNotNamed)
+            }
+            Some((parts, _)) => Some(SinceYes::Text(parts)),
         }
+    }
+
+    /// The stored records that take a value from the entry of `asked` and that [`give`]
+    /// keeps when it gets `seen`: their addresses can get a value of its new answer.
+    #[must_use]
+    pub fn kept_takers(&self, asked: &EntrySends, seen: &[EntrySends]) -> Vec<EntrySends> {
+        let takes = |record: &EntrySends| {
+            record.sources.iter().any(|source| {
+                matches!(source, SentSource::UrlEntry { module, entry, .. }
+                    if *module == asked.module && *entry == asked.entry)
+            })
+        };
+        let mut kept = after_yes(self.records.clone(), seen);
+        kept.retain(|record| takes(record) && self.records.contains(record));
+        kept
     }
 
     /// The yes of one run with `--allow-net`: the records of the start list `start`
@@ -421,7 +449,7 @@ pub fn give(
         return Err(TrustError::Changed);
     }
     // A yes that can not be read now is not replaced: its records would be lost.
-    let mut records = read_yes(folder)
+    let records = read_yes(folder)
         .map_err(|e| StateError::State(safe_inline(io_cause(&e))))?
         .unwrap_or_default();
     // A secret of an entry that a record takes a value from can be in either list.
@@ -429,6 +457,26 @@ pub fn give(
     if let Some(refused) = seen.iter().find_map(|record| never(record, &both)) {
         return Err(TrustError::Refused(refused));
     }
+    let records = after_yes(records, seen);
+    if records.len() > MAX_RECORDS {
+        return Err(too_many_records());
+    }
+    let mut origins: Vec<&Origin> = Vec::new();
+    for record in &records {
+        if !origins.contains(&&record.origin) {
+            if origins.len() == MAX_ORIGINS {
+                return Err(too_many_origins());
+            }
+            origins.push(&record.origin);
+        }
+    }
+    write_yes(folder, &records)
+}
+
+/// The records of a yes `records` after a yes to `seen`. An entry that `seen` holds keeps
+/// only a record of an origin, method and fixed text of `seen`, and a record that one of
+/// `seen` covers gives its place to it.
+fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySends> {
     let same_entry = |a: &EntrySends, b: &EntrySends| a.module == b.module && a.entry == b.entry;
     records.retain(|old| {
         let mut named = seen.iter().filter(|new| same_entry(old, new)).peekable();
@@ -445,19 +493,7 @@ pub fn give(
             records.push(new.clone());
         }
     }
-    if records.len() > MAX_RECORDS {
-        return Err(too_many_records());
-    }
-    let mut origins: Vec<&Origin> = Vec::new();
-    for record in &records {
-        if !origins.contains(&&record.origin) {
-            if origins.len() == MAX_ORIGINS {
-                return Err(too_many_origins());
-            }
-            origins.push(&record.origin);
-        }
-    }
-    write_yes(folder, &records)
+    records
 }
 
 /// Remove the yes of `folder`.
@@ -494,10 +530,21 @@ fn other_parts(yes: Option<FixedText>, record: Option<FixedText>) -> Vec<TextPar
         (TextPart::Query, yes.query != record.query),
         (TextPart::Headers, yes.headers != record.headers),
         (TextPart::Body, yes.body != record.body),
+        (
+            TextPart::ValueSources,
+            // A yes with none names no source: see `names_no_source`.
+            yes.value_sources.is_some() && yes.value_sources != record.value_sources,
+        ),
     ]
     .into_iter()
     .filter_map(|(part, other)| other.then_some(part))
     .collect()
+}
+
+/// The yes names no value source and the record has some.
+fn names_no_source(yes: Option<FixedText>, record: Option<FixedText>) -> bool {
+    yes.zip(record)
+        .is_some_and(|(yes, record)| yes.value_sources.is_none() && record.value_sources.is_some())
 }
 
 /// The question whose free answer `record` takes.
@@ -571,6 +618,9 @@ struct StoredText {
     query: String,
     headers: String,
     body: String,
+    /// Not written for a request with no value sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value_sources: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -713,6 +763,7 @@ fn stored(record: &EntrySends) -> Option<StoredRecord> {
             query: hex(&fixed.query),
             headers: hex(&fixed.headers),
             body: hex(&fixed.body),
+            value_sources: fixed.value_sources.as_ref().map(hex),
         },
     })
 }
@@ -745,12 +796,15 @@ fn loaded(record: StoredRecord) -> Option<EntrySends> {
         })
         .collect::<Option<_>>()?;
     let text = record.fixed_text;
-    let fixed = FixedText::new(
+    let mut fixed = FixedText::new(
         unhex(&text.address)?,
         unhex(&text.query)?,
         unhex(&text.headers)?,
         unhex(&text.body)?,
     );
+    if let Some(value_sources) = &text.value_sources {
+        fixed = fixed.with_value_sources(unhex(value_sources)?);
+    }
     Some(
         EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)
             .with_secrets(record.secrets)
