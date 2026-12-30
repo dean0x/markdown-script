@@ -238,6 +238,7 @@ fn view(name: &str, text: &str) -> PageView {
             revision: 7,
         }),
         error: None,
+        no_file: None,
         of_list: None,
         asks: None,
     }
@@ -575,6 +576,7 @@ fn a_page_that_was_never_written_has_no_text() {
             name: "a".to_owned(),
             shown: None,
             error: Some("why".to_owned()),
+            no_file: None,
             of_list: None,
             asks: None,
         }],

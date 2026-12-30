@@ -999,7 +999,7 @@ fn answered_page(
 }
 
 pub(crate) fn of_view(view: &PageView) -> PageAnswer {
-    let shown = view.shown.as_ref().map(|shown| {
+    let shown = view.told().map(|shown| {
         let state = Kind::of(&shown.state);
         let asks = view.asks.as_deref();
         let asks = asks.filter(|_| matches!(state, Kind::NeedsValue | Kind::Left));

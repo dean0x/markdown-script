@@ -722,3 +722,15 @@ fn an_error_status_is_a_value_with_the_envelope_and_no_answer_without_it() {
     });
     stopped(&home, start);
 }
+
+/// A page that can never have a text says why, and does not ask for a second read.
+#[test]
+fn a_page_that_can_never_have_a_text_says_why() {
+    let home = Home::new();
+    home.template("chat", "@message system:\nhi\n@end\n");
+    let start = started(&home);
+    let errors = refused(&home, &["notes/chat.md"], 1);
+    assert!(errors.contains("`@message`"), "{errors}");
+    assert!(!errors.contains("Read it again"), "{errors}");
+    stopped(&home, start);
+}

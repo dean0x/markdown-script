@@ -351,6 +351,8 @@ struct Page {
     /// For a page with questions: what a reader that must answer is told.
     asks: Option<Arc<Asks>>,
     shown: Option<Shown>,
+    /// Of a page with no file that can never have a text: what its readers get.
+    no_file: Option<Shown>,
     /// A secret opened a value of the shown text.
     opened_shown: bool,
     error: Option<String>,
@@ -411,6 +413,7 @@ impl Page {
             state: None,
             asks: None,
             shown: None,
+            no_file: None,
             opened_shown: false,
             error: None,
             unsaid: None,
@@ -453,6 +456,7 @@ impl Page {
         PageView {
             name: name.to_owned(),
             shown: self.shown.clone(),
+            no_file: self.no_file.clone(),
             // An error that the page had stays before the fault of a compile.
             error: self
                 .refused
@@ -1752,23 +1756,33 @@ impl Core {
             return;
         };
         let Some(state) = state else { return };
+        let revision = self.revision;
+        page.no_file = None;
         let state = match state {
             Ok(state) => state,
             Err(refused) => {
                 page.error = Some(safe_inline(&refused));
-                // A page that was never written gets no file. An answer on demand has
-                // none, and says why.
-                if page.shown.is_none() && page.demand.is_none() && !self.host.writer.holds(name) {
-                    (page.state, page.next, page.retry) = (None, None, None);
-                    return self.show(name);
-                }
-                fixed(
+                let broken = fixed(
                     match refused {
                         Refused::Messages => "mds::live_messages",
                         Refused::Forever { .. } => "mds::live_forever",
                     },
                     now,
-                )
+                );
+                // A page that was never written gets no file. An answer on demand has
+                // none, and says why.
+                if page.shown.is_none() && page.demand.is_none() && !self.host.writer.holds(name) {
+                    page.no_file = Some(Shown {
+                        text: page_text(&broken, &page.template).into(),
+                        version: broken.version(),
+                        end: None,
+                        state: broken,
+                        revision,
+                    });
+                    (page.state, page.next, page.retry) = (None, None, None);
+                    return self.show(name);
+                }
+                broken
             }
         };
         let state = keep_since(page.state.as_ref(), state);

@@ -637,6 +637,9 @@ pub struct PageView {
     pub name: String,
     /// `None`: the page was never written.
     pub shown: Option<Shown>,
+    /// What a reader gets of a page that has no file because it can never have a text:
+    /// why, and a version that a wait can have seen. For status it was never written.
+    pub no_file: Option<Shown>,
     /// Why the page is not current, for status. It holds no page text.
     pub error: Option<String>,
     /// For the page of one answer: the page with the list of its question.
@@ -648,8 +651,12 @@ pub struct PageView {
 
 impl PageView {
     #[must_use]
+    pub(crate) fn told(&self) -> Option<&Shown> {
+        self.shown.as_ref().or(self.no_file.as_ref())
+    }
+
     pub fn version(&self) -> Option<&str> {
-        self.shown.as_ref().map(|shown| shown.version.as_str())
+        self.told().map(|shown| shown.version.as_str())
     }
 }
 

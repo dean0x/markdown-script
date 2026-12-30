@@ -1292,3 +1292,83 @@ fn the_end_of_a_text_is_a_state_of_its_own() {
         assert_eq!(again.version, good.version, "{with_program}");
     }
 }
+
+/// A page that can never have a text has no file. A reader hears why at once, a wait that
+/// saw this holds, and it ends when the template is repaired.
+#[test]
+fn a_page_that_can_never_have_a_text_says_why_at_once() {
+    let server = Server::scripted(|_| {
+        reply(
+            "200 OK",
+            &[("content-type", "application/json")],
+            r#"{"id":"1"}"#,
+        )
+    });
+    let message = "@message system:\nhi\n@end\n".to_owned();
+    let forever = format!(
+        "---\ndata:\n  v: {{url: '{}', cache: forever}}\n---\n@if v.id == \"1\":\nid\n@end\n",
+        server.url("/d")
+    );
+    let cases = [(&message, "`@message`"), (&forever, "forever")];
+    for with_program in [false, true] {
+        for (template, reason) in cases {
+            let live = folder(&[("deploy", template)]);
+            allow(&live, "deploy");
+            let program = with_program.then(|| running(&live));
+            let limits = ReadLimits {
+                first_text: Duration::from_secs(8),
+                ask: AskLimits::default(),
+            };
+            let (var, clock) = (variables(&live.world), live.clock.clone());
+            let library = Engine::open_from(var, clock, live.folder.path(), limits).unwrap();
+
+            let error = fails(&library, "deploy", &[]);
+            assert_eq!(
+                error.code(),
+                "mds::live_template",
+                "{with_program}: {error}"
+            );
+            let ReadError::Template { why, .. } = &error else {
+                panic!("{error:?}");
+            };
+            assert!(why.as_deref().unwrap().contains(reason), "{why:?}");
+            let seen = error.version().expect("a version").to_owned();
+            assert!(live.read("deploy.md").is_none(), "a file was made");
+            let held = library.wait("deploy", &[], Some(&seen), Duration::from_secs(1));
+            assert_eq!(held.unwrap(), None, "{with_program}");
+
+            let repaired = thread::scope(|scope| {
+                let waiting = scope.spawn(|| library.wait("deploy", &[], Some(&seen), MINUTE));
+                thread::sleep(Duration::from_millis(300));
+                live.template("deploy", "repaired\n");
+                // The clock stands: it passes, so the next look comes.
+                live.clock.pass(120);
+                if let Some(program) = &program {
+                    assert!(program.look_now(LIMIT), "the look did not end");
+                }
+                waiting.join().unwrap()
+            });
+            let repaired = repaired.unwrap().expect(reason);
+            assert!(repaired.text.contains("repaired"), "{}", repaired.text);
+        }
+    }
+}
+
+/// The control of the refusal above: a first answer that is slow is waited for.
+#[test]
+fn a_slow_first_answer_is_waited_for() {
+    for with_program in [false, true] {
+        let (server, gate) = held_source();
+        let live = folder(&[("deploy", &fetching(&server.url("/d")))]);
+        allow(&live, "deploy");
+        let _program = with_program.then(|| running(&live));
+        let library = engine(&live);
+        let got = thread::scope(|scope| {
+            let reading = scope.spawn(|| library.read("deploy", &[]));
+            thread::sleep(Duration::from_secs(1));
+            gate.open();
+            reading.join().unwrap()
+        });
+        assert!(got.unwrap().text.contains("id 1"), "{with_program}");
+    }
+}
