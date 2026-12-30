@@ -19,7 +19,7 @@ use std::fmt;
 use std::io::Read as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mds::{BadAnswer, CacheRule, DeclaredCache, RequestId, Response, MAX_RESPONSE_BYTES};
+use mds::{BadAnswer, CacheRule, DeclaredCache, Origin, RequestId, Response, MAX_RESPONSE_BYTES};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{read_private, Dir, LiveFolder, StateError};
@@ -212,9 +212,11 @@ impl fmt::Display for Fault {
 }
 
 /// The fault of a value and when a send of it may go again.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Trouble {
     pub(crate) fault: Fault,
+    /// Where a redirect that is not followed points to: the origin alone.
+    pub(crate) points_to: Option<Origin>,
     /// Faults in a row.
     pub(crate) count: u32,
     pub(crate) retry_at: Instant,
@@ -457,7 +459,7 @@ impl Store {
     }
 
     pub(crate) fn trouble(&self, id: RequestId) -> Option<Trouble> {
-        self.values.get(&id)?.trouble
+        self.values.get(&id)?.trouble.clone()
     }
 
     /// Record the fault of the value `id`, or that it has none.

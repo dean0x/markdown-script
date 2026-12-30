@@ -240,6 +240,42 @@ fn with_allow_net_a_free_answer_in_a_url_is_refused_with_its_reason() {
 }
 
 #[test]
+fn a_redirect_to_another_address_is_named_in_the_window_and_in_the_status() {
+    let elsewhere = server();
+    let location = format!("http://localhost:{}/secret-place?key=zq", elsewhere.port);
+    let source = Server::plain(move |_| {
+        let header = format!("Location: {location}\r\n");
+        Some(answer("302 Found", &header, ""))
+    });
+    let home = Home::new();
+    home.template("node", &remote(source.port));
+    home.allow_all();
+    let start = started(&home);
+    let why = format!(
+        "g: no value from http://127.0.0.1:{}: the server sends the reader to \
+         http://localhost:{}, and a live page does not follow that. If you trust that \
+         address, write the final address in the template",
+        source.port, elsewhere.port
+    );
+    start.wait(&format!("{}: no answer now: {why}\n", shown("node.md")));
+    let (code, status, errors) = outputs(home.mds(&["status", "notes"]));
+    assert_eq!((code, errors.as_str()), (Some(0), ""), "{status}");
+    assert!(
+        status.contains(&format!("  {}: no answer now: {why}\n", shown("node.md"))),
+        "{status}"
+    );
+    let page = home.page("node");
+    for text in [&start.text(), &status] {
+        assert!(!text.contains("secret-place"), "{text}");
+    }
+    for part in ["secret-place", "zq", "localhost"] {
+        assert!(!page.contains(part), "{page}");
+    }
+    stopped(&home, start);
+    assert_eq!(elsewhere.connections(), 0);
+}
+
+#[test]
 fn quiet_hides_the_status_lines_and_never_a_page_that_is_not_good() {
     let home = plain();
     home.template("bad", "@if\n");

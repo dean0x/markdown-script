@@ -466,6 +466,7 @@ fn each_fault_has_one_fixed_reason() {
             ValueError::Fault {
                 origin: origin(),
                 fault: Fault::Answer(transport),
+                points_to: None,
             },
             "the server gave no answer",
         ),

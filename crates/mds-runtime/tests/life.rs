@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use mds::{list_sends_virtual_fs, AllowItem};
 use mds_runtime::changes::{Heard, Watch, Watchers, Watching};
+use mds_runtime::client::{self, AskLimits};
 use mds_runtime::folder::{list_pages, scan, NotListed, Running, Setup};
 use mds_runtime::publish::{Fault, Point};
 use mds_runtime::repo::GitProgram;
@@ -609,6 +610,89 @@ fn a_page_that_waits_for_a_new_start_keeps_its_last_text() {
         );
     }
     assert_eq!(server.count(), 1, "{:?}", server.heads());
+}
+
+/// The error that the status gives for the page `name`.
+fn status_error(live: &Folder, name: &str) -> Option<String> {
+    let answer = client::status(&live.folder, &AskLimits::default()).unwrap();
+    let mut pages = answer.pages.into_iter();
+    pages.find(|page| page.page == name).unwrap().error
+}
+
+/// A redirect to another address is not followed. The status names the origin of its
+/// target, never the path or the query. No page file names the target: not one that keeps
+/// an old value, and not one with no answer.
+#[test]
+fn a_redirect_to_another_address_names_its_origin_in_the_status_alone() {
+    let other = Server::start();
+    for (case, location, target) in [
+        (
+            "another host",
+            Some("http://localhost:1/secret-place?key=zq".to_owned()),
+            Some("http://localhost:1".to_owned()),
+        ),
+        (
+            "another port",
+            Some(other.url("/secret-place?key=zq")),
+            Some(other.url("")),
+        ),
+        ("no location", None, None),
+    ] {
+        let moved = Arc::new(AtomicUsize::new(0));
+        let turned = moved.clone();
+        let source = Server::scripted(move |_| {
+            if turned.load(Ordering::SeqCst) == 0 {
+                return reply("200 OK", &[], r#"{"id":"kept"}"#);
+            }
+            let headers: Vec<(&str, &str)> = location
+                .iter()
+                .map(|location| ("location", location.as_str()))
+                .collect();
+            reply("302 Found", &headers, "")
+        });
+        let live = Folder::new();
+        live.template("old", &queried(&source, "old", ""));
+        allow(&live, "old");
+        let running = live.start_with(still(&live));
+        live.holds("old.md", "id kept");
+        looked(&running);
+
+        moved.store(1, Ordering::SeqCst);
+        live.clock.pass(4000);
+        looked(&running);
+        live.template("new", &queried(&source, "new", ""));
+        allow(&live, "new");
+        looked(&running);
+        let old = live.holds("old.md", "OLD:");
+        let new = live.holds("new.md", "No answer now");
+        looked(&running);
+
+        let fault = match &target {
+            Some(target) => format!(
+                "the server sends the reader to {target}, and a live page does not follow \
+                 that. If you trust that address, write the final address in the template"
+            ),
+            None => "the server sent a redirect that is not followed".to_owned(),
+        };
+        assert_eq!(
+            status_error(&live, "new"),
+            Some(format!("g: no value from {}: {fault}", source.url(""))),
+            "{case}"
+        );
+        // A page with an old value says its fault on the page alone.
+        assert_eq!(status_error(&live, "old"), None, "{case}");
+        assert!(old.contains("\nid kept\n"), "{case}: {old}");
+        assert!(
+            new.contains("the server sent a redirect that is not followed"),
+            "{case}: {new}"
+        );
+        for page in [old, new] {
+            for part in ["secret-place", "zq", "localhost", &other.url("")] {
+                assert!(!page.contains(part), "{case}: {page}");
+            }
+        }
+    }
+    assert_eq!(other.count(), 0, "a redirect was followed");
 }
 
 /// The files of the kept texts of `live`.

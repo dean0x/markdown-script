@@ -126,6 +126,8 @@ pub enum ValueError {
     Fault {
         origin: Origin,
         fault: Fault,
+        /// The origin of the target of a redirect that is not followed.
+        points_to: Option<Origin>,
     },
     Stopped,
 }
@@ -153,8 +155,22 @@ impl fmt::Display for ValueError {
                 "this folder sent {MAX_REQUESTS} requests in {} minutes; try again later",
                 WINDOW.as_secs() / 60
             ),
-            Self::Fault { origin, fault } => {
-                write!(f, "no value from {}: {fault}", shown(origin))
+            Self::Fault {
+                origin,
+                fault,
+                points_to,
+            } => {
+                write!(f, "no value from {}: ", shown(origin))?;
+                match points_to {
+                    Some(target) => write!(
+                        f,
+                        "the server sends the reader to {}, and a live page does not follow \
+                         that. If you trust that address, write the final address in the \
+                         template",
+                        shown(target)
+                    ),
+                    None => fault.fmt(f),
+                }
             }
             Self::AnswersWindow { free_in: left } => write!(
                 f,
@@ -467,10 +483,12 @@ impl Values {
                 let outcome = pending.wait()?;
                 match (outcome.value, outcome.change) {
                     (Some(given), _) => self.for_page(request, given),
-                    (None, Change::Faulted(fault)) => Err(ValueError::Fault {
-                        origin: request.url().origin(),
-                        fault,
-                    }),
+                    (None, Change::Faulted(fault)) => {
+                        Err(self
+                            .shared
+                            .held()
+                            .faulted(request.id(), request.url().origin(), fault))
+                    }
                     (None, _) => Err(ValueError::NotNamed),
                 }
             })
@@ -482,10 +500,7 @@ impl Values {
         let form = Form::of(request);
         let state = self.shared.held();
         match state.refused(request.id(), form, &given.response) {
-            Some(fault) => Err(ValueError::Fault {
-                origin: request.url().origin(),
-                fault,
-            }),
+            Some(fault) => Err(state.faulted(request.id(), request.url().origin(), fault)),
             None => Ok(Given { form, ..given }),
         }
     }
@@ -517,10 +532,7 @@ impl Values {
         match state.given(id, form, self.shared.clock.wall()) {
             Ok(Some(given)) => Ok(Ok(given)),
             Ok(None) => self.shared.send(&mut state, mark, id).map(Err),
-            Err(fault) => Err(ValueError::Fault {
-                origin: request.url().origin(),
-                fault,
-            }),
+            Err(fault) => Err(state.faulted(id, request.url().origin(), fault)),
         }
     }
 
@@ -545,6 +557,7 @@ impl Values {
                 Some(trouble) if !trouble.fault.not_asked() => ValueError::Fault {
                     origin: origin.clone(),
                     fault: trouble.fault,
+                    points_to: trouble.points_to,
                 },
                 _ => error,
             }
@@ -771,14 +784,18 @@ impl State {
     /// keeps all that it has, and the fault of its own while it waits after it.
     fn hold_back(&mut self, id: RequestId, why: Fault, now: Instant) {
         let before = self.store.trouble(id);
-        if before.is_some_and(|t| !t.fault.not_asked() && t.retry_at > now) {
+        if before
+            .as_ref()
+            .is_some_and(|t| !t.fault.not_asked() && t.retry_at > now)
+        {
             return;
         }
         self.store.set_trouble(
             id,
             Some(Trouble {
                 fault: why,
-                count: before.map_or(0, |t| t.count),
+                points_to: None,
+                count: before.as_ref().map_or(0, |t| t.count),
                 retry_at: before.map_or(now, |t| t.retry_at),
             }),
         );
@@ -909,12 +926,23 @@ impl State {
 
     /// The error of a page that can not have the stored answer of `id`.
     fn no_answer(&self, id: RequestId, fault: Fault) -> ValueError {
-        self.named
-            .get(&id)
-            .map_or(ValueError::NotNamed, |request| ValueError::Fault {
-                origin: request.url().origin(),
-                fault,
-            })
+        self.named.get(&id).map_or(ValueError::NotNamed, |request| {
+            self.faulted(id, request.url().origin(), fault)
+        })
+    }
+
+    /// The error of a page that gets no value `id` from `origin` because of `fault`.
+    fn faulted(&self, id: RequestId, origin: Origin, fault: Fault) -> ValueError {
+        let points_to = self
+            .store
+            .trouble(id)
+            .filter(|trouble| trouble.fault == fault)
+            .and_then(|trouble| trouble.points_to);
+        ValueError::Fault {
+            origin,
+            fault,
+            points_to,
+        }
     }
 
     /// Whether a page that takes the body alone reads the value `id`, and its stored
@@ -1207,6 +1235,13 @@ impl Shared {
         };
         let order = state.store.next_order();
         let before = state.store.answer(id).cloned();
+        // The origin alone: the path and the query of the target are text of the server.
+        let points_to = match &got {
+            Some(Got::Answer(response, Err(BadAnswer::Redirect))) => request
+                .redirect_target(response)
+                .map(|target| target.origin()),
+            _ => None,
+        };
         let judged = match got {
             None => Err((Fault::Panic, Health::Fault(None))),
             Some(Got::Same {
@@ -1286,6 +1321,7 @@ impl Shared {
                     .checked_add(backoff(count).max(asked))
                     .map(|retry_at| Trouble {
                         fault,
+                        points_to,
                         count,
                         retry_at,
                     });
