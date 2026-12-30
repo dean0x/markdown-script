@@ -350,10 +350,21 @@ impl Terminal {
 
 /// The exit code and the two outputs of one whole run with no terminal.
 #[track_caller]
-pub fn outputs(mut command: Command) -> (Option<i32>, String, String) {
-    command.stdin(Stdio::null()).stdout(Stdio::piped());
+pub fn outputs(command: Command) -> (Option<i32>, String, String) {
+    outputs_given(command, b"")
+}
+
+/// [`outputs`] of a run that has `input` on its standard input.
+#[track_caller]
+pub fn outputs_given(mut command: Command, input: &[u8]) -> (Option<i32>, String, String) {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
+    let mut typed = child.stdin.take().unwrap();
+    // A run that refuses its arguments does not read its input. The input of a test is
+    // shorter than a pipe holds, so the write does not wait.
+    let _ = std::io::Write::write_all(&mut typed, input);
+    drop(typed);
     let out = tap_reader(child.stdout.take().unwrap());
     let errors = tap_reader(child.stderr.take().unwrap());
     let mut child = ChildGuard(child);

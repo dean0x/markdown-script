@@ -12,9 +12,10 @@ use mds::{list_sends_virtual_fs, AllowItem, NetworkPolicy, Origin, SecretValue};
 use mds_fetch::{Fetcher, SetupError};
 use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
+use mds_runtime::policy::folder_policy;
 use mds_runtime::publisher::{Host, Permits, Publisher};
 use mds_runtime::read::{read_from, ReadError, ReadLimits, Reading};
-use mds_runtime::refresh::{SystemClock, Values};
+use mds_runtime::refresh::{SystemClock, ValueError, Values};
 use mds_runtime::secrets::{https_origin, SecretError, SecretStore, MAX_SECRETS};
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
@@ -22,6 +23,7 @@ use mds_runtime::trust::{give, Grant, PersonAtTerminal};
 use rustls::pki_types::CertificateDer;
 
 mod support;
+use support::live::{Hands, Live};
 use support::running::Folder;
 use support::site::{pass, settle, specs, Site, LIMIT};
 use support::{reply, Server, World};
@@ -510,6 +512,40 @@ fn a_removed_secret_is_not_sent_again() {
 
 /// A look sees a changed value, and a value that was removed and set again: each time a
 /// new request goes, so no answer of before stays in memory.
+/// A secret that is removed after the look for it and before the send goes nowhere.
+#[test]
+fn a_secret_removed_before_the_send_goes_is_not_sent() {
+    for removed in [false, true] {
+        let (world, api) = (World::new(), Api::new());
+        let clock = Hands::new();
+        let template = api.template("/a");
+        let mut live = Live::sending(&world, "notes", &clock, api.sender());
+        live.allow(&template);
+        set_for(&world, &api.origin(), VALUE);
+        let grant = Grant::stored(&live.folder).with_secrets(&live.folder);
+        let policy = folder_policy(&grant, 1).unwrap();
+        let rights = live.values.permit(grant, policy).unwrap();
+        (live.mark, live.driver) = (rights.mark, rights.driver);
+        let request = live.requests(&template).remove(0);
+        if removed {
+            store(&world).remove_secret("KEY").unwrap();
+        }
+
+        let asked = live.values.ask(live.mark, "page.mds", &request).unwrap();
+        let Err(pending) = asked else {
+            panic!("an answer with no send")
+        };
+        let landed = pending.wait();
+        if removed {
+            assert!(matches!(landed, Err(ValueError::Stale)));
+            assert_eq!(api.server.count(), 0, "a request went");
+        } else {
+            assert!(landed.is_ok(), "the control sends");
+            assert_eq!(api.carried(VALUE), 1);
+        }
+    }
+}
+
 #[test]
 fn a_look_sees_a_new_secret_and_keeps_no_answer_of_the_old_one() {
     let (world, api) = (World::new(), Api::new());

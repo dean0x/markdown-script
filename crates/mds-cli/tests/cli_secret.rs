@@ -7,11 +7,9 @@ mod live_support;
 #[allow(dead_code)]
 mod net_listener;
 
-use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::Stdio;
 
-use live_support::{outputs, Home};
+use live_support::{outputs, outputs_given, Home};
 
 const VALUE: &str = "invented-value-not-real-4711";
 const API: &str = "https://api.example";
@@ -19,21 +17,7 @@ const HISTORY: &str = "it can stay in the history of your shell";
 
 /// The exit code and both outputs of `mds` with `args` and `input` on standard input.
 fn piped(home: &Home, args: &[&str], input: &[u8]) -> (Option<i32>, String, String) {
-    let mut command = home.mds(args);
-    command.stdin(Stdio::piped()).stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // A run that refuses its arguments does not read its input.
-    let _ = stdin.write_all(input);
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("text");
-    (
-        output.status.code(),
-        text(output.stdout),
-        text(output.stderr),
-    )
+    outputs_given(home.mds(args), input)
 }
 
 fn set(home: &Home, name: &str, value: &str) {
@@ -405,12 +389,8 @@ mod at_a_terminal {
                 Ok(())
             });
         }
-        command.stdin(Stdio::piped()).stderr(Stdio::null());
-        let mut child = command.spawn().unwrap();
-        let mut input = child.stdin.take().unwrap();
-        input.write_all(VALUE.as_bytes()).unwrap();
-        drop(input);
-        assert!(child.wait().unwrap().success());
+        let (code, _, _) = outputs_given(command, VALUE.as_bytes());
+        assert_eq!(code, Some(0));
         let file = secrets_file(&home).unwrap();
         let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode(&file) & 0o7777, 0o600);
