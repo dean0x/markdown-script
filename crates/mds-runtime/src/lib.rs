@@ -21,6 +21,8 @@ pub mod autostart;
 #[doc(hidden)]
 pub mod base;
 #[doc(hidden)]
+pub mod binding;
+#[doc(hidden)]
 pub mod burst;
 #[doc(hidden)]
 pub mod changes;

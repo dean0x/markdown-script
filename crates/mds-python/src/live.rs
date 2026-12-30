@@ -9,13 +9,12 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::thread;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mds::AskChoices;
+use mds_runtime::binding::{error_text, Held};
 use mds_runtime::read::FIRST_READ;
 use mds_runtime::{Freshness, Question, QuestionKind, ReadError};
 use pyo3::create_exception;
@@ -65,11 +64,7 @@ create_exception!(
 
 impl Raise for ReadError {
     fn raise(self, py: Python<'_>) -> PyErr {
-        let mut message = self.to_string();
-        if let ReadError::Template { why: Some(why), .. } = &self {
-            message = format!("{message}: {why}");
-        }
-        let message = mds::sanitize_control_chars_wire(&message).into_owned();
+        let message = error_text(&self);
         let pyerr = match &self {
             ReadError::NoAnswer { .. } | ReadError::NoProgram { .. } => {
                 NoAnswerError::new_err(message.clone())
@@ -193,136 +188,59 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Timeout {
 
 // ── The engine that Python holds ──────────────────────────────────────────────
 
-/// Whether the end of an engine is done.
-#[derive(Default)]
-struct Ended {
-    done: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl Ended {
-    fn say(&self) {
-        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.changed.notify_all();
+/// End the engine and wait for the end. A signal stops the wait, not the end.
+fn close_held(py: Python<'_>, held: &Held) -> PyResult<()> {
+    let ended = Arc::clone(held.end());
+    // The end has the time limits of the requests of the engine, so the loop ends.
+    while !py.detach(|| ended.within(SIGNAL_LOOK)) {
+        py.check_signals()?;
     }
+    Ok(())
+}
 
-    /// Wait at most `limit` for the end. `true`: it is done.
-    fn within(&self, limit: Duration) -> bool {
-        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        let (done, _) = self
-            .changed
-            .wait_timeout_while(done, limit, |done| !*done)
-            .unwrap_or_else(PoisonError::into_inner);
-        *done
+/// The page `page` when it has a version other than `seen`, at most `limit` from now.
+/// The outer error is that of a signal; the inner result is that of the engine.
+fn wait_held(
+    py: Python<'_>,
+    held: &Held,
+    page: &str,
+    answers: &HashMap<String, String>,
+    seen: Option<&str>,
+    limit: Duration,
+) -> PyResult<PyResult<Option<Reading>>> {
+    if let Err(error) = held.ready() {
+        return Ok(Err(error.raise(py)));
     }
-}
-
-/// An engine and its end. A drop starts the end and does not wait for it.
-struct Held {
-    engine: Arc<mds_runtime::Engine>,
-    ended: OnceLock<Arc<Ended>>,
-}
-
-impl Held {
-    fn new(engine: mds_runtime::Engine) -> Self {
-        Self {
-            engine: Arc::new(engine),
-            ended: OnceLock::new(),
+    let answers = pairs(answers);
+    let began = Instant::now();
+    // Each slice takes its time or a rest, so the limit ends the loop.
+    loop {
+        let left = limit.saturating_sub(began.elapsed());
+        let got = run_catching(py, || held.engine().wait_slice(page, &answers, seen, left));
+        match got {
+            Ok(None) if began.elapsed() < limit => py.check_signals()?,
+            got => return Ok(got.map(|reading| reading.map(Reading::from))),
         }
     }
+}
 
-    /// Before each call. It takes no lock, so a child of a fork does not wait here.
-    fn ready(&self) -> Result<(), ReadError> {
-        match self.engine.ready() {
-            Ok(()) if self.ended.get().is_some() => Err(ReadError::Closed),
-            other => other,
-        }
-    }
-
-    /// Start the end of the engine, one time.
-    fn end(&self) -> &Arc<Ended> {
-        self.ended.get_or_init(|| {
-            let ended = Arc::new(Ended::default());
-            let (engine, said) = (Arc::clone(&self.engine), Arc::clone(&ended));
-            let spawned = thread::Builder::new()
-                .name("mds-engine-end".to_owned())
-                .spawn(move || {
-                    // A panic leaves no reader in a wait for ever.
-                    let _ = mds::host_panic::catching(AssertUnwindSafe(|| engine.shut()));
-                    said.say();
-                });
-            // With no thread, the end is here and the caller waits for it.
-            if spawned.is_err() {
-                self.engine.shut();
-                ended.say();
-            }
-            ended
+/// The page `page` now, as `Engine::read` of the crate gives it.
+fn read_held(
+    py: Python<'_>,
+    held: &Held,
+    page: &str,
+    answers: &HashMap<String, String>,
+) -> PyResult<PyResult<Reading>> {
+    let got = wait_held(py, held, page, answers, None, FIRST_READ)?;
+    Ok(got.and_then(|reading| {
+        reading.ok_or_else(|| {
+            let none = ReadError::NoAnswer {
+                text: None,
+                version: None,
+            };
+            none.raise(py)
         })
-    }
-
-    /// End the engine and wait for the end. A signal stops the wait, not the end.
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let ended = Arc::clone(self.end());
-        // The end has the time limits of the requests of the engine, so the loop ends.
-        while !py.detach(|| ended.within(SIGNAL_LOOK)) {
-            py.check_signals()?;
-        }
-        Ok(())
-    }
-
-    /// The page `page` when it has a version other than `seen`, at most `limit` from now.
-    /// The outer error is that of a signal; the inner result is that of the engine.
-    fn wait(
-        &self,
-        py: Python<'_>,
-        page: &str,
-        answers: &HashMap<String, String>,
-        seen: Option<&str>,
-        limit: Duration,
-    ) -> PyResult<PyResult<Option<Reading>>> {
-        if let Err(error) = self.ready() {
-            return Ok(Err(error.raise(py)));
-        }
-        let answers = pairs(answers);
-        let began = Instant::now();
-        // Each slice takes its time or a rest, so the limit ends the loop.
-        loop {
-            let left = limit.saturating_sub(began.elapsed());
-            let got = run_catching(py, || self.engine.wait_slice(page, &answers, seen, left));
-            match got {
-                Ok(None) if began.elapsed() < limit => py.check_signals()?,
-                got => return Ok(got.map(|reading| reading.map(Reading::from))),
-            }
-        }
-    }
-
-    /// The page `page` now, as `Engine::read` of the crate gives it.
-    fn read(
-        &self,
-        py: Python<'_>,
-        page: &str,
-        answers: &HashMap<String, String>,
-    ) -> PyResult<PyResult<Reading>> {
-        let got = self.wait(py, page, answers, None, FIRST_READ)?;
-        Ok(got.and_then(|reading| {
-            reading.ok_or_else(|| {
-                let none = ReadError::NoAnswer {
-                    text: None,
-                    version: None,
-                };
-                none.raise(py)
-            })
-        }))
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        // In a child of a fork there is no thread to end, and the engine waits for none.
-        if !matches!(self.engine.ready(), Err(ReadError::Forked)) {
-            self.end();
-        }
-    }
+    }))
 }
 
 // ── The public classes and function ───────────────────────────────────────────
@@ -453,7 +371,7 @@ impl Engine {
         answers: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Reading> {
         let answers = answers_of(py, answers.map(Bound::as_any))?;
-        self.held.read(py, page, &answers)?
+        read_held(py, &self.held, page, &answers)?
     }
 
     /// The page when it has a version other than `seen`; `None` when nothing changed in
@@ -468,14 +386,14 @@ impl Engine {
         timeout: Timeout,
     ) -> PyResult<Option<Reading>> {
         let answers = answers_of(py, answers)?;
-        self.held.wait(py, page, &answers, seen, timeout.0)?
+        wait_held(py, &self.held, page, &answers, seen, timeout.0)?
     }
 
     /// End each thread of the engine. A request that runs is waited for, at most until its
     /// time limit. A second close does nothing.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         match self.held.ready() {
-            Ok(()) | Err(ReadError::Closed) => self.held.close(py),
+            Ok(()) | Err(ReadError::Closed) => close_held(py, &self.held),
             Err(error) => Err(error.raise(py)),
         }
     }
@@ -506,7 +424,7 @@ pub fn read(
     let (engine, page) = run_catching(py, || mds_runtime::Engine::open_page(&path))?;
     let held = Held::new(engine);
     // A signal ends the call here: the drop then starts the end and waits for nothing.
-    let got = held.read(py, &page, &answers)?;
-    held.close(py)?;
+    let got = read_held(py, &held, &page, &answers)?;
+    close_held(py, &held)?;
     got
 }
