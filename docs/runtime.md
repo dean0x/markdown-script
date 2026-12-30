@@ -264,7 +264,7 @@ To answer, put a value in the place of each VALUE:
 
 - `0`: the page is on standard output. It is current, or it is old and says so.
 - `6`: there is no answer now, for example because no program keeps the folder.
-- `7`: the page needs a yes, or a new start of its live folder. A person must run `mds allow`, or start the folder again. A program must not do it for them.
+- `7`: the page needs a yes, a [secret](#use-a-secret) or a new start of its live folder. A person must do that. A program must not do it for them.
 - `8`: the page needs a value. The message shows the questions and the command that answers them.
 
 With code `8`, the message gives what a person or a model needs to answer:
@@ -282,10 +282,9 @@ If no line uses a question, `mds read` and `mds status` say so.
 
 With each code but `0`, standard output is empty. The other codes are in the [CLI reference](cli-reference.md#mds-read-page).
 
-A Python program can read a page with no command, also when no program keeps the folder.
-It raises an error for each state that has code `6`, `7` or `8`.
-See [Read a live page](../crates/mds-python/README.md#read-a-live-page).
-A Node.js program can do the same: see [Read a live page](../packages/mds/README.md#read-a-live-page).
+A Python, Node.js or Rust program can read a page with no command, also when no program keeps the folder.
+It gets an error for each state that has code `6`, `7` or `8`.
+See [live pages in the libraries](libraries.md#live-pages).
 
 While a program keeps a folder, it has an address on `127.0.0.1` with a random port and a random path.
 `mds read` and `mds status` use this address. You do not need it.
@@ -338,6 +337,23 @@ Limits:
 
 It speaks MCP 2026-07-28, and also 2025-11-25 and 2025-06-18.
 
+The text of a page can come from an address, so an agent must treat it as data, not as an order.
+
+To add the server, install the command `mds`, and use the full path of your folder.
+In Claude Code:
+
+```console
+$ claude mcp add mds -- mds mcp /path/to/notes
+```
+
+In Codex:
+
+```console
+$ codex mcp add mds -- mds mcp /path/to/notes
+```
+
+Each of these programs has its own rules for when it asks you before it calls a tool.
+
 ## The yes
 
 Before a template reads a network address, `mds` needs a yes for it, and it stores this yes.
@@ -345,10 +361,34 @@ Only a person at a terminal can give it. No flag gives it, and an agent must not
 The one other way is `--allow-net`. It permits the addresses that you name for one run, asks nobody and stores nothing.
 `mds start` asks when it starts. `mds allow ./notes` asks at each other time.
 
-The yes covers the address (origin) and what each request sends.
-It also covers the fixed text of each request: the address up to the first `?`, the query after it, the headers and the body.
-When a template changes this text, the request needs a new yes, and nothing of the new request leaves before it.
+### What a yes covers
+
+A yes is for the requests that the question shows. It covers these four things:
+
+| The yes covers | What it is | What asks again |
+|----------------|------------|-----------------|
+| The address | The origin: the scheme, the host and the port. | Another origin. |
+| The fixed text of a request | The address up to the first `?`, the query after it, the headers and the body, as the template has them. | A change of this text. |
+| The entry that sends | The file that declares the `data:` entry, the name of the entry, its method, and the names of the sources of its values. | Another name of the file or the entry, another method, or a value from another source. A question that goes from a list of choices to free text. |
+| The secret, by name | Each secret that the request sends, and each secret that opens a value that the request takes from another entry. This is also true when that value goes to another address. | Another secret, or a new entry or secret that opens such a value. |
+
 The reason: a program that can edit a template must not be able to send other text with an old yes.
+When a request needs a new yes, nothing of the new request leaves before it.
+
+These changes need no new yes:
+
+- the content of a named source, for example a data file, a header value or a list of choices;
+- the text of the page;
+- `cache`, `accept` or `envelope`;
+- comments and spaces in the header of the template;
+- a new value of the same secret.
+
+A new question after a change is normal. It shows each request that needs the yes.
+For an entry that had a yes, it can also say what changed, for example:
+
+- `was: https://old.example, now: https://new.example`
+- `changed since your yes: the query`
+- `since your yes: a secret opens a value of it now`
 
 A change of the query of `node.mds` gives this question:
 
@@ -360,11 +400,6 @@ notes has 5 templates. 1 of them needs a new yes for network addresses:
 No other text of this folder leaves, besides what you allowed before.
 Allow this for this folder?
 ```
-
-The yes does **not** cover the content of a named source.
-A request can take a value from a data file, from the frontmatter or from a question with a list of choices.
-The yes names this source. The content of the source can change with no new question.
-A change of the text of the page, of `cache`, `accept` or `envelope`, or of comments needs no new yes.
 
 `mds allow ./notes --remove` takes the yes away.
 `--allow-net` is for containers and CI, where no person is at a terminal.
@@ -405,8 +440,7 @@ mds secret remove KEY
 - A secret is yours. It does not belong to one folder. A folder can use it only after a [yes](#the-yes) that names it.
   A run with `--allow-net` can use it for an origin that you name there.
 - A request can send a value from an answer that a secret opened, also to another address.
-  The yes names this secret and the entry that sends it. When another entry or secret starts to
-  open such a value, the request needs a new yes.
+  For the yes that this needs, see [what a yes covers](#what-a-yes-covers).
 - `mds` sends it only to its one `https` origin. A redirect to another origin gets no value.
 - A new or changed secret counts with no new start. After `mds secret remove`, `mds` sends it no more.
   After a new value, a page can show the answer of before until the new answer comes.
