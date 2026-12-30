@@ -230,9 +230,15 @@ impl Server {
                     return Some(self.without_usable_text(call, &answers, &error));
                 }
                 Ok(None) => {}
-                // A state that the caller saw, and that holds still. A text whose end is
-                // over is no such state: the next one comes soon.
-                Err(error) if seen.is_some() && error.version() == seen => {
+                // Answers that the page does not take are told at once. Else a state that
+                // the caller saw holds still. A text whose end is over is no such state:
+                // the next one comes soon.
+                Err(error)
+                    if seen.is_some()
+                        && error.version() == seen
+                        && (answers.is_empty()
+                            || !matches!(*error, ReadError::NeedsValue { .. })) =>
+                {
                     let ended = matches!(*error, ReadError::NoAnswer { text: None, .. });
                     if over {
                         let result = self.without_usable_text(call, &answers, &error);

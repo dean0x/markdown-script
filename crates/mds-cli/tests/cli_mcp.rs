@@ -446,6 +446,30 @@ fn a_page_with_no_usable_text_says_what_a_person_must_do() {
     assert!(text(&wrong).contains("the answer is wrong"), "{wrong}");
     assert!(!text(&wrong).contains("moon"), "{wrong}");
 
+    // A wait with answers that are not good says so at once, also when the caller saw the
+    // state of the questions: a wrong value, a question that is not there, one of two.
+    let asked = version(&question);
+    for answers in [
+        json!({"who": "Ann", "env": "moon"}),
+        json!({"who": "Ann", "env": "test", "zone": "moon"}),
+        json!({"who": "Ann"}),
+    ] {
+        let waited = agent.call(
+            "wait_page",
+            json!({"page": "asked.md", "answers": answers, "seen": asked, "seconds": 2}),
+        );
+        assert!(is_error(&waited), "{answers}: {waited}");
+        assert_eq!(shape(&waited)["code"], "mds::needs_value", "{waited}");
+        assert!(!text(&waited).contains("moon"), "{waited}");
+    }
+    // The control: with no answers, the wait for the state of the questions holds.
+    let held = agent.call(
+        "wait_page",
+        json!({"page": "asked.md", "seen": asked, "seconds": 1}),
+    );
+    assert!(!is_error(&held), "{held}");
+    assert_eq!(shape(&held)["changed"], false, "{held}");
+
     // No secret: the yes covers the page, and the person did not set the secret.
     let secret = agent.read("keyed.md");
     assert!(is_error(&secret), "{secret}");
