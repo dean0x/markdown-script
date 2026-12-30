@@ -2122,10 +2122,79 @@ struct Off(PathBuf);
 impl Drop for Off {
     fn drop(&mut self) {
         // A test that passed turned it off; a failure here must not hide the first one.
+        // The output is taken: it must not get into the lines of the test run.
         let _ = common::mds_bin()
             .args([OsStr::new("stop"), self.0.as_os_str()])
-            .status();
+            .output();
     }
+}
+
+/// The text of what a program of the system said, in 8 or 16 bits for each character.
+fn said(bytes: &[u8]) -> String {
+    let narrow: Vec<u8> = bytes.iter().copied().filter(|byte| *byte != 0).collect();
+    String::from_utf8_lossy(&narrow).into_owned()
+}
+
+/// What the real program of the system prints for `args`; the call must end well.
+#[track_caller]
+fn told(system: &System<'_>, runner: &SystemRunner, args: &[&str]) -> String {
+    let call = Call {
+        program: system.tool.clone(),
+        args: args.iter().map(Into::into).collect(),
+    };
+    let ran = runner.run(&call).unwrap();
+    assert!(ran.ok, "{args:?}: {}{}", said(&ran.out), said(&ran.err));
+    said(&ran.out)
+}
+
+/// Whether launchd says that a person switched the agent off.
+fn shown_disabled(system: &System<'_>, runner: &SystemRunner) -> bool {
+    let domain = format!("gui/{}", system.uid);
+    let label = format!("\"{}\"", entry_text::LABEL);
+    told(system, runner, &["print-disabled", &domain])
+        .lines()
+        .filter(|line| line.contains(&label))
+        .map(str::trim_end)
+        .any(|line| line.ends_with("=> disabled") || line.ends_with("=> true"))
+}
+
+/// Ask the real system whether the entry starts the program at the next sign-in.
+#[track_caller]
+fn starts_at_sign_in(system: &System<'_>, runner: &SystemRunner) {
+    match system.os {
+        Os::Linux => {
+            let enabled = told(system, runner, &["--user", "is-enabled", entry_text::UNIT]);
+            assert_eq!(enabled.trim(), "enabled");
+        }
+        Os::Macos => {
+            let file = system.entry_file().unwrap();
+            assert!(
+                file.is_file(),
+                "no agent in the folder of the account: {file:?}"
+            );
+            let agent = format!("gui/{}/{}", system.uid, entry_text::LABEL);
+            told(system, runner, &["print", &agent]);
+            assert!(!shown_disabled(system, runner), "the agent is switched off");
+        }
+        Os::Windows => {
+            let name = system.task_name();
+            let xml = told(system, runner, &["/Query", "/TN", &name, "/XML"]);
+            assert!(xml.contains("<LogonTrigger"), "{xml}");
+            assert!(!xml.contains("<Enabled>false</Enabled>"), "{xml}");
+        }
+    }
+}
+
+/// Switch the entry off as a person does.
+fn switch_off(system: &System<'_>, runner: &SystemRunner) {
+    let name = system.task_name();
+    let agent = format!("gui/{}/{}", system.uid, entry_text::LABEL);
+    let args: &[&str] = match system.os {
+        Os::Linux => &["--user", "disable", entry_text::UNIT],
+        Os::Macos => &["disable", &agent],
+        Os::Windows => &["/Change", "/TN", &name, "/DISABLE"],
+    };
+    told(system, runner, args);
 }
 
 #[test]
@@ -2147,12 +2216,43 @@ fn the_system_starts_the_folder_again_after_a_kill_from_the_copy_alone() {
     fs::copy(common::mds_bin().get_program(), &mds).unwrap();
     let off = Off(notes.clone());
 
-    let mut start = Command::new(&mds);
-    start.arg("start").arg(&notes).arg("--autostart");
-    let (code, out, errors) = outputs(start);
-    assert_eq!(code, Some(0), "{out}{errors}");
+    let installed_run = |verb: &str, options: &[&str]| {
+        let mut command = Command::new(&mds);
+        command.arg(verb).arg(&notes).args(options);
+        let (code, out, errors) = outputs(command);
+        assert_eq!(code, Some(0), "{out}{errors}");
+        (out, errors)
+    };
+    let (_, errors) = installed_run("start", &["--autostart"]);
     assert!(errors.contains("1 page is live"), "{errors}");
     assert!(page(&notes).contains('A'));
+
+    // The registration for the next sign-in, which no restart of a runner can show.
+    let runner = SystemRunner::for_environment(|name| std::env::var_os(name));
+    let system = System::of_this_computer(&runner, |name| std::env::var_os(name)).unwrap();
+    starts_at_sign_in(&system, &runner);
+
+    // A person switches the entry off, and the same command switches it on again.
+    switch_off(&system, &runner);
+    if system.os == Os::Macos {
+        assert!(
+            shown_disabled(&system, &runner),
+            "the check would see nothing"
+        );
+    } else {
+        // `mds` sees it too; on macOS launchd keeps it to itself.
+        let (out, _) = installed_run("status", &[]);
+        assert!(out.contains("It does not start by itself now"), "{out}");
+    }
+    let (_, errors) = installed_run("start", &["--autostart"]);
+    let again_on = if system.os == Os::Windows {
+        // The task is made again.
+        "1 page is live"
+    } else {
+        "The program keeps it already."
+    };
+    assert!(errors.contains(again_on), "{errors}");
+    starts_at_sign_in(&system, &runner);
     let first = autostart_process(&notes).expect("the program of the entry holds the folder");
 
     // Only the copy is left.
@@ -2191,8 +2291,6 @@ fn the_system_starts_the_folder_again_after_a_kill_from_the_copy_alone() {
     wait_for("a process is left", || (!runs(again)).then_some(()));
     assert!(autostart_process(&notes).is_none());
 
-    let runner = SystemRunner::for_environment(|name| std::env::var_os(name));
-    let system = System::of_this_computer(&runner, |name| std::env::var_os(name)).unwrap();
     match system.entry_file() {
         Some(entry) => assert!(!entry.exists(), "the entry is left: {entry:?}"),
         None => {
