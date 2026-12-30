@@ -170,7 +170,7 @@ impl Hooks for Env {
 /// The hook of one call. `arg` is a handle on its [`Stop`].
 unsafe extern "C" fn env_ends(arg: *mut c_void) {
     // SAFETY: `stop_at_end` gave this handle away. Either this hook runs or `unhook` takes
-    // XXX the handle back.
+    // the hook out, so one of the two takes the handle back.
     let stop = unsafe { Arc::from_raw(arg.cast_const().cast::<Stop>()) };
     stop.env_ended.store(true, Ordering::SeqCst);
     stop.said.store(true, Ordering::SeqCst);
