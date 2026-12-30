@@ -181,6 +181,9 @@ fn running(report: &mut Report, folder: &Folder, owner: Owner, answer: &FolderAn
         report.line("Pages:");
         report.lines(answer.pages.iter().map(|page| page_line(folder, page)));
     }
+    if answer.pages.iter().any(|page| page.answer_errors > 0) {
+        report.line("`mds read` of an answer page shows its error.");
+    }
     if !answer.refused.is_empty() {
         report.line("Not a page, or not written:");
         report.lines(answer.refused.iter().map(|refused| {
@@ -226,6 +229,11 @@ fn page_line(folder: &Folder, page: &PageStatus) -> String {
     if let Some(error) = &page.error {
         line.push_str(": ");
         line.push_str(error);
+    }
+    match page.answer_errors {
+        0 => {}
+        1 => line.push_str("; 1 answer page has an error"),
+        count => line.push_str(&format!("; {count} answer pages have an error")),
     }
     line
 }

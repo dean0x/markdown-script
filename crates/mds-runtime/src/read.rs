@@ -94,6 +94,8 @@ pub enum ReadError {
     },
     /// The template has an error.
     Template {
+        /// The error, as the status gives it.
+        why: Option<String>,
         text: String,
     },
     NoSuchPage,
@@ -122,7 +124,7 @@ impl ReadError {
             Self::NeedsYes { text }
             | Self::NeedsStart { text, .. }
             | Self::NeedsValue { text, .. }
-            | Self::Template { text } => Some(text),
+            | Self::Template { text, .. } => Some(text),
             _ => None,
         }
     }
@@ -354,7 +356,7 @@ fn no_text(kind: Kind, name: &str, shown: ShownPage, why: Option<String>) -> Rea
                 text,
             }
         }
-        Kind::Error => ReadError::Template { text },
+        Kind::Error => ReadError::Template { why, text },
         Kind::Stopped => ReadError::NoProgram { text: Some(text) },
         Kind::Now | Kind::Old | Kind::NoAnswer => ReadError::NoAnswer { text: Some(text) },
     }

@@ -23,7 +23,9 @@ const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
 
 const SEE_THE_PAGE: &str = "see the page";
 const NO_ANSWER_YET: &str = "No answer yet.";
-const NOT_WRITTEN: &str = "This page was not written. `mds status` shows why.";
+/// The status names a page that could not be written to disk, and not one that the engine
+/// could not make.
+const NOT_WRITTEN: &str = "This page was not written. If `mds status` names it, it shows why.";
 
 /// Why a question or a choice can not be a part of a file name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

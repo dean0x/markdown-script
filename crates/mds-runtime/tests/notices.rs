@@ -357,7 +357,7 @@ fn each_state_with_no_old_text_has_its_exact_words() {
         page_text(&broken(Some(7)), TEMPLATE),
         only(
             "No answer now. The template of this page has an error (mds::undefined_var, line \
-             7), since 2026-12-28T12:00:00Z. Do not use an earlier copy. mds status shows the \
+             7), since 2026-12-28T12:00:00Z. Do not use an earlier copy. mds read shows the \
              error."
         )
     );
@@ -365,7 +365,7 @@ fn each_state_with_no_old_text_has_its_exact_words() {
         page_text(&broken(None), TEMPLATE),
         only(
             "No answer now. The template of this page has an error (mds::undefined_var), since \
-             2026-12-28T12:00:00Z. Do not use an earlier copy. mds status shows the error."
+             2026-12-28T12:00:00Z. Do not use an earlier copy. mds read shows the error."
         )
     );
     let stopped = state("Yes\n", true, &[value("gate")], 0).stopped(at(60));

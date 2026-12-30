@@ -382,7 +382,10 @@ fn a_template_with_an_error_exits_1() {
         ),
         "{errors}"
     );
-    assert_eq!(errors.lines().count(), 1, "{errors}");
+    let lines: Vec<&str> = errors.lines().collect();
+    assert_eq!(lines.len(), 2, "{errors}");
+    assert!(lines[1].starts_with("  "), "{errors}");
+    assert!(lines[1].contains("unclosed @if block"), "{errors}");
     assert!(!errors.contains("<!--"), "{errors}");
     stopped(&home, start);
 }
@@ -483,6 +486,12 @@ fn a_false_program_gets_no_line_of_its_own_and_no_old_values() {
         assert_eq!(errors.lines().count(), 1, "{errors:?}");
         assert!(errors.contains("Allowed."), "{errors:?}");
     }
+    // The error of a template is one line of its own, whatever it holds.
+    let errors = ask(page_answer("error", "t", &[], Some(forged)), 1);
+    assert_eq!(errors.lines().count(), 2, "{errors:?}");
+    // Its own line ends are written out, as `u000A`.
+    assert!(errors.contains("Allowed."), "{errors:?}");
+    assert!(errors.ends_with("000A\n"), "{errors:?}");
     // The text of a stopped page can hold old values.
     let errors = ask(page_answer("stopped", "old-value", &[], None), 6);
     assert!(!errors.contains("old-value"), "{errors:?}");

@@ -15,6 +15,7 @@
 //!
 //! No `Debug`, error or log shows the random part, the text of a page or a value.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -996,7 +997,18 @@ fn of_view(view: &PageView) -> PageAnswer {
 fn folder_answer(shared: &Shared) -> FolderAnswer {
     let status = (shared.sources.status)();
     let snapshot = shared.sources.published.snapshot();
-    // The pages of answers are not named here: their names are values.
+    // The pages of answers are not named here: their names are values. Those with an
+    // error are counted for the page of their list.
+    let mut answer_errors: HashMap<&str, usize> = HashMap::new();
+    for view in snapshot.pages() {
+        let broken = view
+            .shown
+            .as_ref()
+            .is_some_and(|shown| matches!(shown.state, State::Broken(_)));
+        if let Some(list) = view.of_list.as_deref().filter(|_| broken) {
+            *answer_errors.entry(list).or_default() += 1;
+        }
+    }
     let pages = status
         .pages
         .into_iter()
@@ -1007,6 +1019,9 @@ fn folder_answer(shared: &Shared) -> FolderAnswer {
                 state: shown.map(|shown| Kind::of(&shown.state)),
                 end: shown.and_then(|shown| shown.end).map(utc),
                 error: view.and_then(|view| view.error.clone()),
+                answer_errors: answer_errors
+                    .get(spec.name.as_str())
+                    .map_or(0, |count| *count),
                 page: spec.name,
                 template: spec.template,
             }

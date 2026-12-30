@@ -51,7 +51,7 @@ fn page(
 ) -> serde_json::Value {
     serde_json::json!({
         "page": name, "template": format!("_templates/{name}.mds"),
-        "state": state, "end": end, "error": error,
+        "state": state, "end": end, "error": error, "answer_errors": 0,
     })
 }
 
@@ -341,6 +341,62 @@ fn a_program_of_another_version_is_shown_and_one_with_no_answer_exits_2() {
     let owner = live.owner_now().unwrap().expect("the program still runs");
     assert!(!live.stop_asked(&owner), "a request was written");
     stopped(&home, start);
+}
+
+/// The pages of answers are not named, so the line of their list counts those with an
+/// error, and `mds read` of one shows it. Control: a list with no error has no such part.
+#[test]
+fn the_line_of_a_list_counts_its_answer_pages_with_an_error() {
+    const SHOWS: &str = "\n`mds read` of an answer page shows its error.\n";
+    for (bad, part) in [
+        (&[][..], ""),
+        (&["support"], "; 1 answer page has an error"),
+        (&["support", "sales"], "; 2 answer pages have an error"),
+    ] {
+        let branches: String = bad
+            .iter()
+            .map(|team| format!("@if ask.team == \"{team}\":\n{{{{rota.nmae}}}}\n@end\n"))
+            .collect();
+        let home = Home::new();
+        home.put("_templates/rota.json", r#"{"name": "ada"}"#);
+        home.template(
+            "escalate",
+            &format!(
+                "---\nask:\n  team: [support, sales, ops]\ndata:\n  rota: ./rota.json\n---\n\
+                 {branches}Call {{{{rota.name}}}}.\n"
+            ),
+        );
+        let start = started(&home);
+        for team in ["support", "sales", "ops"] {
+            let page = format!("escalate/team-{team}");
+            until(&format!("{page} is not made"), || {
+                !home.page(&page).is_empty()
+            });
+        }
+
+        let out = status(&home, &["notes"]);
+        let head = format!("  {}: live, until ", shown("escalate.md"));
+        let line = out.lines().find_map(|line| line.strip_prefix(&head));
+        let after_end = line.map(|line| line.trim_start_matches(|c| "0123456789-:TZ".contains(c)));
+        assert_eq!(after_end, Some(part), "{out}");
+        assert_eq!(out.contains(SHOWS), !bad.is_empty(), "{out}");
+        assert!(!out.contains("team-"), "a name holds a value: {out}");
+
+        for team in bad {
+            let page = format!("notes/escalate/team-{team}.md");
+            let (code, text, errors) = outputs(home.mds(&["read", &page]));
+            assert_eq!((code, text.as_str()), (Some(1), ""), "{errors}");
+            let lines: Vec<&str> = errors.lines().collect();
+            assert_eq!(lines.len(), 2, "{errors}");
+            assert!(
+                lines[0].ends_with("Do not use an earlier copy. mds read shows the error."),
+                "{errors}"
+            );
+            assert!(lines[1].starts_with("  "), "{errors}");
+            assert!(lines[1].contains("nmae"), "{errors}");
+        }
+        stopped(&home, start);
+    }
 }
 
 /// A reader that is gone changes nothing, also while the status has lines to give.

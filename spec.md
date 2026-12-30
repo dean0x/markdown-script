@@ -4901,7 +4901,7 @@ local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
 | old, the source was not asked | `OLD: <source>: <reason>, since <time>. The value below is from <time>.` |
 | no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
-| template with an error | `No answer now. The template of this page has an error (<code>, line <n>), since <time>. Do not use an earlier copy. mds status shows the error.` |
+| template with an error | `No answer now. The template of this page has an error (<code>, line <n>), since <time>. Do not use an earlier copy. mds read shows the error.` |
 | needs a value | ``This page has the question `<name>`. This file holds no answer. Run this command to read one answer: `<command>` `` |
 | choice left the list | ``No answer now. `<choice>` is no longer in the list of `<question>`, since <time>. Do not use an earlier copy.`` |
 | stopped, keeps its text | `NOT LIVE since <time>: the engine stopped. This page can be old. LIVE.md says how a person starts it.` |

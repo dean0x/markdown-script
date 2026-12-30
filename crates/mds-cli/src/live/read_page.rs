@@ -162,12 +162,15 @@ fn explain(page: &Path, answers: &[(&str, &str)], error: &ReadError) -> i32 {
             tell_questions(&asked, questions, why.as_deref(), answers);
             NEEDS_VALUE_EXIT
         }
-        ReadError::Template { text } => {
+        ReadError::Template { why, text } => {
             ewriteln!(
                 "{}: {}",
                 safe_inline(&shown),
                 safe_inline(notice_line(text))
             );
+            if let Some(why) = why {
+                ewriteln!("  {}", safe_inline(why));
+            }
             1
         }
         ReadError::NoSuchPage => {

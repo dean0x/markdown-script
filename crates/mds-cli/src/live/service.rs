@@ -501,6 +501,7 @@ mod tests {
             state,
             end: None,
             error: None,
+            answer_errors: 0,
         }
     }
 

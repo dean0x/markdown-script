@@ -145,6 +145,8 @@ pub struct PageStatus {
     pub end: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub error: Option<String>,
+    /// How many pages of answers of the list of this page have an error.
+    pub answer_errors: usize,
 }
 
 /// A template or a page that gives no file, with the reason.

@@ -441,6 +441,7 @@ impl Page {
                 .clone()
                 .or_else(|| self.error.clone())
                 .or_else(|| Some(self.unstarted.as_ref()?.error.clone())),
+            of_list: self.answer.as_ref().map(|answer| answer.list.clone()),
         }
     }
 

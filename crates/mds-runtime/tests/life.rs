@@ -695,6 +695,30 @@ fn a_redirect_to_another_address_names_its_origin_in_the_status_alone() {
     assert_eq!(other.count(), 0, "a redirect was followed");
 }
 
+/// The status names no answer page that the engine could not make, so the list does not
+/// say that the status shows why.
+#[test]
+fn a_list_does_not_send_a_reader_to_the_status_for_a_page_that_it_may_not_name() {
+    let live = Folder::new();
+    live.template(
+        "deploy",
+        "---\nask:\n  service: [a]\n---\n@message system:\n{{ask.service}}\n@end\n",
+    );
+    let running = live.start_with(still(&live));
+    looked(&running);
+
+    let list = live.holds("deploy.md", "- a: This page was not written.");
+
+    assert!(
+        list.contains(
+            "\n- a: This page was not written. If `mds status` names it, it shows why.\n"
+        ),
+        "{list}"
+    );
+    let status = client::status(&live.folder, &AskLimits::default()).unwrap();
+    assert!(status.refused.is_empty(), "control: {:?}", status.refused);
+}
+
 /// The files of the kept texts of `live`.
 fn kept_texts(live: &Folder) -> Vec<PathBuf> {
     let files = live.world.state_files().into_iter();

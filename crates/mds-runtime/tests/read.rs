@@ -245,7 +245,13 @@ fn each_state_of_a_page_without_an_answer_is_its_own_error_with_its_text() {
         other => panic!("{other:?}"),
     }
     match fails(&live, "broken.md", &[]) {
-        ReadError::Template { text } => assert!(text.contains("has an error"), "{text}"),
+        ReadError::Template {
+            why: Some(why),
+            text,
+        } => {
+            assert!(text.contains("has an error"), "{text}");
+            assert!(!why.is_empty() && !why.contains('\n'), "{why:?}");
+        }
         other => panic!("{other:?}"),
     }
     match fails(&live, "two.md", &[]) {

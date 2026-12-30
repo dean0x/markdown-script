@@ -631,6 +631,8 @@ pub struct PageView {
     pub shown: Option<Shown>,
     /// Why the page is not current, for status. It holds no page text.
     pub error: Option<String>,
+    /// For the page of one answer: the page with the list of its question.
+    pub of_list: Option<String>,
 }
 
 impl PageView {

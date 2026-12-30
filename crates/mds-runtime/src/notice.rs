@@ -229,7 +229,7 @@ fn broken(template: &Broken) -> String {
         .unwrap_or_default();
     format!(
         "No answer now. The template of this page has an error ({}{line}), since {}. Do not use \
-         an earlier copy. mds status shows the error.",
+         an earlier copy. mds read shows the error.",
         safe_label(&template.code),
         utc(template.since)
     )
