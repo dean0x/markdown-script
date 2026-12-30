@@ -11,7 +11,7 @@
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { getEventListeners } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -793,6 +793,35 @@ describe('a live page from Node.js', () => {
     assert.throws(() => compile('x'), /call await init\(\)/);
     await init();
     assert.equal(compile('x\n').output, 'x\n');
+  });
+
+  // ── The documents ──────────────────────────────────────────────────────────
+
+  test('the first example of the README section runs against a started folder', WITH_CLI, async () => {
+    const readme = readFileSync(path.join(HERE, '..', 'README.md'), 'utf8');
+    const section = readme.split('\n## Read a live page\n')[1];
+    assert.ok(section, 'the README has no section "Read a live page"');
+    const example = section.split('```js\n')[1].split('\n```')[0];
+    assert.ok(example.includes("from '@mdscript/mds';"), example);
+    // The child has no package folder of its own: it takes the built entry.
+    const script = example.replace("'@mdscript/mds'", JSON.stringify(PACKAGE));
+    const page = '---\nask:\n  team: [billing, operations]\n---\nNotes of {{ask.team}}.\n';
+    template('escalate', page);
+    await withProgram([], async () => {
+      const child = node(script);
+      let changes = 0;
+      // A change while the example waits ends its wait.
+      const changing = setInterval(() => {
+        changes += 1;
+        template('escalate', `${page}Change ${changes}.\n`);
+      }, 1_000);
+      const end = await ended(child);
+      clearInterval(changing);
+
+      assert.deepEqual([end.code, end.signal], [0, null], end.stderr);
+      assert.match(end.stdout, /^Notes of operations\.$/m);
+      assert.match(end.stdout, /^Change \d+\.$/m);
+    });
   });
 
   // ── Options ────────────────────────────────────────────────────────────────

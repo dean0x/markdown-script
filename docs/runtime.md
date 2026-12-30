@@ -285,6 +285,7 @@ With each code but `0`, standard output is empty. The other codes are in the [CL
 A Python program can read a page with no command, also when no program keeps the folder.
 It raises an error for each state that has code `6`, `7` or `8`.
 See [Read a live page](../crates/mds-python/README.md#read-a-live-page).
+A Node.js program can do the same: see [Read a live page](../packages/mds/README.md#read-a-live-page).
 
 While a program keeps a folder, it has an address on `127.0.0.1` with a random port and a random path.
 `mds read` and `mds status` use this address. You do not need it.
