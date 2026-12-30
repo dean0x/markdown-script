@@ -1223,7 +1223,8 @@ fn a_list_that_a_secret_opened_has_no_answer_files() {
     let page = |choices: &str| {
         format!(
             "---\nask:\n  q: {choices}\ndata:\n  u: {{url: '{url}', headers: {{authorization: \
-             {{secret: KEY, prefix: 'Bearer '}}}}}}\n---\n{{{{u.id}}}} {{{{ask.q}}}}\n"
+             {{secret: KEY, prefix: 'Bearer '}}}}}}\n  v: {{url: '{url}/{{{{u.id}}}}'}}\n---\n\
+             {{{{u.id}}}} {{{{v.id}}}} {{{{ask.q}}}}\n"
         )
     };
     folder.template("pick", &page("[one, two]"));
@@ -1236,7 +1237,8 @@ fn a_list_that_a_secret_opened_has_no_answer_files() {
     let list = folder.holds("pick.md", "q-two.md");
     assert!(!list.contains(MARKER), "the list shows an answer");
 
-    folder.template("pick", &page("{from: u.names}"));
+    // The list comes from a second entry, which takes its address from the first one.
+    folder.template("pick", &page("{from: v.names}"));
     folder.holds("pick.md", "mds read pick.md --ask");
     wait_until("an answer file stays with its answer", || {
         places(&folder.world, MARKER).is_empty()
@@ -1666,12 +1668,25 @@ fn a_value_that_a_secret_opened_gives_only_changed() {
 /// names no field, and the record holds neither answer.
 #[test]
 fn a_plain_value_that_a_secret_opens_now_gives_only_changed() {
-    let (world, api) = (World::new(), changing());
+    // `v` takes its address from `u`. Each address has its own first answer.
+    let (a, b) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let api = Api::scripted(move |request| {
+        let calls = if request.starts_with("GET /a") {
+            &a
+        } else {
+            &b
+        };
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        answer(&format!("{{\"id\":\"{MARKER}-{call}\",\"k\":\"x\"}}"))
+    });
+    let world = World::new();
     let site = Site::new(&world, "notes");
     let url = format!("{}/a", api.origin());
+    let second = format!("  v: {{url: '{}/b/{{{{u.k}}}}'}}\n", api.origin());
+    let body = "---\n{{u.id}} {{v.id}}\n";
     site.template(
         "page",
-        &format!("---\ndata:\n  u: {{url: '{url}'}}\n---\n{{{{u.id}}}}\n"),
+        &format!("---\ndata:\n  u: {{url: '{url}'}}\n{second}{body}"),
     );
     site.allow(&["page"]);
     let publisher = publisher(&site, &api, Grant::stored(&site.folder));
@@ -1679,12 +1694,50 @@ fn a_plain_value_that_a_secret_opens_now_gives_only_changed() {
     settle(&publisher);
 
     set_for(&world, &api.origin(), VALUE);
-    site.template("page", &sending(&url));
+    let first = format!(
+        "  u:\n    url: '{url}'\n    headers: {{authorization: {{secret: KEY, prefix: 'Bearer '}}}}\n"
+    );
+    site.template("page", &format!("---\ndata:\n{first}{second}{body}"));
     site.allow(&["page"]);
     publisher.grant(Grant::stored(&site.folder));
     publisher.files_changed(vec![site.path("_templates/page.mds")]);
-    let change = the_change(&site);
-    assert_eq!((change.entry.as_str(), change.fields.len()), ("u", 0));
+    wait_until("the second answer of `u` never showed", || {
+        shows(&site).contains(&format!("{MARKER}-1"))
+    });
+    settle(&publisher);
+    let now = site.clock.wall();
+    wait_until("no change of `u`", || {
+        !changes_of(&site.folder, now).unwrap().is_empty()
+    });
+    // `v` is not asked again yet: its older answer is now one that the secret opens. The
+    // record keeps nothing to compare a later answer with.
+    let records = world.state_files().into_iter().filter(|path| {
+        path.parent()
+            .is_some_and(|folder| folder.ends_with("history"))
+    });
+    for record in records {
+        let record = fs::read_to_string(record).unwrap();
+        assert!(!record.contains("\"entry\":\"v\""), "the record keeps `v`");
+    }
+    no_record_holds_the_marker(&world);
+    for _ in 0..2 {
+        pass(&site, &publisher, 700);
+        settle(&publisher);
+    }
+    settle(&publisher);
+    let now = site.clock.wall();
+    wait_until("no change of `v`", || {
+        let changes = changes_of(&site.folder, now).unwrap();
+        changes.iter().any(|change| change.entry == "v")
+    });
+    let mut got: Vec<(String, usize)> = changes_of(&site.folder, now)
+        .unwrap()
+        .iter()
+        .map(|change| (change.entry.clone(), change.fields.len()))
+        .collect();
+    got.sort();
+    got.dedup();
+    assert_eq!(got, [("u".to_owned(), 0), ("v".to_owned(), 0)]);
     no_record_holds_the_marker(&world);
     drop(publisher);
 }
