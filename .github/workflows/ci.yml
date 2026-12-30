@@ -114,6 +114,7 @@ jobs:
       - name: Clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        id: test
         run: cargo test --workspace
       - name: Test reserved frontmatter in release mode
         shell: bash
@@ -139,6 +140,9 @@ jobs:
       # `mds start --autostart` with the real systemd: the one test that may register a
       # start by itself. It runs on a runner of GitHub only.
       - name: Ready the systemd manager of the runner's user
+        id: systemd
+        # A red test does not hide the result of the real system.
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
         run: |
           set -euo pipefail
           uid=$(id -u)
@@ -162,6 +166,7 @@ jobs:
           id
           stat -c '%A %U %G %n' /home "$HOME" "$HOME/.local" "$HOME/.local/state"
       - name: Start by itself, with the real systemd
+        if: ${{ !cancelled() && steps.systemd.outcome == 'success' }}
         timeout-minutes: 15
         shell: bash
         # cargo exits 0 when no test is ignored, so the line of the test is demanded.
@@ -242,11 +247,14 @@ jobs:
             exit 1
           fi
       - name: Test (includes doctests)
+        id: test
         # The workspace run includes cli_diff_rev and its partial clone test.
         run: cargo test --workspace --no-fail-fast
       # `mds start --autostart` with the real Task Scheduler: the one test that may
       # register a start by itself. It runs on a runner of GitHub only.
       - name: Start by itself, with the real Task Scheduler
+        # A red test does not hide the result of the real system.
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
         timeout-minutes: 15
         shell: bash
         # cargo exits 0 when no test is ignored, so the line of the test is demanded.
@@ -286,10 +294,13 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Test the core, the CLI and the runtime (includes doctests)
+        id: test
         run: cargo test -p mds-core -p mds-cli -p mds-runtime --no-fail-fast
       # `mds start --autostart` with the real launchd: the one test that may register a
       # start by itself. It runs on a runner of GitHub only.
       - name: Start by itself, with the real launchd
+        # A red test does not hide the result of the real system.
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
         timeout-minutes: 15
         shell: bash
         # cargo exits 0 when no test is ignored, so the line of the test is demanded.

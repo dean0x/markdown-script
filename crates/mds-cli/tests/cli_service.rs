@@ -1934,7 +1934,10 @@ fn a_quiet_start_and_a_start_with_a_list_name_no_flag() {
 /// On Windows the real runner of a test run may not ask for the task.
 fn entry_says(stands: bool, repair: &str) -> String {
     if cfg!(windows) {
-        format!("`mds` can not check the entry that starts it after a restart: {NOT_HERE}")
+        // The runner refuses the call: the folder of the test is not that of the account.
+        "`mds` can not check the entry that starts it after a restart: schtasks did not run: \
+         LOCALAPPDATA is not the folder of your account"
+            .to_owned()
     } else if stands {
         "It starts by itself after you restart the computer.".to_owned()
     } else {
