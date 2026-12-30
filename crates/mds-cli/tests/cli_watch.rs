@@ -2099,6 +2099,47 @@ fn watch_ends_on_terminate_and_hang_up_as_on_ctrl_c() {
     }
 }
 
+/// `nohup` starts a program with the hang-up ignored, so that it goes on when its terminal
+/// closes. Terminate still ends the session by the way of Ctrl+C.
+#[test]
+#[cfg(unix)]
+fn watch_that_starts_with_the_hang_up_ignored_goes_on_after_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("hello.mds");
+    std::fs::write(&src, "Hello\n").unwrap();
+    let mut command = mds_bin();
+    command
+        .args(["watch", src.to_str().unwrap()])
+        .stdout(Stdio::null());
+    common::ignore_hang_up(&mut command);
+    let (mut guard, stderr_tap) = spawn_ready(&mut command);
+    let pid = guard.id() as libc::pid_t;
+    // SAFETY: a signal to the child that this test started and has not reaped.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    // The end of a session takes a moment, so only a rebuild after the hang-up shows that
+    // the session goes on.
+    std::thread::sleep(Duration::from_millis(500));
+    write_atomic(&src, "Hello again\n");
+    let out = dir.path().join("hello.md");
+    assert!(
+        wait_for_file_contains(&out, "Hello again", TICK_TIMEOUT),
+        "the hang-up ended the session"
+    );
+
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    // The loop reads the stop after it arms the watcher again for the rebuild.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while guard.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the watcher did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = guard.wait_status();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let stderr = stderr_tap.finish_text(&mut guard);
+    assert!(stderr.contains("Stopped watching."), "{stderr}");
+}
+
 // ── AC-F9: "Stopped watching." message on clean Ctrl+C ────────────────────
 
 /// On SIGINT the watcher must print "Stopped watching." to stderr (non-quiet).

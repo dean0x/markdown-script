@@ -48,7 +48,7 @@ pub(crate) fn run_autostart(root: &Path) -> Result<i32, MdsError> {
     #[cfg(windows)]
     autostart::windows::leave_console();
     let (sent, signals) = sync_channel(1);
-    ctrlc::set_handler(move || {
+    crate::signals::take_stop_signals(move || {
         panic_in_handler("ctrlc");
         // A full channel holds a stop already.
         let _ = sent.try_send(());

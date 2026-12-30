@@ -492,6 +492,28 @@ mod signals {
         }
     }
 
+    /// As `nohup` starts it, so that it goes on when its terminal closes.
+    #[test]
+    fn a_start_with_the_hang_up_ignored_goes_on_after_one() {
+        let home = plain();
+        home.template("second", "B\n");
+        let mut command = home.mds(&["start", "notes"]);
+        common::ignore_hang_up(&mut command);
+        let start = Run::start(command);
+        start.wait(RUNS_MANY);
+        start.signal(libc::SIGHUP);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!start.text().contains("Stopped"), "{}", start.text());
+        assert!(!home.page("plain").contains(STOPPED));
+
+        start.signal(libc::SIGTERM);
+        let (code, text) = start.finish();
+        assert_eq!(code, Some(0), "{text}");
+        for page in ["plain", "second"] {
+            assert!(home.page(page).contains(STOPPED), "{page}");
+        }
+    }
+
     #[test]
     fn a_second_signal_at_once_changes_nothing() {
         let home = plain();

@@ -410,7 +410,7 @@ shared partial rebuilds **all transitive importers** automatically.
   `warning: watch error …`), and the watcher keeps running.
 - Ctrl+C, terminate and hang-up exit with code 0 and print `Stopped watching.` The exit code is
   101 when a compile panicked during the session: the watcher takes that as a failed compile and
-  keeps watching.
+  keeps watching. With `nohup`, the watcher goes on after a hang-up.
 - With `-o -`, a reader that goes away ends the session: `mds watch page.mds -o - | head -n 1`
   prints `Stopped watching (stdout closed).` (not under `--quiet`) and exits 0 at the next write,
   unless that is the startup write and stderr has also failed for another reason than a closed
@@ -487,7 +487,8 @@ The yes:
 The stop:
 
 - Ctrl-C, terminate and a closed terminal or console window write the stop texts. Each page
-  then says that it is not kept current.
+  then says that it is not kept current. With `nohup`, the command goes on when the terminal
+  closes.
 - The command names each page that did not get the stop text and can still look current. It does
   not name a file of your own. If it saw that you moved or removed the folder, it says that in one
   sentence. If no page got the stop text, it says so.

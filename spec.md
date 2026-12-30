@@ -3361,7 +3361,7 @@ by the bindings and do not exist in `mds-core`.
 | `mds build [FILE\|DIR]` | Compile a template or directory. Select named variants with `--variant` or `--all-variants` (§7.2). Use `--manifest` to record the build or `--locked` to check it (§7.12). |
 | `mds diff <FILE> --variant <OLD> --variant <NEW>` | Compare the compiled outputs of two named variants (§7.13). |
 | `mds diff <FILE> --rev <OLD> --rev <NEW>` | Compare the compiled outputs of two Git revisions (§7.13). |
-| `mds watch [FILE\|DIR]` | Recompile on changes. Use `--ask` for questions. Use `mds build --today` if the page needs the UTC day. It ends on Ctrl-C, terminate and hang-up (`watch_ends_on_terminate_and_hang_up_as_on_ctrl_c`). |
+| `mds watch [FILE\|DIR]` | Recompile on changes. Use `--ask` for questions. Use `mds build --today` if the page needs the UTC day. It ends on Ctrl-C, terminate and hang-up (`watch_ends_on_terminate_and_hang_up_as_on_ctrl_c`). When it starts with the hang-up ignored, as with `nohup`, it goes on after one (`watch_that_starts_with_the_hang_up_ignored_goes_on_after_one`). |
 | `mds check [FILE\|DIR]` | Validate a template or directory without rendering |
 | `mds fmt [FILE\|DIR]` | Auto-format `.mds` templates in place (safety-gated) |
 | `mds lint [FILE\|DIR]` | Static-analysis lint of `.mds` templates |
@@ -5036,7 +5036,8 @@ kept text of a page with no address, and a crash or a loss of power can lose eac
 cut, empty or holds zeros is no kept text (`a_cut_or_zeroed_kept_text_is_no_text`).
 
 **Stop.** Ctrl-C, terminate, hang-up, the close of a Windows console window and `mds stop` write the
-stop texts. A kill, a crash or a loss of power writes none. A stop names each page that got no stop
+stop texts. A start with the hang-up ignored, as with `nohup`, goes on after one
+(`a_start_with_the_hang_up_ignored_goes_on_after_one`). A kill, a crash or a loss of power writes none. A stop names each page that got no stop
 text and whose file a reader can still take as current: a page that it can not write, and a file
 with the last line of a live page that `mds` has no record of
 (`a_stop_names_each_page_that_got_no_stop_text`,

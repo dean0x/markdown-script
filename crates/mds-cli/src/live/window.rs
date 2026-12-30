@@ -48,7 +48,7 @@ fn ends_now(
 /// Take Ctrl-C, terminate and hang-up. The first one asks for a stop on `sent`.
 fn take_signals(sent: SyncSender<()>) -> Result<(), MdsError> {
     let mut first = None;
-    ctrlc::set_handler(move || {
+    crate::signals::take_stop_signals(move || {
         panic_in_handler("ctrlc");
         if ends_now(&mut first, Instant::now(), || {
             std::io::stdin().is_terminal()

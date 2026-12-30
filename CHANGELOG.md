@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `mds watch` ends on terminate and hang-up, with the same stop as on Ctrl-C. So `nohup mds watch` also ends when its terminal closes.
+- `mds watch` ends on terminate and hang-up, with the same stop as on Ctrl-C. With `nohup` it goes on, as before.
 - For Rust hosts: an `EntrySends` record from `list_sends_native_fs` or `list_sends_virtual_fs` holds hashes of the fixed text of its request (`EntrySends::fixed_text`). A closed list of these records now refuses a request with other text in its address, query, headers or body. A record from `EntrySends::new` covers each fixed text, as before.
 
 ## [0.14.0] — 2026-12-29

@@ -2005,7 +2005,7 @@ mod live {
         //
         // Installing a handler converts SIGINT, SIGTERM and SIGHUP from "end now" into
         // "enqueue `Msg::Interrupt`", and that message is only ever read by the watch loop.
-        // So every instruction between `set_handler` and the loop is a stretch of startup
+        // So every instruction between `take_stop_signals` and the loop is a stretch of startup
         // during which Ctrl+C does nothing at all — the process keeps compiling and keeps
         // writing output, then exits 0 as if the user had never pressed it. Repeat
         // presses do not help; only SIGKILL does. The cost scales with the size of the
@@ -2013,7 +2013,7 @@ mod live {
         // but the loop after it. Nothing before it needs the handler: arming the watcher
         // only needs the sender, which is cloned here just as well.
         let tx_ctrlc = tx.clone();
-        let _ = ctrlc::set_handler(move || {
+        let _ = crate::signals::take_stop_signals(move || {
             crate::output::panic_in_handler("ctrlc");
             let _ = tx_ctrlc.send(Msg::Interrupt);
         });

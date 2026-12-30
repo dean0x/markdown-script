@@ -14,6 +14,7 @@ mod lint;
 mod lint_sink;
 mod live;
 mod output;
+mod signals;
 mod watch;
 use mds_runtime::write;
 

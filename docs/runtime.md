@@ -392,6 +392,7 @@ $ mds read ./notes/oncall.md
 ```
 
 Terminate and a closed terminal or console window also write the stop text.
+If you start the command with `nohup`, it goes on when the terminal closes.
 For the limits of a closed console window on Windows, see [the CLI reference](cli-reference.md#live-pages).
 
 ## Start by itself after a restart
