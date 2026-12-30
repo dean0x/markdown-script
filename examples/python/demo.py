@@ -322,3 +322,13 @@ span = markdown_script.Span(offset=10, length=5, line=2, column=3)
 span_pickled = pickle.loads(pickle.dumps(span))
 print("Span round-trip equal:", span == span_pickled)
 print("Span offset:", span_pickled.offset, "line:", span_pickled.line)
+
+# ── 11. Read a live page ─────────────────────────────────────────────────────
+rule("read: a live page of examples/knowledge")
+
+# The folder reads local files only, so it needs no network and no `mds start`.
+page = markdown_script.read(
+    os.path.join(HERE, "..", "knowledge", "escalate.md"), team="support"
+)
+print("state:", page.state)
+print(page.text)

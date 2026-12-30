@@ -139,7 +139,7 @@ function — the kind is determined by the template source.
 
 [`node-api-test.mjs`](node-api-test.mjs) demonstrates compiling templates from
 JavaScript via `@mdscript/mds`, including `kind` discrimination between Markdown
-and messages results.
+and messages results. It also reads a live page of [`knowledge/`](knowledge/).
 
 ## Bundler integrations
 

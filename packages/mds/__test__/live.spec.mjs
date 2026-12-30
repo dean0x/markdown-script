@@ -880,6 +880,18 @@ describe('a live page from Node.js', () => {
     return section.split('```js\n')[1].split('\n```')[0];
   }
 
+  const EXAMPLE_SKIP = { skip: WINDOWS && 'the examples are not tried on Windows' };
+
+  test('the Node.js example of the examples folder reads a live page', EXAMPLE_SKIP, async () => {
+    const example = path.join(REPO_ROOT, 'examples', 'node-api-test.mjs');
+    const child = spawn(process.execPath, [example], { cwd: tmp, stdio: ['ignore', 'pipe', 'pipe'] });
+    const end = await ended(child);
+
+    assert.deepEqual([end.code, end.signal], [0, null], `${end.stdout}${end.stderr}`);
+    assert.match(end.stdout, /^Backend: native$/m);
+    assert.match(end.stdout, /^ {2}PASS {2}read: a live page$/m);
+  });
+
   test('the document of the libraries holds the first example of the README', () => {
     const libraries = document('..', '..', '..', 'docs', 'libraries.md');
     assert.ok(libraries.includes(`\`\`\`js\n${firstExample()}\n\`\`\``), 'docs/libraries.md differs');

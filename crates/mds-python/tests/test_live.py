@@ -995,6 +995,21 @@ def first_example() -> str:
     return section.split("```python\n", 1)[1].split("\n```", 1)[0]
 
 
+@pytest.mark.skipif(WINDOWS, reason="the examples are not tried on Windows")
+def test_the_demo_of_the_examples_reads_a_live_page() -> None:
+    demo = README.parents[2] / "examples" / "python" / "demo.py"
+    ended = subprocess.run(
+        [sys.executable, str(demo)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=LIMIT,
+        check=False,
+    )
+    assert ended.returncode == 0, ended.stderr
+    assert "Call Ana on ext. 204." in ended.stdout
+
+
 def test_the_document_of_the_libraries_holds_the_first_example_of_the_readme() -> None:
     libraries = README.parents[2] / "docs" / "libraries.md"
     assert f"```python\n{first_example()}\n```" in libraries.read_text(encoding="utf-8")
