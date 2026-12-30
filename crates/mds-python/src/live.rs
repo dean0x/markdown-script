@@ -46,7 +46,9 @@ create_exception!(
     MdsError,
     "A live page waits for a person (`mds::needs_yes`).\n\n\
      `reason` is \"yes\" when the owner of the computer gave no yes for what the page sends,\n\
-     and \"start\" when the run of its folder does not permit the page; `why` then says why.\n\
+     \"start\" when the run of its folder does not permit the page, and \"secret\" when a secret\n\
+     that the page sends is not set. For the last two, `why` says more: for a secret, with the\n\
+     command that a person runs.\n\
      `text` is the reason that the page shows, not a page to use, and `version` is the next\n\
      `seen`."
 );

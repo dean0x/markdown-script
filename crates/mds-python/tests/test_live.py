@@ -624,6 +624,11 @@ def test_the_engine_classes_are_those_of_the_package() -> None:
         m.Engine()
 
 
+@pytest.mark.parametrize("reason", ["yes", "start", "secret"])
+def test_the_help_of_needs_yes_error_names_each_reason(reason: str) -> None:
+    assert f'"{reason}"' in (m.NeedsYesError.__doc__ or "")
+
+
 # ── Wait, close and threads ───────────────────────────────────────────────────
 
 
