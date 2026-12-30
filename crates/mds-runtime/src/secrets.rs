@@ -436,6 +436,15 @@ fn usable(name: &str, origin: &Origin, value: &SecretValue) -> Result<(), Secret
     }
 }
 
+/// Whether a secret can have the name `name`, as [`SecretStore::set_secret`] checks it.
+#[must_use]
+pub fn is_name(name: &str) -> bool {
+    let probe = SecretValue::new("x".to_owned()).ok();
+    probe
+        .zip(https_origin("https://a.invalid"))
+        .is_some_and(|(value, origin)| usable(name, &origin, &value).is_ok())
+}
+
 /// The origin of `text`, which is an `https` origin and nothing more.
 #[must_use]
 pub fn https_origin(text: &str) -> Option<Origin> {

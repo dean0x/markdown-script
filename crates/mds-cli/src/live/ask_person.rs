@@ -54,15 +54,20 @@ pub(super) fn ask(question: Question) -> Answer {
             ewrite!("Add the page and allow this address for this folder? [y/N] ");
         }
     }
-    let line = one_line(std::io::stdin().lock());
-    if !line.ends_with(b"\n") {
-        ewriteln!();
-    }
-    if is_yes(&line) {
+    if typed_yes() {
         Answer::Yes
     } else {
         Answer::No
     }
+}
+
+/// Read one line of the input after a question, and say whether it is a yes.
+pub(crate) fn typed_yes() -> bool {
+    let line = one_line(std::io::stdin().lock());
+    if !line.ends_with(b"\n") {
+        ewriteln!();
+    }
+    is_yes(&line)
 }
 
 /// One line of `input`, at most [`MAX_ANSWER`] bytes of it. A read that fails gives what

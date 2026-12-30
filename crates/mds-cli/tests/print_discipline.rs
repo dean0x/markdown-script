@@ -342,6 +342,7 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     ("example.rs", 6),
     ("live.rs", 14),
     ("read_page.rs", 16),
+    ("secret.rs", 12),
     ("service.rs", 11),
     ("window.rs", 23),
     ("main.rs", 11),
@@ -1103,10 +1104,10 @@ const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
         "A Fault of a value: fixed texts, a status number and the limits of the folder.",
     ),
     (
-        "publisher.rs",
-        "error.serialize().code",
+        "secret.rs",
+        "safe_inline(why)",
         1,
-        "The fixed code of an error of a template, with no text of the compile.",
+        "The text of a SecretError or a StateError, or a fixed text of the file: none holds a path.",
     ),
     (
         "publish.rs",

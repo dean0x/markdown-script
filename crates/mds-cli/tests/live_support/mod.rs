@@ -288,8 +288,16 @@ fn pair() -> (fs::File, fs::File) {
 
 #[cfg(unix)]
 impl Terminal {
-    pub fn start(mut command: Command, on: On) -> Self {
+    pub fn start(command: Command, on: On) -> Self {
+        Self::start_holding(command, on).0
+    }
+
+    /// [`Terminal::start`], and the program side of the pseudo terminal, by which a test
+    /// reads how the terminal is set. Drop it before the run is finished: the output of
+    /// the run does not end while it is open.
+    pub fn start_holding(mut command: Command, on: On) -> (Self, fs::File) {
         let (master, slave) = pair();
+        let held = slave.try_clone().unwrap();
         let input = matches!(on, On::Both | On::InputOnly);
         let errors = matches!(on, On::Both | On::ErrorOnly);
         command.stdout(Stdio::null());
@@ -315,13 +323,14 @@ impl Terminal {
             Some(pipe) => Box::new(pipe),
             None => Box::new(master),
         };
-        Self {
+        let terminal = Self {
             run: Run {
                 child: ChildGuard(child),
                 tap,
             },
             typed,
-        }
+        };
+        (terminal, held)
     }
 
     /// Type `text` when the run has asked its question.

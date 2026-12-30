@@ -14,6 +14,7 @@ mod lint;
 mod lint_sink;
 mod live;
 mod output;
+mod secret;
 mod signals;
 mod watch;
 use mds_runtime::write;
@@ -409,6 +410,14 @@ enum Commands {
         #[arg(long)]
         remove: bool,
     },
+    /// Set, list and remove the secrets that your pages can send
+    #[command(
+        after_help = "A secret is yours. A folder can use it only after `mds allow` names it, and only for its one https origin.\n\nExamples:\n  mds secret set KEY --for https://api.example   Ask for the value and keep it\n  mds secret list                                Show the names and the origins\n  mds secret remove KEY                          Remove it"
+    )]
+    Secret {
+        #[command(subcommand)]
+        command: secret::SecretCommand,
+    },
     /// Stop the program that keeps a folder, and turn its start by itself off
     Stop {
         /// The folder of the pages [default: .]
@@ -460,6 +469,8 @@ fn main() {
     output::install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
+        // The words of `mds secret` may hold a value, and clap repeats them.
+        Err(err) if repeats_a_secret_word(&err) => output::exit(secret::tell_wrong_use()),
         Err(err) => exit_after_clap_output(&err),
     };
 
@@ -471,6 +482,19 @@ fn main() {
         Err(output::Panicked) => output::PANIC_EXIT,
     };
     output::exit(verdict)
+}
+
+/// Whether clap's error about these arguments can repeat a word of `mds secret`. A help
+/// text repeats none.
+fn repeats_a_secret_word(err: &clap::Error) -> bool {
+    use clap::error::ErrorKind;
+    let help = matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    !help && secret::is_asked(std::env::args_os().skip(1))
 }
 
 /// The exit code of a command's result, its error reported first when it has one.
@@ -932,6 +956,7 @@ fn run(cli: Cli) -> Result<()> {
             autostart,
         } => output::exit(live::run_start(folder, &allow_net, autostart, quiet)?),
         Commands::Allow { folder, remove } => output::exit(live::run_allow(folder, remove, quiet)?),
+        Commands::Secret { command } => output::exit(secret::run_secret(command, quiet)),
         Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
         Commands::Status { folder } => output::exit(live::run_status(folder)?),
         Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
