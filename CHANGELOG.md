@@ -21,15 +21,17 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - Secrets for live pages: `mds secret set | list | remove`. A secret goes only to its one `https` origin, and a folder sends it only after a yes that names it. With no secret, the page waits, and `mds read` gives exit code 7. See [use a secret](docs/runtime.md#use-a-secret).
 - `mds changes [PAGE or FOLDER]` shows how the values from addresses changed. See [see what changed](docs/runtime.md#see-what-changed).
 - `mds mcp <FOLDER>` gives the live pages of one folder to an agent through MCP, with two tools that only read. See [give the pages to an agent](docs/runtime.md#give-the-pages-to-an-agent-mcp).
-- For Rust hosts: an `EntrySends` record names each entry and secret that open a value of its request (`EntrySends::opened_by`), and `MAX_HEADER_VALUE_BYTES` is the largest header value.
+- For Rust hosts: an `EntrySends` record names each entry and secret that open a value of its request (`EntrySends::opened_by`), and `MAX_HEADER_VALUE_BYTES` is the largest header value. `FixedText::choices` and `TextPart::Choices` stand for where the choices of a question come from.
 
 ### Changed
 
+- A folder whose request uses a question with `from:` asks for a yes one time more after the update. The yes now names where the choices come from, so another `from:` or `each:` needs a new yes. See [what a yes covers](docs/runtime.md#what-a-yes-covers).
 - When a page needs a value, `mds read` also shows the title of the page, the choices of each question and the template lines that use it. `mds status` names each question that no line uses.
 - The Python and Node.js packages are larger, because they now hold the code that reads live pages. Without the `mds` program that it also holds, the Python wheel is 29 percent larger than in 0.15.0. The native addon for Node.js is 34 percent larger (macOS arm64).
 
 ### Fixed
 
+- The question of `mds allow` and `mds start` now also names each address that you allowed before and that gets a new answer.
 - A read of a large live page no longer stops in the middle of the answer when the system has no memory for the network for a moment. The answer comes later.
 
 ## [0.15.0] — 2026-12-30

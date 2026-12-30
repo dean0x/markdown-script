@@ -363,13 +363,14 @@ The one other way is `--allow-net`. It permits the addresses that you name for o
 
 ### What a yes covers
 
-A yes is for the requests that the question shows. It covers these four things:
+A yes is for the requests that the question shows. It covers these five things:
 
 | The yes covers | What it is | What asks again |
 |----------------|------------|-----------------|
 | The address | The origin: the scheme, the host and the port. | Another origin. |
 | The fixed text of a request | The address up to the first `?`, the query after it, the headers and the body, as the template has them. | A change of this text. |
 | The entry that sends | The file that declares the `data:` entry, the name of the entry, its method, and the names of the sources of its values. | Another name of the file or the entry, another method, or a value from another source. A question that goes from a list of choices to free text. |
+| Where the choices of a question come from | For each question with `from:` that the request uses: the `from:` path and `each:`. The content of the list can change. | Another path or `each:`, or a change to or from `from:`. |
 | The secret, by name | Each secret that the request sends, and each secret that opens a value that the request takes from another entry. This is also true when that value goes to another address. | Another secret, or a new entry or secret that opens such a value. |
 
 The reason: a program that can edit a template must not be able to send other text with an old yes.
@@ -389,6 +390,11 @@ For an entry that had a yes, it can also say what changed, for example:
 - `was: https://old.example, now: https://new.example`
 - `changed since your yes: the query`
 - `since your yes: a secret opens a value of it now`
+- `changed since your yes: where the choices of a question come from`
+
+Below a request, the question also names each request that you allowed before and that sends on a value of its answer:
+
+- ``A value of its answer also goes to https://other.example (entry `e`), which you allowed before.``
 
 A change of the query of `node.mds` gives this question:
 
