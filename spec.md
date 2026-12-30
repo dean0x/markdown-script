@@ -1776,7 +1776,9 @@ host secrets. The core checks each request against it before the request leaves 
   is a data file, a page collection, another URL entry, a question, a runtime value or a
   frontmatter value with its file. A question says if its answer is free text (no choice list
   and no `from:`), so a record of a question with choices does not cover free text. A value counts with each source that it comes from, also
-  through other entries. A policy with a closed list of these records
+  through other entries. A record also names each entry and secret that open a value of its
+  request (`EntrySends::opened_by`), and it covers a request only if it names each of them. A
+  policy with a closed list of these records
   (`NetworkPolicy::with_closed_list`) refuses a request that no record covers with
   `mds::network_denied` (`closed-list`), before any send and before a stored response is used.
   It also refuses a redirect to an origin that no record of the entry names. A value with no
@@ -3390,6 +3392,9 @@ by the bindings and do not exist in `mds-core`.
 | `mds stop [FOLDER]` | Stop the program that keeps a live folder |
 | `mds status [FOLDER]` | Show what a live folder does, or one line for each live folder that this computer knows |
 | `mds read <PAGE> [--ask NAME=VALUE]` | Print one live page, or say why it has no good text |
+| `mds secret set\|list\|remove` | Keep the secrets that live pages can send. `set` takes `<NAME> --for <ORIGIN>`. A value is never an argument. |
+| `mds changes [PAGE or FOLDER]` | Show how the values from addresses changed |
+| `mds mcp <FOLDER>` | Serve the live pages of one folder to a program that uses the Model Context Protocol (MCP) |
 
 ### 7.2 `mds build`
 
@@ -4350,7 +4355,8 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | `3` | Resource limit exceeded (stdin over 10 MiB included — changed in v0.5.0; previously exit 2); a source file over 10 MiB in every mode and format, a directory's entry included, unless its `mds.json` cannot load (§7.5) (changed in v0.5.0 for a directory under `--format human`; previously exit 2, #309); a `--vars` file over 10 MiB (changed in v0.5.0; previously exit 2, #309) |
 | `101` | Internal compiler error: a panic (§5 "Panics on the CLI", #389), or a failed memory-counter check (`mds::internal`, §5 "Compile memory budget") — wins over every other code |
 
-**`mds start`, `mds allow`, `mds stop`, `mds status`, `mds read`** (live pages):
+**`mds start`, `mds allow`, `mds stop`, `mds status`, `mds read`, `mds secret`, `mds changes`,
+`mds mcp`** (live pages):
 
 | Code | Command | Meaning | Test |
 |------|---------|---------|------|
@@ -4360,9 +4366,13 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | `0` | `stop` | The program stopped, or no program keeps the folder | `stop_with_no_program_says_so_and_makes_nothing` |
 | `0` | `status` | The status was read, also with a page that has an error or with no program | `with_no_program_status_names_start_and_shows_the_kept_edits_and_the_stored_yes` |
 | `0` | `read` | The page is live or old, and its text is on standard output | `a_live_page_goes_to_standard_output_byte_for_byte_by_both_of_its_paths`, `an_old_page_is_given_with_exit_0` |
+| `0` | `secret` | The change is done, or the list is printed, also with no secret | `set_reads_the_value_from_standard_input_and_shows_nothing`, `the_list_shows_names_and_origins_and_remove_takes_one_away` |
+| `0` | `changes` | With or without a change, also for a folder that this computer does not know and for a page with no record | `a_change_is_shown_newest_first_with_no_program_too`, `a_folder_with_no_record_says_so_in_one_sentence_and_makes_nothing` |
+| `0` | `mcp` | Its input ended | `a_client_of_2025_11_25_starts_with_initialize` |
 | `1` | `start` | A second Ctrl-C at a terminal, 1 second or more after the first, ended the program at once; pages can then lack the stop text | `only_a_later_signal_at_a_terminal_ends_the_program_at_once` |
 | `1` | `allow` | A person said no | `each_other_answer_is_no` |
 | `1` | `read` | The template has an error, or the live folder has no such page | `a_template_with_an_error_exits_1` |
+| `1` | `secret` | The change was not done, for example for a value that is not permitted or a name that no secret has; or `list` can not use the file of the secrets | `a_value_that_can_not_be_a_secret_is_refused`, `the_list_shows_names_and_origins_and_remove_takes_one_away`, `the_file_is_for_its_owner_only` |
 | `2` | `start`, `allow` | A question with no terminal | `with_no_terminal_start_and_allow_print_the_question_and_change_nothing` |
 | `2` | `start`, `allow`, `stop` | A program of another version keeps the folder; for `start`, any program | `a_program_of_another_version_is_not_touched`, `a_second_start_names_the_first_and_changes_nothing` |
 | `2` | `start` | With `--autostart`: the folder does not start by itself, for example when a window keeps it or `--allow-net` is also given | `autostart_where_the_system_may_not_change_registers_nothing`, `a_window_keeps_the_folder_so_autostart_says_stop_it_first`, `autostart_with_a_list_of_addresses_is_wrong_use` |
@@ -4370,10 +4380,14 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | `2` | `stop` | The system refused to remove the entry of the start by itself, or on Windows `mds` cannot check that the task is there; the entry stays | `a_later_stop_tries_the_removal_again_and_does_not_hide_a_refusal`, `a_task_that_schtasks_does_not_show_is_not_taken_as_gone` |
 | `2` | `status` | The status could not be read | `a_program_of_another_version_is_shown_and_one_with_no_answer_exits_2` |
 | `2` | `read` | Wrong use, a path in no live folder, or a fault of the state folder | `wrong_use_and_a_path_in_no_live_folder_exit_2`, `a_fault_of_the_state_folder_exits_2` |
+| `2` | `secret` | Wrong arguments, a wrong name or a wrong origin | `a_value_is_never_an_argument`, `a_secret_goes_to_an_https_origin_only` |
+| `2` | `changes` | A folder that is not there, a path in no live folder, or a fault | `a_folder_with_no_record_says_so_in_one_sentence_and_makes_nothing` |
+| `2` | `mcp` | A folder that is not there, or it can not read its input or write its output | `a_folder_that_is_not_there_is_an_error` |
 | `6` | `read` | No answer now | `a_page_whose_source_gives_no_answer_exits_6`, `with_no_program_and_after_a_stop_read_exits_6_and_names_start` |
-| `7` | `read` | The page needs a yes, or a new start of its live folder | `a_page_that_needs_a_yes_exits_7`, `a_run_with_a_list_says_that_a_page_needs_a_new_start` |
+| `7` | `read` | The page needs a yes, a new start of its live folder, or a secret | `a_page_that_needs_a_yes_exits_7`, `a_page_that_needs_a_secret_exits_7_with_the_command`, `a_run_with_a_list_says_that_a_page_needs_a_new_start` |
 | `8` | `read` | The page needs a value | `a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers` |
 | `101` | `start` | Internal compiler error: a page panicked during the run | `a_page_that_panics_leaves_the_others_and_the_run_exits_101` |
+| `130` | `secret` | Ctrl-C, terminate or hang-up at the prompt of `set`; on Windows, Ctrl-C or the close of the window | `the_echo_is_on_again_after_a_signal_that_stops_the_run` |
 
 `mds read` writes to standard output only with exit code 0.
 
@@ -4930,6 +4944,7 @@ local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
 | no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
 | waits for a new start | `This page waits for a new start of its live folder by the owner of this computer. Do not start it for them.` |
+| waits for a secret | `This page waits for a secret of the owner of this computer. Do not set it for them.` |
 | template with an error | `No answer now. The template of this page has an error (<code>, line <n>), since <time>. Do not use an earlier copy. mds read shows the error.` |
 | needs a value | ``This page has the question `<name>`. This file holds no answer. Run this command to read one answer: `<command>` `` |
 | choice left the list | ``No answer now. `<choice>` is no longer in the list of `<question>`, since <time>. Do not use an earlier copy.`` |
@@ -4941,6 +4956,8 @@ from an address, and with `Some values are read one time and not checked again.`
 `cache: forever`. A page that read `today` says `If that is not today`. A page that waits for a yes
 and keeps its text adds `OLD: The value below is from <time>. It gets no new value before the yes.`
 A page that waits for a new start ends this line with `before the new start.`
+A page that waits for a secret keeps no text. Its next line gives, for each secret that is not set,
+the command that sets it (`a_page_that_waits_for_a_secret_gives_its_command`).
 
 A page that does not decide keeps its last good text when a source gives no answer, if each of its
 requests had an answer before. When one had none, the page says that it has no answer
@@ -5025,8 +5042,14 @@ no record is lost (`a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be
 The yes is for what the question showed: a template that changes while the question is open gets no
 yes for its new text (`a_template_that_changes_while_the_question_is_open_gets_no_yes`,
 `a_template_that_changes_at_the_question_of_start_waits_for_a_yes`).
-A live page can not get a secret. A page that needs one has an error of its template, and it waits
-for no yes and no new start (`a_page_with_a_secret_waits_for_no_person_and_names_the_secret`).
+
+**A page with a secret.** A template can send a secret that `mds secret set` keeps
+([use a secret](docs/runtime.md#use-a-secret)). A folder sends it only after a yes that names it
+(`the_question_names_each_secret_with_its_origin`), or in a run with `--allow-net` that lists its
+origin. A page that the yes does not cover waits for the yes. After that, while the secret is not
+set for the origin of its request, the page waits for `mds secret set`, and `mds read` gives exit
+code 7 (`a_page_that_needs_a_secret_exits_7_with_the_command`). With no secret or no yes, no
+request goes (`a_page_with_no_secret_of_its_origin_or_no_yes_sends_nothing`).
 
 **A run with a list.** A run with `--allow-net` does not read the stored yes. It permits only what
 the templates read at its start. A page that needs more, after a new template, a new entry or a new
