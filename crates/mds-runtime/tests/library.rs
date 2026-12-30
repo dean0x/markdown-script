@@ -201,6 +201,10 @@ fn a_program_that_keeps_the_folder_gives_its_own_page() {
     assert_eq!(got, from_program(&live, "deploy.md", &[]).unwrap());
     assert!(got.text.contains("id 1"), "{}", got.text);
     assert_eq!(reads(&library, "deploy", &[]), got, "a name with no `.md`");
+    let (path, limits) = (live.path("deploy.md"), ReadLimits::default());
+    let var = variables(&live.world);
+    let once = read_path_from(var, live.clock.clone(), &path, &[], limits).unwrap();
+    assert_eq!(once, got, "one read takes the page of the program too");
     assert_eq!(server.count(), 1, "the engine sent a request of its own");
 }
 
