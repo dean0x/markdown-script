@@ -1024,6 +1024,33 @@ fn two_stored_requests_of_one_entry_give_one_line() {
     assert_eq!(text.matches(ALSO).count(), 1, "{text}");
 }
 
+/// One edit gives a secret to a source and a query to the request that takes its value:
+/// the question names each change.
+#[test]
+fn the_question_names_each_change_since_the_yes() {
+    let home = Home::new();
+    let pages = |header: &str, query: &str| {
+        format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{k.id}}}}{query}'}}\n---\n{{{{u.id}}}}\n"
+        )
+    };
+    home.template("pass", &pages("", ""));
+    yes_for_all(&home);
+    home.template(
+        "pass",
+        &pages(", headers: {x-key: {secret: KEY, prefix: ''}}", "?x=1"),
+    );
+    let text = question_of(&home, "allow");
+    assert!(
+        text.contains(
+            "which your secret `KEY` opens.\n      changed since your yes: the query\n      \
+             since your yes: a secret opens a value of it now\n"
+        ),
+        "{text}"
+    );
+}
+
 /// A request that takes no value of the one that changed has no line.
 #[test]
 fn a_request_that_takes_no_value_of_the_answer_is_not_named() {

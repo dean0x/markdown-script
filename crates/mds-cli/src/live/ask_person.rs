@@ -284,7 +284,7 @@ impl Review {
                     safe_inline(from),
                     safe_inline(&asked.sent)
                 );
-                if let Some(since) = stored.since_yes(&asked.record, &self.now) {
+                for since in stored.since_yes(&asked.record, &self.now) {
                     ewriteln!("      {}", safe_inline(changed(&since, origin)));
                 }
                 for line in goes_on(stored, &asked.record, &seen, &self.now) {

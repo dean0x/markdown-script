@@ -126,18 +126,16 @@ pub enum TextPart {
     ValueSources,
 }
 
-/// How a record differs from the stored yes of its entry.
+/// One change of a record against a stored yes of its entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SinceYes {
     /// The yes was for this other origin.
     Origin(Origin),
-    /// The yes was for this origin, with other text in these parts.
+    /// The yes was for other text in these parts.
     Text(Vec<TextPart>),
-    /// The yes was for this origin and text, and a secret that it does not name opens a
-    /// value of the request now.
+    /// A secret that the yes does not name opens a value of the request now.
     Opened,
-    /// The yes was for this origin and the same text, and does not name which source
-    /// each value comes from.
+    /// The yes does not name which source each value comes from.
     SourcesNotNamed,
 }
 
@@ -274,42 +272,48 @@ impl Grant {
             .find_map(|record| never(record, &both))
     }
 
-    /// What `record` changes against the stored yes of its entry. `now` is each record
-    /// that the pages of the folder have now: a yes that covers one of them is in use, so
-    /// it is no older form of `record`. `None` when no other yes of the entry is left, or
-    /// when such a yes has the origin and the fixed text of the record, and names each
-    /// entry with its secret that opens a value of it.
+    /// Each change of `record` against the nearest stored yes of its entry: the other
+    /// origin, the other parts of the fixed text, and that a secret opens a value of it
+    /// now. `now` is each record that the pages of the folder have now: a yes that covers
+    /// one of them is in use, so it is no older form of `record`. Empty when no other yes
+    /// of the entry is left, or when the nearest one differs in none of these.
     #[must_use]
-    pub fn since_yes(&self, record: &EntrySends, now: &[EntrySends]) -> Option<SinceYes> {
+    pub fn since_yes(&self, record: &EntrySends, now: &[EntrySends]) -> Vec<SinceYes> {
         let older: Vec<&EntrySends> = self
             .records
             .iter()
             .filter(|yes| yes.module == record.module && yes.entry == record.entry)
             .filter(|yes| !in_use(yes, now))
             .collect();
-        let other = older.first()?.origin.clone();
-        // Of several yes of the origin, the one that is nearest says what changed.
+        // A yes of the origin is nearer than one of another origin; then the fewest parts.
         let nearest = older
             .iter()
-            .filter(|yes| yes.origin == record.origin)
             .map(|yes| {
                 (
+                    yes.origin != record.origin,
                     other_parts(yes.fixed_text, record.fixed_text),
                     names_no_source(yes.fixed_text, record.fixed_text),
+                    &yes.origin,
                 )
             })
-            .min_by_key(|(parts, not_named)| (parts.len(), *not_named));
-        match nearest {
-            None => Some(SinceYes::Origin(other)),
-            Some((parts, not_named)) if parts.is_empty() => {
-                if opens_more(record, &older) {
-                    Some(SinceYes::Opened)
-                } else {
-                    not_named.then_some(SinceYes::SourcesNotNamed)
-                }
-            }
-            Some((parts, _)) => Some(SinceYes::Text(parts)),
+            .min_by_key(|(moved, parts, not_named, _)| (*moved, parts.len(), *not_named));
+        let Some((moved, parts, not_named, origin)) = nearest else {
+            return Vec::new();
+        };
+        let mut changes = Vec::new();
+        if moved {
+            changes.push(SinceYes::Origin(origin.clone()));
         }
+        if !parts.is_empty() {
+            changes.push(SinceYes::Text(parts));
+        }
+        if opens_more(record, &older, origin) {
+            changes.push(SinceYes::Opened);
+        }
+        if not_named {
+            changes.push(SinceYes::SourcesNotNamed);
+        }
+        changes
     }
 
     /// The stored records that take a value from the entry of `asked` and that [`give`]
@@ -631,13 +635,13 @@ fn in_use(yes: &EntrySends, now: &[EntrySends]) -> bool {
     now.iter().any(|record| yes.covers(record))
 }
 
-/// An entry and its secret open a value of `record`, and no yes of `older` with its origin
+/// An entry and its secret open a value of `record`, and no yes of `older` for `origin`
 /// names the two.
-fn opens_more(record: &EntrySends, older: &[&EntrySends]) -> bool {
+fn opens_more(record: &EntrySends, older: &[&EntrySends], origin: &Origin) -> bool {
     record.opened_by.iter().any(|opening| {
         !older
             .iter()
-            .any(|yes| yes.origin == record.origin && yes.opened_by.contains(opening))
+            .any(|yes| yes.origin == *origin && yes.opened_by.contains(opening))
     })
 }
 

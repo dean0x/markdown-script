@@ -399,7 +399,7 @@ fn a_yes_for_one_page_keeps_the_yes_of_a_page_with_the_same_base() {
     // The yes of page one is in use, so it is no older form of a request of page two.
     let stored = Grant::stored(&folder);
     for record in &two {
-        assert_eq!(stored.since_yes(record, &both), None, "{}", record.entry);
+        assert_eq!(stored.since_yes(record, &both), [], "{}", record.entry);
     }
     // `e` of page one stays: a value of the new answer of `u` can go there.
     assert_eq!(
@@ -415,7 +415,7 @@ fn a_yes_for_one_page_keeps_the_yes_of_a_page_with_the_same_base() {
     let now = [other.clone(), two.clone()].concat();
     assert_eq!(
         Grant::stored(&folder).since_yes(of_entry(&other, "u"), &now),
-        Some(SinceYes::Text(vec![TextPart::ValueSources]))
+        vec![SinceYes::Text(vec![TextPart::ValueSources])]
     );
     give_beside(&other, &now);
     assert_eq!(check(&folder, &other), Check::Allowed);
@@ -440,24 +440,27 @@ fn a_yes_says_what_a_record_changes() {
         list(&request(&lines)).remove(0)
     };
     let approved = record("https://a.example/a?x=planted-mark", "planted-mark");
-    assert_eq!(Grant::nothing().since_yes(&approved, &[]), None);
+    assert_eq!(Grant::nothing().since_yes(&approved, &[]), Vec::new());
     yes(&folder, std::slice::from_ref(&approved));
     let stored = Grant::stored(&folder);
-    assert_eq!(stored.since_yes(&approved, &[]), None);
+    assert_eq!(stored.since_yes(&approved, &[]), Vec::new());
     let query = record("https://a.example/a?x=other", "planted-mark");
     assert_eq!(
         stored.since_yes(&query, &[]),
-        Some(SinceYes::Text(vec![TextPart::Query]))
+        vec![SinceYes::Text(vec![TextPart::Query])]
     );
     let two = record("https://a.example/b?x=planted-mark", "other");
     assert_eq!(
         stored.since_yes(&two, &[]),
-        Some(SinceYes::Text(vec![TextPart::Address, TextPart::Headers]))
+        vec![SinceYes::Text(vec![TextPart::Address, TextPart::Headers])]
     );
     let moved = record("https://b.example/a?x=planted-mark", "planted-mark");
     assert_eq!(
         stored.since_yes(&moved, &[]),
-        Some(SinceYes::Origin(approved.origin.clone()))
+        [
+            SinceYes::Origin(approved.origin.clone()),
+            SinceYes::Text(vec![TextPart::Address])
+        ]
     );
     let file = fs::read_to_string(subfolder(&world).join("yes.json")).unwrap();
     assert!(!file.contains("planted-mark"), "{file}");
@@ -669,7 +672,10 @@ fn another_choice_source_after_the_yes_sends_nothing() {
         let records = list(&after);
         assert_eq!(needs(check(&folder, &records)), records, "{name}");
         let since = Grant::stored(&folder).since_yes(&records[0], &[]);
-        let expected = told.then(|| SinceYes::Text(vec![TextPart::ValueSources]));
+        let expected: Vec<SinceYes> = told
+            .then(|| SinceYes::Text(vec![TextPart::ValueSources]))
+            .into_iter()
+            .collect();
         assert_eq!(since, expected, "{name}");
         yes(&folder, &records);
         send(&after).unwrap();
@@ -712,7 +718,7 @@ fn a_yes_file_keeps_the_choice_sources_and_an_older_one_has_none() {
     assert_eq!(needs(check(&folder, &asked)), asked);
     assert_eq!(
         Grant::stored(&folder).since_yes(&asked[0], &[]),
-        Some(SinceYes::SourcesNotNamed)
+        vec![SinceYes::SourcesNotNamed]
     );
 
     let damaged = [
@@ -840,12 +846,12 @@ fn a_yes_with_no_value_sources_covers_only_a_request_that_needs_none() {
             let records = of_u(files);
             assert_eq!(needs(check(&folder, &records)), records, "{name}");
             assert!(
-                Grant::stored(&folder).since_yes(&records[0], &[]).is_some(),
+                Grant::stored(&folder).since_yes(&records[0], &[]) != Vec::new(),
                 "{name}: the question gives no reason"
             );
         }
         let since = Grant::stored(&folder).since_yes(&of_u(&before)[0], &[]);
-        assert_eq!(since, Some(SinceYes::SourcesNotNamed), "{name}");
+        assert_eq!(since, vec![SinceYes::SourcesNotNamed], "{name}");
     }
 }
 
@@ -869,7 +875,7 @@ fn a_record_with_no_value_sources_says_what_changed() {
     assert_eq!(needs(check(&folder, &records)), records);
     assert_eq!(
         Grant::stored(&folder).since_yes(&records[0], &[]),
-        Some(SinceYes::Text(vec![TextPart::ValueSources]))
+        vec![SinceYes::Text(vec![TextPart::ValueSources])]
     );
 }
 
@@ -919,7 +925,7 @@ fn a_change_of_only_the_opening_secret_or_only_the_value_sources_asks_again() {
         let asked = std::slice::from_ref(&new);
         assert_eq!(needs(check(&folder, asked)), asked, "{name}");
         let since = Grant::stored(&folder).since_yes(&new, &[]);
-        assert_eq!(since, Some(told), "{name}");
+        assert_eq!(since, [told], "{name}");
     }
 }
 
@@ -1748,15 +1754,55 @@ fn a_yes_of_the_same_text_says_that_a_secret_opens_a_value_now() {
     let stored = Grant::stored(&folder);
     let since = |name: &str| {
         let record = now.iter().find(|record| record.entry == name).unwrap();
-        stored
-            .since_yes(record, &[])
-            .map(|since| format!("{since:?}"))
+        stored.since_yes(record, &[])
     };
     for name in ["v", "e"] {
-        assert_eq!(since(name).as_deref(), Some("Opened"), "{name}");
+        assert_eq!(since(name), [SinceYes::Opened], "{name}");
     }
-    assert_eq!(since("w"), None, "control: no secret opens it");
-    assert!(since("u").unwrap().starts_with("Text"), "{:?}", since("u"));
+    assert_eq!(since("w"), Vec::new(), "control: no secret opens it");
+    assert!(
+        matches!(since("u").as_slice(), [SinceYes::Text(_)]),
+        "{:?}",
+        since("u")
+    );
+}
+
+/// One edit can change several things of a request: the question is told each of them.
+#[test]
+fn each_change_since_the_yes_is_named() {
+    let files = |header: &str, url: &str| {
+        page(&format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k'{header}}}\n  u: {{url: \
+             '{url}'}}\n---\n{{{{u.id}}}}\n"
+        ))
+    };
+    let keyed = ", headers: {x-key: {secret: KEY, prefix: ''}}";
+    let world = World::new();
+    let folder = world.folder("notes");
+    let before = list(&files("", "https://b.test/{{k.id}}"));
+    yes(&folder, &before);
+    let since = |url: &str, entry: &str| {
+        let now = list(&files(keyed, url));
+        Grant::stored(&folder).since_yes(of_entry(&now, entry), &now)
+    };
+
+    assert_eq!(
+        since("https://b.test/{{k.id}}?x=1", "u"),
+        [SinceYes::Text(vec![TextPart::Query]), SinceYes::Opened]
+    );
+    assert_eq!(
+        since("https://c.test/{{k.id}}", "u"),
+        [
+            SinceYes::Origin(of_entry(&before, "u").origin.clone()),
+            SinceYes::Text(vec![TextPart::Address]),
+            SinceYes::Opened
+        ]
+    );
+    // Control: the entry with the new header opens no value of itself.
+    assert_eq!(
+        since("https://b.test/{{k.id}}", "k"),
+        [SinceYes::Text(vec![TextPart::Headers])]
+    );
 }
 
 /// `u` sends `KEY`, `v` sends the secret that is named for it, if one is, and `e` takes a
@@ -1784,10 +1830,7 @@ fn a_second_source_with_the_same_secret_asks_again() {
     let now = two_sources(Some("KEY"));
     let e = now.iter().find(|record| record.entry == "e").unwrap();
     let since = Grant::stored(&folder).since_yes(e, &[]);
-    assert_eq!(
-        since.map(|since| format!("{since:?}")).as_deref(),
-        Some("Opened")
-    );
+    assert_eq!(since, [SinceYes::Opened]);
     let asked = needs(check(&folder, &now));
     assert_eq!(entry_names(&asked), ["e", "v"]);
     yes(&folder, &asked);

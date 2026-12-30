@@ -378,7 +378,8 @@ A yes is for the requests that the question shows. It covers these five things:
 When one of these changes, the request needs a new yes, and nothing of the new request leaves before it.
 The reason: a program that can edit a template must not be able to send other text with an old yes.
 
-For an entry that had a yes, the question can also say what changed, for example:
+A yes that a page uses stays when another page gets its yes for the same entry of a shared template.
+For an entry that had a yes, the question can also say what changed. It has a line for each change, for example:
 
 - `was: https://old.example, now: https://new.example`
 - `changed since your yes: the query`

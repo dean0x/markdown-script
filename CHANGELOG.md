@@ -16,6 +16,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - A template that sends a secret: 0.15.0 and 0.15.1 said that a live page can not use one. Now the page needs your yes, and then `mds secret set`.
 - For Rust hosts: the closed list of a policy now also compares `EntrySends::opened_by`. A host that builds its records itself lists the sends again, or adds these entries and secrets with `with_opened_by`. Else a request can fail with `mds::network_denied`.
 - For Rust hosts: `trust::give`, `Grant::since_yes` and `Grant::kept_takers` of `mds-runtime` now also take the records that the pages of the folder have now. A stored yes that one of them uses stays.
+- For Rust hosts: `Grant::since_yes` of `mds-runtime` now gives a list with each change (`Vec<SinceYes>`), not one change or `None`.
 
 ### Added
 
