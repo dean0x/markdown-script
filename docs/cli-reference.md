@@ -475,7 +475,11 @@ The yes:
   waits. `mds read` gives exit code 7 and no text on standard output.
 - The question needs a person at a terminal. No flag says yes.
 - `--allow-net` is for one run, and MDS does not store it. It names addresses, so it covers
-  each fixed text of a request to them.
+  each fixed text of a request to them. The run permits only what the templates read at its
+  start. After a new template, a new entry or a new address, start it again. Until then, the
+  page says that it waits for a new start, and `mds read` gives exit code 7.
+- A live page follows a redirect only on the same address. Write the final address in the
+  template.
 - On Windows, wait 15 seconds before you make a new folder with the name of a live folder that
   you deleted, or the old yes stays.
 
@@ -500,6 +504,9 @@ Keeps the pages of the folder current. The default folder is `.`.
 | `--allow-net <ORIGINS>` | Allow these addresses for this run only. Nothing is asked and nothing is stored. The form is that of `mds build --allow-net`. |
 | `--autostart` | Start the folder by itself after you restart the computer. See [below](#start-by-itself-after-a-restart). |
 | `-q`, `--quiet` | Hide the status lines. A page that is not good is still reported. |
+
+The form of `--allow-net` is that of `mds build`, but the rule for a redirect is not: the build
+follows a redirect between two named addresses, and a live page does not.
 
 With no `--allow-net`, the command asks for each address that the stored yes does not cover.
 If you say no, the folder starts, and each page that needs the address waits for it.
@@ -562,6 +569,7 @@ If the system refuses the start, the folders that started by themselves before s
 The command registers nothing and says why in these cases:
 
 - Linux has no systemd user manager.
+- Linux has systemd older than version 244. It refuses the unit, and the command says so.
 - On macOS or Linux, another user or a group can write a folder above the copy. Linux permits
   your own group: your primary group, with your name and no other user, on a folder with no
   access list. mds reads the users and groups of this computer only, not those of a network
@@ -571,6 +579,10 @@ The command registers nothing and says why in these cases:
 - An entry with this name is there, and this state folder did not write it. It stays.
 - On Windows, the task is gone and its program still runs. Sign out of Windows, sign in again,
   then run the command again.
+
+On Linux, the program ends when you sign out for the last time, and the pages then say that they
+are not live. On a server that nobody signs in to, it does not start. `loginctl enable-linger`
+changes both.
 
 These are not tested: a sign-out, a restart of a real computer, a folder in Documents on macOS,
 and a Windows account that is not an administrator.
@@ -594,6 +606,9 @@ mds allow ./notes --remove
 After `--remove`, `mds` sends no more requests for the folder.
 Each page that reads a network address then waits for a yes, as above, in about 2 seconds.
 
+A program that runs with `--allow-net` does not read the stored yes. `mds allow` then says that
+the yes, or the removal, counts from the next start without `--allow-net`.
+
 Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed; `1` for "no";
 `2` with no terminal, or for a fault.
 
@@ -607,6 +622,9 @@ as `mds status` shows it. `-q`, `--quiet` hides the status line.
 With the last folder that starts by itself, it also removes the entry and the copy of the
 program. If the system refuses that, both stay and the command says why. Run `mds stop` again,
 for any folder that is there, to try once more.
+
+On Windows, the Task Scheduler can refuse to show the task. If `mds` can not check that the task
+is there, it says so, and keeps the entry and the copy for the next `mds stop`.
 
 When no program keeps the folder any more, it also brings the exclude file of Git up to date:
 Git then reports each file again that is [not a live page now](runtime.md#make-a-live-page-ordinary-again).
@@ -622,6 +640,10 @@ With a folder, shows the program that keeps it, each page with its state, what i
 the edits that were kept, and the addresses of the stored yes. With no folder, shows one line for
 each live folder that this computer knows. In both forms, it says if a folder starts by itself,
 and why its last start failed. It only reads. `--quiet` hides nothing of it.
+
+It does not name answer pages, because a name holds a value. The line of a list page says how
+many of its answer pages have an error, and `mds read` of such a page shows the error. For a
+redirect to another address, it names that address.
 
 For a folder that is in the list of the start by itself, it says one of these:
 
@@ -650,10 +672,10 @@ holds a text that is not good. Each other text goes to standard error.
 | Exit code | When |
 |-----------|------|
 | `0` | The page is on standard output. It is live, or it is old and says so. |
-| `1` | The template has an error, or the live folder has no such page. |
+| `1` | The template has an error, which the command prints, or the live folder has no such page. |
 | `2` | Wrong use (an answer in a wrong form, answers that are too large), a path in no live folder, or a fault of the state folder or of the output. |
 | `6` | No answer now. Also: no program keeps the folder, the program stops or gives no answer, or too many readers wait. |
-| `7` | The page needs a yes. A person must run `mds allow` in a terminal. A program must not do it for them. |
+| `7` | The page needs a yes, or a new start of its live folder. A person must run `mds allow` in a terminal, or start the folder again. A program must not do it for them. |
 | `8` | The page needs a value. The message names each question and gives the command that answers it. |
 | `101` | Internal compiler error: a panic. |
 

@@ -94,6 +94,7 @@ A file in `_templates/` whose name starts with `_` is a part for imports, not a 
 
 Do not edit a live page: change its template.
 On macOS and Linux, a live page is a read-only file that only your account can read.
+On macOS, `mds` does not read access lists. One that the page inherits from a folder above can give another user a right.
 If an editor replaces the page, `mds` keeps your text in its state folder and writes the page again.
 `mds status ./notes` shows where the kept text is.
 
@@ -200,7 +201,9 @@ Valid until 2026-12-29T20:19:43Z. If it is later now, or you can not get the tim
 ```
 
 A choice has its own file only if it has 1 to 64 of `a-z`, `0-9`, `_` and `-`, and starts with a letter or a digit.
-For each other choice, the list says that there is no file, and `mds read` still gives the answer.
+A choice that is a device name of Windows, such as `con`, `aux`, `nul` or `com1`, has no file of its own.
+A folder that is at its [limit of pages](#limits) gets no more answer files.
+For each such choice, the list says that there is no file, and `mds read` still gives the answer.
 
 A page with two questions or a free text question has one file with no answer.
 That file names the questions and the command that reads one answer:
@@ -239,7 +242,7 @@ To answer, put a value in the place of each VALUE:
 
 - `0`: the page is on standard output. It is current, or it is old and says so.
 - `6`: there is no answer now, for example because no program keeps the folder.
-- `7`: the page needs a yes. A person must run `mds allow`. A program must not do it for them.
+- `7`: the page needs a yes, or a new start of its live folder. A person must run `mds allow`, or start the folder again. A program must not do it for them.
 - `8`: the page needs a value. The message gives the command that answers the question.
 
 With each code but `0`, standard output is empty. The other codes are in the [CLI reference](cli-reference.md#mds-read-page).
@@ -279,6 +282,14 @@ A change of the text of the page, of `cache`, `accept` or `envelope`, or of comm
 For containers and CI, `--allow-net` names the addresses for one run, and `mds` does not store it.
 It covers each fixed text of a request to these addresses, but it does not permit a free text answer in a URL or a header.
 
+A run with `--allow-net` permits only what the templates read at its start.
+After a new template, a new entry or a new address, start it again.
+Until then, the page says that it waits for a new start.
+Such a run does not read the stored yes, so `mds allow` counts from the next start without `--allow-net`.
+
+A live page follows a redirect only on the same address. Write the final address in the template.
+`mds status` names the address that the server sends the reader to.
+
 ## What a page says
 
 The line near the top is the state of the page.
@@ -291,12 +302,15 @@ The line near the top is the state of the page.
 | has no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
 | reads an address and does not decide | `Values were at most <time> old at the last check.`, before the day |
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
+| waits for a new start | `This page waits for a new start of its live folder by the owner of this computer. Do not start it for them.` |
 | has a template with an error | `No answer now. The template of this page has an error` |
 | is stopped and keeps its text | `NOT LIVE since <time>: the engine stopped.` |
 | is stopped and keeps no text | `No answer now. The engine stopped, since <time>.` |
 
 A page decides when it has a question, or when an `@if` condition or an `@for` list reads data.
-A page that decides shows no old value. A page that does not decide keeps its last good text.
+A page that decides shows no old value.
+A page that does not decide keeps its last good text, if each of its requests had an answer before.
+If one had none, the page says that it has no answer.
 A template can change this with `on_fault: old` or `on_fault: no_answer`.
 
 A page that decides has an exact end time. The earliest of these ends counts:
@@ -311,8 +325,13 @@ A page that decides has an exact end time. The earliest of these ends counts:
 A page that waits for a yes keeps its last good values, with their time, under this line:
 `OLD: The value below is from <time>. It gets no new value before the yes.`
 A page that decides, has a question or has `on_fault: no_answer` shows only that it waits.
+A page that waits for a new start does the same.
 
 A template with an error gives its error line after 1 second. Until then the last good page stays.
+`mds read` of the page shows the error.
+`mds status` does not name answer pages. It counts those with an error on the line of their list.
+
+If `mds` can not read a file for a moment, for example because too many files are open, it makes the page again at the next change in the folder.
 
 ### After a kill, a crash, sleep or a loss of power
 
@@ -391,6 +410,8 @@ It starts by itself after you restart the computer. To turn this off, run `mds s
 ```
 
 The program starts when you sign in to the computer, also after a restart. Before that, it does not run.
+On Linux, the program also ends when you sign out for the last time, and the pages then say that they are not live.
+On a server that nobody signs in to, it does not start. `loginctl enable-linger` changes both.
 If the program is killed, systemd on Linux and the Task Scheduler on Windows start it again.
 The program never asks a question. A new address or a changed request waits for `mds allow`.
 It is a copy of `mds` in the state folder. After an update of `mds`, run the command again.
@@ -449,6 +470,7 @@ These cases are not tested:
 
 - a folder in Documents on macOS;
 - a real sign-out and restart of a computer, and real sleep;
+- on Windows, a yes at a console, and Ctrl-C;
 - a folder on a mounted drive;
 - two computers that keep one folder;
 - a program of the same user that changes the state folder;

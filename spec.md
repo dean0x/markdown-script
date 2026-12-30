@@ -4349,11 +4349,11 @@ A closed stdout or stderr pipe never changes any of these codes (§5 "Streams an
 | `2` | `start`, `allow`, `stop` | A program of another version keeps the folder; for `start`, any program | `a_program_of_another_version_is_not_touched`, `a_second_start_names_the_first_and_changes_nothing` |
 | `2` | `start` | With `--autostart`: the folder does not start by itself, for example when a window keeps it or `--allow-net` is also given | `autostart_where_the_system_may_not_change_registers_nothing`, `a_window_keeps_the_folder_so_autostart_says_stop_it_first`, `autostart_with_a_list_of_addresses_is_wrong_use` |
 | `2` | `start` | With `--autostart`, a folder that the program keeps already: `mds` cannot check its entry, and the folder goes on | `autostart_on_a_folder_that_the_program_keeps_asks_about_its_entry_first` |
-| `2` | `stop` | The system refused to remove the entry of the start by itself; the entry stays | `a_later_stop_tries_the_removal_again_and_does_not_hide_a_refusal` |
+| `2` | `stop` | The system refused to remove the entry of the start by itself, or on Windows `mds` cannot check that the task is there; the entry stays | `a_later_stop_tries_the_removal_again_and_does_not_hide_a_refusal`, `a_task_that_schtasks_does_not_show_is_not_taken_as_gone` |
 | `2` | `status` | The status could not be read | `a_program_of_another_version_is_shown_and_one_with_no_answer_exits_2` |
 | `2` | `read` | Wrong use, a path in no live folder, or a fault of the state folder | `wrong_use_and_a_path_in_no_live_folder_exit_2`, `a_fault_of_the_state_folder_exits_2` |
 | `6` | `read` | No answer now | `a_page_whose_source_gives_no_answer_exits_6`, `with_no_program_and_after_a_stop_read_exits_6_and_names_start` |
-| `7` | `read` | The page needs a yes | `a_page_that_needs_a_yes_exits_7` |
+| `7` | `read` | The page needs a yes, or a new start of its live folder | `a_page_that_needs_a_yes_exits_7`, `a_run_with_a_list_says_that_a_page_needs_a_new_start` |
 | `8` | `read` | The page needs a value | `a_missing_and_a_wrong_answer_exit_8_with_the_command_that_answers` |
 | `101` | `start` | Internal compiler error: a page panicked during the run | `a_page_that_panics_leaves_the_others_and_the_run_exits_101` |
 
@@ -4813,10 +4813,13 @@ template is not there (`a_folder_of_templates_that_can_not_be_read_takes_no_page
 named with its reason (`a_name_that_can_not_be_a_page_is_refused_with_its_reason`). A template with
 one question and a list of choices gives a list page and one answer page for each choice, in a
 folder with the name of the page. A choice gets an answer page if it has 1 to 64 of `a-z`, `0-9`,
-`_` and `-`, and starts with a letter or a digit. Each other template with a question gives one file
+`_` and `-`, starts with a letter or a digit, and is no device name of Windows (`con`, `prn`,
+`aux`, `nul`, `com1` to `com9`, `lpt1` to `lpt9`)
+(`a_name_that_is_not_safe_in_a_file_name_has_no_page`). Each other template with a question gives one file
 with no answer (`a_page_with_two_questions_or_free_text_is_one_file_with_no_answer`). A live page
 can not have an output of messages (`an_output_of_messages_is_refused`). A page that decides can not
-use `cache: forever`. A folder has at most 2,000 pages, answer pages included.
+use `cache: forever`. A folder has at most 2,000 pages, answer pages included, so a folder at this
+limit gets no more answer pages (`a_folder_has_at_most_2000_pages_with_its_answer_pages`).
 
 **Files.** A page file holds the header of the template, a notice, the text and the last line
 `<!-- live page, made by mds start from <template> -->`
@@ -4901,6 +4904,7 @@ local files or `today`. Times are UTC, for example `2026-12-28T12:05:00Z`.
 | old, the source was not asked | `OLD: <source>: <reason>, since <time>. The value below is from <time>.` |
 | no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
+| waits for a new start | `This page waits for a new start of its live folder by the owner of this computer. Do not start it for them.` |
 | template with an error | `No answer now. The template of this page has an error (<code>, line <n>), since <time>. Do not use an earlier copy. mds read shows the error.` |
 | needs a value | ``This page has the question `<name>`. This file holds no answer. Run this command to read one answer: `<command>` `` |
 | choice left the list | ``No answer now. `<choice>` is no longer in the list of `<question>`, since <time>. Do not use an earlier copy.`` |
@@ -4911,10 +4915,20 @@ The day line starts with `Values were at most <age> old at the last check.` when
 from an address, and with `Some values are read one time and not checked again.` for
 `cache: forever`. A page that read `today` says `If that is not today`. A page that waits for a yes
 and keeps its text adds `OLD: The value below is from <time>. It gets no new value before the yes.`
+A page that waits for a new start ends this line with `before the new start.`
 
-A page that does not decide keeps its last good text when a source gives no answer. A page that
+A page that does not decide keeps its last good text when a source gives no answer, if each of its
+requests had an answer before. When one had none, the page says that it has no answer
+(`a_value_that_was_never_there_gives_no_answer_and_comes_back`). A page that
 decides keeps none. `on_fault: old` or `on_fault: no_answer` changes this. A template with an error
 gives its notice after 1 second (`a_half_saved_template_is_held_for_one_second`).
+
+**The error of a template.** `mds read` prints the notice line and then the error, also for an
+answer on demand (`a_template_with_an_error_exits_1`). `mds status` names no answer page, because
+its name holds a value. The line of the list page says how many of its answer pages have an error
+(`the_line_of_a_list_counts_its_answer_pages_with_an_error`). The list says of an answer page that
+was not written that `mds status` shows why, if it names it
+(`a_list_does_not_send_a_reader_to_the_status_for_a_page_that_it_may_not_name`).
 
 `mds` did not ask the source when `<reason>` is one of these:
 
@@ -4982,6 +4996,25 @@ many open files, no right or an input or output error), `mds` sends no request, 
 forgets nothing. It tries again by itself
 (`a_yes_that_can_not_be_read_for_a_moment_stops_no_refresh`). Then `mds allow` stores nothing, so
 no record is lost (`a_new_yes_does_not_drop_the_records_of_a_yes_that_can_not_be_read`).
+The yes is for what the question showed: a template that changes while the question is open gets no
+yes for its new text (`a_template_that_changes_while_the_question_is_open_gets_no_yes`,
+`a_template_that_changes_at_the_question_of_start_waits_for_a_yes`).
+
+**A run with a list.** A run with `--allow-net` does not read the stored yes. It permits only what
+the templates read at its start. A page that needs more, after a new template, a new entry or a new
+address, waits for a new start of the live folder
+(`a_run_with_a_list_says_that_a_page_needs_a_new_start`,
+`only_a_run_with_a_list_that_names_an_address_needs_a_new_start`,
+`a_page_that_waits_for_a_new_start_keeps_its_last_text`). `mds allow` then says that the yes, or its
+removal, counts from the next start without `--allow-net`
+(`during_a_run_with_a_list_allow_says_that_the_yes_counts_later`).
+
+**Redirects.** A live page follows a redirect only on the same address (origin)
+(`a_redirect_that_turns_back_never_shows_the_old_target`). Each other redirect is a fault of the
+source. The status, and the window of the program, name the origin of its target and say to write
+the final address in the template. No page file names it
+(`a_redirect_to_another_address_names_its_origin_in_the_status_alone`,
+`a_redirect_to_another_address_is_named_in_the_window_and_in_the_status`).
 
 **A start that fails.** A start can fail after it made pages, when the system gives no thread for
 the address. It then leaves what a stop leaves: the pages get their stop texts, `.ignore` goes when
