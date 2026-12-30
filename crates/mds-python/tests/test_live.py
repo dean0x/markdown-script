@@ -65,12 +65,14 @@ def template(folder: Path, page: str, text: str) -> None:
 
 
 class Server:
-    """A server on 127.0.0.1. `/fail` answers with an error, and `/hang` waits for the
-    gate. Each other path answers with the number of the request as `id`."""
+    """A server on 127.0.0.1. `/fail` answers with an error, as each path does while
+    `failing` is set, and `/hang` waits for the gate. Each other path answers with the
+    number of the request as `id`."""
 
     def __init__(self) -> None:
         self.paths: list[str] = []
         self.gate = threading.Event()
+        self.failing = False
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,7 +81,8 @@ class Server:
                 number = len(server.paths)
                 if self.path.startswith("/hang"):
                     server.gate.wait(LIMIT)
-                status = 500 if self.path.startswith("/fail") else 200
+                failing = server.failing or self.path.startswith("/fail")
+                status = 500 if failing else 200
                 body = json.dumps({"id": str(number)}).encode()
                 try:
                     self.send_response(status)
@@ -99,9 +102,9 @@ class Server:
         self.thread.start()
         self.origin = f"http://127.0.0.1:{self.http.server_address[1]}"
 
-    def page(self, path: str = "/g") -> str:
+    def page(self, path: str = "/g", cache: str = "1h") -> str:
         """A template that shows the `id` of `path`."""
-        return f"---\ndata:\n  g: {{url: '{self.origin}{path}', cache: 1h}}\n---\nid {{{{g.id}}}}\n"
+        return f"---\ndata:\n  g: {{url: '{self.origin}{path}', cache: {cache}}}\n---\nid {{{{g.id}}}}\n"
 
     def requested(self) -> None:
         until(lambda: bool(self.paths), "no request came")
@@ -386,6 +389,23 @@ def test_a_source_that_fails_gives_no_answer_and_no_reading(
     assert is_version(error.version)
     assert error.questions is None
     assert_survives(error, "text", "version", "questions")
+
+
+def test_a_source_that_answered_and_then_fails_gives_its_last_value_as_old(
+    mds_cli: Path, notes: Path, tmp_path: Path, server: Server
+) -> None:
+    template(notes, "deploy", server.page(cache="5s"))
+    with program(mds_cli, notes, tmp_path, server.origin), m.Engine.open(notes) as engine:
+        reading = engine.read("deploy")
+        assert reading.state == "now"
+
+        server.failing = True
+
+        end = time.monotonic() + LIMIT
+        while reading.state != "old" and time.monotonic() < end:
+            reading = engine.wait("deploy", seen=reading.version, timeout=1) or reading
+        assert reading.state == "old", reading
+        assert re.search(r"(?m)^id \d+$", reading.text), reading.text
 
 
 def test_a_page_with_an_address_and_no_yes_sends_nothing(notes: Path, server: Server) -> None:

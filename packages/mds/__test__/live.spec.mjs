@@ -114,17 +114,17 @@ function template(page, text, folder = notes) {
 }
 
 /**
- * A server on 127.0.0.1. `/fail` answers with an error, and `/hang` never answers. Each
- * other path answers with the number of the request as `id`.
+ * A server on 127.0.0.1. `/fail` answers with an error, as each path does while `failing`
+ * is set, and `/hang` never answers. Each other path answers with the number of the request
+ * as `id`.
  */
 async function serve() {
   const paths = [];
   const http = createServer((request, response) => {
     paths.push(request.url);
     if (request.url.startsWith('/hang')) return;
-    response.writeHead(request.url.startsWith('/fail') ? 500 : 200, {
-      'content-type': 'application/json',
-    });
+    const failing = server.failing || request.url.startsWith('/fail');
+    response.writeHead(failing ? 500 : 200, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ id: String(paths.length) }));
   });
   await new Promise((resolve) => http.listen(0, '127.0.0.1', resolve));
@@ -133,8 +133,10 @@ async function serve() {
     http,
     origin,
     paths,
+    failing: false,
     /** A template that shows the `id` of `from`. */
-    page: (from = '/g') => `---\ndata:\n  g: {url: '${origin}${from}', cache: 1h}\n---\nid {{g.id}}\n`,
+    page: (from = '/g', cache = '1h') =>
+      `---\ndata:\n  g: {url: '${origin}${from}', cache: ${cache}}\n---\nid {{g.id}}\n`,
   };
   servers.push(server);
   return server;
@@ -347,6 +349,26 @@ describe('a live page from Node.js', () => {
       assert.doesNotMatch(error.text, /^id /m);
       assert.ok(isVersion(error.version), String(error.version));
       assert.equal(error.questions, undefined);
+    });
+  });
+
+  test('a source that answered and then fails gives its last value as old', WITH_CLI, async () => {
+    const server = await serve();
+    template('deploy', server.page('/g', '5s'));
+    await withProgram([server.origin], async () => {
+      const engine = await Engine.open(notes);
+      let reading = await engine.read('deploy');
+      assert.equal(reading.state, 'now');
+
+      server.failing = true;
+
+      await until(async () => {
+        const next = await engine.wait('deploy', { seen: reading.version, timeoutMs: 1_000 });
+        reading = next ?? reading;
+        return reading.state === 'old';
+      }, () => `the state stays ${reading.state}`);
+      assert.match(reading.text, /^id \d+$/m);
+      await engine.close();
     });
   });
 
