@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ const END_LOOK: Duration = Duration::from_secs(1);
 
 /// A fixed count of places.
 struct Places {
-    used: AtomicUsize,
+    used: Mutex<usize>,
     most: usize,
 }
 
@@ -52,28 +52,28 @@ struct Place(&'static Places);
 impl Places {
     const fn new(most: usize) -> Self {
         Self {
-            used: AtomicUsize::new(0),
+            used: Mutex::new(0),
             most,
         }
     }
 
     fn take(&'static self) -> Option<Place> {
-        self.used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                (used < self.most).then_some(used + 1)
-            })
-            .ok()
-            .map(|_| Place(self))
+        let mut used = held(&self.used);
+        if *used >= self.most {
+            return None;
+        }
+        *used += 1;
+        Some(Place(self))
     }
 
     fn full(&self) -> bool {
-        self.used.load(Ordering::SeqCst) >= self.most
+        *held(&self.used) >= self.most
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::SeqCst);
+        *held(&self.0.used) -= 1;
     }
 }
 
