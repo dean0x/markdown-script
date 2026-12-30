@@ -465,6 +465,9 @@ The yes:
   the query (after it), the headers and the body. When a template changes this text, the request
   needs a new yes, and nothing of the new request leaves before it. The reason: a program that
   can edit a template must not be able to send other text with an old yes.
+- A yes also names which source each value comes from: a written list or the `from:` path and
+  `each:` of each question and, when a request takes values of two or more data entries, the
+  file of each one that it names. Another source needs a new yes.
 - A change of the text of the page, of `cache`, `accept` or `envelope`, or of spaces and
   comments in the frontmatter needs no new yes.
 - A yes names each value that a request takes from a file, from the frontmatter or from a
@@ -472,15 +475,18 @@ The yes:
 - When a request needs a new yes, the question says what changed:
   `was: https://old.example, now: https://new.example` for another origin, or for example
   `changed since your yes: the query`. It does not print the text, which can hold a key. Look
-  at the template that the question names.
+  at the template that the question names. It also names each request that you allowed before
+  and that can get a value of the new answer.
 - A page that waits for a yes says so, and keeps its last good values with their time. A page
   that shows no old value, for example one that decides or has a question, says only that it
   waits. `mds read` gives exit code 7 and no text on standard output.
 - The question needs a person at a terminal. No flag answers it.
-- `--allow-net` names addresses, so it covers
-  each fixed text of a request to them. The run permits only what the templates read at its
-  start. After a new template, a new entry or a new address, start it again. Until then, the
-  page says that it waits for a new start, and `mds read` gives exit code 7.
+- `--allow-net` names addresses, so it covers each fixed text of a request to them. A changed
+  template can then also change which file an entry reads, among the files that the request read
+  at the start, and the `from:` path and `each:` of a question. The run permits only what the
+  templates read at its start. After a new template, a new entry or a new address, start it
+  again. Until then, the page says that it waits for a new start, and `mds read` gives exit
+  code 7.
 - A live page follows a redirect only on the same address. Write the final address in the
   template.
 - On Windows, wait 15 seconds before you make a new folder with the name of a live folder that

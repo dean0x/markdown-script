@@ -225,7 +225,7 @@ fn picking(ask: &str) -> String {
     )
 }
 
-/// The hash of the choice sources of the entry `name` of `main`.
+/// The hash of the value sources of the entry `name` of `main`.
 fn value_sources(main: &str, name: &str) -> Option<[u8; 32]> {
     let list = listed(main);
     entry(&list, name)

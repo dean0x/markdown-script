@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A folder asks for its yes one time more after the update when a request uses a question with a list or with `from:`, or takes values of two or more `data:` entries that read local files. The yes now names which source each value comes from.
+- For Rust hosts: `FixedText` has the field `value_sources` and the builder `with_value_sources`. `TextPart` and `SinceYes` each have a new variant (`ValueSources`, `SourcesNotNamed`), so a `match` that names each variant needs one more arm. `Grant::kept_takers` gives the stored records that a new yes keeps and that take a value of an entry.
+
+### Fixed
+
+- A live page no longer first says that a source gives no answer when the source gives a new value after an equal answer, when it comes back, or while a second source is slow.
+- The question of `mds allow` and `mds start` names each address that you allowed before and that can get a new answer.
+
 ## [0.15.0] — 2026-12-30
 
 Start `mds` once for a folder. Then each program that reads the Markdown files of this folder gets fresh facts.
