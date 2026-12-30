@@ -62,9 +62,12 @@ const WITH_CLI = {
 };
 
 /** The options of a test that types a yes at a terminal of its own. */
-const WITH_YES = {
-  ...WITH_CLI,
-  skip: WINDOWS ? 'this test types a yes at a pseudo terminal: Linux and macOS only' : WITH_CLI.skip,
+const WITH_YES = WITH_CLI;
+
+/** The options of a test that types a yes and counts threads. */
+const WITH_YES_AND_THREADS = {
+  ...WITH_YES,
+  skip: WINDOWS ? 'this test counts threads on Linux and macOS only' : WITH_YES.skip,
 };
 
 function cli() {
@@ -207,7 +210,8 @@ async function withProgram(origins, body) {
 /** Store a yes for the folder: `mds allow`, answered at its terminal. */
 async function allow() {
   const helper = path.join(HERE, 'fixtures', 'type-yes.py');
-  const child = spawn('python3', ['-I', helper, cli(), 'allow', notes], {
+  const python = process.env.MDS_PYTHON_BIN ?? (WINDOWS ? 'python' : 'python3');
+  const child = spawn(python, ['-I', helper, cli(), 'allow', notes], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const { code, stderr } = await ended(child);
@@ -549,7 +553,7 @@ describe('a live page from Node.js', () => {
     await engine.close();
   });
 
-  test('a signal that is already aborted starts nothing and sends no request', WITH_YES, async () => {
+  test('a signal that is already aborted starts nothing and sends no request', WITH_YES_AND_THREADS, async () => {
     const server = await serve();
     template('deploy', server.page());
     await allow();
@@ -629,7 +633,7 @@ describe('a live page from Node.js', () => {
     await fails(Error, 'mds::engine_closed', engine.wait('note', { timeoutMs: 100 }));
   });
 
-  test('close settles when each thread of the engine has ended, also with a source that hangs', WITH_YES, async () => {
+  test('close settles when each thread of the engine has ended, also with a source that hangs', WITH_YES_AND_THREADS, async () => {
     const server = await heldRequest();
     const base = threads();
     const engine = await Engine.open(notes);
