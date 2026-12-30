@@ -1405,7 +1405,6 @@ fn an_answer_that_is_not_right_is_no_answer() {
     };
     let rows = [
         ("damaged", ok("{\"program\":")),
-        ("another field", change("\"page\"", "\"more\":1,\"page\"")),
         ("a field is missing", change(",\"error\":null", "")),
         ("an end is missing", change("\"end\":null,", "")),
         ("another page", change("\"page\":\"a\"", "\"page\":\"b\"")),
@@ -1682,4 +1681,27 @@ fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
         asking.join().unwrap()
     });
     assert!(matches!(small, AskError::NoAnswer { .. }), "{small:?}");
+}
+
+/// A library and the program often come from two installs, so a newer program can send a
+/// field that this reader does not know. A state that it does not know has no meaning to
+/// it: that is the answer of another version.
+#[test]
+fn a_reader_ignores_a_field_that_it_does_not_know() {
+    let held = held_folder();
+    let shown = format!(
+        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","questions":[],"title":"T"}}"#,
+        "a".repeat(64)
+    );
+    let body =
+        format!(r#"{{"program":"9.0.0","page":"a","shown":{shown},"error":null,"more":[1]}}"#);
+
+    let got = held.asked(&ok(&body)).map(|answer| answer.shown);
+
+    assert_eq!(got.unwrap().unwrap().text, "t");
+    let unknown = body.replace("\"now\"", "\"later\"");
+    let Err(AskError::NoAnswer { program, .. }) = held.asked(&ok(&unknown)) else {
+        panic!("an unknown state was read");
+    };
+    assert_eq!(program.as_deref(), Some("9.0.0"));
 }

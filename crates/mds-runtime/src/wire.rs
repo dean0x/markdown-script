@@ -1,5 +1,8 @@
 //! The form of the answers of the address of a live folder: JSON that the server writes
-//! and the client reads. Each field is required, and no other field is permitted.
+//! and the client reads. Each field is required. A library that reads a page often comes
+//! from another install than the program, so a reader of a page ignores a field that it
+//! does not know; the status is read by the program that wrote it, and permits no other
+//! field.
 //!
 //! No `Debug` shows the text of a page, its questions or an error.
 
@@ -46,7 +49,6 @@ impl Kind {
 
 /// One page, all from one snapshot.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PageAnswer {
     /// The version of the program that answers.
     pub program: String,
@@ -72,7 +74,6 @@ impl fmt::Debug for PageAnswer {
 
 /// The text of a page as its file holds it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ShownPage {
     pub state: Kind,
     /// The version of the page, which a wait names.
