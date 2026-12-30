@@ -6,6 +6,7 @@
 
 mod support;
 
+use std::fs;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -64,13 +65,17 @@ fn the_documented_example_runs_against_a_started_folder() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // A change while the example waits ends its wait.
+    // A change while the example waits ends its wait. A rename gives the whole new template:
+    // no compile reads it while it is empty.
+    let next = live.home().join("next.mds");
+    let template = live.path("_templates/escalate.mds");
     let end = Instant::now() + CHILD_LIMIT;
     let mut changes = 0;
     while child.try_wait().unwrap().is_none() && Instant::now() < end {
         thread::sleep(Duration::from_secs(1));
         changes += 1;
-        live.template("escalate", &format!("{page}Change {changes}.\n"));
+        fs::write(&next, format!("{page}Change {changes}.\n")).unwrap();
+        fs::rename(&next, &template).unwrap();
     }
     // A child that still runs at the limit is stopped with SIGKILL.
     let _ = child.kill();

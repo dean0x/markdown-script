@@ -650,11 +650,12 @@ pub struct PageView {
 }
 
 impl PageView {
-    #[must_use]
+    /// What a reader gets of the page.
     pub(crate) fn told(&self) -> Option<&Shown> {
         self.shown.as_ref().or(self.no_file.as_ref())
     }
 
+    #[must_use]
     pub fn version(&self) -> Option<&str> {
         self.told().map(|shown| shown.version.as_str())
     }

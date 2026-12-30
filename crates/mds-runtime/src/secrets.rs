@@ -20,9 +20,9 @@ use crate::write::{is_temporary_name, read_capped, remove_proven, CappedRead, Pr
 pub const MAX_SECRETS: usize = 256;
 /// The longest name of a secret.
 const MAX_NAME_BYTES: usize = 128;
-/// The file, and the lock that each change holds.
 /// The folder of the secrets in the state folder. No other writer makes files in it.
 const FOLDER: &str = "secrets";
+/// The file, and the lock that each change holds.
 const FILE: &str = "secrets.json";
 const LOCK: &str = "secrets.lock";
 /// The format of the file.
