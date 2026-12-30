@@ -20,6 +20,34 @@ use super::url::{self, CheckedUrl, Host, Origin, Scheme};
 use crate::limits::{MAX_ALLOW_ITEMS, MAX_ALLOW_METHODS, MAX_REDIRECTS, MAX_SECRETS};
 use crate::parser::is_valid_identifier;
 
+/// A URL entry that sends a secret, and the name of that secret: the answer of the entry is
+/// one that the secret opens.
+///
+/// This type is `#[non_exhaustive]`: obtain values from [`Opening::new`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Opening {
+    /// The project-relative label of the file that declares the entry.
+    pub module: String,
+    pub entry: String,
+    pub secret: String,
+}
+
+impl Opening {
+    #[must_use]
+    pub fn new(
+        module: impl Into<String>,
+        entry: impl Into<String>,
+        secret: impl Into<String>,
+    ) -> Self {
+        Self {
+            module: module.into(),
+            entry: entry.into(),
+            secret: secret.into(),
+        }
+    }
+}
+
 /// The check that refused a request.
 ///
 /// This enum is `#[non_exhaustive]`: new checks may be added in minor releases.
@@ -533,8 +561,8 @@ impl NetworkPolicy {
 
     /// Hold each request to a closed list: a request passes only when one record of the
     /// list names its file, entry, origin and method, each secret and source that it
-    /// sends, and each secret that opens a value of it, with the same fixed text when the
-    /// record has its hashes
+    /// sends, and each entry with its secret that opens a value of it, with the same fixed
+    /// text when the record has its hashes
     /// ([`EntrySends::covers`]). The core refuses each other request at the
     /// `closed-list` check before any send and before a stored response is used, and,
     /// before the hop is sent, a redirect hop to an origin that no such record of the

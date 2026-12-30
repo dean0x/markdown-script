@@ -87,8 +87,8 @@ pub fn sha256_hex(parts: &[&[u8]]) -> String {
 pub use ask::{AskChoices, AskQuestion};
 pub use data::envelope::envelope_keeps_header;
 pub use data::policy::{
-    address_kind, AddressKind, AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal,
-    Secret, SecretValue, METHOD_GRANT_GRAMMAR,
+    address_kind, AddressKind, AllowItem, Layer, NarrowError, NetworkPolicy, Opening, PolicyError,
+    Refusal, Secret, SecretValue, METHOD_GRANT_GRAMMAR,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use data::request::DeclaredCache;

@@ -16,7 +16,9 @@
 use std::fmt;
 use std::io;
 
-use mds::{AllowItem, CheckedUrl, EntrySends, FixedText, Method, Origin, Secret, SentSource};
+use mds::{
+    AllowItem, CheckedUrl, EntrySends, FixedText, Method, Opening, Origin, Secret, SentSource,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::is_own_address;
@@ -34,8 +36,8 @@ const MAX_RECORDS: usize = 1024;
 /// core holds. A yes with more would stop each page of the folder.
 const MAX_ORIGINS: usize = 64;
 /// The most secrets that the requests of a folder send: the most that one policy of the
-/// core holds. The names of [`EntrySends::opened_by`] are not in a policy; the largest yes
-/// file bounds them.
+/// core holds. The secrets of [`EntrySends::opened_by`] are not in a policy; the largest
+/// yes file bounds them.
 const MAX_SECRETS: usize = 16;
 
 /// The statement that a person at a terminal answered. The check of the terminal is the
@@ -269,7 +271,7 @@ impl Grant {
 
     /// What `record` changes against the stored yes of its entry. `None` when the entry
     /// has no yes, or when its yes has the origin and the fixed text of the record, and
-    /// names each secret that opens a value of it.
+    /// names each entry with its secret that opens a value of it.
     #[must_use]
     pub fn since_yes(&self, record: &EntrySends) -> Option<SinceYes> {
         let mut of_entry = self
@@ -290,14 +292,15 @@ impl Grant {
         }
     }
 
-    /// A secret opens a value of `record` that no yes of its entry and origin names.
+    /// An entry and its secret open a value of `record`, and no yes of its entry and
+    /// origin names the two.
     fn opens_more(&self, record: &EntrySends) -> bool {
-        record.opened_by.iter().any(|name| {
+        record.opened_by.iter().any(|opening| {
             !self.records.iter().any(|yes| {
                 yes.module == record.module
                     && yes.entry == record.entry
                     && yes.origin == record.origin
-                    && yes.opened_by.contains(name)
+                    && yes.opened_by.contains(opening)
             })
         })
     }
@@ -702,9 +705,18 @@ struct StoredRecord {
     /// Not written when no secret opens a value, so a file with no such field stays good:
     /// it names none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    opened_by: Vec<String>,
+    opened_by: Vec<StoredOpening>,
     /// Required: a file without it is no yes.
     fixed_text: StoredText,
+}
+
+/// A URL entry that sends a secret, and the name of the secret.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredOpening {
+    module: String,
+    entry: String,
+    secret: String,
 }
 
 /// The hashes of the fixed text, each as 64 hex digits.
@@ -852,7 +864,15 @@ fn stored(record: &EntrySends) -> Option<StoredRecord> {
         method: record.method.as_str().to_owned(),
         secrets: record.secrets.clone(),
         sources,
-        opened_by: record.opened_by.clone(),
+        opened_by: record
+            .opened_by
+            .iter()
+            .map(|opening| StoredOpening {
+                module: opening.module.clone(),
+                entry: opening.entry.clone(),
+                secret: opening.secret.clone(),
+            })
+            .collect(),
         fixed_text: StoredText {
             address: hex(&fixed.address),
             query: hex(&fixed.query),
@@ -900,7 +920,13 @@ fn loaded(record: StoredRecord) -> Option<EntrySends> {
         EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)
             .with_secrets(record.secrets)
             .with_sources(sources)
-            .with_opened_by(record.opened_by)
+            .with_opened_by(
+                record
+                    .opened_by
+                    .into_iter()
+                    .map(|one| Opening::new(one.module, one.entry, one.secret))
+                    .collect(),
+            )
             .with_fixed_text(fixed),
     )
 }

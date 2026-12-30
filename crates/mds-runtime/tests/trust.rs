@@ -1341,6 +1341,41 @@ fn a_yes_of_the_same_text_says_that_a_secret_opens_a_value_now() {
     assert!(since("u").unwrap().starts_with("Text"), "{:?}", since("u"));
 }
 
+/// `u` sends `KEY`, `v` sends the secret that is named for it, if one is, and `e` takes a
+/// value of each.
+fn two_sources(v: Option<&str>) -> Vec<EntrySends> {
+    let v = v.map_or_else(String::new, |name| {
+        format!(", headers: {{x-key: {{secret: {name}, prefix: ''}}}}")
+    });
+    list(&page(&format!(
+        "---\ndata:\n  u: {{url: 'https://a.test/u', headers: {{x-key: {{secret: KEY, prefix: \
+         ''}}}}}}\n  v: {{url: 'https://a.test/v'{v}}}\n  e: {{url: \
+         'https://c.test/e?i={{{{u.id}}}}&j={{{{v.id}}}}'}}\n---\n{{{{e}}}}\n"
+    )))
+}
+
+/// The yes names the entry with the secret: `e` takes a value that `KEY` opens, and then
+/// its other source sends `KEY` too. That is asked again.
+#[test]
+fn a_second_source_with_the_same_secret_asks_again() {
+    let world = World::new();
+    let folder = world.folder("notes");
+    yes(&folder, &two_sources(None));
+    assert_eq!(check(&folder, &two_sources(None)), Check::Allowed);
+
+    let now = two_sources(Some("KEY"));
+    let e = now.iter().find(|record| record.entry == "e").unwrap();
+    let since = Grant::stored(&folder).since_yes(e);
+    assert_eq!(
+        since.map(|since| format!("{since:?}")).as_deref(),
+        Some("Opened")
+    );
+    let asked = needs(check(&folder, &now));
+    assert_eq!(entry_names(&asked), ["e", "v"]);
+    yes(&folder, &asked);
+    assert_eq!(check(&folder, &now), Check::Allowed);
+}
+
 /// A run approves what the pages send at its start: a secret that a template gets after
 /// that does not open a value of one of those requests.
 #[test]

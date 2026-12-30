@@ -1290,6 +1290,55 @@ fn passes_a_value_on(taken_out: bool) {
     drop(publisher);
 }
 
+/// `u` sends the secret `KEY`, `v` sends it when `keyed` is set, both to `account`, and
+/// `e` passes a value of each on to `other`.
+fn two_sources(account: &Api, other: &Api, keyed: bool) -> String {
+    let secret = ", headers: {authorization: {secret: KEY, prefix: 'Bearer '}}";
+    let v = if keyed { secret } else { "" };
+    let (account, other) = (account.origin(), other.origin());
+    format!(
+        "---\ndata:\n  u: {{url: '{account}/me'{secret}}}\n  v: {{url: '{account}/v'{v}}}\n  \
+         e: {{url: '{other}/log/{{{{u.id}}}}/{{{{v.id}}}}'}}\n---\n{{{{e.id}}}}\n"
+    )
+}
+
+/// A second source of a request that gets the same secret is a new question: the request
+/// sends nothing before the yes.
+#[test]
+fn a_second_source_with_the_same_secret_sends_nothing_before_a_yes() {
+    let account = Api::new();
+    let (other, world) = (Api::new(), World::new());
+    let site = Site::new(&world, "notes");
+    site.template("page", &two_sources(&account, &other, false));
+    answer_yes(&site);
+    set_for(&world, &account.origin(), VALUE);
+
+    site.template("page", &two_sources(&account, &other, true));
+    let asked_now = asked(&site);
+    assert_eq!(entries(&asked_now), ["v", "e"]);
+    // A yes for the source alone.
+    let person = PersonAtTerminal::stated_by_the_caller();
+    give(&site.folder, person, &asked_now[..1]).unwrap();
+    let start = |site: &Site| {
+        let roots = [account.root.clone(), other.root.clone()];
+        let sender = move |policy| Fetcher::new(policy, &roots);
+        publisher_with(site, sender, Grant::stored(&site.folder))
+    };
+    let publisher = start(&site);
+    wait_until("the page does not wait for a yes", || {
+        shows(&site).contains("waits for a yes")
+    });
+    settle(&publisher);
+    assert_eq!(other.server.count(), 0, "a request went");
+    drop(publisher);
+
+    // The control: the yes that the question asks for lets the values go.
+    answer_yes(&site);
+    let publisher = start(&site);
+    wait_until("nothing was passed on", || other.server.count() == 1);
+    drop(publisher);
+}
+
 // ── A page that stops to be a secret page ───────────────────────────────────
 
 /// A live folder whose page shows an answer that a secret opened, and a template with no

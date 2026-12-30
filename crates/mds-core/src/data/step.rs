@@ -1271,11 +1271,16 @@ fn add_reader(
         listed.get(&(node.module.to_owned(), node.entry.name.clone()))
     };
     if let Some(sends) = sends {
-        let names = sends
-            .secrets
+        let secrets = sends.secrets.iter().map(String::len).sum::<usize>();
+        let openings = sends
+            .opened_by
             .iter()
-            .chain(&sends.opened_by)
-            .map(String::len)
+            .map(|opening| {
+                std::mem::size_of_val(opening)
+                    + opening.module.len()
+                    + opening.entry.len()
+                    + opening.secret.len()
+            })
             .sum::<usize>();
         mem.charge(
             Part::Buffers,
@@ -1283,7 +1288,8 @@ fn add_reader(
                 size_of::<EntrySends>()
                     + sends.module.len()
                     + sends.entry.len()
-                    + names
+                    + secrets
+                    + openings
                     + sends.sources.len() * size_of::<SentSource>(),
             ),
         )?;

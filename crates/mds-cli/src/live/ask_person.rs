@@ -349,8 +349,8 @@ fn tell_secrets_of_run(records: &[EntrySends]) {
     }
     let mut passed: Vec<(&str, &Origin)> = Vec::new();
     for record in records {
-        for name in &record.opened_by {
-            let to = (name.as_str(), &record.origin);
+        for opening in &record.opened_by {
+            let to = (opening.secret.as_str(), &record.origin);
             if !sent.contains(&to) && !passed.contains(&to) {
                 passed.push(to);
             }
@@ -428,7 +428,10 @@ fn opened_by<'a>(value: &SentSource, page: &'a [EntrySends]) -> Vec<&'a str> {
     let mut names: Vec<&str> = page
         .iter()
         .filter(|record| record.module == *module && record.entry == *entry)
-        .flat_map(|record| record.secrets.iter().chain(&record.opened_by))
+        .flat_map(|record| {
+            let passed_on = record.opened_by.iter().map(|opening| &opening.secret);
+            record.secrets.iter().chain(passed_on)
+        })
         .map(String::as_str)
         .collect();
     names.sort_unstable();

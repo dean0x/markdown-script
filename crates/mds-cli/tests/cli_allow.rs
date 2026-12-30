@@ -699,3 +699,49 @@ fn a_request_that_a_new_secret_opens_a_value_of_is_shown_again() {
     );
     assert!(!text.contains("entry `k`:"), "{text}");
 }
+
+/// A second source of a request gets the secret that already opens its first one: the
+/// question shows the request again, and which secret opens each source.
+#[test]
+fn a_second_source_with_the_same_secret_is_shown_again() {
+    let home = Home::new();
+    let pages = |header: &str| {
+        format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k', headers: {{x-key: {{secret: KEY, \
+             prefix: ''}}}}}}\n  v: {{url: 'https://a.test/v'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{k.id}}}}/{{{{v.id}}}}'}}\n---\n{{{{u.id}}}}\n"
+        )
+    };
+    let records = |header: &str| {
+        home.template("pass", &pages(header));
+        let live = home.live();
+        let pages = scan(&home.notes(), &Default::default()).pages;
+        let mut listed = list_pages(live.path(), &pages, &Unguarded);
+        (live, listed.remove(0).sends.unwrap().records)
+    };
+    let person = || PersonAtTerminal::stated_by_the_caller();
+    let (live, plain) = records("");
+    give(&live, person(), &plain).unwrap();
+
+    let (live, keyed) = records(", headers: {x-key: {secret: KEY, prefix: ''}}");
+    let source: Vec<_> = keyed.into_iter().filter(|one| one.entry == "v").collect();
+    give(&live, person(), &source).unwrap();
+
+    let (code, text) = run(home.mds(&["allow", "notes"]));
+    assert_eq!(code, Some(2), "{text}");
+    let from = |entry: &str| {
+        format!(
+            "a value from the entry `{entry}` of `_templates/pass.mds` (https://a.test), which \
+             your secret `KEY` opens"
+        )
+    };
+    assert!(
+        text.contains(&format!(
+            "entry `u`: the request sends the address and the headers in the template, with \
+             {}, {}.\n      since your yes: a secret opens a value of it now\n",
+            from("k"),
+            from("v")
+        )),
+        "{text}"
+    );
+}

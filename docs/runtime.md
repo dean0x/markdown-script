@@ -358,9 +358,11 @@ mds secret remove KEY
 - A secret is yours. It does not belong to one folder. A folder can use it only after a [yes](#the-yes) that names it.
   A run with `--allow-net` can use it for an origin that you name there.
 - A request can send a value from an answer that a secret opened, also to another address.
-  The yes names this secret. When a secret starts to open such a value, the request needs a new yes.
+  The yes names this secret and the entry that sends it. When another entry or secret starts to
+  open such a value, the request needs a new yes.
 - `mds` sends it only to its one `https` origin. A redirect to another origin gets no value.
 - A new or changed secret counts with no new start. After `mds secret remove`, `mds` sends it no more.
+  After a new value, a page can show the answer of before until the new answer comes.
 - Without your yes at a terminal, `mds` does not replace a secret.
 
 With no secret for the origin of its request, a page waits. `mds status` and `mds read` give the command

@@ -845,10 +845,13 @@ fn a_closed_list_permits_only_what_one_record_names() {
         .with_secrets(Vec::new())
         .with_sources(vec![file("b.json")]);
     assert!(listed.check_closed_list(&fewer).is_ok());
-    let opened = record.clone().with_opened_by(vec!["KEY".into()]);
+    let pair = |entry: &str| Opening::new("main.mds", entry, "KEY");
+    let opened = record.clone().with_opened_by(vec![pair("k")]);
     let with_opened = base.clone().with_closed_list(vec![opened.clone()]);
     assert!(with_opened.check_closed_list(&opened).is_ok());
     assert!(with_opened.check_closed_list(&record).is_ok());
+    let another_source = record.clone().with_opened_by(vec![pair("m")]);
+    assert!(with_opened.check_closed_list(&another_source).is_err());
     let outside = [
         opened,
         record.clone().with_secrets(vec!["OTHER".into()]),
