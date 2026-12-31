@@ -170,7 +170,8 @@ fn text(result: &Value) -> &str {
 /// does not get the text of the page.
 #[track_caller]
 fn shape(result: &Value) -> Value {
-    assert_eq!(result.get("structuredContent"), None, "{result}");
+    let structured = result.get("structuredContent").is_some();
+    assert!(!structured, "a result has structured content");
     let state = result["content"][1]["text"].as_str().unwrap();
     serde_json::from_str(state).unwrap()
 }
