@@ -92,8 +92,8 @@ libc = "0.2"
 # resolver and connector API can change in a minor release, so the pin is exact: review
 # the adapter in crates/mds-fetch/src/send.rs on each bump.
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider"] }
-# rustls 0.23.46: TLS 1.2 and 1.3 with the ring provider (C compiler only, no cmake or
-# nasm). Apache-2.0 OR ISC OR MIT, published 2026-10-14 (42 d). It is the first version
+# rustls 0.23.47: TLS 1.2 and 1.3 with the ring provider (C compiler only, no cmake or
+# nasm). Apache-2.0 OR ISC OR MIT, published 2026-12-02 (30 d). 0.23.46 is the first version
 # with the fixes of four 2026 rustls advisories: do not take a lower version.
 rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 # ring: the CLI cache uses `hmac` and `rand`. The same version is in Cargo.lock
