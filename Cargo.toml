@@ -79,7 +79,7 @@ rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"]
 # `mds-cli` and `mds-runtime`. Already in Cargo.lock through
 # ctrlc, at the version here, so it adds a dependency edge and no package. MIT OR
 # Apache-2.0.
-windows-sys = "=0.61.2"
+windows-sys = "=0.101.0"
 # libc: the unix tests of mds-cli and mds-runtime send signals with it, and mds-runtime
 # reads the home folder of the account with it.
 libc = "0.2"
