@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] — 2027-01-01
+
 A Python, Node.js or Rust program can now read a live page with no command.
 A live page can send a secret of yours, an agent can read the pages through MCP, and `mds changes` shows what changed.
 
@@ -39,7 +41,7 @@ A live page can send a secret of yours, an agent can read the pages through MCP,
 - When a source gives a new value and a source that uses it is slow, a live page no longer says that the first source gives no answer. The slow source now gets one request for each change, not two.
 - The window of `mds start` now says why a page has no answer. Before, the line ended after `no answer now:`.
 - The yes of one page stays when another page with the same base template gets its yes. Before, `mds allow` then asked for the first page again.
-- The question for a new yes now names each change. Before, a change of the origin hid a change of the text, and the question said `not in your yes` for a source that changed.
+- The question for a new yes now names each change. Before, it could name only one of them.
 
 ## [0.15.1] — 2026-12-31
 
@@ -2796,7 +2798,8 @@ First public release of the MDS (Markdown Script) compiler.
 
 - 590 Rust tests (integration, unit, and doc-tests across the workspace) plus the JavaScript package suites
 
-[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/dean0x/markdown-script/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/dean0x/markdown-script/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/dean0x/markdown-script/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/dean0x/markdown-script/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/dean0x/markdown-script/compare/v0.13.1...v0.14.0

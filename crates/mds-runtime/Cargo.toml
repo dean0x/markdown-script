@@ -13,9 +13,9 @@ categories = ["filesystem", "template-engine"]
 # The command line's file writer and private state. mds-core and mds-wasm never depend on this crate:
 # `crates/mds-core/tests/supply_chain.rs` fails if they do.
 [dependencies]
-mds = { package = "mds-core", path = "../mds-core", version = "0.15.1" }
+mds = { package = "mds-core", path = "../mds-core", version = "0.16.0" }
 # The one sender: a live folder asks it for a new value.
-mds-fetch = { path = "../mds-fetch", version = "0.15.1" }
+mds-fetch = { path = "../mds-fetch", version = "0.16.0" }
 # The random part of the address of a live folder.
 ring = { workspace = true }
 # The events of the file watch, which `mds watch` and a live folder read the same way.
