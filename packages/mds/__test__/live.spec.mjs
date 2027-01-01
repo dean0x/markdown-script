@@ -247,6 +247,28 @@ function threads() {
   return listed.toString().trimEnd().split('\n').length - 1;
 }
 
+/**
+ * The threads of this process when the count stays the same for 500 ms. A call gives its
+ * result before its thread has ended, so a count right after a call can be too high.
+ */
+async function settledThreads() {
+  let count = threads();
+  let since = Date.now();
+  await until(
+    () => {
+      const now = threads();
+      if (now !== count) {
+        count = now;
+        since = Date.now();
+      }
+      return Date.now() - since >= 500;
+    },
+    () => `the thread count does not settle: ${count}`,
+    10_000,
+  );
+  return count;
+}
+
 const isVersion = (text) => typeof text === 'string' && /^[0-9a-f]{64}$/.test(text);
 
 /** The end time that the header of a page shows, when it has one. */
@@ -602,7 +624,7 @@ describe('a live page from Node.js', () => {
     template('note', 'a note\n');
     const engine = await Engine.open(notes);
     const { version } = await engine.read('note');
-    const base = threads();
+    const base = await settledThreads();
     const controller = new AbortController();
     const waiting = Array.from({ length: 8 }, () =>
       engine.wait('note', { seen: version, signal: controller.signal }).catch((error) => error.name),
@@ -623,7 +645,7 @@ describe('a live page from Node.js', () => {
     const reason = { gone: true };
     const signal = AbortSignal.abort(reason);
     const engine = await Engine.open(notes);
-    const base = threads();
+    const base = await settledThreads();
 
     for (const call of [
       read(path.join(notes, 'deploy.md'), { signal }),
