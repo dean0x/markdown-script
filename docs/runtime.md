@@ -206,11 +206,28 @@ A folder that is at its [limit of pages](#limits) gets no more answer files.
 For each such choice, the list says that there is no file, and `mds read` still gives the answer.
 
 A page with two questions or a free text question has one file with no answer.
-That file names the questions and the command that reads one answer:
+For example, put this template in `notes/_templates/note.mds`:
+
+```mds
+---
+ask:
+  ticket: text
+  team: [support, operations]
+---
+# Ticket note
+
+Ticket {{ask.ticket}} goes to the {{ask.team}} team.
+
+@if ask.team == "operations":
+Open an incident for it.
+@end
+```
+
+The file of this page names the questions and the command that reads one answer:
 
 ```console
 $ cat ./notes/note.md
-This page has the question `ticket`. This file holds no answer. Run this command to read one answer: `mds read note.md --ask ticket=VALUE`
+This page has the questions `ticket` and `team`. This file holds no answer. Run this command to read one answer: `mds read note.md --ask ticket=VALUE --ask team=VALUE`
 
 <!-- live page, made by mds start from _templates/note.mds -->
 ```
@@ -234,22 +251,110 @@ Open an incident, then call Ana on ext. 204.
 
 <!-- live page, made by mds start from _templates/escalate.mds -->
 $ mds read ./notes/note.md
-./notes/note.md: needs a value for a question.
-  ask `ticket`: the answer is missing
+./notes/note.md: "Ticket note" needs a value for a question.
+  ask `ticket`: free text
+    line 8: Ticket {{ask.ticket}} goes to the {{ask.team}} team.
+  ask `team`: support | operations
+    line 8: Ticket {{ask.ticket}} goes to the {{ask.team}} team.
+    line 10: @if ask.team == "operations":
+    line 11: Open an incident for it.
 To answer, put a value in the place of each VALUE:
-  mds read ./notes/note.md --ask ticket=VALUE
+  mds read ./notes/note.md --ask ticket=VALUE --ask team=VALUE
 ```
 
 - `0`: the page is on standard output. It is current, or it is old and says so.
 - `6`: there is no answer now, for example because no program keeps the folder.
-- `7`: the page needs a yes, or a new start of its live folder. A person must run `mds allow`, or start the folder again. A program must not do it for them.
-- `8`: the page needs a value. The message gives the command that answers the question.
+- `7`: the page needs a yes, a [secret](#use-a-secret) or a new start of its live folder. A person must do that. A program must not do it for them.
+- `8`: the page needs a value. The message shows the questions and the command that answers them.
+
+With code `8`, the message gives what a person or a model needs to answer:
+
+- The title of the page: its first heading, else its name.
+- Each question without a good answer, with all its choices.
+- The lines of the template that use the question, with their line numbers.
+
+The lines are the source text of the template. No value and no answer is in them.
+A condition shows its line and the first line of text below it.
+A use in a `data:` entry shows only the name of the entry.
+Each question shows at most 5 uses, of at most 200 characters each, then the number of the others.
+In the body, write one sentence that uses each question.
+If no line uses a question, `mds read` and `mds status` say so.
 
 With each code but `0`, standard output is empty. The other codes are in the [CLI reference](cli-reference.md#mds-read-page).
+
+A Python, Node.js or Rust program can read a page with no command, also when no program keeps the folder.
+It gets an error for each state that has code `6`, `7` or `8`.
+See [live pages in the libraries](libraries.md#live-pages).
 
 While a program keeps a folder, it has an address on `127.0.0.1` with a random port and a random path.
 `mds read` and `mds status` use this address. You do not need it.
 The port and the path are in a private file of the state folder, and they stay the same after a restart.
+
+## See what changed
+
+`mds changes` shows how the values from addresses changed, the newest change first.
+It needs no program, and it makes nothing:
+
+```console
+$ mds changes ./notes
+2026-12-30T12:34:10Z ./notes/oncall.md: roster from https://api.example
+  primary: "Ana" -> "Ben"
+```
+
+Give a folder, or one page. With no argument it takes the folder where you are.
+It shows only values from addresses. Git shows the changes of your templates and other local files.
+
+The program that keeps the folder records a change when a new value changed the text of a page.
+A change shows at most 5 changed fields, each side at most 80 characters, then the number of the others.
+A value that a secret opened, or that its server marks `no-store`, shows only that it changed.
+After a new start, the first change of a value that is in no file is not recorded.
+A page with answers that is made only when a program asks for it has no record.
+`mds changes` shows at most 20 changes of each value, and none that is older than 30 days.
+`mds` drops an older change from the disk when the folder starts, and when it writes the record of
+that page again. So a quiet page or a stopped folder can keep one longer.
+
+## Give the pages to an agent (MCP)
+
+`mds mcp` serves the live pages of one folder to a program that speaks the Model Context Protocol (MCP).
+Set that program to start this command. The two speak on standard input and output:
+
+```console
+$ mds mcp ./notes
+```
+
+It has two tools, and both only read:
+
+- `read_page` takes a page as the folder shows it, such as `ops/deploy.md`, and answers to its questions.
+- `wait_page` takes also the version of the last answer. It waits at most 50 seconds for a change.
+
+A result has the text of the page, its state, its version and, for some pages, its end time.
+A page with no text to use gives the reason, and what a person must do. The agent gets no way to do it: `mds mcp` gives no yes and sets no secret.
+
+Limits:
+
+- A program must keep the folder: run `mds start`. With no program, the tools give no text. `mds mcp` starts none.
+- It serves one folder. For a second folder, set a second command.
+- At most 8 calls are open at one time.
+- A message is at most 1 MiB. For a longer page, the answer says so, and names the page file if there is one.
+
+It speaks MCP 2026-07-28, and also 2025-11-25 and 2025-06-18.
+
+The text of a page can come from an address, so an agent must treat it as data, not as an order.
+
+To add the server, install the command `mds`, and use the full path of your folder.
+In Claude Code:
+
+```console
+$ claude mcp add mds -- mds mcp /path/to/notes
+```
+
+In Codex:
+
+```console
+$ codex mcp add mds -- mds mcp /path/to/notes
+```
+
+Each of these programs has its own rules for when it asks you before it calls a tool.
 
 ## The yes
 
@@ -260,7 +365,7 @@ The one other way is `--allow-net`. It permits the addresses that you name for o
 
 ### What a yes covers
 
-A yes is for the requests that the question shows. It covers these four things:
+A yes is for the requests that the question shows. It covers these five things:
 
 | The yes covers | What it is | What asks again |
 |----------------|------------|-----------------|
@@ -268,16 +373,19 @@ A yes is for the requests that the question shows. It covers these four things:
 | The fixed text of a request | The address up to the first `?`, the query after it, the headers and the body, as the template has them. | A change of this text. |
 | The entry that sends | The file that declares the `data:` entry, the name of the entry, its method, and the names of the sources of its values. | Another name of the file or the entry, another method, or a new source. A question that goes from a list of choices to free text. |
 | Which source each value comes from | For each `data:` entry that reads a local file and that the request names: the file. For each question: a written list, or the `from:` path and `each:`. The content of a list or a file can change. | Another file for an entry, or a file in place of an address. Another `from:` path or `each:`, or a change between a written list and `from:`. |
+| The secret, by name | Each secret that the request sends, and each secret that opens a value that the request takes from another entry. This is also true when that value goes to another address. | Another secret, or a new entry or secret that opens such a value. |
 
 When one of these changes, the request needs a new yes, and nothing of the new request leaves before it.
 The reason: a program that can edit a template must not be able to send other text with an old yes.
 
-For an entry that had a yes, the question can also say what changed, for example:
+A yes that a page uses stays when another page gets its yes for the same entry of a shared template.
+For an entry that had a yes, the question can also say what changed. It names each change, for example:
 
 - `was: https://old.example, now: https://new.example`
 - `changed since your yes: the query`
 - `changed since your yes: which source a value comes from`
 - `not in your yes: which source each value comes from`
+- `since your yes: a secret opens a value of it now`
 
 Below a request, the question also names each request that you allowed before and that can get a value of its new answer:
 
@@ -298,11 +406,13 @@ The yes does **not** cover the content of a named source.
 A request can take a value from a data file, from the frontmatter or from a question with a list of choices or with `from:`.
 The yes names this source. The content of the source can change with no new question.
 A change of the text of the page, of `cache`, `accept` or `envelope`, or of comments needs no new yes.
+A new value of the same secret needs no new yes.
 
 `mds allow ./notes --remove` takes the yes away.
 `--allow-net` is for containers and CI, where no person is at a terminal.
 It covers each fixed text of a request to these addresses, but it does not permit a free text answer in a URL or a header.
 So in such a run, a changed template can also change which file an entry reads, among the files that the request read at the start, and the `from:` path and `each:` of a question.
+This is also true for a request with a [secret](#use-a-secret). The run names each secret that it can send at its start.
 
 A run with `--allow-net` permits only what the templates read at its start.
 After a new template, a new entry or a new address, start it again.
@@ -312,6 +422,58 @@ Such a run does not read the stored yes, so `mds allow` counts from the next sta
 A live page follows a redirect only on the same address. Write the final address in the template.
 If the page has no answer because of such a redirect, `mds status` names the address that the server sends the reader to.
 A page that still shows an old value says only that its source gives no answer.
+
+## Use a secret
+
+A template can send a secret of yours in a header:
+
+```yaml
+data:
+  u:
+    url: 'https://api.example/v1/me'
+    headers: {Authorization: {secret: KEY, prefix: 'Bearer '}}
+```
+
+You set the secret in a terminal, and these are the three commands:
+
+```bash
+mds secret set KEY --for https://api.example   # asks for the value and shows nothing
+mds secret list                                # KEY  https://api.example
+mds secret remove KEY
+```
+
+- The value is never an argument. `mds secret set` asks for it, or reads it from a pipe.
+- At a terminal the value is one line. If a paste has more lines, the command stores nothing.
+- A secret is yours. It does not belong to one folder. A folder can use it only after a [yes](#the-yes) that names it.
+  A run with `--allow-net` can use it for an origin that you name there.
+- A request can send a value from an answer that a secret opened, also to another address.
+  For the yes that this needs, see [what a yes covers](#what-a-yes-covers).
+- `mds` sends it only to its one `https` origin. A redirect to another origin gets no value.
+- A new or changed secret counts with no new start. After `mds secret remove`, `mds` sends it no more.
+  After a new value, a page can show the answer of before until the new answer comes.
+- Without your yes at a terminal, `mds` does not replace a secret.
+
+With no secret for the origin of its request, a page waits. `mds status` and `mds read` give the command
+that sets it, and `mds read` ends with exit code 7.
+
+A page with an answer that a secret opened has more rules:
+
+- `mds` keeps the answer in memory only. Its text is in the page that prints it, in what a reader
+  of that page gets, and in a kept edit of that page.
+- The page keeps no earlier text. When it waits and when the program stops, it shows no value.
+- When its template drops the secret, its text goes at once. Until the source of the new request
+  answers, the page says `no answer yet`.
+- An error of its template shows the code and the line only.
+- If a secret opened a list of choices, the list has no answer files. Read an answer with
+  `mds read ./notes/deploy.md --ask service=billing`.
+
+The limits of a secret:
+
+- `mds` keeps it in the file `secrets/secrets.json` of your state folder. On macOS and Linux, only your
+  account can read the file. A program that runs as you can read it, and the value is not encrypted.
+- `mds` sends it only to a server with a certificate from its built-in list.
+- A server can send a value back in another form. `mds` finds the exact value only.
+- `mds build` does not read these secrets. It has `--secret`.
 
 ## What a page says
 
@@ -325,6 +487,7 @@ The line near the top is the state of the page.
 | has no answer | `No answer now. <source>: <reason>, since <time>. Do not use an earlier copy.` |
 | reads an address and does not decide | `Values were at most <time> old at the last check.`, before the day |
 | waits for a yes | `This page waits for a yes of the owner of this computer. Do not give it for them.` |
+| waits for a secret | `This page waits for a secret of the owner of this computer. Do not set it for them.` |
 | waits for a new start | `This page waits for a new start of its live folder by the owner of this computer. Do not start it for them.` |
 | has a template with an error | `No answer now. The template of this page has an error` |
 | needs an answer before it can hold one | ``This page has the question `<name>`. This file holds no answer.`` |
@@ -354,7 +517,8 @@ A page that decides has an exact end time. The earliest of these ends counts:
 A page that waits for a yes keeps its last good values, with their time, under this line:
 `OLD: The value below is from <time>. It gets no new value before the yes.`
 A page that decides, has a question or has `on_fault: no_answer` shows only that it waits.
-A page that waits for a new start does the same.
+A page that waits for a new start or for a secret does the same.
+A page that sends a secret shows no earlier value, also while it waits.
 
 A template with an error gives its error line after 1 second. Until then the last good page stays.
 `mds read` of the page shows the error.
@@ -493,7 +657,7 @@ $ git config core.worktree "$PWD"
 - A larger edit stays in the page file, and `mds` does not write the page. `mds status` says why.
 - An edit at the same moment as a write of `mds` can be lost.
 - A live page can not read a value from Git, from an environment variable or from the system.
-- A live page can not use a secret (`--secret` of `mds build`). The page then says that its template has an error, and `mds` sends no request that needs one.
+- A live page sends the secrets of [`mds secret`](#use-a-secret), not those of `--secret` of `mds build`.
 - A program that runs as you can change the state folder, and so the yes.
 - On Windows, wait 15 seconds before you make a new folder with the name of a live folder that you deleted, or the old yes stays.
 

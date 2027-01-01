@@ -183,7 +183,7 @@ fn allow(
         ));
     }
     let person = PersonAtTerminal::stated_by_the_caller();
-    trust::give(&live, person, &records).map_err(failed)
+    trust::give(&live, person, &records, &[]).map_err(failed)
 }
 
 #[cfg(test)]

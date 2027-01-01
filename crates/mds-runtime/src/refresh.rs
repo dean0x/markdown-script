@@ -25,7 +25,7 @@ use crate::origin_queue::{
 use crate::state::{LiveFolder, StateError};
 use crate::store::{self, Answer, CacheRefused, Full, Keep, Store, Trouble, DEFAULT_LIFETIME};
 use crate::text::safe_inline;
-use crate::trust::{Grant, OnDisk};
+use crate::trust::{Grant, OnDisk, SecretsTaken};
 
 mod turns;
 
@@ -314,6 +314,8 @@ struct Current {
 struct State {
     store: Store,
     current: Option<Arc<Current>>,
+    /// The secrets of the grant of the newest policy.
+    secrets: Option<SecretsTaken>,
     marks: u64,
     /// The sends in the queue that have not taken their place in the window.
     unplaced: usize,
@@ -360,6 +362,17 @@ type Landed = dyn Fn(RequestId, &Result<Outcome, ValueError>) + Send + Sync;
 
 type MakeFetcher = dyn Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync;
 
+/// Where the store has an answer that a page showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Holding {
+    /// In a file.
+    File,
+    /// In memory only, or nowhere.
+    Memory,
+    /// A newer answer took its place, so what it was is not known.
+    Replaced,
+}
+
 /// The values of one live folder. A drop stops it, and waits at most as long as one
 /// send may take, [`mds::REQUEST_TIMEOUT`].
 pub struct Values {
@@ -383,6 +396,24 @@ impl Values {
         fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
         let store = Store::open(&folder).map_err(StartError::State)?;
+        Self::of_given_store(store, folder, clock, fetcher)
+    }
+
+    /// [`Values::open`] with no value of the disk, and none that is written there.
+    pub(crate) fn in_memory(
+        folder: Arc<LiveFolder>,
+        clock: Arc<dyn Clock>,
+        fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
+    ) -> Result<Self, StartError> {
+        Self::of_given_store(Store::in_memory(), folder, clock, fetcher)
+    }
+
+    fn of_given_store(
+        store: Store,
+        folder: Arc<LiveFolder>,
+        clock: Arc<dyn Clock>,
+        fetcher: impl Fn(Arc<NetworkPolicy>) -> Result<Fetcher, SetupError> + Send + Sync + 'static,
+    ) -> Result<Self, StartError> {
         // The core needs one source, and no name below `.invalid` exists.
         let nothing = AllowItem::parse("nothing.invalid")
             .and_then(|item| NetworkPolicy::new(vec![item]))
@@ -400,6 +431,7 @@ impl Values {
             state: Mutex::new(State {
                 store,
                 current: None,
+                secrets: None,
                 marks: 0,
                 named: HashMap::new(),
                 flights: HashMap::new(),
@@ -432,6 +464,10 @@ impl Values {
         Ok(values)
     }
 
+    pub(crate) fn folder(&self) -> &LiveFolder {
+        &self.shared.folder
+    }
+
     /// Take `policy`, which is the one of `grant`, from now on. Each name of the policy
     /// before goes: a compile has to name its requests again.
     ///
@@ -449,6 +485,11 @@ impl Values {
         state.marks += 1;
         let mark = Mark(state.marks);
         state.forget();
+        // No answer that an old secret opened stays.
+        if state.secrets.as_ref() != Some(grant.taken()) {
+            state.store.forget_secret_answers();
+            state.secrets = Some(grant.taken().clone());
+        }
         state.current = Some(Arc::new(Current {
             mark,
             grant,
@@ -576,6 +617,26 @@ impl Values {
         state
             .given(id, form, self.shared.clock.wall())
             .map_err(|fault| state.no_answer(id, fault))
+    }
+
+    /// The answer of the value `id` that the store has in a file.
+    pub(crate) fn answer_on_disk(&self, id: RequestId) -> Option<Response> {
+        let state = self.shared.held();
+        let answer = state.store.answer_on_disk(id)?;
+        Some(answer.response.clone())
+    }
+
+    /// Where the store has `response`, an answer of the value `id`.
+    pub(crate) fn holding(&self, id: RequestId, response: &Response) -> Holding {
+        let state = self.shared.held();
+        let newer = state.store.answer(id);
+        if newer.is_some_and(|answer| !same(&answer.response, response)) {
+            return Holding::Replaced;
+        }
+        match state.store.answer_on_disk(id) {
+            Some(_) => Holding::File,
+            None => Holding::Memory,
+        }
     }
 
     /// Whether the policy of `mark` still is the one of now, with no look at the disk.
@@ -1062,6 +1123,12 @@ impl Shared {
             }
         }
         state.store.pin(id).map_err(ValueError::Full)?;
+        if state
+            .marked(mark)
+            .is_ok_and(|current| secret_request(current, &request))
+        {
+            state.store.mark_secret(id);
+        }
         let flight = Arc::new(Flight::default());
         state.flights.insert(id, Arc::clone(&flight));
         let job = Job {
@@ -1412,6 +1479,15 @@ pub(crate) fn same(old: &Response, new: &Response) -> bool {
     parts(old) == parts(new)
 }
 
+/// Whether `request` carries a secret, itself or in a value of another entry.
+fn secret_request(current: &Current, request: &Request) -> bool {
+    request
+        .headers()
+        .iter()
+        .any(|header| matches!(header.value(), HeaderValue::Secret { .. }))
+        || current.grant.carries_secret(request.sends())
+}
+
 /// Where an answer may be. It stays in memory when the request carries a secret, when
 /// the answer holds one, or when the server says `no-store`, now or for the answer
 /// that is kept.
@@ -1419,11 +1495,7 @@ fn keep(current: &Current, request: &Request, response: &Response, more: &[Vec<u
     let Response::Http { headers, body, .. } = response else {
         return Keep::Memory;
     };
-    let secret = request
-        .headers()
-        .iter()
-        .any(|header| matches!(header.value(), HeaderValue::Secret { .. }))
-        || current.grant.carries_secret(request.sends());
+    let secret = secret_request(current, request);
     let policy = current.context.policy();
     let holds = policy.holds_secret_value(body)
         || headers

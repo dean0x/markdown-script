@@ -339,9 +339,12 @@ const SITE_FLOORS: &[(&str, usize)] = &[
     // The commands of a live folder.
     ("ask_person.rs", 17),
     ("background.rs", 1),
+    ("changes_list.rs", 1),
+    ("mcp.rs", 1),
     ("example.rs", 6),
     ("live.rs", 14),
-    ("read_page.rs", 16),
+    ("read_page.rs", 1),
+    ("secret.rs", 12),
     ("service.rs", 11),
     ("window.rs", 23),
     ("main.rs", 11),
@@ -1030,6 +1033,13 @@ const MESSAGE_FIELD: &str = "message";
 /// either direction, so an entry cannot outlive its sites or quietly cover a new one.
 const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
     (
+        "binding.rs",
+        "message",
+        1,
+        "The text of a ReadError: a fixed text, or a state or start cause that keeps no path. \
+         The function escapes the whole message with its template reason.",
+    ),
+    (
         "live.rs",
         "safe_inline(reason)",
         1,
@@ -1096,10 +1106,10 @@ const PATH_FREE_ERRORS: &[(&str, &str, usize, &str)] = &[
         "A Fault of a value: fixed texts, a status number and the limits of the folder.",
     ),
     (
-        "publisher.rs",
-        "error.serialize().code",
+        "secret.rs",
+        "safe_inline(why)",
         1,
-        "The fixed code of an error of a template, with no text of the compile.",
+        "The text of a SecretError or a StateError, or a fixed text of the file: none holds a path.",
     ),
     (
         "publish.rs",

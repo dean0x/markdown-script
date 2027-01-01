@@ -16,10 +16,13 @@
 use std::fmt;
 use std::io;
 
-use mds::{AllowItem, CheckedUrl, EntrySends, FixedText, Method, Origin, SentSource};
+use mds::{
+    AllowItem, CheckedUrl, EntrySends, FixedText, Method, Opening, Origin, Secret, SentSource,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::is_own_address;
+use crate::secrets::{Needed, One, SecretStore};
 use crate::state::{try_read_private, wait_for_lock, write_json, LiveFolder, StateError};
 use crate::text::{io_cause, safe_inline};
 
@@ -32,6 +35,10 @@ const MAX_RECORDS: usize = 1024;
 /// The most origins of a yes and of the list of one run: the most that one policy of the
 /// core holds. A yes with more would stop each page of the folder.
 const MAX_ORIGINS: usize = 64;
+/// The most secrets that the requests of a folder send: the most that one policy of the
+/// core holds. The secrets of [`EntrySends::opened_by`] are not in a policy; the largest
+/// yes file bounds them.
+const MAX_SECRETS: usize = 16;
 
 /// The statement that a person at a terminal answered. The check of the terminal is the
 /// work of the caller.
@@ -60,22 +67,6 @@ pub enum Refused {
     Method { method: Method, origin: Origin },
     /// The origin is the address of this program.
     OwnAddress { origin: Origin },
-    /// The requests need the secrets `names`, and a live page has none.
-    Secret { names: Vec<String> },
-}
-
-impl Refused {
-    /// Why the records `needs`, which no yes covers, can get none: they need a secret.
-    #[must_use]
-    pub fn for_secrets(needs: &[EntrySends]) -> Option<Self> {
-        let mut names: Vec<String> = Vec::new();
-        for name in needs.iter().flat_map(|record| &record.secrets) {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-        (!names.is_empty()).then_some(Self::Secret { names })
-    }
 }
 
 impl fmt::Display for Refused {
@@ -110,12 +101,6 @@ impl fmt::Display for Refused {
                 "The address {} is the address of this program. It can not be a source.",
                 safe_inline(origin)
             ),
-            Self::Secret { names } => write!(
-                f,
-                "This version can not give a secret to a live page (secret `{}`). Take it out \
-                 of the template.",
-                safe_inline(names.join("`, `"))
-            ),
         }
     }
 }
@@ -141,15 +126,16 @@ pub enum TextPart {
     ValueSources,
 }
 
-/// How a record differs from the stored yes of its entry.
+/// One change of a record against a stored yes of its entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SinceYes {
     /// The yes was for this other origin.
     Origin(Origin),
-    /// The yes was for this origin, with other text in these parts.
+    /// The yes was for other text in these parts.
     Text(Vec<TextPart>),
-    /// The yes was for this origin and the same text, and does not name which source
-    /// each value comes from.
+    /// A secret that the yes does not name opens a value of the request now.
+    Opened,
+    /// The yes does not name which source each value comes from.
     SourcesNotNamed,
 }
 
@@ -198,6 +184,18 @@ pub struct Grant {
     records: Vec<EntrySends>,
     /// The list of a run with `--allow-net`; `None` for the stored yes.
     run: Option<Vec<AllowItem>>,
+    /// The secrets that the records name, for the policy of this grant.
+    secrets: SecretsTaken,
+}
+
+/// The secrets that a grant took.
+#[derive(Clone, PartialEq)]
+pub(crate) enum SecretsTaken {
+    /// The grant took none: its policy gets its secrets from its host.
+    No,
+    /// They could not be read.
+    Unread,
+    Read(Vec<One>),
 }
 
 impl fmt::Debug for Grant {
@@ -237,6 +235,7 @@ impl Grant {
         Ok(Self {
             records: read_yes(folder)?.unwrap_or_default(),
             run: None,
+            secrets: SecretsTaken::No,
         })
     }
 
@@ -246,6 +245,7 @@ impl Grant {
         Self {
             records: Vec::new(),
             run: None,
+            secrets: SecretsTaken::No,
         }
     }
 
@@ -272,46 +272,67 @@ impl Grant {
             .find_map(|record| never(record, &both))
     }
 
-    /// What `record` changes against the stored yes of its entry. `None` when the entry
-    /// has no yes, or when its yes has the origin and the fixed text of the record.
+    /// Each change of `record` against the nearest stored yes of its entry: the other
+    /// origin, the other parts of the fixed text, and that a secret opens a value of it
+    /// now. `now` is each record that the pages of the folder have now: a yes that covers
+    /// one of them is in use, so it is no older form of `record`. Empty when no other yes
+    /// of the entry is left, or when the nearest one differs in none of these.
     #[must_use]
-    pub fn since_yes(&self, record: &EntrySends) -> Option<SinceYes> {
-        let mut of_entry = self
+    pub fn since_yes(&self, record: &EntrySends, now: &[EntrySends]) -> Vec<SinceYes> {
+        // A yes of the origin is nearer than one of another origin; then the fewest parts.
+        let nearest = self
             .records
             .iter()
             .filter(|yes| yes.module == record.module && yes.entry == record.entry)
-            .peekable();
-        let other = of_entry.peek()?.origin.clone();
-        // Of several yes of the origin, the one that is nearest says what changed.
-        let nearest = of_entry
-            .filter(|yes| yes.origin == record.origin)
+            .filter(|yes| !in_use(yes, now))
             .map(|yes| {
                 (
-                    other_parts(yes.fixed_text, record.fixed_text),
-                    names_no_source(yes.fixed_text, record.fixed_text),
+                    yes.origin != record.origin,
+                    other_parts(yes, record),
+                    names_no_source(yes, record),
+                    opens_more(record, yes),
+                    &yes.origin,
                 )
             })
-            .min_by_key(|(parts, not_named)| (parts.len(), *not_named));
-        match nearest {
-            None => Some(SinceYes::Origin(other)),
-            Some((parts, not_named)) if parts.is_empty() => {
-                not_named.then_some(SinceYes::SourcesNotNamed)
-            }
-            Some((parts, _)) => Some(SinceYes::Text(parts)),
+            .min_by_key(|(moved, parts, not_named, opened, _)| {
+                (*moved, parts.len(), *not_named, *opened)
+            });
+        let Some((moved, parts, not_named, opened, origin)) = nearest else {
+            return Vec::new();
+        };
+        let mut changes = Vec::new();
+        if moved {
+            changes.push(SinceYes::Origin(origin.clone()));
         }
+        if !parts.is_empty() {
+            changes.push(SinceYes::Text(parts));
+        }
+        if opened {
+            changes.push(SinceYes::Opened);
+        }
+        if not_named {
+            changes.push(SinceYes::SourcesNotNamed);
+        }
+        changes
     }
 
     /// The stored records that take a value from the entry of `asked` and that [`give`]
-    /// keeps when it gets `seen`: their addresses can get a value of its new answer.
+    /// keeps when it gets `seen` and `now`: their addresses can get a value of its new
+    /// answer.
     #[must_use]
-    pub fn kept_takers(&self, asked: &EntrySends, seen: &[EntrySends]) -> Vec<EntrySends> {
+    pub fn kept_takers(
+        &self,
+        asked: &EntrySends,
+        seen: &[EntrySends],
+        now: &[EntrySends],
+    ) -> Vec<EntrySends> {
         let takes = |record: &EntrySends| {
             record.sources.iter().any(|source| {
                 matches!(source, SentSource::UrlEntry { module, entry, .. }
                     if *module == asked.module && *entry == asked.entry)
             })
         };
-        let mut kept = after_yes(self.records.clone(), seen);
+        let mut kept = after_yes(self.records.clone(), seen, now);
         kept.retain(|record| takes(record) && self.records.contains(record));
         kept
     }
@@ -341,9 +362,11 @@ impl Grant {
             }
             records.push(any_text);
         }
+        within_secrets(&records)?;
         Ok(Self {
             records,
             run: Some(items.to_vec()),
+            secrets: SecretsTaken::No,
         })
     }
 
@@ -380,8 +403,10 @@ impl Grant {
         }
     }
 
-    /// The records that a policy of a program on `own_port` can hold.
-    pub(crate) fn sendable(&self, own_port: u16) -> Vec<EntrySends> {
+    /// The records that a policy of a program on `own_port` can hold: all that the
+    /// grant lets a page send.
+    #[must_use]
+    pub fn sendable(&self, own_port: u16) -> Vec<EntrySends> {
         self.records
             .iter()
             .filter(|record| !is_own_address(&record.origin, own_port))
@@ -390,17 +415,117 @@ impl Grant {
             .collect()
     }
 
-    /// Whether the yes of `folder` still is the one of this grant. The yes of one run
-    /// does not change.
+    /// Whether the yes of `folder` and the secrets that it names still are those of this
+    /// grant. The yes of one run does not change.
     pub(crate) fn look(&self, folder: &LiveFolder) -> OnDisk {
-        if self.run.is_some() {
+        if self.run.is_none() {
+            match read_yes(folder) {
+                Ok(records) if records.as_deref().unwrap_or_default() == self.records => {}
+                Ok(_) => return OnDisk::Other,
+                Err(_) => return OnDisk::Unread,
+            }
+        }
+        self.look_secrets(folder)
+    }
+
+    /// [`Grant::look`] for the secrets alone. A grant whose records name none reads no
+    /// file.
+    pub(crate) fn look_secrets(&self, folder: &LiveFolder) -> OnDisk {
+        if self.secrets == SecretsTaken::No || secret_names(&self.records).is_empty() {
             return OnDisk::Same;
         }
-        match read_yes(folder) {
-            Ok(records) if records.as_deref().unwrap_or_default() == self.records => OnDisk::Same,
-            Ok(_) => OnDisk::Other,
-            Err(_) => OnDisk::Unread,
+        match self.read_secrets(folder) {
+            SecretsTaken::Unread => OnDisk::Unread,
+            now if now == self.secrets => OnDisk::Same,
+            _ => OnDisk::Other,
         }
+    }
+
+    /// The grant with the secrets of now that its records name: for its policy, and for
+    /// the looks before each send.
+    #[must_use]
+    pub fn with_secrets(self, folder: &LiveFolder) -> Self {
+        let secrets = self.read_secrets(folder);
+        Self { secrets, ..self }
+    }
+
+    fn read_secrets(&self, folder: &LiveFolder) -> SecretsTaken {
+        let names = secret_names(&self.records);
+        if names.is_empty() {
+            return SecretsTaken::Read(Vec::new());
+        }
+        folder.count_secret_read();
+        match SecretStore::beside(folder).secrets_named(&names) {
+            Ok(secrets) => SecretsTaken::Read(secrets),
+            Err(_) => SecretsTaken::Unread,
+        }
+    }
+
+    pub(crate) fn taken(&self) -> &SecretsTaken {
+        &self.secrets
+    }
+
+    /// The secrets of the policy with the records `records`: each that was taken and that
+    /// a record names for its origin.
+    pub(crate) fn policy_secrets(&self, records: &[EntrySends]) -> Vec<Secret> {
+        let SecretsTaken::Read(secrets) = &self.secrets else {
+            return Vec::new();
+        };
+        secrets
+            .iter()
+            .filter(|one| {
+                records
+                    .iter()
+                    .any(|record| record.origin == one.origin && record.secrets.contains(&one.name))
+            })
+            // The store holds only what the core takes.
+            .filter_map(|one| Secret::new(&one.name, one.value.clone(), one.origin.clone()).ok())
+            .collect()
+    }
+
+    /// The secrets that a page with the records `sends` needs and that are not set for
+    /// their origin, each once, of the secrets that [`Grant::with_secrets`] took; none
+    /// when it did not run. `None`: the secrets can not be read now.
+    #[must_use]
+    pub fn missing_secrets(&self, sends: &[EntrySends]) -> Option<Vec<Needed>> {
+        let secrets = match &self.secrets {
+            SecretsTaken::No => return Some(Vec::new()),
+            SecretsTaken::Read(secrets) => secrets,
+            SecretsTaken::Unread => return secret_names(sends).is_empty().then(Vec::new),
+        };
+        let mut needed: Vec<Needed> = Vec::new();
+        for record in sends {
+            for name in &record.secrets {
+                let set = secrets.iter().find(|one| one.name == *name);
+                if set.is_some_and(|one| one.origin == record.origin) {
+                    continue;
+                }
+                let one = Needed {
+                    name: name.clone(),
+                    origin: record.origin.clone(),
+                    set_for: set.map(|one| one.origin.clone()),
+                };
+                if !needed.contains(&one) {
+                    needed.push(one);
+                }
+            }
+        }
+        Some(needed)
+    }
+
+    /// Whether a secret opens what the entry `entry` of a page with the records `sends`
+    /// gives.
+    pub(crate) fn opened_by_secret(&self, sends: &[EntrySends], entry: &str) -> bool {
+        let list = [sends, &self.records].concat();
+        let mut of_entry = sends.iter().filter(|record| record.entry == entry);
+        of_entry.any(|record| carries_secret(record, &list))
+    }
+
+    /// A page with the records `sends` is a secret page: a request of it carries a secret,
+    /// itself or in a value of another entry. A page with no address is none.
+    pub(crate) fn secret_page(&self, sends: &[EntrySends]) -> bool {
+        let list = [sends, &self.records].concat();
+        sends.iter().any(|record| carries_secret(record, &list))
     }
 
     /// Whether a request of entries with the records `sends` carries a secret of the
@@ -424,10 +549,12 @@ impl Grant {
     }
 }
 
-/// Add the records `seen`, those that the person saw, to the yes of `folder`. `seen`
-/// names each origin of an entry that it holds: an older origin of that entry is removed,
-/// and so is an older fixed text. Each record has the hashes of its fixed text, as the
-/// list functions give it.
+/// Add the records `seen`, those that the person saw, to the yes of `folder`. `now` is
+/// each record that the pages of the folder have now; none of them is added.
+///
+/// For an entry that `seen` holds, an older origin and an older fixed text are removed. A
+/// stored record that covers one of `now` stays: another page with the same entry uses it.
+/// Each record has the hashes of its fixed text, as the list functions give it.
 ///
 /// # Errors
 ///
@@ -438,6 +565,7 @@ pub fn give(
     folder: &LiveFolder,
     _person: PersonAtTerminal,
     seen: &[EntrySends],
+    now: &[EntrySends],
 ) -> Result<(), TrustError> {
     if seen.len() > MAX_RECORDS {
         return Err(too_many_records());
@@ -457,10 +585,11 @@ pub fn give(
     if let Some(refused) = seen.iter().find_map(|record| never(record, &both)) {
         return Err(TrustError::Refused(refused));
     }
-    let records = after_yes(records, seen);
+    let records = after_yes(records, seen, now);
     if records.len() > MAX_RECORDS {
         return Err(too_many_records());
     }
+    within_secrets(&records)?;
     let mut origins: Vec<&Origin> = Vec::new();
     for record in &records {
         if !origins.contains(&&record.origin) {
@@ -474,9 +603,13 @@ pub fn give(
 }
 
 /// The records of a yes `records` after a yes to `seen`. An entry that `seen` holds keeps
-/// only a record of an origin, method and fixed text of `seen`, and a record that one of
-/// `seen` covers gives its place to it.
-fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySends> {
+/// a record of an origin, method and fixed text of `seen`, and a record that is in use by
+/// `now`. A record that one of `seen` covers gives its place to it.
+fn after_yes(
+    mut records: Vec<EntrySends>,
+    seen: &[EntrySends],
+    now: &[EntrySends],
+) -> Vec<EntrySends> {
     let same_entry = |a: &EntrySends, b: &EntrySends| a.module == b.module && a.entry == b.entry;
     records.retain(|old| {
         let mut named = seen.iter().filter(|new| same_entry(old, new)).peekable();
@@ -486,6 +619,7 @@ fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySend
                     && new.method == old.method
                     && new.fixed_text == old.fixed_text
             })
+            || in_use(old, now)
     });
     for new in seen {
         if !records.iter().any(|old| old.covers(new)) {
@@ -496,6 +630,19 @@ fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySend
     records
 }
 
+/// The stored record `yes` covers a record that a page has now.
+fn in_use(yes: &EntrySends, now: &[EntrySends]) -> bool {
+    now.iter().any(|record| yes.covers(record))
+}
+
+/// An entry and its secret open a value of `record`, and `yes` does not name the two.
+fn opens_more(record: &EntrySends, yes: &EntrySends) -> bool {
+    record
+        .opened_by
+        .iter()
+        .any(|opening| !yes.opened_by.contains(opening))
+}
+
 /// Remove the yes of `folder`.
 ///
 /// # Errors
@@ -504,6 +651,27 @@ fn after_yes(mut records: Vec<EntrySends>, seen: &[EntrySends]) -> Vec<EntrySend
 pub fn remove(folder: &LiveFolder) -> Result<(), TrustError> {
     let _lock = wait_for_lock(&folder.state_file("yes.lock"))?;
     write_yes(folder, &[])
+}
+
+/// The names of the secrets of `records`, each once.
+fn secret_names(records: &[EntrySends]) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in records.iter().flat_map(|record| &record.secrets) {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn within_secrets(records: &[EntrySends]) -> Result<(), TrustError> {
+    if secret_names(records).len() > MAX_SECRETS {
+        return Err(TrustError::TooMany {
+            limit: MAX_SECRETS,
+            what: "secrets",
+        });
+    }
+    Ok(())
 }
 
 fn too_many_records() -> TrustError {
@@ -520,31 +688,47 @@ fn too_many_origins() -> TrustError {
     }
 }
 
-/// The parts in which the fixed text of a record differs from that of its yes.
-fn other_parts(yes: Option<FixedText>, record: Option<FixedText>) -> Vec<TextPart> {
-    let Some((yes, record)) = yes.zip(record) else {
+/// The parts in which the fixed text of a record differs from that of its yes, and which
+/// source a value comes from.
+fn other_parts(yes: &EntrySends, record: &EntrySends) -> Vec<TextPart> {
+    let Some((old, new)) = yes.fixed_text.zip(record.fixed_text) else {
         return Vec::new();
     };
+    // A yes with no hash of the value sources can still hold each source of the record:
+    // see `names_no_source`.
+    let other_source = takes_a_new_source(record, yes)
+        || match old.value_sources {
+            Some(_) => old.value_sources != new.value_sources,
+            None => new.value_sources.is_some() && takes_a_new_source(yes, record),
+        };
     [
-        (TextPart::Address, yes.address != record.address),
-        (TextPart::Query, yes.query != record.query),
-        (TextPart::Headers, yes.headers != record.headers),
-        (TextPart::Body, yes.body != record.body),
-        (
-            TextPart::ValueSources,
-            // A yes with none names no source: see `names_no_source`.
-            yes.value_sources.is_some() && yes.value_sources != record.value_sources,
-        ),
+        (TextPart::Address, old.address != new.address),
+        (TextPart::Query, old.query != new.query),
+        (TextPart::Headers, old.headers != new.headers),
+        (TextPart::Body, old.body != new.body),
+        (TextPart::ValueSources, other_source),
     ]
     .into_iter()
     .filter_map(|(part, other)| other.then_some(part))
     .collect()
 }
 
-/// The yes names no value source and the record has some.
-fn names_no_source(yes: Option<FixedText>, record: Option<FixedText>) -> bool {
-    yes.zip(record)
-        .is_some_and(|(yes, record)| yes.value_sources.is_none() && record.value_sources.is_some())
+/// The yes holds the sources of the record and no other, the record has a hash of its
+/// value sources and the yes has none.
+fn names_no_source(yes: &EntrySends, record: &EntrySends) -> bool {
+    yes.fixed_text
+        .zip(record.fixed_text)
+        .is_some_and(|(old, new)| old.value_sources.is_none() && new.value_sources.is_some())
+        && !takes_a_new_source(record, yes)
+        && !takes_a_new_source(yes, record)
+}
+
+/// `record` takes a value from a source that `from` does not hold.
+fn takes_a_new_source(record: &EntrySends, from: &EntrySends) -> bool {
+    record
+        .sources
+        .iter()
+        .any(|source| !from.sources.contains(source))
 }
 
 /// The question whose free answer `record` takes.
@@ -606,8 +790,21 @@ struct StoredRecord {
     method: String,
     secrets: Vec<String>,
     sources: Vec<StoredSource>,
+    /// Not written when no secret opens a value, so a file with no such field stays good:
+    /// it names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opened_by: Vec<StoredOpening>,
     /// Required: a file without it is no yes.
     fixed_text: StoredText,
+}
+
+/// A URL entry that sends a secret, and the name of the secret.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredOpening {
+    module: String,
+    entry: String,
+    secret: String,
 }
 
 /// The hashes of the fixed text, each as 64 hex digits.
@@ -758,6 +955,15 @@ fn stored(record: &EntrySends) -> Option<StoredRecord> {
         method: record.method.as_str().to_owned(),
         secrets: record.secrets.clone(),
         sources,
+        opened_by: record
+            .opened_by
+            .iter()
+            .map(|opening| StoredOpening {
+                module: opening.module.clone(),
+                entry: opening.entry.clone(),
+                secret: opening.secret.clone(),
+            })
+            .collect(),
         fixed_text: StoredText {
             address: hex(&fixed.address),
             query: hex(&fixed.query),
@@ -809,6 +1015,13 @@ fn loaded(record: StoredRecord) -> Option<EntrySends> {
         EntrySends::new(record.module, record.entry, parsed(&record.origin)?, method)
             .with_secrets(record.secrets)
             .with_sources(sources)
+            .with_opened_by(
+                record
+                    .opened_by
+                    .into_iter()
+                    .map(|one| Opening::new(one.module, one.entry, one.secret))
+                    .collect(),
+            )
             .with_fixed_text(fixed),
     )
 }

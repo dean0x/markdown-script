@@ -39,7 +39,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -49,22 +49,25 @@ use mds::{
 };
 use mds_fetch::Driver;
 
+use crate::history::{History, UsedValue};
 use crate::jobs::{entry_of, Finished, Jobs, Round, Work};
 use crate::notes::{Earlier, Hashed, Notes};
 use crate::notice::page_text;
 use crate::page::{
-    local_files_end, new_day_at, Body, Broken, Compiled, Good, Held, Kept as OldText, PageValue,
-    Refused, Source, State, CRASH_CODE,
+    has_ended, local_files_end, new_day_at, Body, Broken, Cause, Compiled, Good, Held,
+    Kept as OldText, PageValue, Refused, Source, State, CRASH_CODE,
 };
 use crate::policy::folder_policy;
+use crate::question::asks_of;
 use crate::refresh::{
-    same, Change, Clock, Form, Given, Mark, Outcome, StartError, ValueError, Values,
+    same, Change, Clock, Form, Given, Holding, Mark, Outcome, StartError, ValueError, Values,
 };
-use crate::snapshot::{Files, PageView, Published, Shown, Sights, Snapshot, Watched};
+use crate::secrets::Needed;
+use crate::snapshot::{Asks, Files, PageView, Published, Shown, Sights, Snapshot, Watched};
 use crate::state::LiveFolder;
 use crate::store::is_demand;
 use crate::text::safe_inline;
-use crate::trust::{self, Check, Grant};
+use crate::trust::{self, Check, Grant, OnDisk};
 
 mod demand;
 mod family;
@@ -72,7 +75,7 @@ mod family;
 use self::demand::{Demand, Shelf, Wanted};
 use self::family::{AnswerOf, Asked, Family, Listing};
 
-pub use self::demand::{Answered, Unanswered, LEASE_AFTER, MAX_ON_DEMAND};
+pub use self::demand::{Answered, Unanswered, LEASE_AFTER, MAX_ON_DEMAND, MAX_QUEUED_REQUESTS};
 pub use crate::jobs::{Guard, Permits, MAX_COMPILES, MAX_COMPILES_OF_FOLDER, MAX_DEMAND_COMPILES};
 
 /// The error of a page whose compile ended the program.
@@ -85,8 +88,8 @@ const MAX_BATCH: usize = 4096;
 /// The longest sleep of the publisher: a computer that slept shows it at its next wake.
 const NAP: Duration = Duration::from_secs(1);
 const SHORTEST_NAP: Duration = Duration::from_millis(10);
-/// A check older than this is made again when another value of a page that decides
-/// changes.
+/// A check older than this is made again before a page that decides shows it beside a
+/// value that changed.
 const CHECK_AGE: Duration = Duration::from_secs(10);
 /// The end that the local files give a page, and when they are read again: 80 percent
 /// of it.
@@ -199,6 +202,8 @@ enum Event {
     Pages(Vec<PageSpec>),
     Files(Vec<PathBuf>),
     Grant(Box<Grant>),
+    /// Look at the secrets that the pages send.
+    Secrets,
     WriteAgain(Vec<String>),
     Wake,
     Pause(bool),
@@ -229,6 +234,9 @@ struct Used {
     id: RequestId,
     source: Source,
     given: Given,
+    /// The source gave another value before the end of this one, so it is not late: at
+    /// that end the text waits for the sources of the new text.
+    replaced: bool,
 }
 
 /// The last good compile of a page.
@@ -280,6 +288,27 @@ enum Basis {
     List(Box<Listing>),
 }
 
+impl Basis {
+    /// The values that the text was made of.
+    fn used(&self) -> &[Used] {
+        match self {
+            Self::Compiled(kept) => &kept.used,
+            Self::List(listing) => &listing.used,
+            Self::Nothing | Self::Missing(..) | Self::Fixed(_) => &[],
+        }
+    }
+}
+
+/// Another value of a page that decides changed, so its next text shows no older value
+/// beside it.
+struct Recheck {
+    /// A value that was checked before this moment is checked again first.
+    before: SystemTime,
+    /// But not the values that changed: their answer is the new one, also when its request
+    /// started long ago.
+    changed: HashSet<RequestId>,
+}
+
 /// The rounds of one compile.
 struct Drive {
     revision: u64,
@@ -293,9 +322,26 @@ struct Drive {
     values: HashMap<RequestId, (Source, Given)>,
     /// The values whose send this page waits for.
     waiting: HashSet<RequestId>,
+    /// The older values that this drive checked again, each one at most one time.
+    rechecked: HashSet<RequestId>,
     /// The paths that changed since the drive started: what a round that still runs reads
     /// is known at its end.
     changed: BTreeSet<PathBuf>,
+}
+
+impl Drive {
+    /// The sources that the drive waits for, each one time.
+    fn waited(&self) -> Vec<Source> {
+        let mut sources: Vec<Source> = Vec::new();
+        let requests = self.requests.iter();
+        for request in requests.filter(|request| self.waiting.contains(&request.id())) {
+            let source = source_of(request);
+            if !sources.iter().any(|known| same_source(known, &source)) {
+                sources.push(source);
+            }
+        }
+        sources
+    }
 }
 
 /// An error that the page does not say yet: its last good text stays until `at`.
@@ -338,12 +384,18 @@ struct Page {
     /// The revision of the newest result.
     landed: u64,
     drive: Option<Drive>,
-    /// The checks that the next compile waits for.
-    checks: HashSet<RequestId>,
+    /// The values that the next compile checks again before its text.
+    recheck: Option<Recheck>,
     basis: Basis,
     /// What the page says now, written or not.
     state: Option<State>,
+    /// For a page with questions: what a reader that must answer is told.
+    asks: Option<Arc<Asks>>,
     shown: Option<Shown>,
+    /// Of a page with no file that can never have a text: what its readers get.
+    no_file: Option<Shown>,
+    /// A secret opened a value of the shown text.
+    opened_shown: bool,
     error: Option<String>,
     unsaid: Option<Unsaid>,
     unstarted: Option<Unstarted>,
@@ -356,6 +408,9 @@ struct Page {
     /// When the state can change with no word from anywhere.
     next: Option<SystemTime>,
     sends: Vec<EntrySends>,
+    /// A secret opens a value of the page ([`Grant::secret_page`]): of its text nothing
+    /// is kept, and of its errors only the code and the line are said.
+    secret: bool,
     /// The text that the page shows when it has to wait for a yes, with the time of its
     /// values.
     last: Option<(Body, SystemTime)>,
@@ -378,6 +433,8 @@ struct Page {
     demand: Option<Demand>,
     /// The template had a question at its last compile; `None` before the first one.
     has_ask: Option<bool>,
+    /// The page is compiled. Without it, it is only listed until a reader asks for it.
+    awake: bool,
 }
 
 impl Page {
@@ -392,10 +449,13 @@ impl Page {
             any_change_helps: false,
             landed: 0,
             drive: None,
-            checks: HashSet::new(),
+            recheck: None,
             basis: Basis::Nothing,
             state: None,
+            asks: None,
             shown: None,
+            no_file: None,
+            opened_shown: false,
             error: None,
             unsaid: None,
             unstarted: None,
@@ -405,6 +465,7 @@ impl Page {
             later: false,
             next: None,
             sends: Vec::new(),
+            secret: false,
             last: None,
             saved: None,
             may_be_kept: true,
@@ -415,6 +476,7 @@ impl Page {
             family: None,
             demand: None,
             has_ask: None,
+            awake: true,
         }
     }
 
@@ -435,6 +497,7 @@ impl Page {
         PageView {
             name: name.to_owned(),
             shown: self.shown.clone(),
+            no_file: self.no_file.clone(),
             // An error that the page had stays before the fault of a compile.
             error: self
                 .refused
@@ -442,7 +505,71 @@ impl Page {
                 .or_else(|| self.error.clone())
                 .or_else(|| Some(self.unstarted.as_ref()?.error.clone())),
             of_list: self.answer.as_ref().map(|answer| answer.list.clone()),
+            asks: self.asks.clone(),
         }
+    }
+
+    /// Take whether the page is a secret page. When it starts to be one, the text that it
+    /// kept goes, here and with its writer. When it stops to be one, all that it was made
+    /// of goes: the page keeps a text again from now on, and no text that a secret opened
+    /// may be it. `true`: it stops, so it has a new state to say.
+    fn take_secret(
+        &mut self,
+        secret: bool,
+        name: &str,
+        now: SystemTime,
+        writer: &dyn PageWriter,
+    ) -> bool {
+        let stops = self.secret && !secret;
+        if secret && !self.secret {
+            (self.last, self.saved, self.may_be_kept) = (None, None, false);
+            writer.set_last_text(name, None);
+        }
+        if stops {
+            // Until a result lands, the page says that its source has no answer yet.
+            let source = self.sends.first().map(|sends| Source {
+                name: sends.entry.clone(),
+                origin: sends.origin.clone(),
+            });
+            self.basis = source.map_or(Basis::Nothing, |source| {
+                let cause = Cause::not_yet(&source, now);
+                Basis::Fixed(State::NoAnswer { cause })
+            });
+            (self.state, self.asks) = (None, None);
+            self.failed_with.clear();
+            self.missing.clear();
+        }
+        self.secret = secret;
+        stops
+    }
+
+    /// Give the readers `state` although the file does not take it now: when their text
+    /// is one that a secret opened and the page is no secret page any more, or when the
+    /// state holds no value and the page is a secret page or their text was so opened.
+    /// That text leaves them at once. The file is still to be written. `true`: they have
+    /// another text now.
+    fn withdraw(&mut self, state: &State, text: &str, revision: u64) -> bool {
+        let holds_a_value = matches!(state, State::Now { .. } | State::Old { .. });
+        // A new value of a secret page waits for the file, as each other value does.
+        let waits = holds_a_value && (self.secret || !self.opened_shown);
+        let theirs = self.shown.as_ref();
+        if waits
+            || !(self.secret || self.opened_shown)
+            || theirs.is_some_and(|shown| *shown.text == *text)
+        {
+            return false;
+        }
+        self.shown = Some(Shown {
+            text: text.into(),
+            version: state.version(),
+            end: end_of(state),
+            state: state.clone(),
+            revision,
+        });
+        self.opened_shown = false;
+        // The file holds another text than the readers have.
+        self.unwritten = true;
+        true
     }
 
     /// Drop the rounds of the page and make it again: no result of an older round counts.
@@ -463,9 +590,23 @@ impl Page {
         matches!(self.basis, Basis::Compiled(_) | Basis::List(_))
     }
 
+    /// The values `changed` of a page that decides have a new answer at `now`.
+    fn check_others(&mut self, changed: &[RequestId], now: SystemTime) {
+        let Some(before) = now.checked_sub(CHECK_AGE) else {
+            return;
+        };
+        let mut all = self.recheck.take().map_or_else(HashSet::new, |r| r.changed);
+        all.extend(changed);
+        self.recheck = Some(Recheck {
+            before,
+            changed: all,
+        });
+    }
+
     /// Take the result of `revision` as the newest one.
     fn take_result(&mut self, revision: u64) {
         self.drive.take_if(|drive| drive.revision == revision);
+        self.recheck = None;
         self.checked.clear();
         self.failed_with.clear();
         self.unsaid = None;
@@ -503,6 +644,7 @@ struct Rights {
 }
 
 fn permit(values: &Values, grant: Grant, own_port: u16) -> Result<Rights, StartError> {
+    let grant = grant.with_secrets(values.folder());
     let policy =
         folder_policy(&grant, own_port).map_err(|refused| StartError::Policy(refused.0))?;
     let rights = values
@@ -537,6 +679,8 @@ struct Core {
     published: Arc<Published>,
     jobs: Arc<Jobs>,
     notes: Arc<Notes>,
+    /// The records of changes; `None` for a reader that writes nothing.
+    history: Option<History>,
     /// What earlier runs say about pages that are not listed yet.
     earlier: HashMap<String, Earlier>,
     /// The list pages that this round makes.
@@ -555,6 +699,9 @@ struct Core {
     paused: bool,
     /// The values need more requests than the folder may send, for the status.
     too_many: Arc<AtomicBool>,
+    /// Only the pages that readers ask for are compiled, and a page with a question gets
+    /// no page for each answer.
+    asked_only: bool,
 }
 
 impl Core {
@@ -615,6 +762,11 @@ impl Core {
             Event::Pages(pages) => self.list(pages),
             Event::Files(changed) => self.changed_files(&changed),
             Event::Grant(grant) => self.regrant(*grant),
+            Event::Secrets => {
+                if self.rights.grant.look_secrets(&self.folder) == OnDisk::Other {
+                    self.regrant((*self.rights.grant).clone());
+                }
+            }
             Event::WriteAgain(names) => {
                 for name in &names {
                     self.write_again(name);
@@ -667,7 +819,6 @@ impl Core {
         for page in self.pages.values_mut() {
             page.drive = None;
             page.unsaid = None;
-            page.checks.clear();
             page.checked.clear();
             page.dirty = true;
             page.landed = self.revision;
@@ -692,6 +843,7 @@ impl Core {
                     landed: self.revision,
                     saved: kept.as_ref().map(|(_, from)| *from),
                     last: kept.map(|(text, from)| (Body(text), from)),
+                    awake: !self.asked_only,
                     ..Page::new(spec.template.clone())
                 };
                 self.pages.insert(spec.name.clone(), page);
@@ -812,6 +964,10 @@ impl Core {
         if self.folder.identity_now().as_deref() != Some(self.folder.identity()) {
             return;
         }
+        // A run keeps its list; only its secrets can be other now.
+        if self.rights.grant.has_run_list() {
+            return self.regrant((*self.rights.grant).clone());
+        }
         if let Ok(grant) = Grant::read(&self.folder) {
             self.regrant(grant);
         }
@@ -843,13 +999,22 @@ impl Core {
             }
             page.drive = None;
             page.unsaid = None;
-            page.checks.clear();
             page.checked.clear();
             page.dirty = true;
             page.landed = self.revision;
+            let secret = self.rights.grant.secret_page(&page.sends);
+            let stops = page.take_secret(secret, &name, now, &*self.host.writer);
             let verdict = match self.rights.grant.check(&page.sends, port) {
-                Check::Allowed => continue,
-                Check::Needs(needs) => uncovered(&self.rights.grant, &needs, now),
+                Check::Allowed => match self.rights.grant.missing_secrets(&page.sends) {
+                    Some(needed) if !needed.is_empty() => needs_secret(needed),
+                    _ => {
+                        if stops {
+                            self.render(&name);
+                        }
+                        continue;
+                    }
+                },
+                Check::Needs(needs) => uncovered(&self.rights.grant, &needs),
                 Check::Refused(refused) => not_sendable(&refused, now),
             };
             (page.basis, page.error) = (Basis::Fixed(verdict.0), Some(verdict.1));
@@ -868,7 +1033,7 @@ impl Core {
         let mut due: Vec<(&String, &mut Page)> = self
             .pages
             .iter_mut()
-            .filter(|(_, page)| page.dirty && page.checks.is_empty() && page.blocked.is_none())
+            .filter(|(_, page)| page.awake && page.dirty && page.blocked.is_none())
             .filter(|(_, page)| {
                 page.answer
                     .as_ref()
@@ -895,6 +1060,7 @@ impl Core {
                 caches: HashMap::new(),
                 values: HashMap::new(),
                 waiting: HashSet::new(),
+                rechecked: HashSet::new(),
                 changed: BTreeSet::new(),
             };
             let work = work_of(
@@ -928,13 +1094,7 @@ impl Core {
             if drive.values.contains_key(&id) {
                 continue;
             }
-            let source = Source {
-                name: request
-                    .sends()
-                    .first()
-                    .map_or_else(String::new, |sends| sends.entry.clone()),
-                origin: request.url().origin(),
-            };
+            let source = source_of(request);
             match self.values.ask(self.rights.mark, name, request) {
                 Ok(Ok(given)) => {
                     // The first text waits for a check of a value past its end.
@@ -942,7 +1102,14 @@ impl Core {
                         && given.past_end
                         && given.fault.is_none()
                         && page.checked.insert(id);
-                    if unchecked && self.values.start_refresh(self.rights.mark, id).is_ok() {
+                    // A page that decides never shows one new value beside older ones.
+                    let older = page.recheck.as_ref().is_some_and(|recheck| {
+                        given.checked < recheck.before && !recheck.changed.contains(&id)
+                    }) && drive.rechecked.insert(id);
+                    // A value that can not be sent now keeps the end that it has.
+                    if (unchecked || older)
+                        && self.values.start_refresh(self.rights.mark, id).is_ok()
+                    {
                         drive.waiting.insert(id);
                         continue;
                     }
@@ -971,6 +1138,10 @@ impl Core {
             }
         }
         if !drive.waiting.is_empty() {
+            // An end that passed before this request names its source from now on.
+            if page.basis.used().iter().any(|used| used.replaced) {
+                self.render(name);
+            }
             return;
         }
         let (revision, header) = (drive.revision, drive.header);
@@ -1015,6 +1186,7 @@ impl Core {
             values,
             template,
             header,
+            outline,
             list_entry,
             mut sights,
             sends,
@@ -1024,6 +1196,12 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
+        // A page that compiles, or that has another fault, asks no question now.
+        if matches!(round, Round::Done(_))
+            || matches!(&round, Round::Failed(error) if !matches!(error, MdsError::Ask { .. }))
+        {
+            page.asks = None;
+        }
         // A compile that is over did not end the program.
         if page.suspect && matches!(round, Round::Done(_) | Round::Failed(_) | Round::Panicked) {
             page.suspect = false;
@@ -1071,8 +1249,15 @@ impl Core {
             page.has_ask = Some(header.has_ask);
         }
         if let Some(sends) = sends {
+            let secret = self.rights.grant.secret_page(&sends);
             page.sends = sends;
+            if page.take_secret(secret, name, now, &*self.host.writer) {
+                self.render(name);
+            }
         }
+        let Some(page) = self.pages.get_mut(name) else {
+            return;
+        };
         let (state, error) = match round {
             Round::Missing(requests) => {
                 if let Some(drive) = page.drive.as_mut().filter(|_| current) {
@@ -1106,20 +1291,28 @@ impl Core {
                 if let Err(ValueError::Stale) = self.values.set_uses(mark, name, &[]) {
                     self.stale = true;
                 }
-                uncovered(&self.rights.grant, &needs, now)
+                uncovered(&self.rights.grant, &needs)
+            }
+            Round::NeedsSecret(needed) => {
+                // A page that waits asks for none of its earlier values.
+                if let Err(ValueError::Stale) = self.values.set_uses(mark, name, &[]) {
+                    self.stale = true;
+                }
+                needs_secret(needed)
             }
             Round::Refused(refused) => not_sendable(&refused, now),
             Round::Failed(ref error @ MdsError::Ask { ref questions, .. })
                 if page.demand.is_some() && !questions.is_empty() =>
             {
                 let failed_with = values.into_keys().collect();
-                return self.not_answered(name, revision, error, questions, failed_with);
+                return self.not_answered(name, revision, error, questions, &outline, failed_with);
             }
             Round::Failed(MdsError::Ask { questions, .. })
                 if page.answer.is_none() && !questions.is_empty() =>
             {
                 // A newer compile of the page is on its way.
                 if let Some(drive) = page.drive.take_if(|_| current) {
+                    page.asks = Some(asks_of(name, &questions, &outline));
                     self.asked(Asked {
                         name: name.to_owned(),
                         revision,
@@ -1148,14 +1341,19 @@ impl Core {
                 page.dirty |= values.iter().any(|(&id, (_, given))| {
                     has_changed(&self.values, self.rights.mark, id, given)
                 });
-                let state = State::Broken(Broken::error(&error, &template, now));
-                // The message of an error can hold an answer: of an answer on demand
-                // only the code is said.
-                let said = if page.demand.is_some() {
-                    format!("the template has an error: {}", error.serialize().code)
+                let broken = Broken::error(&error, &template, now);
+                // The message of an error can hold an answer: of a secret page only the
+                // code and the line are said, and of an answer on demand only the code.
+                let said = if page.secret {
+                    let line = broken.line.map(|line| format!(", line {line}"));
+                    let line = line.unwrap_or_default();
+                    format!("the template has an error: {}{line}", broken.code)
+                } else if page.demand.is_some() {
+                    format!("the template has an error: {}", broken.code)
                 } else {
                     safe_inline(&error)
                 };
+                let state = State::Broken(broken);
                 let failed_with = values.into_keys().collect();
                 return self.failed(name, revision, state, said, failed_with);
             }
@@ -1270,6 +1468,7 @@ impl Core {
                     id: used.id,
                     source: source.clone(),
                     given: given.clone(),
+                    replaced: false,
                 })
             })
             .collect();
@@ -1277,7 +1476,7 @@ impl Core {
         // The template is good again, also if its text waits for a check.
         page.unsaid = None;
         // A compile that read a value it did not get is made again.
-        let Some(used) = used else {
+        let Some(mut used) = used else {
             page.dirty = true;
             return;
         };
@@ -1286,6 +1485,9 @@ impl Core {
             .filter(|used| has_changed(&self.values, self.rights.mark, used.id, &used.given))
             .map(|used| used.id)
             .collect();
+        for used in used.iter_mut().filter(|used| changed.contains(&used.id)) {
+            used.replaced = used.given.end.is_some_and(|end| now < end);
+        }
         let files = std::iter::once(&done.template).chain(&done.result.dependencies);
         let local_read = files
             .clone()
@@ -1304,14 +1506,7 @@ impl Core {
         if kept.result.decides && !changed.is_empty() {
             page.drive = None;
             page.dirty = true;
-            check_others(
-                &self.values,
-                self.rights.mark,
-                page,
-                &kept.used,
-                &changed,
-                now,
-            );
+            page.check_others(&changed, now);
             return;
         }
         // A value or the day of `today` changed while the compile ran.
@@ -1338,6 +1533,12 @@ impl Core {
     fn landed(&mut self, id: RequestId, result: &Result<Outcome, ValueError>) {
         // A send of an old yes says nothing about the values of now.
         if matches!(result, Err(ValueError::Stale | ValueError::Stopped)) {
+            // The yes or a secret on the disk is another one: take it now.
+            if matches!(result, Err(ValueError::Stale))
+                && self.rights.grant.look(&self.folder) == OnDisk::Other
+            {
+                self.stale = true;
+            }
             return;
         }
         let new = matches!(
@@ -1353,7 +1554,6 @@ impl Core {
             let Some(page) = self.pages.get_mut(&name) else {
                 continue;
             };
-            page.checks.remove(&id);
             page.dirty |= new && page.failed_with.contains(&id);
             if let Some(answer) = &mut page.answer {
                 answer.asked_again = false;
@@ -1371,9 +1571,12 @@ impl Core {
             };
             for used in used.filter(|used| used.id == id) {
                 if let Some(given) = same_value(&self.values, self.rights.mark, used) {
-                    used.given = given;
+                    (used.given, used.replaced) = (given, false);
+                } else if has_changed(&self.values, self.rights.mark, id, &used.given) {
+                    used.replaced |= used.given.end.is_some_and(|end| now < end);
                 }
             }
+            let mut decided = false;
             let uses = match &page.basis {
                 Basis::Missing(absent, _) => {
                     let missing = absent.iter().any(|value| value.id == id);
@@ -1387,16 +1590,7 @@ impl Core {
                         if other {
                             page.dirty = true;
                             page.drive = None;
-                            if kept.result.decides {
-                                let Basis::Compiled(kept) =
-                                    std::mem::replace(&mut page.basis, Basis::Nothing)
-                                else {
-                                    continue;
-                                };
-                                let mark = self.rights.mark;
-                                check_others(&self.values, mark, page, &kept.used, &[id], now);
-                                page.basis = Basis::Compiled(kept);
-                            }
+                            decided = kept.result.decides;
                         }
                         true
                     }
@@ -1413,6 +1607,9 @@ impl Core {
                 },
                 Basis::Nothing | Basis::Fixed(_) => false,
             };
+            if decided {
+                page.check_others(&[id], now);
+            }
             if waited {
                 self.ask(&name);
             }
@@ -1439,6 +1636,51 @@ impl Core {
         }
     }
 
+    /// The values of the text that `used` made, as the page judges them at `now`. At the
+    /// end of a value that its source replaced in time, the sources that the new text
+    /// waits for are the ones with no answer, and not that source.
+    fn judged(&self, page: &Page, used: &[Used], now: SystemTime) -> Vec<PageValue> {
+        let values: Vec<(bool, PageValue)> = used
+            .iter()
+            .map(|used| {
+                let value = page_value(used.source.clone(), &self.shows(used));
+                (used.replaced, value)
+            })
+            .collect();
+        let waited = page.drive.as_ref().map(Drive::waited).unwrap_or_default();
+        let overtaken =
+            |(replaced, value): &(bool, PageValue)| *replaced && is_past_end(value, now);
+        let first = values
+            .iter()
+            .filter(|value| overtaken(value))
+            .filter_map(|(_, value)| match value.held {
+                Held::Answer { end, .. } => Some((end, value.held.clone())),
+                Held::Missing { .. } => None,
+            })
+            .min_by_key(|(end, _)| *end);
+        let Some((_, held)) = first.filter(|_| !waited.is_empty()) else {
+            return values.into_iter().map(|(_, value)| value).collect();
+        };
+        let mut judged: Vec<PageValue> = values
+            .into_iter()
+            .filter(|value| !overtaken(value))
+            .map(|(_, value)| value)
+            .collect();
+        for source in waited {
+            // A source with an end of its own that passed is named for that one.
+            let late = judged
+                .iter()
+                .any(|value| is_past_end(value, now) && same_source(&value.source, &source));
+            if !late {
+                judged.push(PageValue {
+                    source,
+                    held: held.clone(),
+                });
+            }
+        }
+        judged
+    }
+
     /// What the page says at `now`, from what it is made of.
     fn state_of(&self, name: &str, now: SystemTime) -> Option<Result<State, Refused>> {
         let today = self.today()?;
@@ -1446,7 +1688,7 @@ impl Core {
         let shown_day = page.shown_day();
         let state = match &page.basis {
             Basis::Nothing => return None,
-            Basis::List(listing) => return Some(self.list_state(name, listing, now)),
+            Basis::List(listing) => return Some(self.list_state(name, page, listing, now)),
             Basis::Fixed(State::NeedsYes { .. }) => Ok(State::NeedsYes {
                 kept: waiting_text(page),
             }),
@@ -1481,11 +1723,7 @@ impl Core {
                 .state(now)
             }
             Basis::Compiled(kept) => {
-                let values: Vec<PageValue> = kept
-                    .used
-                    .iter()
-                    .map(|used| page_value(used.source.clone(), &self.shows(used)))
-                    .collect();
+                let values = self.judged(page, &kept.used, now);
                 Compiled {
                     output: &kept.result.output,
                     decides: kept.result.decides,
@@ -1553,6 +1791,7 @@ impl Core {
         let Some(page) = self.pages.get_mut(name) else {
             return;
         };
+        let text = text.filter(|_| !page.secret);
         let other = page.last.as_ref().map(|(body, _)| body) != text.as_ref().map(|(body, _)| body);
         page.last = text;
         if page.sends.is_empty() {
@@ -1611,23 +1850,33 @@ impl Core {
             return;
         };
         let Some(state) = state else { return };
+        let revision = self.revision;
+        page.no_file = None;
         let state = match state {
             Ok(state) => state,
             Err(refused) => {
                 page.error = Some(safe_inline(&refused));
-                // A page that was never written gets no file. An answer on demand has
-                // none, and says why.
-                if page.shown.is_none() && page.demand.is_none() && !self.host.writer.holds(name) {
-                    (page.state, page.next, page.retry) = (None, None, None);
-                    return self.show(name);
-                }
-                fixed(
+                let broken = fixed(
                     match refused {
                         Refused::Messages => "mds::live_messages",
                         Refused::Forever { .. } => "mds::live_forever",
                     },
                     now,
-                )
+                );
+                // A page that was never written gets no file. An answer on demand has
+                // none, and says why.
+                if page.shown.is_none() && page.demand.is_none() && !self.host.writer.holds(name) {
+                    page.no_file = Some(Shown {
+                        text: page_text(&broken, &page.template).into(),
+                        version: broken.version(),
+                        end: None,
+                        state: broken,
+                        revision,
+                    });
+                    (page.state, page.next, page.retry) = (None, None, None);
+                    return self.show(name);
+                }
+                broken
             }
         };
         let state = keep_since(page.state.as_ref(), state);
@@ -1667,15 +1916,22 @@ impl Core {
         };
         if self.paused {
             page.unwritten = true;
-            return;
         }
         let Some(state) = page.state.clone() else {
             return;
         };
+        let text = page_text(&state, &page.template);
+        if self.paused {
+            if page.withdraw(&state, &text, revision) {
+                self.show(name);
+            }
+            return;
+        }
         if page.retry.as_ref().is_some_and(|retry| retry.at > now) {
+            page.withdraw(&state, &text, revision);
             return self.show(name);
         }
-        let text = page_text(&state, &page.template);
+        let mut new_text = false;
         let on_demand = page.demand.is_some();
         let same_text = page
             .shown
@@ -1695,16 +1951,13 @@ impl Core {
                 Ok(()) => {
                     // A text that is written again is shown as it was.
                     if !same_text {
+                        new_text = true;
+                        page.opened_shown =
+                            page.secret && matches!(state, State::Now { .. } | State::Old { .. });
                         page.shown = Some(Shown {
                             text: text.into(),
                             version: state.version(),
-                            end: match &state {
-                                State::Now {
-                                    good: Good::Until(end),
-                                    ..
-                                } => Some(*end),
-                                _ => None,
-                            },
+                            end: end_of(&state),
                             state,
                             revision,
                         });
@@ -1720,6 +1973,7 @@ impl Core {
                         .as_ref()
                         .map_or(Duration::ZERO, |retry| retry.delay);
                     page.retry = now.checked_add(LATER_AGAIN).map(|at| Retry { at, delay });
+                    page.withdraw(&state, &text, revision);
                 }
                 Err(WriteRefused::Failed(why)) => {
                     page.later = false;
@@ -1730,10 +1984,50 @@ impl Core {
                     );
                     page.retry = now.checked_add(delay).map(|at| Retry { at, delay });
                     page.refused = Some(format!("the page was not written: {}", safe_inline(why)));
+                    page.withdraw(&state, &text, revision);
                 }
             }
         }
         self.show(name);
+        if new_text {
+            self.record_changes(name, now);
+        }
+    }
+
+    /// Record what the new text of the file of the page changed. An answer on demand is
+    /// in no file, so it has no record.
+    fn record_changes(&mut self, name: &str, now: SystemTime) {
+        let (Some(history), Some(page)) = (&mut self.history, self.pages.get(name)) else {
+            return;
+        };
+        if page.demand.is_some() {
+            return;
+        }
+        let Basis::Compiled(kept) = &page.basis else {
+            return;
+        };
+        let Some(State::Now { body, .. } | State::Old { body, .. }) = &page.state else {
+            return;
+        };
+        let mut used = Vec::with_capacity(kept.used.len());
+        for value in &kept.used {
+            let entry = &value.source.name;
+            let holding = self.values.holding(value.id, &value.given.response);
+            // The page is made again with the newer value, and that text has the change.
+            if holding == Holding::Replaced {
+                return;
+            }
+            used.push(UsedValue {
+                entry,
+                origin: &value.source.origin,
+                id: value.id,
+                form: value.given.form,
+                response: &value.given.response,
+                open: holding == Holding::File
+                    && !self.rights.grant.opened_by_secret(&page.sends, entry),
+            });
+        }
+        history.take_text(name, body.text(), page.secret, &used, now);
     }
 
     /// Switch the snapshot to the page as it is now, and wake the waiters.
@@ -1958,7 +2252,10 @@ impl Core {
                 .map_or(State::Stopped { since, kept: None }, |state| {
                     state.stopped(since)
                 });
-            page.state = Some(state);
+            page.state = Some(match state {
+                State::Stopped { since, .. } if page.secret => State::Stopped { since, kept: None },
+                state => state,
+            });
             page.retry = None;
             self.write(&name);
             if self.is_not_written(&name) {
@@ -2072,26 +2369,25 @@ fn has_changed(values: &Values, mark: Mark, id: RequestId, given: &Given) -> boo
     )
 }
 
-/// Check again each value of `used`, but those of `changed`, whose check is old.
-fn check_others(
-    values: &Values,
-    mark: Mark,
-    page: &mut Page,
-    used: &[Used],
-    changed: &[RequestId],
-    now: SystemTime,
-) {
-    for value in used.iter().filter(|value| !changed.contains(&value.id)) {
-        let checked = match values.peek(mark, value.id, value.given.form) {
-            Ok(Some(given)) => given.checked,
-            _ => value.given.checked,
-        };
-        let old = now.duration_since(checked).is_ok_and(|age| age > CHECK_AGE);
-        // A value that can not be sent now keeps the end that it has.
-        if old && values.start_refresh(mark, value.id).is_ok() {
-            page.checks.insert(value.id);
-        }
+/// The source of the value that `request` asks for.
+fn source_of(request: &Request) -> Source {
+    Source {
+        name: request
+            .sends()
+            .first()
+            .map_or_else(String::new, |sends| sends.entry.clone()),
+        origin: request.url().origin(),
     }
+}
+
+/// Whether a notice names `one` and `other` as the same source.
+fn same_source(one: &Source, other: &Source) -> bool {
+    one.name == other.name && one.origin == other.origin
+}
+
+/// The value was there, and its end is past.
+fn is_past_end(value: &PageValue, now: SystemTime) -> bool {
+    matches!(value.held, Held::Answer { end, past_end, .. } if has_ended(end, past_end, now))
 }
 
 fn page_value(source: Source, given: &Given) -> PageValue {
@@ -2106,6 +2402,17 @@ fn page_value(source: Source, given: &Given) -> PageValue {
             past_end: given.past_end,
             fault: given.fault,
         },
+    }
+}
+
+/// Until when the text of `state` is good, for a state that has an end.
+fn end_of(state: &State) -> Option<SystemTime> {
+    match state {
+        State::Now {
+            good: Good::Until(end),
+            ..
+        } => Some(*end),
+        _ => None,
     }
 }
 
@@ -2132,12 +2439,14 @@ fn may_wait_with_text(header: RuntimeHeader) -> bool {
     !header.has_ask && header.on_fault != Some(OnFault::NoAnswer)
 }
 
-/// The state of a page whose records `needs` the grant `grant` does not cover, and why. A
-/// person can not help a page that needs a secret, so it waits for none.
-fn uncovered(grant: &Grant, needs: &[EntrySends], now: SystemTime) -> (State, String) {
-    if let Some(refused) = trust::Refused::for_secrets(needs) {
-        return not_sendable(&refused, now);
-    }
+/// The state of a page that the yes covers and whose secrets `needed` are not set.
+fn needs_secret(needs: Vec<Needed>) -> (State, String) {
+    let why = Needed::why_all(&needs);
+    (State::NeedsSecret { needs }, why)
+}
+
+/// The state of a page whose records `needs` the grant `grant` does not cover, and why.
+fn uncovered(grant: &Grant, needs: &[EntrySends]) -> (State, String) {
     let mut origins: Vec<String> = needs
         .iter()
         .map(|record| safe_inline(&record.origin))
@@ -2243,8 +2552,14 @@ pub struct Publisher {
     published: Arc<Published>,
     watched: Arc<Watched>,
     too_many: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    compilers: Mutex<Vec<JoinHandle<()>>>,
     stopped: OnceLock<Stopped>,
+}
+
+/// What a lock holds, also after a panic of a thread that held it.
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl fmt::Debug for Publisher {
@@ -2266,6 +2581,32 @@ impl Publisher {
         grant: Grant,
         host: Host,
     ) -> Result<Self, StartError> {
+        let notes = Notes::of_folder(&folder).map_err(StartError::State)?;
+        let earlier = notes.earlier().map_err(StartError::State)?;
+        Self::launch_with(folder, values, grant, host, (notes, earlier), false)
+    }
+
+    /// [`Publisher::launch`] for a reader that writes nothing: it keeps no note, it
+    /// compiles only the pages that are asked for, and a page with a question gets no page
+    /// for each answer.
+    pub(crate) fn launch_asked(
+        folder: Arc<LiveFolder>,
+        values: Values,
+        grant: Grant,
+        host: Host,
+    ) -> Result<Self, StartError> {
+        let notes = Notes::in_memory(folder.path());
+        Self::launch_with(folder, values, grant, host, (notes, HashMap::new()), true)
+    }
+
+    fn launch_with(
+        folder: Arc<LiveFolder>,
+        values: Values,
+        grant: Grant,
+        host: Host,
+        (notes, earlier): (Notes, HashMap<String, Earlier>),
+        asked_only: bool,
+    ) -> Result<Self, StartError> {
         let (events, inbox) = channel();
         let landed = events.clone();
         values.on_landed(move |id, result| {
@@ -2278,10 +2619,15 @@ impl Publisher {
             let _ = again.send(Event::WriteAgain(names));
         }));
         let rights = permit(&values, grant, host.own_port)?;
-        let notes = Arc::new(Notes::of_folder(&folder).map_err(StartError::State)?);
-        let earlier = notes.earlier().map_err(StartError::State)?;
+        let notes = Arc::new(notes);
         let jobs = Arc::new(Jobs::default());
         let published = Arc::new(Published::new());
+        // Read before any send, so a value of an earlier run is still the one of its text.
+        // A reader that writes nothing records nothing.
+        let history = match asked_only {
+            true => None,
+            false => History::of_folder(&folder, host.clock.wall(), |id| values.answer_on_disk(id)),
+        };
         let files = Files::new(folder.path(), Arc::clone(&host.clock));
         let watched = files.watched();
         let too_many = Arc::new(AtomicBool::new(false));
@@ -2301,6 +2647,7 @@ impl Publisher {
             jobs: Arc::clone(&jobs),
             notes: Arc::clone(&notes),
             earlier,
+            history,
             outstanding: 0,
             settles: Vec::new(),
             stale: false,
@@ -2310,18 +2657,21 @@ impl Publisher {
             unshown: BTreeSet::new(),
             relive: false,
             shelf: Shelf::default(),
+            asked_only,
         };
+        let mut compilers = Vec::with_capacity(MAX_COMPILES_OF_FOLDER);
         for _ in 0..MAX_COMPILES_OF_FOLDER {
             let (jobs, done) = (Arc::clone(&jobs), events.clone());
             let notes = Arc::clone(&notes);
             let (permits, guard) = (Arc::clone(&core.host.permits), Arc::clone(&core.host.guard));
-            thread::Builder::new()
+            let compiler = thread::Builder::new()
                 .name("mds-compile".to_owned())
                 .spawn(move || jobs.work(&permits, guard.as_ref(), &notes, &done))
                 .map_err(|error| {
                     core.jobs.stop();
                     StartError::Thread(error)
                 })?;
+            compilers.push(compiler);
         }
         let thread = thread::Builder::new()
             .name("mds-publisher".to_owned())
@@ -2333,7 +2683,8 @@ impl Publisher {
         Ok(Self {
             events,
             published,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
+            compilers: Mutex::new(compilers),
             watched,
             too_many,
             stopped: OnceLock::new(),
@@ -2354,6 +2705,12 @@ impl Publisher {
     /// [`LiveFolder::path`] does.
     pub fn files_changed(&self, paths: Vec<PathBuf>) {
         self.post(Event::Files(paths));
+    }
+
+    /// Look whether a secret that a page sends is another one now. A folder whose pages
+    /// name no secret reads nothing.
+    pub fn look_at_secrets(&self) {
+        self.post(Event::Secrets);
     }
 
     /// The yes of the folder is `grant` now.
@@ -2472,12 +2829,39 @@ impl Publisher {
     }
 }
 
-impl Drop for Publisher {
-    fn drop(&mut self) {
+impl Publisher {
+    /// Stop, and wait until each thread of the publisher and of its values ended: a send
+    /// and a compile that run are waited for.
+    pub(crate) fn end_threads(&self) {
         let _ = self.stop();
-        if let Some(thread) = self.thread.take() {
+        self.join_publisher();
+        let compilers = std::mem::take(&mut *held(&self.compilers));
+        for compiler in compilers {
+            // One that panicked has ended.
+            let _ = compiler.join();
+        }
+    }
+
+    /// Whether each thread of the publisher ended, so that a drop waits for none.
+    pub(crate) fn is_over(&self) -> bool {
+        held(&self.thread)
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+            && held(&self.compilers).iter().all(JoinHandle::is_finished)
+    }
+
+    fn join_publisher(&self) {
+        let thread = held(&self.thread).take();
+        if let Some(thread) = thread {
             // The thread drops the values, which waits for a send that runs.
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        self.join_publisher();
     }
 }

@@ -822,9 +822,15 @@ mod tests {
                         stream
                             .set_write_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
-                        let mut head = [0; 4];
-                        stream.read_exact(&mut head).unwrap();
-                        assert_eq!(&head, b"GET ");
+                        // A close with unread text resets the connection, so the client
+                        // can lose the answer.
+                        let mut head = Vec::new();
+                        let mut byte = [0; 1];
+                        while head.len() < 8192 && !head.ends_with(b"\r\n\r\n") {
+                            stream.read_exact(&mut byte).unwrap();
+                            head.push(byte[0]);
+                        }
+                        assert!(head.starts_with(b"GET "));
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"n\":3}").unwrap();
                         return (server, 1);
                     }

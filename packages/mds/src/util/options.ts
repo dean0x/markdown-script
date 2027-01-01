@@ -8,7 +8,9 @@ import type {
   LintFileOptions,
   LintOptions,
   NetworkOptions,
+  ReadOptions,
   StepNetworkOptions,
+  WaitOptions,
 } from '../types.js';
 import { sanitizeControlCharsWire } from './path-chars.js';
 
@@ -68,7 +70,9 @@ export type MethodName =
   | 'checkFile'
   | 'lint'
   | 'lintFile'
-  | 'lintVirtual';
+  | 'lintVirtual'
+  | 'read'
+  | 'wait';
 
 // ── Options-for-method map ─────────────────────────────────────────────────────
 
@@ -89,6 +93,8 @@ type OptionsFor = {
   lint:        LintOptions;
   lintFile:    LintFileOptions;
   lintVirtual: LintFileOptions;
+  read:        ReadOptions;
+  wait:        WaitOptions;
 };
 
 // ── Per-method key table ───────────────────────────────────────────────────────
@@ -136,6 +142,8 @@ export const METHOD_KEYS: Readonly<Record<MethodName, readonly string[]>> = {
   lint:         keysOf<LintOptions>({ basePath: true, vars: true, rules: true }),
   lintFile:     keysOf<LintFileOptions>({ vars: true, rules: true }),
   lintVirtual:  keysOf<LintFileOptions>({ vars: true, rules: true }),
+  read:         keysOf<ReadOptions>({ ask: true, signal: true }),
+  wait:         keysOf<WaitOptions>({ ask: true, seen: true, timeoutMs: true, signal: true }),
 };
 
 /** A key that the wrapper reads itself: see {@link HOST_KEYS}. */

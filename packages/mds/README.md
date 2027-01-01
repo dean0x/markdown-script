@@ -56,6 +56,107 @@ await checkFile('./my-template.mds');
 console.log(getBackend()); // 'native' | 'wasm'
 ```
 
+## Read a live page
+
+A live folder holds templates in `_templates/`, and MDS keeps one page current for each
+([Live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md)).
+`read` gives one page. `Engine` reads many times and waits for the next version.
+
+```js
+import { read, Engine } from '@mdscript/mds';
+
+const page = await read('notes/escalate.md', { ask: { team: 'operations' } });
+console.log(page.text);
+
+const engine = await Engine.open('notes');
+try {
+  const ask = { team: 'operations' };
+  const first = await engine.read('escalate.md', { ask });
+  const later = await engine.wait('escalate.md', { ask, seen: first.version, timeoutMs: 60_000 });
+  if (later) console.log(later.text);
+} finally {
+  await engine.close();
+}
+```
+
+`read` and `Engine` are for Node.js. The browser entry does not have them. They need the
+native addon `@mdscript/mds-napi`. Without it, or with `MDS_BACKEND=wasm`, they reject
+with `mds::no_addon`, and `compile` works as before. They need no `init()`.
+
+- A result has `text`, `state`, `end` and `version`. When `state` is `'old'`, the page
+  shows values from before, and its text says so. `end` is the time until which the text
+  is good, or `null`.
+- `ask` holds the answers to the questions of the page, as in `compile`.
+- `wait` gives `null` when nothing changed in `timeoutMs` milliseconds (60 000 if you give
+  none). `timeoutMs` is a finite number, 0 or more. `seen` is the `version` of a result or
+  of an error.
+- If `mds start` runs for the folder, its pages come from that program. If no program runs,
+  your process makes the page, with the stored yes of the folder (`mds allow`). Then each
+  `read` call reads its addresses again. For many reads, use `Engine.open` or `mds start`.
+
+### A page that you can not use
+
+A call rejects with an error, and gives no text to use, in these cases:
+
+| Error | The page | Attributes |
+|---|---|---|
+| `NoAnswerError` | has no answer now. Read it again later | `text`, `version` (each can be `null`) |
+| `NeedsYesError` | waits for a person: `mds allow`, a new start of the folder, or `mds secret set` | `reason` (`'yes'`, `'start'` or `'secret'`), `why`, `text`, `version` |
+| `NeedsValueError` | needs an answer to a question | `title`, `questions`, `why`, `list`, `text`, `version` |
+
+```js
+import { read, NeedsValueError, NeedsYesError, NoAnswerError } from '@mdscript/mds';
+
+try {
+  await read('notes/escalate.md');
+} catch (error) {
+  if (error instanceof NeedsValueError) {
+    for (const question of error.questions) console.log(question.name, question.choices);
+  } else if (error instanceof NeedsYesError) {
+    console.log('A person must permit this page:', error.reason);
+  } else if (error instanceof NoAnswerError) {
+    console.log('Read it again later:', error.message);
+  } else {
+    throw error;
+  }
+}
+```
+
+`isMdsError` is true for each of the three. Each other fault is an `Error` with its code,
+for example `mds::no_such_page` or `mds::live_template`. The `text` of an error is the
+reason that the page shows. It is not a page to use.
+
+The error of `mds::live_template` has `text` and `version` too. Give that `version` to
+`wait` as `seen`: the wait then holds until the page changes, for example when you repair
+the template.
+
+Each question has `name`, `kind`, `choices`, `uses` and `moreUses`. `uses` holds the first
+lines of the template that use the question, each as `{ line, text }`. `moreUses` is the
+number of the others.
+
+With no program, a question with no answer gives `NeedsValueError`. With a program, the
+same read can give the page that lists the answers instead.
+
+### Calls, signals and the end of the process
+
+- No call blocks the JavaScript thread. Each `read` and `wait` has a thread of its own. At
+  most 64 of these calls run at one time in a process. One more rejects with
+  `mds::too_many_readers`. `read` also rejects so while the engines of 64 earlier `read`
+  calls still wait for a request to end.
+- A program that keeps the folder holds at most 32 waits at one time. One more gets the
+  same code.
+- `signal` takes an `AbortSignal`. An abort rejects the call at once with `signal.reason`,
+  and its thread ends in about 1 second.
+- The program that keeps the folder can stop its answers, for example after Ctrl-Z at its
+  terminal. Then `wait` ends at most about 2 seconds after `timeoutMs`. `read` and a long
+  `wait` reject with `mds::program_silent` after about 6 seconds. The thread of an aborted
+  call and `close` can take about 3 seconds.
+- `close` waits for each thread of the engine, also for a request that runs, at most until
+  its time limit. After `close`, each call rejects with `mds::engine_closed`. A second
+  `close` is no error.
+- An engine that you do not close does not keep the process alive. A call that runs keeps
+  it alive until the call ends.
+
 ## Browser usage
 
 The browser entry requires an explicit `init()` call before any compile/check/lint
@@ -73,7 +174,8 @@ const lintResult = lint('# {{title}}', { vars: { title: 'Hello' } });
 const virtualResult = lintVirtual({ 'entry.mds': '# {{title}}' }, 'entry.mds');
 ```
 
-> `compileFile`, `checkFile`, and `lintFile` are not available in browser environments.
+> `compileFile`, `checkFile`, `lintFile`, `read` and `Engine` are not available in browser
+> environments.
 
 ## Backend selection (`MDS_BACKEND`)
 
@@ -84,6 +186,8 @@ Set the `MDS_BACKEND` environment variable in Node.js to force a specific backen
 | *(unset)* | Native addon, WASM fallback |
 | `native` | Native only, throws if addon unavailable |
 | `wasm` | WASM only |
+
+[`read` and `Engine`](#read-a-live-page) need the native addon: with `wasm`, they reject.
 
 ```sh
 MDS_BACKEND=wasm node my-script.js
@@ -128,7 +232,7 @@ try {
     console.error(err.help);    // optional guidance string
     console.error(err.span);    // optional { offset, length, line, column }
     console.error(err.file);    // optional: the file that the span points into
-    console.error(err.questions); // only for "mds::ask" with the native addon: [{ name, kind, choices }]
+    console.error(err.questions); // for "mds::ask" with the native addon, and for NeedsValueError: [{ name, kind, choices }]
   } else {
     throw err;
   }
@@ -152,6 +256,8 @@ try {
 | `getBackend()` | Returns the active backend: `'native'` or `'wasm'` |
 | `init(options?)` | Load the backend. Await it before you call a compile, check, lint or backend function (Node.js and browser) |
 | `isMdsError(err)` | Type guard for MDS compiler errors (requires `code` starting with `"mds::"`) |
+| `read(path, options?)` | Read one [live page](#read-a-live-page) (Node.js) |
+| `Engine.open(folder)` | Open a reader of a live folder, with `read(page, options?)`, `wait(page, options?)` and `close()` (Node.js) |
 
 ### Options
 
@@ -167,6 +273,8 @@ file-path methods derive the base directory from the file argument.
 | `compileStep`  | `CompileStepOptions`  | none                 |
 | `check`        | `CheckOptions`        | `CheckFileOptions`   |
 | `lint`         | `LintOptions`         | `LintFileOptions`    |
+
+`read` and `Engine.read` take `ReadOptions`, and `Engine.wait` takes `WaitOptions`.
 
 `network` is a key of `CompileAsyncOptions`, `CompileStepOptions` and `CompileFileOptions` only.
 `session` is a key of `CompileAsyncOptions` and `CompileFileOptions` only.
@@ -286,6 +394,18 @@ interface LintFileOptions {
   basePath?: never; // not accepted; present to produce a compile-time error when a string-surface variable is passed
 }
 
+// ReadOptions — accepted by read() and Engine.read()
+interface ReadOptions {
+  ask?: Record<string, string> | null | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+// WaitOptions — accepted by Engine.wait()
+interface WaitOptions extends ReadOptions {
+  seen?: string | null | undefined;
+  timeoutMs?: number | undefined; // default 60 000
+}
+
 // InitOptions
 interface InitOptions {
   wasmUrl?: string | URL | Response | BufferSource | undefined;
@@ -300,7 +420,9 @@ method and the `basePath`-rejection guard on `compileFile`/`checkFile`. For the
 Promise-returning methods (`compileAsync`, `compileFile`, `checkFile`, `lintFile`), `.catch()`
 on the returned promise does **not** capture option-validation errors — use `try/catch`
 around the call. A bad `network` option of `compileAsync`, `compileStep` and `compileFile`
-also throws synchronously, before any read or send.
+also throws synchronously, before any read or send. In
+`read`, `Engine.read` and `Engine.wait`, only an unknown key throws. Each other bad option
+rejects the promise.
 
 **URL data entries:** `compileAsync` and `compileFile` with `network` send through the native
 addon on Node.js, and through a JS sender on the WASM backend (`node:https` on Node.js, `fetch`

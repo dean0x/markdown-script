@@ -253,6 +253,7 @@ fn standing(page: &PageStatus, refused: &[RefusedPage]) -> Standing {
         Some(Kind::Now | Kind::Old) => Standing::Live,
         Some(Kind::NeedsYes) => Standing::NeedsYes,
         Some(Kind::NeedsStart) => Standing::NeedsStart(why()),
+        Some(Kind::NeedsSecret) => Standing::NeedsSecret(why()),
         Some(Kind::NeedsValue) => Standing::NeedsValue,
         Some(Kind::NoAnswer) => Standing::NoAnswer(why()),
         Some(Kind::Error) => Standing::Broken(why()),
@@ -502,6 +503,7 @@ mod tests {
             end: None,
             error: None,
             answer_errors: 0,
+            no_use: Vec::new(),
         }
     }
 

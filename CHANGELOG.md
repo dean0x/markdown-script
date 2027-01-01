@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A Python, Node.js or Rust program can now read a live page with no command.
+A live page can send a secret of yours, an agent can read the pages through MCP, and `mds changes` shows what changed.
+
+### Before you upgrade
+
+- A program of 0.15.0 or 0.15.1 that keeps a folder does not work with the new commands. After the upgrade, press Ctrl-C in each window that runs `mds start`, and start it again. For a folder that starts by itself, run `mds start <folder> --autostart` again. Until then, `mds read` says that another version keeps the folder.
+- A template that sends a secret: 0.15.0 and 0.15.1 said that a live page can not use one. Now the page needs your yes, and then `mds secret set`.
+- For Rust hosts: the closed list of a policy now also compares `EntrySends::opened_by`. A host that builds its records itself lists the sends again, or adds these entries and secrets with `with_opened_by`. Else a request can fail with `mds::network_denied`.
+- For Rust hosts: `trust::give`, `Grant::since_yes` and `Grant::kept_takers` of `mds-runtime` now also take the records that the pages of the folder have now. A stored yes that one of them uses stays.
+- For Rust hosts: `Grant::since_yes` of `mds-runtime` now gives a list with each change (`Vec<SinceYes>`), not one change or `None`.
+
+### Added
+
+- Live pages in the libraries: `read` and `Engine` for Python, Node.js and Rust (`mds-runtime`). They read one page, or wait for its next version, also when no `mds start` runs. In Node.js, they need the native addon. See [live pages in the libraries](docs/libraries.md#live-pages).
+- Secrets for live pages: `mds secret set | list | remove`. A secret goes only to its one `https` origin, and a folder sends it only after a yes that names it. With no secret, the page waits, and `mds read` gives exit code 7. See [use a secret](docs/runtime.md#use-a-secret).
+- `mds changes [PAGE or FOLDER]` shows how the values from addresses changed. See [see what changed](docs/runtime.md#see-what-changed).
+- `mds mcp <FOLDER>` gives the live pages of one folder to an agent through MCP, with two tools that only read. See [give the pages to an agent](docs/runtime.md#give-the-pages-to-an-agent-mcp).
+- For Rust hosts: an `EntrySends` record names each entry and secret that open a value of its request (`EntrySends::opened_by`), and `MAX_HEADER_VALUE_BYTES` is the largest header value.
+
+### Changed
+
+- When a page needs a value, `mds read` also shows the title of the page, the choices of each question and the template lines that use it. `mds status` names each question that no line uses.
+- The Python and Node.js packages are larger, because they now hold the code that reads live pages. Without the `mds` program that it also holds, the Python wheel is 29 percent larger than in 0.15.0. The native addon for Node.js is 34 percent larger (macOS arm64).
+
+### Fixed
+
+- A read of a large live page no longer stops in the middle of the answer when the system has no memory for the network for a moment. The answer comes later.
+- `mds read` of a page that can never have a text, such as a template with an `@message` block, now says why at once. Before, it waited 30 seconds and then said that there was no answer.
+- `mds read` with a very large number of `--ask` answers now refuses them with no delay.
+- When a source gives a new value and a source that uses it is slow, a live page no longer says that the first source gives no answer. The slow source now gets one request for each change, not two.
+- The window of `mds start` now says why a page has no answer. Before, the line ended after `no answer now:`.
+- The yes of one page stays when another page with the same base template gets its yes. Before, `mds allow` then asked for the first page again.
+- The question for a new yes now names each change. Before, a change of the origin hid a change of the text, and the question said `not in your yes` for a source that changed.
+
 ## [0.15.1] — 2026-12-31
 
 Live pages: a changed source no longer shows as a source with no answer, and a yes says more exactly what a request sends.

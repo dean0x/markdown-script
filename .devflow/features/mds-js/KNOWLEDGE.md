@@ -98,13 +98,15 @@ updated: 2026-11-30
 
 `packages/mds/` is the universal JS/TS package. It wraps either the native NAPI addon (Node.js) or the WASM module (browser/WASM Node) behind a unified API. The nine public methods are `compile`, `compileAsync`, `compileStep`, `check`, `compileFile`, `checkFile`, `lint`, `lintFile`, and `lintVirtual` (both entries export `compileAsync` and `compileStep`; only the Node entry has the file methods). Option validation is handled in a single table-driven choke point (`util/options.ts`) before any backend call. `compile`/`compileFile` return a discriminated union (`CompileResult = MarkdownResult | MessagesResult`), not a flat string.
 
+The Node entry also reads live pages (`live.ts`): `read`, `Engine` and the errors `NoAnswerError`, `NeedsYesError` and `NeedsValueError`. They need the native addon and no `init()`; without it they give `mds::no_addon`. The browser entry does not have them.
+
 The WASM backend has no filesystem, so `compileFile`/`checkFile`/`lintFile` on that backend first read the entry file and its transitive imports in JS (`util/module-scanner.ts`, `util/path-chars.ts`, `util/sliding-window.ts`) and hand the engine a virtual module map. For `compileFile`, it also reads the local data files of each module's `data:` entries (#405) by the native data rules, and keeps each data refusal for the compile to give back where native gives it. The pre-scanner mirrors native refusal codes, messages, `help` and spans for the tested cases. Known differences remain below.
 
 URL data entries (#405) are filled from the network by the `net/` modules: `compileAsync`, and `compileFile` with a `network` option, run a round loop of step compiles; `compileStep` gives one step to a host that sends the requests itself. The core makes every network decision. The native backend sends on the sender pool of the addon. The WASM backend sends from JS: `node:https`/`node:http` on the Node entry, `fetch` on the browser entry. A request can have an effect method (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) and a body. A host that compiles again and again gives one `createNetSession()` value to its compiles, so they share a run key and an effect record. See "Network Fetch".
 
 ## Core Responsibilities
 
-- Export all nine public methods and `init`, `getBackend`, `isMdsError`, `createNetSession`, `LINT_RULE_NAMES` to consumers
+- Export all nine public methods and `init`, `getBackend`, `isMdsError`, `createNetSession`, `LINT_RULE_NAMES` to consumers, and the live page items from the Node entry
 - Run the network round loop (`net/driver.ts`) for both backends, and send the requests of the WASM backend (`net/transport.ts`)
 - Validate options against per-method key lists (`METHOD_KEYS`) before backend dispatch
 - Reject `basePath` on file-surface methods with purpose-built errors whose messages are byte-identical to napi

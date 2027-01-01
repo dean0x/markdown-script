@@ -13,6 +13,7 @@ use crate::page::{
     safe_label, Body, Broken, Cause, Confirmed, Good, Kept, Left, Reason, State, CRASH_CODE,
 };
 use crate::refresh::{Fault, ValueError};
+use crate::secrets::Needed;
 use crate::store::{CacheRefused, Full};
 use crate::text::safe_inline;
 
@@ -20,6 +21,8 @@ const NEEDS_YES: &str =
     "This page waits for a yes of the owner of this computer. Do not give it for them.";
 const NEEDS_START: &str = "This page waits for a new start of its live folder by the owner of \
                            this computer. Do not start it for them.";
+const NEEDS_SECRET: &str =
+    "This page waits for a secret of the owner of this computer. Do not set it for them.";
 const START: &str = "LIVE.md says how a person starts it.";
 
 /// The text of the file of a page in `state`, made from the template `template`.
@@ -39,6 +42,9 @@ pub(crate) fn notice(state: &State) -> (String, Option<&Body>) {
         State::NoAnswer { cause } => (no_answer(cause), None),
         State::NeedsYes { kept } => waiting(NEEDS_YES, "the yes", kept.as_ref()),
         State::NeedsStart { kept } => waiting(NEEDS_START, "the new start", kept.as_ref()),
+        State::NeedsSecret { needs } => {
+            (format!("{NEEDS_SECRET}\n{}", Needed::why_all(needs)), None)
+        }
         State::Broken(error) => (broken(error), None),
         State::Stopped { since, kept } => match kept {
             Some(Kept { body, old: fault }) => {
@@ -207,11 +213,18 @@ fn not_asked(reason: &Reason) -> Option<String> {
 
 fn no_answer(cause: &Cause) -> String {
     format!(
-        "No answer now. {}: {}, since {}. Do not use an earlier copy.",
-        named(cause),
-        reason(cause.reason()),
+        "No answer now. {}, since {}. Do not use an earlier copy.",
+        cause.why(),
         utc(cause.since())
     )
+}
+
+impl Cause {
+    /// The source and the reason, as a notice says them.
+    #[must_use]
+    pub fn why(&self) -> String {
+        format!("{}: {}", named(self), reason(self.reason()))
+    }
 }
 
 fn broken(template: &Broken) -> String {
@@ -239,6 +252,7 @@ fn reason(reason: &Reason) -> String {
     match reason {
         Reason::NoAnswerInTime => "no answer in time".to_owned(),
         Reason::NotReadAgain => "not read again in time".to_owned(),
+        Reason::NotYet => "no answer yet".to_owned(),
         Reason::Fault(fault) => of_fault(*fault),
         Reason::Error(error) => of_error(error),
     }

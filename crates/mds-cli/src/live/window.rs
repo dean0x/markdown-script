@@ -87,6 +87,8 @@ pub(super) enum Standing {
     NeedsYes,
     /// The list of the run does not permit the page; why.
     NeedsStart(String),
+    /// A secret that the page sends is not set; what a person has to do.
+    NeedsSecret(String),
     NeedsValue,
     NoAnswer(String),
     Broken(String),
@@ -105,8 +107,12 @@ fn standing(view: Option<&PageView>, not_written: Option<&String>) -> Standing {
         Some(State::Now { .. } | State::Old { .. }) => Standing::Live,
         Some(State::NeedsYes { .. }) => Standing::NeedsYes,
         Some(State::NeedsStart { .. }) => Standing::NeedsStart(why()),
+        Some(State::NeedsSecret { .. }) => Standing::NeedsSecret(why()),
         Some(State::NeedsAnswers { .. }) => Standing::NeedsValue,
-        Some(State::NoAnswer { .. }) => Standing::NoAnswer(why()),
+        // A value that ends is no error of the page, which then has the reason in its state.
+        Some(State::NoAnswer { cause }) => {
+            Standing::NoAnswer(view.error.clone().unwrap_or_else(|| cause.why()))
+        }
         Some(State::Broken(_)) => Standing::Broken(why()),
         // The text of an earlier run.
         Some(State::Stopped { .. } | State::Left(_)) => Standing::Pending,
@@ -131,6 +137,15 @@ fn standings(running: &Running, status: Status) -> BTreeMap<String, Standing> {
             (page.name, found)
         })
         .collect()
+}
+
+/// The line `what`, then the reason `why`; with no reason, `what` is the whole sentence.
+fn with_reason(what: &str, why: &str) -> String {
+    if why.is_empty() {
+        format!("{what}.")
+    } else {
+        format!("{what}: {why}")
+    }
 }
 
 /// What the lines of a run are printed with.
@@ -161,8 +176,13 @@ impl Lines<'_> {
                 safe_inline(&page),
                 safe_inline(self.folder.command("allow", ""))
             ),
-            Standing::NeedsStart(why) => ewriteln!(
-                "{}: needs a new start: {}.",
+            Standing::NeedsStart(why) => {
+                let line = with_reason(&format!("{page}: needs a new start"), why);
+                let stop = if why.is_empty() { "" } else { "." };
+                ewriteln!("{}", safe_inline(format!("{line}{stop}")));
+            }
+            Standing::NeedsSecret(why) => ewriteln!(
+                "{}: needs a secret. {} A program must not do this for them.",
                 safe_inline(&page),
                 safe_inline(why)
             ),
@@ -170,19 +190,18 @@ impl Lines<'_> {
                 "{}: needs a value for a question. The page holds no answer.",
                 safe_inline(&page)
             ),
-            Standing::NoAnswer(why) => ewriteln!(
-                "{}: no answer now: {}",
-                safe_inline(&page),
-                safe_inline(why)
-            ),
-            Standing::Broken(why) => {
-                ewriteln!("{}: has an error: {}", safe_inline(&page), safe_inline(why))
+            Standing::NoAnswer(why) => {
+                let line = with_reason(&format!("{page}: no answer now"), why);
+                ewriteln!("{}", safe_inline(line));
             }
-            Standing::NotWritten(why) => ewriteln!(
-                "{}: is not written: {}",
-                safe_inline(&page),
-                safe_inline(why)
-            ),
+            Standing::Broken(why) => {
+                let line = with_reason(&format!("{page}: has an error"), why);
+                ewriteln!("{}", safe_inline(line));
+            }
+            Standing::NotWritten(why) => {
+                let line = with_reason(&format!("{page}: is not written"), why);
+                ewriteln!("{}", safe_inline(line));
+            }
         }
     }
 
@@ -412,5 +431,14 @@ mod tests {
         assert!(!asked(&mut first, 999, true));
         assert!(!asked(&mut first, 5_000, false), "no terminal");
         assert!(asked(&mut first, 1_000, true));
+    }
+
+    #[test]
+    fn a_line_with_no_reason_ends_with_a_full_stop_and_has_no_colon() {
+        assert_eq!(with_reason("p.md: has an error", ""), "p.md: has an error.");
+        assert_eq!(
+            with_reason("p.md: no answer now", "g: no answer in time"),
+            "p.md: no answer now: g: no answer in time"
+        );
     }
 }

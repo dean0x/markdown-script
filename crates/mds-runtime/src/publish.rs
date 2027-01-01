@@ -235,13 +235,13 @@ fn page_key(page: &str) -> String {
     mds::sha256_hex(&[PAGE_DOMAIN, page.as_bytes()])
 }
 
-fn record_name(page: &str) -> String {
+pub(crate) fn record_name(page: &str) -> String {
     format!("{}.json", page_key(page))
 }
 
 /// Whether `page` names a file below the folder: names with `/` between them, none of
 /// them empty or hidden, of letters, digits, spaces, `.`, `_` and `-`.
-fn names_a_page(page: &str) -> bool {
+pub(crate) fn names_a_page(page: &str) -> bool {
     page.len() <= MAX_NAME_BYTES
         && page.split('/').all(|part| {
             !part.is_empty()

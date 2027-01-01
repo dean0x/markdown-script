@@ -82,7 +82,7 @@ fn allow(live: &Folder, name: &str) {
     let entry = live.path(&format!("_templates/{name}.mds"));
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&live.folder, person, &seen.unwrap()).unwrap();
+    give(&live.folder, person, &seen.unwrap(), &[]).unwrap();
 }
 
 // ── The address file ────────────────────────────────────────────────────────
@@ -238,7 +238,9 @@ fn view(name: &str, text: &str) -> PageView {
             revision: 7,
         }),
         error: None,
+        no_file: None,
         of_list: None,
+        asks: None,
     }
 }
 
@@ -574,7 +576,9 @@ fn a_page_that_was_never_written_has_no_text() {
             name: "a".to_owned(),
             shown: None,
             error: Some("why".to_owned()),
+            no_file: None,
             of_list: None,
+            asks: None,
         }],
     );
 
@@ -611,6 +615,17 @@ fn the_address_gives_the_text_of_the_file_for_each_state() {
     let live = Folder::new();
     let down = Server::replying(reply("500 Internal Server Error", &[], ""));
     let entry = |server: &Server| format!("g: {{url: '{}', cache: 1h}}", server.url("/g"));
+    let gone = Arc::new(AtomicBool::new(false));
+    let failing = Arc::clone(&gone);
+    let kept = Server::scripted(move |_| {
+        if failing.load(Ordering::SeqCst) {
+            reply("500 Internal Server Error", &[], "")
+        } else {
+            let headers = [("content-type", "application/json")];
+            reply("200 OK", &headers, r#"{"id":"1"}"#)
+        }
+    });
+    live.template("old", &page(&[entry(&kept)], "id {{g.id}}"));
     live.template("now", "---\ndata:\n  d: ./d.json\n---\n{{d.n}}\n");
     live.put("_templates/d.json", r#"{"n": "one"}"#);
     live.template("silent", &page(&[entry(&down)], "id {{g.id}}"));
@@ -621,10 +636,18 @@ fn the_address_gives_the_text_of_the_file_for_each_state() {
     );
     live.template("broken", "@if nothing:\ny\n");
     allow(&live, "silent");
+    allow(&live, "old");
     let running = live.start_with(still(&live));
+    // The source answers, then fails, and the clock passes the end of its value.
+    live.holds("old.md", "id 1");
+    assert!(running.settle(LIMIT));
+    gone.store(true, Ordering::SeqCst);
+    live.clock.pass(2 * 3600);
+    assert!(running.look_now(LIMIT));
 
     let rows = [
         ("now", "now", "one"),
+        ("old", "old", "OLD:"),
         ("silent", "no_answer", "No answer now."),
         ("closed", "needs_yes", "waits for a yes"),
         ("asks", "needs_value", "mds read"),
@@ -645,7 +668,9 @@ fn the_address_gives_the_text_of_the_file_for_each_state() {
         } else {
             serde_json::json!([])
         };
-        assert_eq!(page["shown"]["questions"], questions, "{name}");
+        let asked = page["shown"]["questions"].as_array().unwrap().iter();
+        let asked: Vec<&serde_json::Value> = asked.map(|question| &question["name"]).collect();
+        assert_eq!(serde_json::json!(asked), questions, "{name}");
     }
 
     // A stopped page is read by the reader that waits for it.
@@ -1389,7 +1414,7 @@ fn ok(body: &str) -> String {
 fn an_answer_that_is_not_right_is_no_answer() {
     let held = held_folder();
     let shown = format!(
-        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","questions":[]}}"#,
+        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","title":null,"questions":[]}}"#,
         "a".repeat(64)
     );
     let body = format!(r#"{{"program":"1.2.3","page":"a","shown":{shown},"error":null}}"#);
@@ -1405,7 +1430,6 @@ fn an_answer_that_is_not_right_is_no_answer() {
     };
     let rows = [
         ("damaged", ok("{\"program\":")),
-        ("another field", change("\"page\"", "\"more\":1,\"page\"")),
         ("a field is missing", change(",\"error\":null", "")),
         ("an end is missing", change("\"end\":null,", "")),
         ("another page", change("\"page\":\"a\"", "\"page\":\"b\"")),
@@ -1415,7 +1439,17 @@ fn an_answer_that_is_not_right_is_no_answer() {
             "an end that is no time",
             change("\"end\":null", "\"end\":\"soon\""),
         ),
-        ("questions of a page with none", change("[]", "[\"q\"]")),
+        (
+            "questions of a page with none",
+            change(
+                "[]",
+                r#"[{"name":"q","kind":"list","choices":[],"uses":[],"more_uses":0}]"#,
+            ),
+        ),
+        (
+            "a title of a page with none",
+            change("\"title\":null", "\"title\":\"q\""),
+        ),
         (
             "too large",
             change("\"t\"", &format!("\"{}\"", "t".repeat(5000))),
@@ -1534,7 +1568,12 @@ fn the_largest_page_fits_into_the_answer() {
     let largest = 64 * 1024 * 1024;
     let text = "\u{1}".repeat(largest);
     assert!(MAX_ANSWER_BYTES > 6 * largest as u64);
-    let alone = alone(Limits::default(), vec![view("a", &text)]);
+    // The size is the rule here, not the time: a busy machine gets more of it on both sides.
+    let limits = Limits {
+        answer_time: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let alone = alone(limits, vec![view("a", &text)]);
     let folder = alone.world.folder("notes");
     let limits = AskLimits {
         read: Duration::from_secs(60),
@@ -1663,7 +1702,7 @@ fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
         .map(|name| (*name, "v"))
         .collect();
     let ask = |answers: &[(&str, &str)]| {
-        client::ask_page(&held.folder, "a", answers, None, Duration::ZERO, &limits).unwrap_err()
+        client::ask_page(&held.folder, "a", answers, None, None, &limits).unwrap_err()
     };
 
     let error = ask(&large);
@@ -1673,6 +1712,17 @@ fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
         let error = ask(bad);
         assert!(matches!(error, AskError::BadAnswers), "{error:?}");
     }
+    // Too many answers are refused by their count, so their names are not compared.
+    let names: Vec<String> = (0..100_000).map(|at| format!("n{at}")).collect();
+    let flood: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
+    let begun = Instant::now();
+    let error = ask(&flood);
+    assert!(matches!(error, AskError::BadAnswers), "{error:?}");
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
     assert!(got_nothing(&listener));
     // The control: a small request arrives.
     let small = thread::scope(|scope| {
@@ -1682,4 +1732,27 @@ fn answers_that_the_server_does_not_take_are_sent_to_no_one() {
         asking.join().unwrap()
     });
     assert!(matches!(small, AskError::NoAnswer { .. }), "{small:?}");
+}
+
+/// A library and the program often come from two installs, so a newer program can send a
+/// field that this reader does not know. A state that it does not know has no meaning to
+/// it: that is the answer of another version.
+#[test]
+fn a_reader_ignores_a_field_that_it_does_not_know() {
+    let held = held_folder();
+    let shown = format!(
+        r#"{{"state":"now","version":"{}","revision":1,"end":null,"text":"t","title":null,"questions":[],"more":"T"}}"#,
+        "a".repeat(64)
+    );
+    let body =
+        format!(r#"{{"program":"9.0.0","page":"a","shown":{shown},"error":null,"more":[1]}}"#);
+
+    let got = held.asked(&ok(&body)).map(|answer| answer.shown);
+
+    assert_eq!(got.unwrap().unwrap().text, "t");
+    let unknown = body.replace("\"now\"", "\"later\"");
+    let Err(AskError::NoAnswer { program, .. }) = held.asked(&ok(&unknown)) else {
+        panic!("an unknown state was read");
+    };
+    assert_eq!(program.as_deref(), Some("9.0.0"));
 }

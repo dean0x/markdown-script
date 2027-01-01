@@ -95,3 +95,15 @@ const _sourceMap: SourceMapV3 = { version: 3, sources: ['input.mds'], names: [],
 void _compileOpts; void _checkOpts; void _lintOpts; void _lintFileOpts; void _lintFileFromVar;
 void _diagArr; void _diagWithNulls; void _diagMissingFixEdits; void _span; void _report; void _result; void _severity; void _ruleName;
 void _sourceMap;
+
+// Live pages are a Node.js API: the browser entry has none of it.
+// @ts-expect-error — no `read` in the browser.
+import { read } from '../../dist/browser.js';
+// @ts-expect-error — no `Engine` in the browser.
+import { Engine } from '../../dist/browser.js';
+// @ts-expect-error — no live errors in the browser.
+import { NeedsValueError, NeedsYesError, NoAnswerError } from '../../dist/browser.js';
+// @ts-expect-error — no live types in the browser.
+import type { LiveQuestion, Reading, ReadOptions, WaitOptions } from '../../dist/browser.js';
+void read; void Engine; void NeedsValueError; void NeedsYesError; void NoAnswerError;
+export type LiveTypes = [LiveQuestion, Reading, ReadOptions, WaitOptions];

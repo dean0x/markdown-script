@@ -1,5 +1,8 @@
 //! The form of the answers of the address of a live folder: JSON that the server writes
-//! and the client reads. Each field is required, and no other field is permitted.
+//! and the client reads. Each field is required. A library that reads a page often comes
+//! from another install than the program, so a reader of a page ignores a field that it
+//! does not know; the status is read by the program that wrote it, and permits no other
+//! field.
 //!
 //! No `Debug` shows the text of a page, its questions or an error.
 
@@ -9,6 +12,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::page::State;
+use crate::question::Question;
 
 /// The version of this program.
 pub const PROGRAM: &str = env!("CARGO_PKG_VERSION");
@@ -22,6 +26,7 @@ pub enum Kind {
     NoAnswer,
     NeedsYes,
     NeedsStart,
+    NeedsSecret,
     NeedsValue,
     Error,
     Stopped,
@@ -36,6 +41,7 @@ impl Kind {
             State::NoAnswer { .. } => Self::NoAnswer,
             State::NeedsYes { .. } => Self::NeedsYes,
             State::NeedsStart { .. } => Self::NeedsStart,
+            State::NeedsSecret { .. } => Self::NeedsSecret,
             State::NeedsAnswers { .. } => Self::NeedsValue,
             State::Broken(_) => Self::Error,
             State::Stopped { .. } => Self::Stopped,
@@ -46,7 +52,6 @@ impl Kind {
 
 /// One page, all from one snapshot.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PageAnswer {
     /// The version of the program that answers.
     pub program: String,
@@ -72,7 +77,6 @@ impl fmt::Debug for PageAnswer {
 
 /// The text of a page as its file holds it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ShownPage {
     pub state: Kind,
     /// The version of the page, which a wait names.
@@ -83,8 +87,12 @@ pub struct ShownPage {
     #[serde(deserialize_with = "Option::deserialize")]
     pub end: Option<String>,
     pub text: String,
+    /// The title of a page that needs a value; `None` for each other page.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub title: Option<String>,
     /// The questions of a page that needs a value; empty for each other page.
-    pub questions: Vec<String>,
+    /// An answer whose name left its list has the question of the list.
+    pub questions: Vec<Question>,
 }
 
 impl fmt::Debug for ShownPage {
@@ -147,6 +155,8 @@ pub struct PageStatus {
     pub error: Option<String>,
     /// How many pages of answers of the list of this page have an error.
     pub answer_errors: usize,
+    /// The questions that no line of the template uses, for a page with questions.
+    pub no_use: Vec<String>,
 }
 
 /// A template or a page that gives no file, with the reason.

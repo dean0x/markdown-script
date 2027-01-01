@@ -15,7 +15,8 @@ use mds_runtime::snapshot::Waited;
 
 mod support;
 use support::live::page;
-use support::site::{pass, settle, Site};
+use support::running::{from_program, until, Folder};
+use support::site::{pass, settle, Site, LIMIT};
 use support::{reply, Gate, Server, World};
 
 /// 2026-12-28T12:00:00Z.
@@ -157,6 +158,7 @@ fn kind(state: &State) -> &'static str {
         State::NoAnswer { .. } => "no answer",
         State::NeedsYes { .. } => "needs yes",
         State::NeedsStart { .. } => "needs start",
+        State::NeedsSecret { .. } => "needs a secret",
         State::Broken(_) => "broken",
         State::Stopped { .. } => "stopped",
         State::NeedsAnswers { .. } => "needs answers",
@@ -787,7 +789,8 @@ fn a_source_that_comes_back_with_a_new_value_changes_the_page_one_time() {
         } else if answers.load(Ordering::SeqCst) {
             json("2")
         } else {
-            reply("500 Internal Server Error", &[], "")
+            // No next request before the source is back.
+            reply("500 Internal Server Error", &[("retry-after", "300")], "")
         }
     });
     let site = Site::new(&world, "docs");
@@ -801,7 +804,8 @@ fn a_source_that_comes_back_with_a_new_value_changes_the_page_one_time() {
     settle(&publisher);
     pass(&site, &publisher, 11);
     site.writer.wait_for("shows", "OLD:");
-    site.writer.wait_for("decides", "No answer now.");
+    // The page says the status once the failed request is taken in.
+    site.writer.wait_for("decides", "HTTP status 500");
     settle(&publisher);
 
     back.store(true, Ordering::SeqCst);
@@ -859,6 +863,387 @@ fn a_page_keeps_its_good_text_while_a_slow_source_takes_the_new_value() {
     gate.open();
     site.writer.wait_for("shows", "value 2");
     site.writer.wait_for("decides", "value 2");
+}
+
+/// The entry `name` of the address of `server`, as a notice names it.
+fn label(name: &str, server: &Server) -> String {
+    format!("{name} ({})", server.url("").trim_start_matches("http://"))
+}
+
+/// The address of each request that `server` got.
+fn addresses(server: &Server) -> Vec<String> {
+    let heads = server.heads();
+    let address = |head: &String| {
+        head.split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    heads.iter().map(address).collect()
+}
+
+/// The addresses of the requests of `server`, once it has read `count` of them.
+#[track_caller]
+fn requests(server: &Server, count: usize) -> Vec<String> {
+    until("the source got too few requests", || {
+        Some(addresses(server)).filter(|seen| seen.len() >= count)
+    })
+}
+
+/// A source whose address holds another value: for the value `2` it answers once `gate`
+/// is open.
+fn held_for_two(gate: &Gate, body: &'static str) -> Server {
+    let gate = gate.clone();
+    Server::scripted(move |head| {
+        if head.contains("of=2") {
+            gate.pass();
+        }
+        reply("200 OK", &[("content-type", "application/json")], body)
+    })
+}
+
+/// The pages `shows` and `decides` of the value `a` of `fast`, kept 1 minute, and of the
+/// value `b` of `slow`, kept 1 hour, whose address holds `a`.
+fn fast_and_slow(site: &Site, fast: &Server, slow: &Server) {
+    let data = [
+        ("a", fast.url("/a"), "1m"),
+        ("b", slow.url("/b?of={{a.id}}"), "1h"),
+    ];
+    let shows = "value {{a.id}}\n{{b.id}}";
+    site.template("shows", &network(&data, shows));
+    let decides = "@if a.id == \"1\":\nopen\n@end\nvalue {{a.id}}\n{{b.id}}";
+    site.template("decides", &network(&data, decides));
+    site.allow(&["shows", "decides"]);
+}
+
+/// Each of the two pages ends its text and names `named`, and not `other`.
+#[track_caller]
+fn each_page_names(site: &Site, named: &str, other: &str) {
+    for (page, part) in [("shows", "OLD:"), ("decides", "No answer now.")] {
+        let text = site.writer.wait_for(page, part);
+        assert!(text.contains(named), "{page} does not name {named}: {text}");
+        assert!(!text.contains(other), "{page} names {other}: {text}");
+        assert!(!text.contains("more"), "{page}: {text}");
+    }
+}
+
+#[test]
+fn a_new_value_asks_the_source_that_uses_it_one_time() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let fast = telling(&value);
+    let gate = Gate::default();
+    let slow = held_for_two(&gate, r#"{"id":"b"}"#);
+    let site = Site::new(&world, "docs");
+    fast_and_slow(&site, &fast, &slow);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+
+    *value.lock().unwrap() = "2".to_owned();
+    pass(&site, &publisher, 50);
+    slow.wait_for(2);
+    gate.open();
+    site.writer.wait_for("shows", "value 2");
+    site.writer.wait_for("decides", "value 2");
+    settle(&publisher);
+
+    assert_eq!(addresses(&slow), ["/b?of=1", "/b?of=2"]);
+}
+
+#[test]
+fn a_slow_source_that_misses_its_time_is_the_one_that_is_named() {
+    let live = Folder::new();
+    let site = Site {
+        folder: Arc::clone(&live.folder),
+        clock: Arc::clone(&live.clock),
+        writer: Arc::default(),
+        checks: Arc::default(),
+    };
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let fast = telling(&value);
+    let gate = Gate::default();
+    let slow = held_for_two(&gate, r#"{"id":"b"}"#);
+    fast_and_slow(&site, &fast, &slow);
+    let mut setup = live.setup();
+    setup.watchers = None;
+    setup.look_every = Duration::from_secs(HOUR);
+    let running = live.start_with(setup);
+    assert!(running.look_now(LIMIT), "the look did not end");
+    live.holds("shows.md", "value 1");
+    live.holds("decides.md", "open");
+    assert!(running.settle(LIMIT), "the publisher did not end");
+
+    *value.lock().unwrap() = "2".to_owned();
+    live.clock.pass(50);
+    until("the slow source got no request for the new value", || {
+        addresses(&slow)
+            .contains(&"/b?of=2".to_owned())
+            .then_some(())
+    });
+    live.clock.pass(11);
+
+    let (named, other) = (label("b", &slow), label("a", &fast));
+    for (page, part) in [("shows", "OLD:"), ("decides", "No answer now.")] {
+        let file = live.holds(&format!("{page}.md"), part);
+        let read = match from_program(&live, &format!("{page}.md"), &[]) {
+            Ok(reading) => reading.text,
+            Err(error) => error.text().unwrap_or_default().to_owned(),
+        };
+        for text in [&file, &read] {
+            assert!(text.contains(part), "{page}: {text}");
+            assert!(text.contains(&named), "{page} does not name b: {text}");
+            assert!(!text.contains(&other), "{page} names a: {text}");
+            assert!(!text.contains("more"), "{page}: {text}");
+        }
+    }
+    gate.open();
+    live.holds("shows.md", "value 2");
+    live.holds("decides.md", "value 2");
+}
+
+#[test]
+fn a_fast_source_that_gives_no_answer_is_the_one_that_is_named() {
+    let world = World::new();
+    let gate = Gate::default();
+    let fast = once_then(&gate);
+    let slow = held_for_two(&gate, r#"{"id":"b"}"#);
+    let site = Site::new(&world, "docs");
+    fast_and_slow(&site, &fast, &slow);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+
+    pass(&site, &publisher, 50);
+    fast.wait_for(2);
+    pass(&site, &publisher, 11);
+
+    each_page_names(&site, &label("a", &fast), &label("b", &slow));
+    gate.open();
+}
+
+/// The control of the test before: with no answer of either source, the page names the
+/// one that ended first.
+#[test]
+fn of_two_sources_with_no_answer_the_one_that_ended_first_is_named() {
+    let world = World::new();
+    let gate = Gate::default();
+    let (first, second) = (once_then(&gate), once_then(&gate));
+    let site = Site::new(&world, "docs");
+    let data = [("b", first.url("/b"), "1m"), ("a", second.url("/a"), "2m")];
+    site.template("p", &network(&data, BOTH));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "open");
+    settle(&publisher);
+
+    pass(&site, &publisher, 121);
+
+    let named = format!("No answer now. {} and 1 more:", label("b", &first));
+    site.writer.wait_for("p", &named);
+    gate.open();
+}
+
+#[test]
+fn a_source_that_answers_after_its_time_is_still_the_one_that_is_named() {
+    let world = World::new();
+    let (late, gate) = (Gate::default(), Gate::default());
+    let (held, count) = (late.clone(), AtomicUsize::new(0));
+    let fast = Server::scripted(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return json("1");
+        }
+        held.pass();
+        json("2")
+    });
+    let slow = held_for_two(&gate, r#"{"id":"b"}"#);
+    let site = Site::new(&world, "docs");
+    fast_and_slow(&site, &fast, &slow);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+    pass(&site, &publisher, 50);
+    fast.wait_for(2);
+    pass(&site, &publisher, 11);
+    let (named, other) = (label("a", &fast), label("b", &slow));
+    each_page_names(&site, &named, &other);
+
+    late.open();
+    let seen = requests(&slow, 2);
+    settle(&publisher);
+
+    assert_eq!(seen, ["/b?of=1", "/b?of=2"]);
+    each_page_names(&site, &named, &other);
+    gate.open();
+}
+
+/// The end can pass after the answer of the fast source and before the request to the
+/// slow one, while the page is compiled.
+#[test]
+fn a_source_that_is_asked_after_the_end_is_named_at_once() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let fast = telling(&value);
+    let gate = Gate::default();
+    let slow = held_for_two(&gate, r#"{"id":"b"}"#);
+    let site = Site::new(&world, "docs");
+    fast_and_slow(&site, &fast, &slow);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+    *value.lock().unwrap() = "2".to_owned();
+    let holds = ["shows", "decides"].map(|page| site.checks.hold(page));
+    site.clock.pass(50);
+    publisher.wake();
+    holds.iter().for_each(|held| held.entered());
+    site.clock.pass(11);
+    publisher.wake();
+    site.writer.wait_for("shows", "OLD:");
+    site.writer.wait_for("decides", "No answer now.");
+
+    holds.iter().for_each(|held| held.open());
+    slow.wait_for(2);
+
+    let named = label("b", &slow);
+    site.writer.wait_for("shows", &format!("OLD: {named}"));
+    site.writer
+        .wait_for("decides", &format!("No answer now. {named}:"));
+    gate.open();
+}
+
+#[test]
+fn a_check_of_an_older_value_that_misses_its_time_is_named() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let fast = telling(&value);
+    let gate = Gate::default();
+    let slow = once_then(&gate);
+    let site = Site::new(&world, "docs");
+    let data = [("a", fast.url("/a"), "1m"), ("b", slow.url("/b"), "1h")];
+    site.template("p", &network(&data, BOTH));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "open");
+    settle(&publisher);
+    *value.lock().unwrap() = "2".to_owned();
+    pass(&site, &publisher, 50);
+    slow.wait_for(2);
+    settle(&publisher);
+
+    pass(&site, &publisher, 11);
+
+    let named = format!("No answer now. {}:", label("b", &slow));
+    site.writer.wait_for("p", &named);
+    gate.open();
+    site.writer.wait_for("p", "2 1");
+}
+
+/// The slow source has the fast one in its address and is late itself: its old request and
+/// its new one are one source.
+#[test]
+fn a_source_that_is_late_for_two_requests_is_named_one_time() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let fast = telling(&value);
+    let gate = Gate::default();
+    let slow = once_then(&gate);
+    let site = Site::new(&world, "docs");
+    let data = [
+        ("a", fast.url("/a"), "1m"),
+        ("b", slow.url("/b?of={{a.id}}"), "1m"),
+    ];
+    shows_and_decides(&site, &data);
+    let publisher = site.start(&["shows", "decides"]);
+    site.writer.wait_for("shows", "value 1");
+    site.writer.wait_for("decides", "open");
+    settle(&publisher);
+    *value.lock().unwrap() = "2".to_owned();
+    let pages = ["shows", "decides"];
+    let before = pages.map(|page| site.checks.of(page));
+    pass(&site, &publisher, 50);
+    // The second request waits in the queue of its origin, so the server does not see it.
+    // Each page asks for it at the end of its second round.
+    until("the pages did not get the new value", || {
+        let rounds = pages.iter().zip(before);
+        let asked = |(page, before): (&&str, usize)| site.checks.of(page) >= before + 2;
+        rounds.into_iter().all(asked).then_some(())
+    });
+    assert_eq!(requests(&slow, 2), ["/b?of=1", "/b?of=1"]);
+    settle(&publisher);
+
+    pass(&site, &publisher, 11);
+
+    each_page_names(&site, &label("b", &slow), &label("a", &fast));
+    gate.open();
+}
+
+/// The age of a new value counts from its request, which can be long ago.
+#[test]
+fn a_new_value_that_took_long_is_not_asked_for_again() {
+    let world = World::new();
+    let gate = Gate::default();
+    let (held, count) = (gate.clone(), AtomicUsize::new(0));
+    let fast = Server::scripted(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return json("1");
+        }
+        held.pass();
+        json("2")
+    });
+    let site = Site::new(&world, "docs");
+    let data = [("a", fast.url("/a"), "1m")];
+    let body = "@if a.id == \"1\":\nopen\n@end\nvalue {{a.id}}";
+    site.template("p", &network(&data, body));
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "open");
+    settle(&publisher);
+    pass(&site, &publisher, 50);
+    fast.wait_for(2);
+    pass(&site, &publisher, 11);
+    site.writer.wait_for("p", "No answer now.");
+
+    gate.open();
+    site.writer.wait_for("p", "value 2");
+    settle(&publisher);
+
+    assert_eq!(fast.count(), 2);
+}
+
+#[test]
+fn a_list_page_names_the_slow_source_and_not_the_fast_one() {
+    let world = World::new();
+    let value = Arc::new(Mutex::new("1".to_owned()));
+    let fast = telling(&value);
+    let gate = Gate::default();
+    let slow = held_for_two(&gate, r#"{"names":["billing"]}"#);
+    let site = Site::new(&world, "docs");
+    let template = format!(
+        "---\nask:\n  service: {{from: b.names}}\ndata:\n  a: {{url: '{}', cache: 1m}}\n  \
+         b: {{url: '{}', cache: 1h}}\n---\n{{{{ask.service}}}} {{{{a.id}}}}\n",
+        fast.url("/a"),
+        slow.url("/b?of={{a.id}}")
+    );
+    site.template("p", &template);
+    site.allow(&["p"]);
+    let publisher = site.start(&["p"]);
+    site.writer.wait_for("p", "billing");
+    settle(&publisher);
+    *value.lock().unwrap() = "2".to_owned();
+    pass(&site, &publisher, 50);
+    slow.wait_for(2);
+    settle(&publisher);
+
+    pass(&site, &publisher, 11);
+
+    let text = site.writer.wait_for("p", "No answer now.");
+    assert!(text.contains(&label("b", &slow)), "{text}");
+    assert!(!text.contains(&label("a", &fast)), "{text}");
+    gate.open();
 }
 
 #[test]

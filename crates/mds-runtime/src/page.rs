@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mds::{CompiledOutput, Date, MdsError, OnFault, Origin};
 
 use crate::refresh::{Fault, ValueError};
+use crate::secrets::Needed;
 use crate::text::safe_inline;
 
 /// How long a page that decides is good after the last read of the local files, when
@@ -156,6 +157,8 @@ pub enum Reason {
     NoAnswerInTime,
     /// The page is past the end that its day or its local files give it.
     NotReadAgain,
+    /// The source is asked, and the page has no text of before to show meanwhile.
+    NotYet,
     Fault(Fault),
     Error(ValueError),
 }
@@ -170,6 +173,16 @@ pub struct Cause {
 }
 
 impl Cause {
+    /// `source` is asked from `since` on, and has no answer yet.
+    pub(crate) fn not_yet(source: &Source, since: SystemTime) -> Self {
+        Self {
+            source: source.label(),
+            reason: Reason::NotYet,
+            since,
+            more: 0,
+        }
+    }
+
     /// The source, safe for a line of a page.
     #[must_use]
     pub fn source(&self) -> &str {
@@ -304,6 +317,11 @@ pub enum State {
     NeedsStart {
         kept: Option<Kept>,
     },
+    /// The yes covers the page, and a secret that it sends is not set for the origin of
+    /// its request. It shows no earlier text.
+    NeedsSecret {
+        needs: Vec<Needed>,
+    },
     Broken(Broken),
     Stopped {
         since: SystemTime,
@@ -350,8 +368,16 @@ impl State {
                 Cow::Owned(format!("{}\0{}", left.question, left.choice).into_bytes()),
             ),
             Self::NeedsStart { kept } => (9, kept_text(kept)),
+            Self::NeedsSecret { needs } => (10, Cow::Owned(Needed::why_all(needs).into_bytes())),
         };
         mds::sha256_hex(&[b"mds page 1\0", &[kind], &content])
+    }
+
+    /// The version of a text whose end is over. It is that of no state and of no text,
+    /// so the next good text is a new version, also when it is the same text.
+    #[must_use]
+    pub(crate) fn ended_version() -> String {
+        mds::sha256_hex(&[b"mds page 1\0", &[0]])
     }
 
     /// The page with `lines` below its text. A page that shows no text stays.
@@ -404,7 +430,7 @@ struct Failed {
     from: Option<SystemTime>,
 }
 
-fn has_ended(end: Option<SystemTime>, past_end: bool, now: SystemTime) -> bool {
+pub(crate) fn has_ended(end: Option<SystemTime>, past_end: bool, now: SystemTime) -> bool {
     past_end || end.is_some_and(|end| now >= end)
 }
 

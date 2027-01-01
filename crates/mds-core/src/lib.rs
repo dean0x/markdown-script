@@ -41,6 +41,7 @@
 
 pub(crate) mod arity;
 pub(crate) mod ask;
+mod ask_outline;
 pub(crate) mod ast;
 pub(crate) mod builtins;
 mod code_site;
@@ -73,6 +74,8 @@ pub(crate) mod vars_json;
 pub(crate) mod verbatim;
 
 pub use ask::{inspect_runtime_header, OnFault, RuntimeHeader};
+#[doc(hidden)]
+pub use ask_outline::{ask_outline, AskOutline, AskUses};
 
 /// The SHA-256 of `parts`, as hex. The runtime names a folder with it, so it needs no hash
 /// crate of its own.
@@ -84,8 +87,8 @@ pub fn sha256_hex(parts: &[&[u8]]) -> String {
 pub use ask::{AskChoices, AskQuestion};
 pub use data::envelope::envelope_keeps_header;
 pub use data::policy::{
-    address_kind, AddressKind, AllowItem, Layer, NarrowError, NetworkPolicy, PolicyError, Refusal,
-    Secret, SecretValue, METHOD_GRANT_GRAMMAR,
+    address_kind, AddressKind, AllowItem, Layer, NarrowError, NetworkPolicy, Opening, PolicyError,
+    Refusal, Secret, SecretValue, METHOD_GRANT_GRAMMAR,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use data::request::DeclaredCache;
@@ -615,6 +618,10 @@ pub const MAX_FILE_SIZE: u64 = limits::MAX_FILE_SIZE;
 /// Shared between `find_project_root` in the resolver and `load_config` in the
 /// CLI binary — eliminating the duplicate definition.
 pub const MAX_TRAVERSAL_DEPTH: usize = limits::MAX_TRAVERSAL_DEPTH;
+
+/// Maximum bytes of one request header value (8 KiB): the literal prefix and the secret
+/// value of a secret header together. A host that keeps secrets can refuse a longer one.
+pub const MAX_HEADER_VALUE_BYTES: usize = limits::MAX_HEADER_VALUE_BYTES;
 
 /// Maximum number of lint diagnostics collected per file before truncation.
 ///

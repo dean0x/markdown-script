@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use super::decl::{BodyNode, BodyTemplate, HeaderSource, RequestTemplate, Source};
 use super::digest::Sha256;
 use super::graph::{Graph, Node};
+use super::policy::Opening;
 use super::request::Method;
 use super::resolve::{self, Chain};
 use super::step::literal_origin;
@@ -194,7 +195,8 @@ impl Hashed {
 
 /// What the request of one URL entry sends: the file that declares the entry, the entry,
 /// the origin, the method, the secret names, each source of a value in its URL, headers
-/// and body, and the hashes of its fixed text.
+/// and body, each entry and secret that open a value of it, and the hashes of its fixed
+/// text.
 ///
 /// This type is `#[non_exhaustive]`: obtain values from [`EntrySends::new`] and the list
 /// functions, such as [`list_sends_native_fs`](crate::list_sends_native_fs).
@@ -209,6 +211,9 @@ pub struct EntrySends {
     /// The names of the secrets of the secret headers.
     pub secrets: Vec<String>,
     pub sources: Vec<SentSource>,
+    /// Each URL entry that the request takes a value from, also through other entries,
+    /// with each secret that the entry sends: sorted, each once.
+    pub opened_by: Vec<Opening>,
     /// The hashes of the fixed text of the request. The list functions always give them.
     /// A record with none covers each fixed text.
     pub fixed_text: Option<FixedText>,
@@ -231,6 +236,7 @@ impl EntrySends {
             method,
             secrets: Vec::new(),
             sources: Vec::new(),
+            opened_by: Vec::new(),
             fixed_text: None,
         }
     }
@@ -247,6 +253,12 @@ impl EntrySends {
         Self { sources, ..self }
     }
 
+    /// The same entry with these entries and secrets that open a value of it.
+    #[must_use]
+    pub fn with_opened_by(self, opened_by: Vec<Opening>) -> Self {
+        Self { opened_by, ..self }
+    }
+
     /// The same entry with these hashes of its fixed text.
     #[must_use]
     pub fn with_fixed_text(self, fixed_text: FixedText) -> Self {
@@ -256,8 +268,9 @@ impl EntrySends {
         }
     }
 
-    /// This record names the file, the entry, the origin and the method of `other`, and
-    /// each secret and source that `other` sends. A record with hashes of its fixed text
+    /// This record names the file, the entry, the origin and the method of `other`, each
+    /// secret and source that `other` sends, and each entry with its secret that opens a
+    /// value of it. A record with hashes of its fixed text
     /// ([`EntrySends::fixed_text`]) covers only a record with the same hashes. A record
     /// with none, as [`EntrySends::new`] gives it, covers each fixed text.
     #[must_use]
@@ -267,6 +280,10 @@ impl EntrySends {
                 .fixed_text
                 .is_none_or(|fixed| other.fixed_text == Some(fixed))
             && other.secrets.iter().all(|name| self.secrets.contains(name))
+            && other
+                .opened_by
+                .iter()
+                .all(|opening| self.opened_by.contains(opening))
             && other
                 .sources
                 .iter()
@@ -296,6 +313,11 @@ pub(crate) fn add(list: &mut Vec<EntrySends>, sends: EntrySends) {
     for name in sends.secrets {
         if !known.secrets.contains(&name) {
             known.secrets.push(name);
+        }
+    }
+    for opening in sends.opened_by {
+        if let Err(at) = known.opened_by.binary_search(&opening) {
+            known.opened_by.insert(at, opening);
         }
     }
     for source in sends.sources {
@@ -337,11 +359,9 @@ pub(crate) fn entry_sends<'g>(
         mem,
         size_of::<EntrySends>() + node.module.len() + node.entry.name.len(),
     )?;
-    for header in &template.headers {
-        if let HeaderSource::Secret { name, .. } = &header.value {
-            charge(mem, size_of::<String>() + name.len())?;
-            sends.secrets.push(name.clone());
-        }
+    for name in secret_names(template) {
+        charge(mem, size_of::<String>() + name.len())?;
+        sends.secrets.push(name.to_owned());
     }
     // The entry and each entry that it takes a value from, each one once. The graph
     // holds at most `MAX_DATA_ENTRIES_PER_COMPILE` entries, which bounds the list.
@@ -444,6 +464,14 @@ pub(crate) fn entry_sends<'g>(
                     {
                         charge(mem, size_of::<(Node<'_>, &RequestTemplate)>())?;
                         entries.push((other, url));
+                        for name in secret_names(url) {
+                            let opening = Opening::new(other.module, &other.entry.name, name);
+                            if let Err(at) = sends.opened_by.binary_search(&opening) {
+                                let text = other.module.len() + other.entry.name.len() + name.len();
+                                charge(mem, size_of::<Opening>() + text)?;
+                                sends.opened_by.insert(at, opening);
+                            }
+                        }
                     }
                 }
             }
@@ -503,6 +531,17 @@ fn value_sources_hash(
     Some(hashed.end())
 }
 
+/// The names of the secrets of the secret headers of `template`.
+fn secret_names(template: &RequestTemplate) -> impl Iterator<Item = &str> {
+    template
+        .headers
+        .iter()
+        .filter_map(|header| match &header.value {
+            HeaderSource::Secret { name, .. } => Some(name.as_str()),
+            HeaderSource::Text(_) => None,
+        })
+}
+
 fn push(
     sources: &mut Vec<SentSource>,
     source: SentSource,
@@ -528,7 +567,7 @@ mod tests {
     use crate::VirtualFs;
 
     /// Two records of one request join their names only with the same fixed text: a
-    /// record of other text stays its own.
+    /// record of other text stays its own. What opens a value stays sorted.
     #[test]
     fn only_records_of_one_fixed_text_join() {
         let origin = crate::AllowItem::parse("a.example").unwrap().origin();
@@ -538,11 +577,22 @@ mod tests {
                 .with_fixed_text(FixedText::new([byte; 32], [0; 32], [0; 32], [0; 32]))
         };
         let mut list = Vec::new();
-        add(&mut list, record(1, "A"));
-        add(&mut list, record(1, "B"));
-        add(&mut list, record(2, "C"));
+        let opening = |secret: &str| Opening::new("main.mds", "k", secret);
+        let opened = |sends: EntrySends| {
+            let pairs = sends.secrets.iter().map(|name| opening(name)).collect();
+            sends.with_opened_by(pairs)
+        };
+        add(&mut list, opened(record(1, "B")));
+        add(&mut list, opened(record(1, "A")));
+        add(&mut list, opened(record(1, "B")));
+        add(&mut list, opened(record(2, "C")));
         let secrets: Vec<&[String]> = list.iter().map(|sends| &sends.secrets[..]).collect();
-        assert_eq!(secrets, [&["A", "B"][..], &["C"][..]]);
+        assert_eq!(secrets, [&["B", "A"][..], &["C"][..]]);
+        let pairs: Vec<&[Opening]> = list.iter().map(|sends| &sends.opened_by[..]).collect();
+        assert_eq!(
+            pairs,
+            [&[opening("A"), opening("B")][..], &[opening("C")][..]]
+        );
 
         // Other value sources are other fixed text too.
         let mut list = Vec::new();

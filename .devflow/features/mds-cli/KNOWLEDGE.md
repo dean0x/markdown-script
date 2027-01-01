@@ -107,7 +107,7 @@ updated: 2026-12-29
 
 ## Overview
 
-The `mds` binary has these top-level subcommands: `build`, `cache`, `check`, `diff`, `fmt`, `lint`, `watch`, `init`, and the live page commands `start`, `allow`, `stop`, `status` and `read`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Of the other commands, only `mds build --allow-net` can send requests; live pages send what a yes or `--allow-net` covers. Only `mds build --cache` can store responses; `mds build --cache` and `mds diff --from-cache` can reuse them. Only `mds build` can write a manifest (`--manifest` or `build.manifest`) or check one (`--locked`). Named variants (`variants` in `mds.json`) feed `mds build` and `mds diff --variant`. Only `mds diff --rev` runs `git`, and only to read.
+The `mds` binary has these top-level subcommands: `build`, `cache`, `check`, `diff`, `fmt`, `lint`, `watch`, `init`, `secret`, and the live page commands `start`, `allow`, `stop`, `status`, `changes`, `mcp` and `read`. The CLI resolves inputs, routes outputs, loads config and delegates compilation to `mds-core`. The result kind sets the output extension: `.md` for Markdown and `.json` for messages. There is no `--format` flag. Of the other commands, only `mds build --allow-net` can send requests; live pages send what a yes or `--allow-net` covers. Only `mds build --cache` can store responses; `mds build --cache` and `mds diff --from-cache` can reuse them. Only `mds build` can write a manifest (`--manifest` or `build.manifest`) or check one (`--locked`). Named variants (`variants` in `mds.json`) feed `mds build` and `mds diff --variant`. Only `mds diff --rev` runs `git`, and only to read.
 
 The CLI supports both single-file and directory modes for `build`, `check`, `fmt`, `lint`, and `watch`. Directory mode recursively compiles/processes all non-partial `.mds` files under a root, mirrors the subtree into an optional `--out-dir`, and (for `build`/`check`) continues on error with a final summary. A directory `build` first passes a run admission (see Run admission): a preflight failure stops the run before any write, so the continue-on-error summary holds only after admission passes. Pages of an OKF knowledge base that a source reads are inputs of the run: the read set covers them.
 
@@ -320,12 +320,14 @@ Four tests in `crates/mds-cli/tests/` scan the crate. A new subcommand fails eac
 - `MAX_TRAVERSAL_DEPTH`: `mds.json` upward walk cap (from `mds-core`)
 - `MAX_DEPTH = 64`: local cap in `setup_walk` (`build/directory.rs`) for directory recursion
 
-### Live pages (`live/`: `mds start`, `allow`, `stop`, `status`, `read`)
+### Live pages (`live/`: `mds start`, `allow`, `stop`, `status`, `changes`, `mcp`, `read`)
 
 The CLI is the front of `mds-runtime`, which owns the folder, the yes, the publisher, the writer of
 the pages, the address and the autostart entry. `live/window.rs` runs a folder and its signals,
 `live/ask_person.rs` asks at a terminal, `live/read_page.rs` and `live/status.rs` ask a running
-program, `live/service.rs` and `live/background.rs` are `--autostart`. User docs:
+program, `live/service.rs` and `live/background.rs` are `--autostart`. `live/changes_list.rs` is
+`mds changes`, `live/mcp.rs` with `live/mcp_wire.rs` is `mds mcp`, and `secret.rs` is
+`mds secret`. User docs:
 `docs/runtime.md`, `docs/cli-reference.md` ("Live pages"), spec §7.14.
 
 - A command in a message or a page goes through `mds_runtime::text::command_word` or

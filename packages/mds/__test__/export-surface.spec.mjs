@@ -41,7 +41,15 @@ const SHARED_TYPES = [
   'StepResult',
   'TransportFailureKind',
 ];
-const NODE_ONLY_TYPES = ['CheckFileOptions', 'CompileFileOptions'];
+const NODE_ONLY_TYPES = [
+  'CheckFileOptions',
+  'CompileFileOptions',
+  'LiveQuestion',
+  'ReadOptions',
+  'Reading',
+  'WaitOptions',
+];
+const NODE_ONLY_VALUES = ['Engine', 'NeedsValueError', 'NeedsYesError', 'NoAnswerError', 'read'];
 const INTERNAL_TYPES = ['MdsBaseBackend', 'MdsNodeBackend'];
 const SHARED_VALUES = ['LINT_RULE_NAMES', 'isMdsError'];
 const SHARED_FUNCTIONS = [
@@ -79,7 +87,7 @@ function readSourceExports(file) {
     const array = /^export\s+const\s+([A-Za-z_$][\w$]*)\s*:\s*readonly\s+\w+\[\]\s*=\s*\[[^\]]*\](?:\s+as\s+const)?\s*;/.exec(statement);
     if (array) return namesWithKind('value', [array[1]]);
 
-    const list = /^export\s+(type\s+)?\{([^}]*)\}\s+from\s+(['"])\.\/types\.js\3\s*;/.exec(statement);
+    const list = /^export\s+(type\s+)?\{([^}]*)\}\s+from\s+(['"])\.\/(?:types|live)\.js\3\s*;/.exec(statement);
     if (list) {
       const names = list[2].trim().replace(/,$/, '').split(',').map((name) => name.trim());
       for (const name of names) {
@@ -110,7 +118,7 @@ test('U-ES-3: the Node.js source exports the shared list and its own names', () 
   assert.deepEqual(readSourceExports('node').sort(), [
     SHARED_RE_EXPORT,
     ...namesWithKind('type', NODE_ONLY_TYPES),
-    ...namesWithKind('value', NODE_FUNCTIONS),
+    ...namesWithKind('value', [...NODE_FUNCTIONS, ...NODE_ONLY_VALUES]),
   ].sort());
 });
 
@@ -123,7 +131,10 @@ test('U-ES-4: the browser source exports the shared list and its own functions',
 
 test('U-ES-5: the Node.js build exports exactly its expected values', async () => {
   const node = await import('../dist/node.js');
-  assert.deepEqual(Object.keys(node).sort(), [...SHARED_VALUES, ...NODE_FUNCTIONS].sort());
+  assert.deepEqual(
+    Object.keys(node).sort(),
+    [...SHARED_VALUES, ...NODE_FUNCTIONS, ...NODE_ONLY_VALUES].sort(),
+  );
 });
 
 test('U-ES-6: the browser build exports exactly its expected values', async () => {

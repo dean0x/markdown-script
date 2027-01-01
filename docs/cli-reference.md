@@ -97,9 +97,13 @@ mds init [FILENAME]             Create a starter MDS file
 mds cache clear [--cache-dir <DIR>]  Remove recognized response cache entries
 mds start [FOLDER] [--allow-net ORIGINS | --autostart]  Keep the pages of a live folder current
 mds allow [FOLDER] [--remove]   Say yes to the network addresses of a live folder
+mds secret set NAME --for ORIGIN  Set a secret for one https origin
+mds secret list | remove NAME     Show or remove your secrets
 mds stop [FOLDER]               Stop the program that keeps a live folder
 mds status [FOLDER]             Show what a live folder does
 mds read PAGE [--ask NAME=VALUE]  Print one live page
+mds changes [PAGE|FOLDER]       Show what changed in the values of a live folder
+mds mcp FOLDER                  Serve the live pages of a folder to an agent
 
 Global options:
   -q, --quiet                 Suppress status and diagnostic output; errors always print; exit codes unaffected
@@ -218,7 +222,7 @@ For `--locked`, see the [manifest and lock rules](../spec.md#712-build-manifest)
 ```
   0   Success (or clean Ctrl+C in watch mode; or a clean `fmt --check` / `fmt --diff` preview)
   1   Template error (syntax, undefined variable, arity mismatch), or `fmt --check` found a
-      file that would change
+      file that would change. `mds secret`: it did not do the change
   2   I/O error (file not found, not an MDS file, a source that cannot be read, an output
       that cannot be written, an output directory that cannot be created, a stale `.map`
       sidecar or `.json` that cannot be read or removed, stdin that cannot be read or is not
@@ -228,11 +232,12 @@ For `--locked`, see the [manifest and lock rules](../spec.md#712-build-manifest)
   4   `mds build --locked` found a difference from the manifest
   5   An output of `mds build` is over `build.token_budget`
   6   `mds read`: the page has no answer now
-  7   `mds read`: the page needs a yes of a person, or a new start of its live folder
+  7   `mds read`: the page needs a yes of a person, a secret or a new start of its live folder
   8   `mds read`: the page needs a value for a question
   101 Internal compiler error: a panic, a bug in mds. It wins over every other code. A panic
       while one file of a directory run or a watch session compiles fails that file alone:
       the run goes on, and `mds watch` keeps watching; both exit 101 when they end
+  130 `mds secret set`: Ctrl-C or a stop ended it at its prompt
 
 When a run has more than one result, the higher rank wins: 101 > 3 > 2 > 1 > 8 > 7 > 6 > 4 > 5 > 0.
 ```
@@ -477,6 +482,8 @@ The yes:
   `changed since your yes: the query`. It does not print the text, which can hold a key. Look
   at the template that the question names. It also names each request that you allowed before
   and that can get a value of the new answer.
+- For all that a yes covers, also each secret by name, see
+  [what a yes covers](runtime.md#what-a-yes-covers).
 - A page that waits for a yes says so, and keeps its last good values with their time. A page
   that shows no old value, for example one that decides or has a question, says only that it
   waits. `mds read` gives exit code 7 and no text on standard output.
@@ -622,6 +629,40 @@ the yes, or the removal, counts from the next start without `--allow-net`.
 Exit codes: `0` when the yes is stored, or nothing is new, or the yes is removed; `1` for "no";
 `2` with no terminal, or for a fault.
 
+### `mds secret set | list | remove`
+
+Keeps the secrets that your live pages can send. No folder and no program is necessary.
+For the form in a template, the yes and the limits, see [use a secret](runtime.md#use-a-secret).
+
+| Command | What it does |
+|---------|--------------|
+| `mds secret set <NAME> --for <ORIGIN>` | Sets a secret for one `https` origin. |
+| `mds secret list` | Prints the name and the origin of each secret, never a value. |
+| `mds secret remove <NAME>` | Removes the secret. |
+
+| Flag | Meaning |
+|------|---------|
+| `--for <ORIGIN>` | For `set`, and required: the one origin that gets the value, with no path, query, user or password. |
+| `-q`, `--quiet` | Hide the status line of `set` and `remove`. |
+
+```bash
+mds secret set KEY --for https://api.example
+password-tool get key | mds secret set KEY --for https://api.example
+```
+
+- A name has letters, digits and `_`. It does not start with a digit, and it has at most 128 characters.
+- At a terminal, `set` asks for the value and shows nothing. Else it reads standard input, and removes one line end.
+- A value is visible ASCII characters with no space, at most 8 KiB.
+- To replace a secret, `set` asks at a terminal. With no terminal, it changes nothing.
+- An error about wrong arguments repeats none of the words that you typed.
+- A user has at most 256 secrets.
+
+Exit codes: `0` when it is done, also for a list with no secret; `1` when it did not do the change,
+for example for a value that is not permitted, or a name that no secret has, and when
+`mds secret list` can not use the file of the secrets; `2` for wrong
+arguments, a wrong name or a wrong origin; `130` for Ctrl-C or a stop at the prompt. After a fault
+of the disk with exit code `1`, the change can be there: `mds secret list` shows the names.
+
 ### `mds stop [FOLDER]`
 
 Asks the program that keeps the folder to stop, and waits until it did. It also turns off the
@@ -652,7 +693,8 @@ each live folder that this computer knows. In both forms, it says if a folder st
 and why its last start failed. It only reads. `--quiet` hides nothing of it.
 
 It does not name answer pages, because a name holds a value. The line of a list page says how
-many of its answer pages have an error, and `mds read` of such a page shows the error. For a
+many of its answer pages have an error, and `mds read` of such a page shows the error. The line
+of a page with questions names each question that no line of its template uses. For a
 page with no answer because of a redirect to another address, it names that address.
 
 For a folder that is in the list of the start by itself, it says one of these:
@@ -667,6 +709,21 @@ On macOS and Linux, `mds status` reads files only. On macOS it does not see an a
 
 Exit codes: `0` when the status was read, also if a page has an error or no program runs; `2`
 when it could not be read, for example when the program of the folder gives no answer.
+
+### `mds changes [PAGE or FOLDER]`
+
+Prints how the values from addresses changed, the newest change first. The default is the folder `.`.
+A `PAGE` is the page file or its template. It needs no program, makes nothing on disk and has no flags
+of its own. See [see what changed](runtime.md#see-what-changed).
+
+```bash
+mds changes ./notes
+mds changes ./notes/deploy.md
+```
+
+Exit codes: `0` also with no change, and for a folder that this computer does not know. A page with
+no record gives `0` too, also when its name is wrong. `2` for a folder that is not there, a path in
+no live folder, or a fault.
 
 ### `mds read <PAGE>`
 
@@ -685,9 +742,23 @@ holds a text that is not good. Each other text goes to standard error.
 | `1` | The template has an error, which the command prints, or the live folder has no such page. |
 | `2` | Wrong use (an answer in a wrong form, answers that are too large), a path in no live folder, or a fault of the state folder or of the output. |
 | `6` | No answer now. Also: no program keeps the folder, the program stops or gives no answer, or too many readers wait. |
-| `7` | The page needs a yes, or a new start of its live folder. A person must run `mds allow` in a terminal, or start the folder again. A program must not do it for them. |
-| `8` | The page needs a value. The message names each question and gives the command that answers it. |
+| `7` | The page needs a yes, a secret or a new start of its live folder. A person must run `mds allow` or `mds secret set` in a terminal, or start the folder again. A program must not do it for them. |
+| `8` | The page needs a value. The message shows the title of the page and each question without a good answer, with its choices and the template lines that use it. Then it gives the command that answers. See [How a program or an agent reads a page](runtime.md#how-a-program-or-an-agent-reads-a-page). |
 | `101` | Internal compiler error: a panic. |
+
+### `mds mcp <FOLDER>`
+
+Serves the live pages of one folder to a program that speaks the Model Context Protocol (MCP), on
+standard input and output. It has no flags of its own. It starts no program, gives no yes and sets
+no secret. For the two tools, the limits and how to add the server, see
+[give the pages to an agent](runtime.md#give-the-pages-to-an-agent-mcp).
+
+```bash
+mds mcp ./notes
+```
+
+Exit codes: `0` when its input ends; `2` for a folder that is not there, or when it can not read its
+input or write its output.
 
 ## Formatting with `mds fmt`
 

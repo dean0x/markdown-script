@@ -160,7 +160,13 @@ impl Home {
             .into_iter()
             .flat_map(|page| page.sends.unwrap().records)
             .collect();
-        give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+        give(
+            &live,
+            PersonAtTerminal::stated_by_the_caller(),
+            &records,
+            &[],
+        )
+        .unwrap();
     }
 }
 
@@ -258,7 +264,7 @@ pub enum On {
 #[cfg(unix)]
 pub struct Terminal {
     pub run: Run,
-    typed: Box<dyn std::io::Write>,
+    typed: Box<dyn std::io::Write + Send>,
 }
 
 #[cfg(unix)]
@@ -288,8 +294,16 @@ fn pair() -> (fs::File, fs::File) {
 
 #[cfg(unix)]
 impl Terminal {
-    pub fn start(mut command: Command, on: On) -> Self {
+    pub fn start(command: Command, on: On) -> Self {
+        Self::start_holding(command, on).0
+    }
+
+    /// [`Terminal::start`], and the program side of the pseudo terminal, by which a test
+    /// reads how the terminal is set. Drop it before the run is finished: the output of
+    /// the run does not end while it is open.
+    pub fn start_holding(mut command: Command, on: On) -> (Self, fs::File) {
         let (master, slave) = pair();
+        let held = slave.try_clone().unwrap();
         let input = matches!(on, On::Both | On::InputOnly);
         let errors = matches!(on, On::Both | On::ErrorOnly);
         command.stdout(Stdio::null());
@@ -311,17 +325,18 @@ impl Terminal {
         } else {
             tap_reader(child.stderr.take().unwrap())
         };
-        let typed: Box<dyn std::io::Write> = match child.stdin.take() {
+        let typed: Box<dyn std::io::Write + Send> = match child.stdin.take() {
             Some(pipe) => Box::new(pipe),
             None => Box::new(master),
         };
-        Self {
+        let terminal = Self {
             run: Run {
                 child: ChildGuard(child),
                 tap,
             },
             typed,
-        }
+        };
+        (terminal, held)
     }
 
     /// Type `text` when the run has asked its question.
@@ -329,6 +344,11 @@ impl Terminal {
     pub fn answer(&mut self, text: &str) {
         self.run.wait("[y/N]");
         self.type_now(text);
+    }
+
+    /// The keys of the terminal, for a thread that types while the run goes on.
+    pub fn keyboard(&mut self) -> Box<dyn std::io::Write + Send> {
+        std::mem::replace(&mut self.typed, Box::new(std::io::sink()))
     }
 
     pub fn type_now(&mut self, text: &str) {
@@ -341,10 +361,21 @@ impl Terminal {
 
 /// The exit code and the two outputs of one whole run with no terminal.
 #[track_caller]
-pub fn outputs(mut command: Command) -> (Option<i32>, String, String) {
-    command.stdin(Stdio::null()).stdout(Stdio::piped());
+pub fn outputs(command: Command) -> (Option<i32>, String, String) {
+    outputs_given(command, b"")
+}
+
+/// [`outputs`] of a run that has `input` on its standard input.
+#[track_caller]
+pub fn outputs_given(mut command: Command, input: &[u8]) -> (Option<i32>, String, String) {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
+    let mut typed = child.stdin.take().unwrap();
+    // A run that refuses its arguments does not read its input. The input of a test is
+    // shorter than a pipe holds, so the write does not wait.
+    let _ = std::io::Write::write_all(&mut typed, input);
+    drop(typed);
     let out = tap_reader(child.stdout.take().unwrap());
     let errors = tap_reader(child.stderr.take().unwrap());
     let mut child = ChildGuard(child);
@@ -383,6 +414,12 @@ pub fn replies(body: String) -> Server {
         ))
     })
 }
+
+/// A page whose entry `k` sends the secret `KEY` to `a.test`, and whose entry `u` sends a
+/// value of that answer to `b.test`. No address of the two resolves.
+pub const KEYED: &str = "---\ndata:\n  k:\n    url: 'https://a.test/k'\n    headers: \
+                         {authorization: {secret: KEY, prefix: 'Bearer '}}\n  u: {url: \
+                         'https://b.test/u/{{k.id}}'}\n---\n{{u.id}}\n";
 
 /// `mds start notes`, run until its pages are reported.
 #[track_caller]

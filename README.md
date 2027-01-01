@@ -174,6 +174,9 @@ npx @mdscript/mds start ./notes
 
 In a folder with no template, `mds` offers an example page with the Node.js versions that get security fixes. It asks before it reads the network. Then `notes/node.md` stays current while the command runs. A current page says until when it is good, or on which day it was confirmed. So a reader can see an old page, also after a crash. A page with no answer says so. See [live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md).
 
+An agent can also read the pages through [`mds mcp`](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md#give-the-pages-to-an-agent-mcp).
+A Python, Node.js or Rust program can read them [with `read`](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md#live-pages).
+
 ## Go deeper
 
 [Language](https://github.com/dean0x/markdown-script/blob/main/spec.md) · [Commands](https://github.com/dean0x/markdown-script/blob/main/docs/cli-reference.md) · [Live pages](https://github.com/dean0x/markdown-script/blob/main/docs/runtime.md) · [Budgets, diffs and locks](https://github.com/dean0x/markdown-script/blob/main/docs/release-checks.md) · [Data and network access](https://github.com/dean0x/markdown-script/blob/main/docs/data.md) · [Libraries and bundlers](https://github.com/dean0x/markdown-script/blob/main/docs/libraries.md) · [Examples](https://github.com/dean0x/markdown-script/blob/main/examples/README.md) · [Security](https://github.com/dean0x/markdown-script/blob/main/SECURITY.md) · [Contributing](https://github.com/dean0x/markdown-script/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/dean0x/markdown-script/blob/main/CHANGELOG.md)

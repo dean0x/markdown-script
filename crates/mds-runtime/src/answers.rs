@@ -21,7 +21,7 @@ const MAX_PART: usize = 64;
 /// The file names that Windows keeps for its devices.
 const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
 
-const SEE_THE_PAGE: &str = "see the page";
+pub(crate) const SEE_THE_PAGE: &str = "see the page";
 const NO_ANSWER_YET: &str = "No answer yet.";
 /// The status names a page that could not be written to disk, and not one that the engine
 /// could not make.

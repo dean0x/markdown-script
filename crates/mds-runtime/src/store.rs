@@ -205,7 +205,7 @@ impl fmt::Display for Fault {
             Self::Answer(_) => f.write_str("the answer can not be read"),
             Self::Full(full) => full.fmt(f),
             Self::Panic => f.write_str("the send stopped with a fault of this program"),
-            Self::Unread => f.write_str("the yes of this folder can not be read now"),
+            Self::Unread => f.write_str("the yes or a secret of this folder can not be read now"),
             Self::Window => f.write_str("the folder sent too many requests"),
         }
     }
@@ -239,6 +239,8 @@ struct Entry {
     /// Sends that wait for this value.
     pins: usize,
     trouble: Option<Trouble>,
+    /// A secret opens its request: what it holds goes with the secret.
+    secret: bool,
 }
 
 impl Entry {
@@ -264,7 +266,8 @@ impl Entry {
 
 /// The values of one live folder.
 pub struct Store {
-    folder: Dir,
+    /// `None`: the values stay in memory, and no file is read or written.
+    folder: Option<Dir>,
     values: HashMap<RequestId, Entry>,
     /// The values that each user uses.
     users: HashMap<String, Vec<RequestId>>,
@@ -291,17 +294,24 @@ impl Store {
     /// [`StateError`] when the folder of the values can not be made or read.
     pub fn open(folder: &LiveFolder) -> Result<Self, StateError> {
         let folder = folder.values_folder()?;
-        let mut store = Self {
+        let names = folder.names(MAX_NAMES)?;
+        let mut store = Self::in_memory();
+        store.folder = Some(folder);
+        for name in names {
+            store.load(&name);
+        }
+        Ok(store)
+    }
+
+    /// A store with no folder: it starts with no value, and nothing of it is written.
+    pub(crate) fn in_memory() -> Self {
+        Self {
+            folder: None,
             values: HashMap::new(),
             users: HashMap::new(),
             order: 0,
             bytes: 0,
-            folder,
-        };
-        for name in store.folder.names(MAX_NAMES)? {
-            store.load(&name);
         }
-        Ok(store)
     }
 
     /// Take the value of the file `name`, if it is one.
@@ -312,7 +322,10 @@ impl Store {
         if self.values.len() >= MAX_VALUES {
             return;
         }
-        let Some(file) = read_private(&self.folder.file(name), MAX_FILE_BYTES) else {
+        let Some(folder) = &self.folder else {
+            return;
+        };
+        let Some(file) = read_private(&folder.file(name), MAX_FILE_BYTES) else {
             return;
         };
         let Some((answer, lifetime)) = decode(name, &file) else {
@@ -452,6 +465,24 @@ impl Store {
         }
     }
 
+    /// Note that a secret opens the request of the value `id`, which is pinned.
+    pub(crate) fn mark_secret(&mut self, id: RequestId) {
+        if let Some(entry) = self.values.get_mut(&id) {
+            entry.secret = true;
+        }
+    }
+
+    /// Forget the answer and the fault of each value that a secret opens. None of them
+    /// has a file.
+    pub(crate) fn forget_secret_answers(&mut self) {
+        for entry in self.values.values_mut().filter(|entry| entry.secret) {
+            if let Some(held) = entry.held.take() {
+                self.bytes = self.bytes.saturating_sub(held.bytes);
+            }
+            entry.trouble = None;
+        }
+    }
+
     /// The number for the next check of an answer, larger than each one before.
     pub(crate) fn next_order(&mut self) -> u64 {
         self.order = self.order.saturating_add(1);
@@ -537,7 +568,11 @@ impl Store {
         let end = entry
             .lifetime
             .and_then(|ttl| answer.checked.checked_add(ttl));
-        let on_disk = keep == Keep::Disk && write(&self.folder, id, &answer, end);
+        let on_disk = keep == Keep::Disk
+            && self
+                .folder
+                .as_ref()
+                .is_some_and(|folder| write(folder, id, &answer, end));
         entry.held = Some(Held {
             answer,
             bytes,
@@ -550,11 +585,14 @@ impl Store {
     }
 
     fn delete_entry(&self, id: RequestId) {
+        let Some(folder) = &self.folder else {
+            return;
+        };
         let name = id.as_hex();
         let start = start_of_file(&name);
         // A file that is not the value of this name stays. A removal that fails leaves a
         // private file, which the next start reads again.
-        let _ = remove_proven(&self.folder.file(&name), |file| {
+        let _ = remove_proven(&folder.file(&name), |file| {
             let mut head = vec![0; start.len()];
             file.read_exact(&mut head)?;
             Ok(head == start.as_bytes())
@@ -565,6 +603,12 @@ impl Store {
     #[must_use]
     pub fn answer(&self, id: RequestId) -> Option<&Answer> {
         Some(&self.values.get(&id)?.held.as_ref()?.answer)
+    }
+
+    /// The answer of the value `id` when its file has it.
+    pub(crate) fn answer_on_disk(&self, id: RequestId) -> Option<&Answer> {
+        let held = self.values.get(&id)?.held.as_ref();
+        held.filter(|held| held.on_disk).map(|held| &held.answer)
     }
 
     /// When the value `id` ends; `None` with no answer or no end.

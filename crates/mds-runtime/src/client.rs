@@ -28,6 +28,9 @@ pub use crate::wire::{
 pub const STEP_TIME: Duration = Duration::from_secs(2);
 /// The time for the whole answer, without the time of a wait.
 pub const READ_TIME: Duration = Duration::from_secs(10);
+/// The time for an answer, beside its wait, of a call that waits in slices: a program
+/// that does not answer holds such a call for a short time only.
+pub(crate) const SLICE_ANSWER: Duration = Duration::from_secs(2);
 /// The most bytes of an answer: each byte of the largest page file can take six in JSON,
 /// and the rest of the answer fits beside it.
 pub const MAX_ANSWER_BYTES: u64 = 6 * MAX_LOOK_BYTES + 1024 * 1024;
@@ -39,7 +42,7 @@ const MAX_VERSION_BYTES: usize = 64;
 pub struct AskLimits {
     pub connect: Duration,
     pub write: Duration,
-    /// A wait gets its own time on top.
+    /// The time of the whole call. A wait gets its own time on top.
     pub read: Duration,
     pub answer_bytes: u64,
 }
@@ -126,12 +129,26 @@ pub fn wait_page(
     wait: Duration,
     limits: &AskLimits,
 ) -> Result<PageAnswer, AskError> {
-    ask_page(folder, name, &[], seen, wait, limits)
+    ask_page(folder, name, &[], seen, Some(wait), limits)
+}
+
+/// Whether `answers` are at most [`MAX_ASKED`], each with a name, and each name one time.
+pub(crate) fn good_answers(answers: &[(&str, &str)]) -> bool {
+    // The count first: the names of many answers are not compared.
+    if answers.len() > MAX_ASKED {
+        return false;
+    }
+    let twice = |at: usize, name: &str| answers[..at].iter().any(|(known, _)| *known == name);
+    answers
+        .iter()
+        .enumerate()
+        .all(|(at, (name, _))| !name.is_empty() && !twice(at, name))
 }
 
 /// [`wait_page`] for the page with `answers`, each the name of a question and its value.
-/// The program can make the page for these answers alone, and it then waits for the first
-/// text for up to [`FIRST_TEXT`], also with a shorter `wait`.
+/// The program can make the page for these answers alone. A `wait` is then the longest
+/// time for the first text too, also a `wait` of zero; with `None`, the program waits for it
+/// for up to [`FIRST_TEXT`].
 ///
 /// # Errors
 ///
@@ -141,26 +158,22 @@ pub fn ask_page(
     name: &str,
     answers: &[(&str, &str)],
     seen: Option<&str>,
-    wait: Duration,
+    wait: Option<Duration>,
     limits: &AskLimits,
 ) -> Result<PageAnswer, AskError> {
-    let twice = |at: usize, name: &str| answers[..at].iter().any(|(known, _)| *known == name);
-    let bad = answers
-        .iter()
-        .enumerate()
-        .any(|(at, (name, _))| name.is_empty() || twice(at, name));
-    if bad || answers.len() > MAX_ASKED {
+    if !good_answers(answers) {
         return Err(AskError::BadAnswers);
     }
-    let wait = wait.min(MAX_WAIT);
+    let named = wait.map(|wait| wait.min(MAX_WAIT));
+    let wait = named.unwrap_or_default();
     let mut query: Vec<String> = answers
         .iter()
         .map(|(name, value)| format!("ask.{}={}", encoded(name), encoded(value)))
         .collect();
-    if !wait.is_zero() {
+    if let Some(wait) = named {
         let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
         query.push(format!("wait={seconds}"));
-        if let Some(seen) = seen {
+        if let Some(seen) = seen.filter(|_| !wait.is_zero()) {
             query.push(format!("seen={}", encoded(seen)));
         }
     }
@@ -168,10 +181,9 @@ pub fn ask_page(
     if !query.is_empty() {
         path = format!("{path}?{}", query.join("&"));
     }
-    let longest = if answers.is_empty() {
-        wait
-    } else {
-        wait.max(FIRST_TEXT)
+    let longest = match named {
+        None if !answers.is_empty() => FIRST_TEXT,
+        _ => wait,
     };
     let answer: PageAnswer = ask(folder, &path, longest, limits)?;
     if answer.page != name || !is_right(&answer) {
@@ -232,7 +244,8 @@ fn is_right(answer: &PageAnswer) -> bool {
         shown.version.len() == 64
             && shown.version.bytes().all(|b| b.is_ascii_hexdigit())
             && shown.end.as_deref().is_none_or(is_time)
-            && (shown.questions.is_empty() || shown.state == Kind::NeedsValue)
+            && (shown.questions.is_empty() && shown.title.is_none()
+                || matches!(shown.state, Kind::NeedsValue | Kind::Left))
     });
     is_version(&answer.program) && shown
 }
@@ -256,8 +269,10 @@ fn ask<T: DeserializeOwned>(
     wait: Duration,
     limits: &AskLimits,
 ) -> Result<T, AskError> {
+    // One end for the whole call, also when it asks a second time.
+    let deadline = Instant::now() + limits.read + wait;
     let file = address_now(folder)?;
-    let first = call(&file, path, wait, limits);
+    let first = call(&file, path, deadline, limits);
     if !matches!(first, Err(AskError::NoAnswer { .. })) {
         return first;
     }
@@ -265,7 +280,7 @@ fn ask<T: DeserializeOwned>(
     if next == file {
         return first;
     }
-    call(&next, path, wait, limits)
+    call(&next, path, deadline, limits)
 }
 
 /// The version of a program, read from an answer of each form.
@@ -278,7 +293,7 @@ struct Named {
 fn call<T: DeserializeOwned>(
     file: &AddressFile,
     path: &str,
-    wait: Duration,
+    deadline: Instant,
     limits: &AskLimits,
 ) -> Result<T, AskError> {
     let request = format!(
@@ -290,13 +305,14 @@ fn call<T: DeserializeOwned>(
         return Err(AskError::AnswersTooLarge);
     }
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, file.port));
-    let mut stream = TcpStream::connect_timeout(&address, limits.connect)
+    let left = |step: Duration| step.min(deadline.saturating_duration_since(Instant::now()));
+    let mut stream = TcpStream::connect_timeout(&address, left(limits.connect))
         .map_err(|_| silent("it takes no connection"))?;
     stream
-        .set_write_timeout(Some(limits.write))
+        .set_write_timeout(Some(left(limits.write)))
         .and_then(|()| stream.write_all(request.as_bytes()))
         .map_err(|_| silent("it does not take the request"))?;
-    let (status, body) = read_answer(&mut stream, Instant::now() + limits.read + wait, limits)?;
+    let (status, body) = read_answer(&mut stream, deadline, limits)?;
     match status {
         200 => serde_json::from_slice(&body).map_err(|_| AskError::NoAnswer {
             why: "its answer has another form",

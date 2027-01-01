@@ -6,7 +6,7 @@ mod live_support;
 #[allow(dead_code)]
 mod net_listener;
 
-use live_support::{remote, run, server, Home};
+use live_support::{remote, run, server, Home, KEYED};
 use mds::EntrySends;
 use mds_runtime::folder::{list_pages, scan};
 use mds_runtime::publisher::Guard;
@@ -129,26 +129,27 @@ fn a_request_that_no_yes_permits_is_left_out_and_the_others_are_asked() {
     assert!(!text.contains("  https://a.test\n"), "{text}");
 }
 
+/// A request with a secret is asked like each other one: the question names the secret
+/// with its origin, also at a value that the secret opens. With no terminal nothing is
+/// stored.
 #[test]
-fn a_record_with_a_secret_is_not_asked() {
+fn the_question_names_each_secret_with_its_origin() {
     let home = Home::new();
-    home.template(
-        "keyed",
-        "---\ndata:\n  k:\n    url: 'https://127.0.0.1:1/k'\n    \
-         headers: {authorization: {secret: KEY, prefix: ''}}\n---\n{{k.id}}\n",
-    );
+    home.template("keyed", KEYED);
     let before = home.files();
     let (code, text) = run(home.mds(&["allow", "notes"]));
-    assert_eq!(code, Some(0), "{text}");
-    assert!(
-        text.contains(
-            "_templates/keyed.mds: This version can not give a secret to a live page (secret \
-             `KEY`). Take it out of the template.\n"
-        ),
-        "{text}"
-    );
-    assert!(text.contains("Nothing new to allow."), "{text}");
-    assert!(!text.contains(ALLOW), "{text}");
+    assert_eq!(code, Some(2), "{text}");
+    for line in [
+        "    _templates/keyed.mds, entry `k`: the request sends the address and the headers \
+         in the template, with your secret `KEY` for https://a.test.\n",
+        "    _templates/keyed.mds, entry `u`: the request sends the address and the headers \
+         in the template, with a value from the entry `k` of `_templates/keyed.mds` \
+         (https://a.test), which your secret `KEY` opens.\n",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    assert!(text.contains(NOT_A_TERMINAL), "{text}");
+    assert!(!text.contains("mds secret"), "{text}");
     assert_eq!(home.files(), before);
 }
 
@@ -175,7 +176,13 @@ fn a_secret_of_an_old_yes_says_how_to_remove_it() {
     let records = listed.remove(0).sends.unwrap().records;
     let keyed = records.iter().find(|record| record.entry == "k").unwrap();
     let keyed = keyed.clone().with_secrets(vec!["KEY".to_owned()]);
-    give(&live, PersonAtTerminal::stated_by_the_caller(), &[keyed]).unwrap();
+    give(
+        &live,
+        PersonAtTerminal::stated_by_the_caller(),
+        &[keyed],
+        &[],
+    )
+    .unwrap();
 
     let (code, text) = run(home.mds(&["allow", "notes"]));
     assert_eq!(code, Some(0), "{text}");
@@ -216,6 +223,8 @@ fn remove_takes_the_yes_and_needs_no_terminal() {
 mod at_a_terminal {
     use super::*;
     use live_support::{outputs, stopped, until, On, Terminal};
+    use mds::SecretValue;
+    use mds_runtime::secrets::{https_origin, SecretStore};
     use std::fs;
     use std::path::Path;
     use std::process::Command;
@@ -286,6 +295,115 @@ mod at_a_terminal {
             let origin = format!("http://127.0.0.1:{}", server.port);
             assert_eq!(home.allowed(), [origin], "{typed:?}");
         }
+    }
+
+    /// Two pages extend one base, and each reads its own file for a value of the shared
+    /// entry: a yes for one page keeps the yes of the other. Control: a yes that is taken
+    /// away while the question is open is not stored again for a page that the question
+    /// does not show.
+    #[test]
+    fn a_yes_for_one_page_keeps_the_yes_of_a_page_with_the_same_base() {
+        let home = Home::new();
+        home.put(
+            "_templates/_base.mds",
+            "---\ndata:\n  u: 'https://a.test/{{d.id}}'\n---\n@block body:\n{{u.id}}\n@end\n",
+        );
+        let page = |name: &str| {
+            home.put(&format!("{name}.json"), r#"{"id":"1"}"#);
+            home.template(
+                name,
+                &format!("---\ndata:\n  d: ../{name}.json\n---\n@extends \"./_base.mds\"\n"),
+            );
+        };
+        let asked = |name: &str| format!("_templates/{name}.mds, entry `u`");
+        let allow = || {
+            let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+            terminal.answer("y\n");
+            let (code, text) = terminal.run.finish();
+            assert_eq!(code, Some(0), "{text}");
+            text.replace('\r', "")
+        };
+        page("one");
+        allow();
+        page("two");
+        let text = allow();
+        assert!(text.contains(&asked("two")), "{text}");
+        assert!(!text.contains(&asked("one")), "{text}");
+        assert!(!text.contains("your yes:"), "{text}");
+        // Each page has its yes: nothing is asked.
+        let (code, text) = live_support::run(home.mds(&["allow", "notes"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert!(!text.contains(ALLOW), "{text}");
+
+        page("three");
+        let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+        terminal.run.wait("[y/N]");
+        let (code, text) = live_support::run(home.mds(&["allow", "notes", "--remove"]));
+        assert_eq!(code, Some(0), "{text}");
+        terminal.answer("y\n");
+        let (code, text) = terminal.run.finish();
+        assert_eq!(code, Some(0), "{text}");
+        let text = question_of(&home, "allow");
+        assert!(text.contains(&asked("one")), "{text}");
+        assert!(text.contains(&asked("two")), "{text}");
+        assert!(!text.contains(&asked("three")), "{text}");
+    }
+
+    /// After the yes, a person sees the command for each secret that is not set for its
+    /// origin. Control: with the secret set there is none.
+    #[test]
+    fn a_yes_names_the_command_for_each_missing_secret() {
+        const RUN: &str = "A person must run `mds secret set KEY --for https://a.test` in a \
+                           terminal.";
+        let other = "The secret `KEY` is set for https://c.test, and the page sends it to \
+                     https://a.test.";
+        for (set_for, says) in [
+            (None, Some("The secret `KEY` is not set.")),
+            (Some("https://c.test"), Some(other)),
+            (Some("https://a.test"), None),
+        ] {
+            let home = Home::new();
+            home.template("keyed", KEYED);
+            if let Some(set_for) = set_for {
+                let to = https_origin(set_for).unwrap();
+                let value = SecretValue::new("invented".to_owned()).unwrap();
+                SecretStore::beside(&home.live())
+                    .set_secret("KEY", &to, value, None)
+                    .unwrap();
+            }
+            let mut terminal = Terminal::start(home.mds(&["allow", "notes"]), On::Both);
+            terminal.answer("y\n");
+            let (code, text) = terminal.run.finish();
+            assert_eq!(code, Some(0), "{text}");
+            let text = text.replace('\r', "");
+            match says {
+                Some(says) => {
+                    let line = format!("Allowed.\n{says} {RUN}\n");
+                    assert!(text.ends_with(&line), "{set_for:?}: {text}");
+                }
+                None => assert!(text.ends_with("Allowed.\n"), "{text}"),
+            }
+        }
+    }
+
+    /// `mds start` asks too, names the command after the yes, and its window says that the
+    /// page waits for the secret.
+    #[test]
+    fn a_start_names_the_command_and_the_page_waits_for_the_secret() {
+        let home = Home::new();
+        home.template("keyed", KEYED);
+        let mut terminal = Terminal::start(home.mds(&["start", "notes"]), On::Both);
+        terminal.answer("y\n");
+        let text = terminal.run.wait("Ctrl-C stops it").replace('\r', "");
+        const WHY: &str = "The secret `KEY` is not set. A person must run `mds secret set \
+                           KEY --for https://a.test` in a terminal.";
+        assert!(text.contains(&format!("Allowed.\n{WHY}\n")), "{text}");
+        let line =
+            format!("notes/keyed.md: needs a secret. {WHY} A program must not do this for them.");
+        assert!(text.contains(&line), "{text}");
+        let (code, stop) = live_support::run(home.mds(&["stop", "notes"]));
+        assert_eq!(code, Some(0), "{stop}");
+        terminal.run.finish();
     }
 
     #[test]
@@ -623,7 +741,13 @@ fn another_source_of_the_choices_is_shown_again() {
         )
     };
     let (live, records) = listed_pass(&home, &pages("u.names"));
-    give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+    give(
+        &live,
+        PersonAtTerminal::stated_by_the_caller(),
+        &records,
+        &[],
+    )
+    .unwrap();
     home.template("pass", &pages("u.others"));
 
     let (code, text) = run(home.mds(&["allow", "notes"]));
@@ -643,7 +767,13 @@ fn yes_for_all(home: &Home) {
         .into_iter()
         .flat_map(|page| page.sends.unwrap().records)
         .collect();
-    give(&live, PersonAtTerminal::stated_by_the_caller(), &records).unwrap();
+    give(
+        &live,
+        PersonAtTerminal::stated_by_the_caller(),
+        &records,
+        &[],
+    )
+    .unwrap();
 }
 
 /// The text of the question of `command`, which nothing can answer here.
@@ -884,6 +1014,7 @@ fn two_stored_requests_of_one_entry_give_one_line() {
         &home.live(),
         PersonAtTerminal::stated_by_the_caller(),
         &records,
+        &[],
     )
     .unwrap();
     home.template("pass", &with_u("other", ""));
@@ -891,6 +1022,33 @@ fn two_stored_requests_of_one_entry_give_one_line() {
     let text = question_of(&home, "allow");
     assert_eq!(text.matches(&e_line()).count(), 1, "{text}");
     assert_eq!(text.matches(ALSO).count(), 1, "{text}");
+}
+
+/// One edit gives a secret to a source and a query to the request that takes its value:
+/// the question names each change.
+#[test]
+fn the_question_names_each_change_since_the_yes() {
+    let home = Home::new();
+    let pages = |header: &str, query: &str| {
+        format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{k.id}}}}{query}'}}\n---\n{{{{u.id}}}}\n"
+        )
+    };
+    home.template("pass", &pages("", ""));
+    yes_for_all(&home);
+    home.template(
+        "pass",
+        &pages(", headers: {x-key: {secret: KEY, prefix: ''}}", "?x=1"),
+    );
+    let text = question_of(&home, "allow");
+    assert!(
+        text.contains(
+            "which your secret `KEY` opens.\n      changed since your yes: the query\n      \
+             since your yes: a secret opens a value of it now\n"
+        ),
+        "{text}"
+    );
 }
 
 /// A request that takes no value of the one that changed has no line.
@@ -909,4 +1067,90 @@ fn a_request_that_takes_no_value_of_the_answer_is_not_named() {
     let text = question_of(&home, "allow");
     assert!(text.contains("entry `u`:"), "{text}");
     assert!(!text.contains(ALSO), "{text}");
+}
+
+/// A yes for a request that passes a value on, then a secret opens that value: the
+/// question shows the request again and says why, also after the yes to the secret.
+#[test]
+fn a_request_that_a_new_secret_opens_a_value_of_is_shown_again() {
+    let home = Home::new();
+    let pages = |header: &str| {
+        format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{k.id}}}}'}}\n---\n{{{{u.id}}}}\n"
+        )
+    };
+    let records = |header: &str| {
+        home.template("pass", &pages(header));
+        let live = home.live();
+        let pages = scan(&home.notes(), &Default::default()).pages;
+        let mut listed = list_pages(live.path(), &pages, &Unguarded);
+        (live, listed.remove(0).sends.unwrap().records)
+    };
+    let person = || PersonAtTerminal::stated_by_the_caller();
+    let (live, plain) = records("");
+    give(&live, person(), &plain, &[]).unwrap();
+
+    let (live, keyed) = records(", headers: {x-key: {secret: KEY, prefix: ''}}");
+    let sender: Vec<_> = keyed.into_iter().filter(|one| one.entry == "k").collect();
+    give(&live, person(), &sender, &[]).unwrap();
+
+    let (code, text) = run(home.mds(&["allow", "notes"]));
+    assert_eq!(code, Some(2), "{text}");
+    assert!(
+        text.contains(
+            "    _templates/pass.mds, entry `u`: the request sends the address and the headers \
+             in the template, with a value from the entry `k` of `_templates/pass.mds` \
+             (https://a.test), which your secret `KEY` opens.\n      since your yes: a secret \
+             opens a value of it now\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("entry `k`:"), "{text}");
+}
+
+/// A second source of a request gets the secret that already opens its first one: the
+/// question shows the request again, and which secret opens each source.
+#[test]
+fn a_second_source_with_the_same_secret_is_shown_again() {
+    let home = Home::new();
+    let pages = |header: &str| {
+        format!(
+            "---\ndata:\n  k: {{url: 'https://a.test/k', headers: {{x-key: {{secret: KEY, \
+             prefix: ''}}}}}}\n  v: {{url: 'https://a.test/v'{header}}}\n  u: {{url: \
+             'https://b.test/{{{{k.id}}}}/{{{{v.id}}}}'}}\n---\n{{{{u.id}}}}\n"
+        )
+    };
+    let records = |header: &str| {
+        home.template("pass", &pages(header));
+        let live = home.live();
+        let pages = scan(&home.notes(), &Default::default()).pages;
+        let mut listed = list_pages(live.path(), &pages, &Unguarded);
+        (live, listed.remove(0).sends.unwrap().records)
+    };
+    let person = || PersonAtTerminal::stated_by_the_caller();
+    let (live, plain) = records("");
+    give(&live, person(), &plain, &[]).unwrap();
+
+    let (live, keyed) = records(", headers: {x-key: {secret: KEY, prefix: ''}}");
+    let source: Vec<_> = keyed.into_iter().filter(|one| one.entry == "v").collect();
+    give(&live, person(), &source, &[]).unwrap();
+
+    let (code, text) = run(home.mds(&["allow", "notes"]));
+    assert_eq!(code, Some(2), "{text}");
+    let from = |entry: &str| {
+        format!(
+            "a value from the entry `{entry}` of `_templates/pass.mds` (https://a.test), which \
+             your secret `KEY` opens"
+        )
+    };
+    assert!(
+        text.contains(&format!(
+            "entry `u`: the request sends the address and the headers in the template, with \
+             {}, {}.\n      since your yes: a secret opens a value of it now\n",
+            from("k"),
+            from("v")
+        )),
+        "{text}"
+    );
 }

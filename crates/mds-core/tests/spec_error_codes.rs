@@ -134,8 +134,25 @@ fn invalid_options_is_fixed_text_without_a_source_span() {
     assert_eq!(err.source_name(), None);
 }
 
-/// Codes the napi, WASM, or Python bindings return but `mds-core` does not declare.
-const BINDING_ONLY_CODES: &[&str] = &["mds::filename_collision", "mds::invalid_backend_result"];
+/// Codes that `mds-core` does not declare: the napi, WASM, or Python bindings return
+/// them, or the read of a live page in `mds-runtime` does.
+const BINDING_ONLY_CODES: &[&str] = &[
+    "mds::filename_collision",
+    "mds::invalid_backend_result",
+    "mds::no_answer",
+    "mds::needs_yes",
+    "mds::needs_value",
+    "mds::live_template",
+    "mds::no_such_page",
+    "mds::not_live_folder",
+    "mds::program_version",
+    "mds::program_silent",
+    "mds::too_many_readers",
+    "mds::live_state",
+    "mds::engine_closed",
+    "mds::engine_forked",
+    "mds::no_addon",
+];
 
 fn read_error_rs() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/error.rs");

@@ -12,14 +12,16 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use mds::{
-    compile_step_virtual_fs, inspect_runtime_header, list_sends_virtual_fs, CompileOptions,
-    CompileResult, Date, EntrySends, FileSystem as _, MdsError, Request, RequestId, RuntimeHeader,
+    compile_step_virtual_fs, inspect_runtime_header, list_sends_virtual_fs, AskOutline,
+    CompileOptions, CompileResult, Date, EntrySends, FileSystem as _, MdsError, Request, RequestId,
+    RuntimeHeader,
 };
 use mds_fetch::{Driven, Driver};
 
 use crate::notes::Notes;
 use crate::page::Source;
 use crate::refresh::{Given, Mark};
+use crate::secrets::Needed;
 use crate::snapshot::{Files, Noted, PageFiles, Sights};
 use crate::trust::{self, Check, Grant};
 
@@ -135,6 +137,7 @@ impl Work {
 /// What one round gave.
 pub(crate) enum Round {
     NeedsYes(Vec<EntrySends>),
+    NeedsSecret(Vec<Needed>),
     Refused(trust::Refused),
     Missing(Vec<Request>),
     Done(Box<CompileResult>),
@@ -155,6 +158,8 @@ pub(crate) struct Finished {
     /// The module key of the template; empty when it was not found.
     pub(crate) template: String,
     pub(crate) header: RuntimeHeader,
+    /// The title of a template with `ask:` and the uses of its questions.
+    pub(crate) outline: AskOutline,
     /// The data entry that gives the list of the only question of the template.
     pub(crate) list_entry: Option<String>,
     /// The files and folders that the round read or looked for.
@@ -343,6 +348,7 @@ fn unfinished(work: &Work) -> Finished {
         values: work.values.clone(),
         template: String::new(),
         header: RuntimeHeader::default(),
+        outline: AskOutline::default(),
         list_entry: None,
         sights: Sights::default(),
         sends: None,
@@ -399,6 +405,10 @@ fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round,
     finished.template = files.resolve_entry(entry)?;
     let template = files.read(&finished.template)?;
     finished.header = inspect_runtime_header(&template)?;
+    if finished.header.has_ask {
+        // A template that the compile refuses has no outline, and gets its error there.
+        finished.outline = mds::ask_outline(&template).unwrap_or_default();
+    }
     if finished.header.has_ask && work.answers.is_empty() {
         finished.list_entry = mds::ask_list_entry(&template)?;
     }
@@ -409,6 +419,15 @@ fn compile(work: &Work, finished: &mut Finished, noted: &Noted) -> Result<Round,
         Check::Allowed => {}
         Check::Needs(needs) => return Ok(Round::NeedsYes(needs)),
         Check::Refused(refused) => return Ok(Round::Refused(refused)),
+    }
+    // The yes comes first: a page with none names no command for a secret.
+    match work.grant.missing_secrets(&sends) {
+        Some(needed) if needed.is_empty() => {}
+        Some(needed) => return Ok(Round::NeedsSecret(needed)),
+        None => {
+            let why = "the secrets can not be read now".to_owned();
+            return Ok(Round::Unstarted(why));
+        }
     }
 
     let mut options = CompileOptions::default();

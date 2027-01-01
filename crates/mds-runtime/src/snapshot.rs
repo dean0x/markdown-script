@@ -24,6 +24,7 @@ use mds::{CompileResult, Date, DirEntry, FileSystem, MdsError, NativeFs};
 
 use crate::page::State;
 use crate::publisher::Answered;
+use crate::question::Question;
 use crate::refresh::Clock;
 use crate::repo::FileStamp;
 use crate::text::safe_inline;
@@ -623,22 +624,40 @@ pub struct Shown {
     pub revision: u64,
 }
 
+/// The title of a page with questions, and its questions.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Asks {
+    pub title: String,
+    pub questions: Vec<Question>,
+}
+
 /// One page of a [`Snapshot`].
 #[derive(Clone)]
 pub struct PageView {
     pub name: String,
     /// `None`: the page was never written.
     pub shown: Option<Shown>,
+    /// What a reader gets of a page that has no file because it can never have a text:
+    /// why, and a version that a wait can have seen. For status it was never written.
+    pub no_file: Option<Shown>,
     /// Why the page is not current, for status. It holds no page text.
     pub error: Option<String>,
     /// For the page of one answer: the page with the list of its question.
     pub of_list: Option<String>,
+    /// What a reader that must answer is told, for a page with questions; also for an
+    /// answer whose name left its list.
+    pub asks: Option<Arc<Asks>>,
 }
 
 impl PageView {
+    /// What a reader gets of the page.
+    pub(crate) fn told(&self) -> Option<&Shown> {
+        self.shown.as_ref().or(self.no_file.as_ref())
+    }
+
     #[must_use]
     pub fn version(&self) -> Option<&str> {
-        self.shown.as_ref().map(|shown| shown.version.as_str())
+        self.told().map(|shown| shown.version.as_str())
     }
 }
 

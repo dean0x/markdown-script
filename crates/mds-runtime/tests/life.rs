@@ -72,7 +72,7 @@ fn allow(live: &Folder, page: &str) {
     let entry = live.path(&format!("_templates/{page}.mds"));
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&live.folder, person, &seen.unwrap()).unwrap();
+    give(&live.folder, person, &seen.unwrap(), &[]).unwrap();
 }
 
 /// A template with the value of `server`, which stays good for one hour.
@@ -1329,7 +1329,7 @@ fn templates_with_values(live: &Folder, server: &Server, pages: u64, count: u64)
     }
     if count > 0 {
         let person = PersonAtTerminal::stated_by_the_caller();
-        give(&live.folder, person, &sends).unwrap();
+        give(&live.folder, person, &sends, &[]).unwrap();
     }
 }
 
@@ -1543,7 +1543,7 @@ fn the_list_before_a_start_is_what_a_compile_checks() {
 
     let seen = [own.records.clone(), uses.records.clone()].concat();
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&live.folder, person, &seen).unwrap();
+    give(&live.folder, person, &seen, &[]).unwrap();
     let _running = live.start_with(still(&live));
     live.holds("own.md", "id 1");
     live.holds("uses.md", "k 1");

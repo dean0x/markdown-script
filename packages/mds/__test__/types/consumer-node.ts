@@ -177,3 +177,53 @@ void _validRule; void _fwdCompat; void _badSeverity;
 void _sourceMap; void _markdown;
 void _diagArr; void _diagWithNulls; void _span; void _report; void _result; void _severity; void _ruleName;
 void _diagMissingHelp; void _diagMissingSpan; void _diagMissingFixEdits;
+
+// Live pages: the two exports, their options and results, and the three error classes.
+import {
+  Engine,
+  NeedsValueError,
+  NeedsYesError,
+  NoAnswerError,
+  isMdsError,
+  read,
+} from '../../dist/node.js';
+import type { LiveQuestion, Reading, ReadOptions, WaitOptions } from '../../dist/node.js';
+
+declare const signal: AbortSignal;
+declare const caught: unknown;
+
+export async function livePages(): Promise<void> {
+  const page: Reading = await read('notes/a.md', { ask: { team: 'ops' }, signal });
+  const state: 'now' | 'old' = page.state;
+  const end: string | null = page.end;
+  const engine: Engine = await Engine.open('notes');
+  const first: Reading = await engine.read('a.md');
+  const later: Reading | null = await engine.wait('a.md', { seen: first.version, timeoutMs: 1, signal });
+  const closed: void = await engine.close();
+  void state; void end; void later; void closed;
+
+  // @ts-expect-error — only Engine.open makes an engine.
+  new Engine();
+  // @ts-expect-error — a read has no time limit of its own.
+  const _timed: ReadOptions = { timeoutMs: 1 };
+  // @ts-expect-error — an answer is text.
+  const _numbered: WaitOptions = { ask: { team: 1 } };
+  void _timed; void _numbered;
+
+  if (caught instanceof NeedsValueError) {
+    const code: 'mds::needs_value' = caught.code;
+    const questions: LiveQuestion[] = caught.questions;
+    const line: number = questions[0]?.uses[0]?.line ?? caught.questions[0]?.moreUses ?? 0;
+    void code; void line;
+  }
+  if (caught instanceof NeedsYesError) {
+    const reason: 'yes' | 'start' | 'secret' = caught.reason;
+    const text: string = caught.text;
+    void reason; void text;
+  }
+  if (caught instanceof NoAnswerError) {
+    // A `seen` from an error, also when it has none.
+    await engine.wait('a.md', { seen: caught.version });
+    void isMdsError(caught);
+  }
+}

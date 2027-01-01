@@ -4,6 +4,9 @@
 //! Each test gives its own state folder, never that of the user. A rule of time is proven
 //! by a gate or by the clock of the reader, never by a sleep.
 
+// The error of a read is large by its fields; a test returns it as it is.
+#![allow(clippy::result_large_err)]
+
 mod support;
 
 use std::ffi::OsString;
@@ -12,16 +15,18 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use mds::{list_sends_virtual_fs, AllowItem};
+use mds::{list_sends_virtual_fs, AllowItem, SecretValue};
 use mds_runtime::client::AskLimits;
 use mds_runtime::folder::{Running, Setup};
 use mds_runtime::read::{
     holding_folder, read_from, Freshness, ReadError, ReadLimits, Reading, FIRST_READ,
 };
 use mds_runtime::refresh::Clock as _;
+use mds_runtime::secrets::SecretStore;
 use mds_runtime::snapshot::Files;
 use mds_runtime::state::Starter;
 use mds_runtime::trust::{give, Grant, PersonAtTerminal};
+use mds_runtime::Question;
 use support::live::Hands;
 use support::running::{until, Folder};
 use support::site::LIMIT;
@@ -29,8 +34,15 @@ use support::{reply, Server, World};
 
 const TWO: &str = "---\nask:\n  service: [billing, search]\n  env: [prod, test]\n---\n\
                    {{ask.service}} in {{ask.env}}.\n";
-const ONE: &str = "---\nask:\n  service: [billing, search]\n---\n{{ask.service}} now.\n";
+const ONE: &str =
+    "---\nask:\n  service: [billing, search]\n---\n# Deploy\n\n{{ask.service}} now.\n";
 const FREE: &str = "---\nask:\n  who: text\n---\nHello {{ask.who}}.\n";
+
+/// The names of `questions`.
+fn names(questions: &[Question]) -> Vec<&str> {
+    let questions = questions.iter();
+    questions.map(|question| question.name.as_str()).collect()
+}
 
 fn still(folder: &Folder) -> Setup {
     let mut setup = folder.setup();
@@ -112,7 +124,7 @@ fn allow(live: &Folder, name: &str) {
     let entry = live.path(&format!("_templates/{name}.mds"));
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&live.folder, person, &seen.unwrap()).unwrap();
+    give(&live.folder, person, &seen.unwrap(), &[]).unwrap();
 }
 
 /// A run with a list that does not name the address: a new start is its own error, with
@@ -147,41 +159,55 @@ fn only_a_run_with_a_list_that_names_an_address_needs_a_new_start() {
     assert_eq!(server.count(), 0);
 }
 
-/// No yes and no list gives a secret to a live page, so the page asks for neither: it says
-/// that its template is the cause.
+/// A page with a secret waits for the yes first, and names no command before it. Then it
+/// waits for the secret, and says the command that a person runs; with both origins when
+/// the secret is set for another one.
 #[test]
-fn a_page_with_a_secret_waits_for_no_person_and_names_the_secret() {
-    let other = AllowItem::parse("http://127.0.0.1:1").unwrap();
-    for listed in [false, true] {
-        let live = Folder::new();
-        live.template(
-            "keyed",
-            "---\ndata:\n  k:\n    url: 'https://127.0.0.1:2/k'\n    headers: {authorization: \
-             {secret: KEY, prefix: ''}}\n---\n{{k.id}}\n",
-        );
-        let mut setup = still(&live);
-        if listed {
-            let items = std::slice::from_ref(&other);
-            setup.grant = Some(Grant::for_run(items, &[]).unwrap());
-        }
-        let running = live.start_with(setup);
-        looked(&running);
-
-        match fails(&live, "keyed.md", &[]) {
-            ReadError::Template {
-                why: Some(why),
-                text,
-            } => {
-                assert_eq!(
-                    why,
-                    "This version can not give a secret to a live page (secret `KEY`). Take it \
-                     out of the template."
-                );
-                assert!(text.contains("mds::live_refused"), "{text}");
-            }
-            other => panic!("listed: {listed}: {other:?}"),
-        }
+fn a_page_waits_for_the_yes_and_then_for_its_secret() {
+    const RUN: &str = "A person must run `mds secret set KEY --for https://127.0.0.1:2` in a \
+                       terminal.";
+    let live = Folder::new();
+    live.template(
+        "keyed",
+        "---\ndata:\n  k:\n    url: 'https://127.0.0.1:2/k'\n    headers: {authorization: \
+         {secret: KEY, prefix: ''}}\n---\n{{k.id}}\n",
+    );
+    let running = live.start_with(still(&live));
+    looked(&running);
+    match fails(&live, "keyed.md", &[]) {
+        ReadError::NeedsYes { text, .. } => assert!(!text.contains("mds secret"), "{text}"),
+        other => panic!("before the yes: {other:?}"),
     }
+
+    let needs_secret = |why_first: &str| {
+        looked(&running);
+        let error = fails(&live, "keyed.md", &[]);
+        assert_eq!(error.code(), "mds::needs_yes");
+        let why = format!("{why_first} {RUN}");
+        match error {
+            ReadError::NeedsSecret {
+                why: Some(found),
+                text,
+                ..
+            } => {
+                assert_eq!(found, why);
+                assert!(text.contains(&why), "{text}");
+                assert!(text.contains("Do not set it for them."), "{text}");
+            }
+            other => panic!("after the yes: {other:?}"),
+        }
+    };
+    allow(&live, "keyed");
+    needs_secret("The secret `KEY` is not set.");
+
+    let secrets = SecretStore::beside(&live.folder);
+    let other = mds_runtime::secrets::https_origin("https://other.example").unwrap();
+    let value = SecretValue::new("invented".to_owned()).unwrap();
+    secrets.set_secret("KEY", &other, value, None).unwrap();
+    needs_secret(
+        "The secret `KEY` is set for https://other.example, and the page sends it to \
+         https://127.0.0.1:2.",
+    );
 }
 
 #[test]
@@ -272,11 +298,13 @@ fn each_state_of_a_page_without_an_answer_is_its_own_error_with_its_text() {
     holds(&live, &running, "unanswered.md", "No answer now");
 
     match fails(&live, "unasked.md", &[]) {
-        ReadError::NeedsYes { text } => assert!(text.contains("yes"), "{text}"),
+        ReadError::NeedsYes { text, .. } => assert!(text.contains("yes"), "{text}"),
         other => panic!("{other:?}"),
     }
     match fails(&live, "unanswered.md", &[]) {
-        ReadError::NoAnswer { text: Some(text) } => {
+        ReadError::NoAnswer {
+            text: Some(text), ..
+        } => {
             assert!(text.contains("No answer now"), "{text}")
         }
         other => panic!("{other:?}"),
@@ -285,6 +313,7 @@ fn each_state_of_a_page_without_an_answer_is_its_own_error_with_its_text() {
         ReadError::Template {
             why: Some(why),
             text,
+            ..
         } => {
             assert!(text.contains("has an error"), "{text}");
             assert!(!why.is_empty() && !why.contains('\n'), "{why:?}");
@@ -295,7 +324,7 @@ fn each_state_of_a_page_without_an_answer_is_its_own_error_with_its_text() {
         ReadError::NeedsValue {
             questions, text, ..
         } => {
-            assert_eq!(questions, ["service", "env"]);
+            assert_eq!(names(&questions), ["service", "env"]);
             assert!(!text.is_empty());
         }
         other => panic!("{other:?}"),
@@ -325,10 +354,17 @@ fn a_name_that_left_its_list_needs_a_value() {
 
     match fails(&live, "deploy/service-search.md", &[]) {
         ReadError::NeedsValue {
-            questions, list, ..
+            title,
+            questions,
+            list,
+            ..
         } => {
-            assert_eq!(questions, ["service"]);
+            assert_eq!(names(&questions), ["service"]);
             assert_eq!(list.as_deref(), Some("deploy"));
+            // The reader sees what the list page asks.
+            assert_eq!(title, "Deploy");
+            assert_eq!(questions[0].choices, ["billing"]);
+            assert_eq!(questions[0].uses[0].text, "{{ask.service}} now.");
         }
         other => panic!("{other:?}"),
     }
@@ -354,7 +390,7 @@ fn an_end_that_is_over_by_the_clock_of_the_reader_is_no_answer() {
     let error = read_with(&live.world, &late, &path, &[], FIRST_READ).unwrap_err();
 
     assert!(
-        matches!(error, ReadError::NoAnswer { text: None }),
+        matches!(error, ReadError::NoAnswer { text: None, .. }),
         "{error:?}"
     );
     // A clock before the end reads it.
@@ -394,7 +430,7 @@ fn a_page_that_was_never_written_is_waited_for_and_no_longer_than_its_time() {
     let late = read_with(&live.world, &live.clock, &path, &[], brief).unwrap_err();
 
     assert!(
-        matches!(late, ReadError::NoAnswer { text: None }),
+        matches!(late, ReadError::NoAnswer { text: None, .. }),
         "{late:?}"
     );
     until("a reader still waits", || {
@@ -446,7 +482,7 @@ fn a_stop_while_a_reader_waits_is_no_program() {
     });
 
     assert!(
-        matches!(error, ReadError::NoProgram { text: Some(_) }),
+        matches!(error, ReadError::NoProgram { text: Some(_), .. }),
         "{error:?}"
     );
 }
@@ -498,7 +534,7 @@ fn with_no_program_read_starts_nothing_and_makes_nothing() {
     let error = read_with(&world, &clock, &path, &[("a", "b")], FIRST_READ).unwrap_err();
 
     assert!(
-        matches!(error, ReadError::NoProgram { text: None }),
+        matches!(error, ReadError::NoProgram { text: None, .. }),
         "{error:?}"
     );
     assert_eq!(entries_below(world.temp.path()), before);

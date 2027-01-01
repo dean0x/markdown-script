@@ -11,17 +11,22 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mds::{AskQuestion, MdsError, RequestId};
+use mds::{inspect_runtime_header, AskOutline, AskQuestion, FileSystem as _, MdsError, RequestId};
 
 use super::{fixed, Basis, Core, Event, Page, CRASHED};
 use crate::answers::MAX_PAGES;
+use crate::jobs::{entry_of, entry_text};
 use crate::page::{Body, State, CRASH_CODE};
+use crate::question::asks_of;
 use crate::refresh::Clock;
 use crate::snapshot::PageView;
 use crate::store::DEMAND_MARK;
 
 /// The most answers on demand of one folder at one time.
 pub const MAX_ON_DEMAND: usize = 32;
+/// The most requests of readers that wait to be answered at one time: a request waits
+/// until the publisher sees it, or until the first list of the pages.
+pub const MAX_QUEUED_REQUESTS: usize = 256;
 /// How long an answer on demand stays after its last reader left.
 pub const LEASE_AFTER: Duration = Duration::from_secs(10);
 /// The longest name of a question that an error repeats.
@@ -112,7 +117,8 @@ impl Drop for Answered {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unanswered {
     NoSuchPage,
-    /// [`MAX_ON_DEMAND`] answers are there, each with a reader.
+    /// [`MAX_ON_DEMAND`] answers are there, each with a reader, or
+    /// [`MAX_QUEUED_REQUESTS`] requests wait.
     NoPlace,
     Stopped,
     /// The publisher did not answer in time.
@@ -124,13 +130,15 @@ enum Found {
     /// Nothing yet: the list of the page is not known.
     Wait,
     Page(String),
+    /// The page, which a publisher for a reader compiles from now on.
+    Asleep(String),
     Demand,
     NoSuchPage,
 }
 
 impl Core {
     pub(super) fn want(&mut self, wanted: Wanted) {
-        if self.shelf.wanted.len() >= MAX_ON_DEMAND {
+        if self.shelf.wanted.len() >= MAX_QUEUED_REQUESTS {
             // A reader that left needs no answer.
             let _ = wanted.reply.send(Err(Unanswered::NoPlace));
         } else {
@@ -151,6 +159,10 @@ impl Core {
                     continue;
                 }
                 Found::Page(name) => Ok(Answered { name, held: None }),
+                Found::Asleep(name) => {
+                    made |= self.wake_page(&name);
+                    Ok(Answered { name, held: None })
+                }
                 Found::NoSuchPage => Err(Unanswered::NoSuchPage),
                 Found::Demand => {
                     self.demand_for(&wanted.page, wanted.answers)
@@ -178,6 +190,15 @@ impl Core {
         let Some(page) = self.pages.get(name).filter(|page| page.demand.is_none()) else {
             return Found::NoSuchPage;
         };
+        // A publisher for a reader makes the answer that is asked for, and not the page
+        // of the list for it.
+        if self.asked_only {
+            return if !wanted.answers.is_empty() && self.header_asks(&page.template) {
+                Found::Demand
+            } else {
+                Found::Asleep(name.to_owned())
+            };
+        }
         // The page of one answer has that answer, and takes no other one.
         if let Some(answer) = &page.answer {
             return if wanted.answers == [answer.answer()] {
@@ -205,6 +226,24 @@ impl Core {
             }
         }
         Found::Demand
+    }
+
+    /// Whether the header of the template `template` has a question. No page is compiled
+    /// for it, and a template that can not be read has none.
+    fn header_asks(&self, template: &str) -> bool {
+        let entry = entry_of(self.folder.path(), template);
+        let header = self.files.page(&entry).and_then(|files| {
+            let file = files.resolve_entry(entry_text(&entry)?)?;
+            inspect_runtime_header(&files.read(&file)?)
+        });
+        header.is_ok_and(|header| header.has_ask)
+    }
+
+    /// Compile the page `name` from now on. `true`: it was only listed before.
+    fn wake_page(&mut self, name: &str) -> bool {
+        self.pages
+            .get_mut(name)
+            .is_some_and(|page| !std::mem::replace(&mut page.awake, true))
     }
 
     /// The key of the answer on demand of the page `of` with `answers`, with one reader
@@ -343,7 +382,13 @@ impl Core {
             Some(demand) => (&mut self.shelf.views, demand.of.as_str()),
             None => (&mut self.views, name),
         };
-        views.insert(name.to_owned(), Arc::new(page.view(shown_as)));
+        let mut view = page.view(shown_as);
+        // An answer whose name left is asked for as its list asks.
+        if let Some(answer) = page.answer.as_ref().filter(|answer| answer.left.is_some()) {
+            let list = self.pages.get(&answer.list);
+            view.asks = list.and_then(|list| list.asks.clone());
+        }
+        views.insert(name.to_owned(), Arc::new(view));
     }
 
     /// The compile of the answer on demand `key` had a missing, wrong or unknown answer:
@@ -354,6 +399,7 @@ impl Core {
         revision: u64,
         error: &MdsError,
         questions: &[AskQuestion],
+        outline: &AskOutline,
         failed_with: HashSet<RequestId>,
     ) {
         let Some(demand) = self.pages.get(key).and_then(|page| page.demand.as_ref()) else {
@@ -368,6 +414,10 @@ impl Core {
             more: Body(String::new()),
         };
         let why = why_not(error, questions, &demand.answers);
+        let asks = asks_of(&demand.of, questions, outline);
+        if let Some(page) = self.pages.get_mut(key) {
+            page.asks = Some(asks);
+        }
         self.failed(key, revision, state, why, failed_with);
     }
 }

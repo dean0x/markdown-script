@@ -9,11 +9,12 @@ use std::time::{Duration, SystemTime};
 
 use mds::{AskChoices, AskQuestion, CompiledOutput, Date, DeclaredCache, RequestId};
 
-use super::{fixed, page_value, Basis, Core, Page, Used, LOCAL_LIFETIME};
+use super::{fixed, Basis, Core, Page, Used, LOCAL_LIFETIME};
 use crate::answers::{
-    answer_page, answer_text, line, link, list_text, no_page, one_line, parts_of, NoPage, MAX_PAGES,
+    answer_page, answer_text, line, link, list_text, no_page, one_line, parts_of, NoPage,
+    MAX_PAGES, SEE_THE_PAGE,
 };
-use crate::page::{local_files_end, Body, Compiled, Good, Left, PageValue, Refused, Source, State};
+use crate::page::{local_files_end, Body, Compiled, Good, Left, Refused, Source, State};
 use crate::refresh::{Given, ValueError};
 use crate::snapshot::Files;
 use crate::text::safe_inline;
@@ -313,7 +314,6 @@ impl Core {
             since: now,
         };
         (page.drive, page.dirty, page.landed) = (None, false, revision);
-        page.checks.clear();
         page.missing.clear();
         page.failed_with.clear();
         page.unsaid = None;
@@ -404,8 +404,14 @@ impl Core {
             questions,
         } = asked;
         let name = name.as_str();
+        // A list that a secret opened makes no file: each name of one would hold a part
+        // of the answer.
+        let opened = list_entry.as_ref().is_some_and(|entry| {
+            let page = self.pages.get(name);
+            page.is_some_and(|page| self.rights.grant.opened_by_secret(&page.sends, entry))
+        });
         let list = match questions.as_slice() {
-            [question] => match &question.choices {
+            [question] if !self.asked_only && !opened => match &question.choices {
                 AskChoices::List(choices) => Some((question.name.clone(), choices.clone())),
                 AskChoices::FreeText => None,
                 // A list that is not known is not an empty list.
@@ -459,7 +465,12 @@ impl Core {
             .any(|(&id, (_, given))| super::has_changed(&self.values, self.rights.mark, id, given));
         let used: Vec<Used> = values
             .into_iter()
-            .map(|(id, (source, given))| Used { id, source, given })
+            .map(|(id, (source, given))| Used {
+                id,
+                source,
+                given,
+                replaced: false,
+            })
             .collect();
         // A list from the template or from a local file has the lifetime of local files.
         let lifetime = used
@@ -595,7 +606,11 @@ impl Core {
                 continue;
             };
             let failed = page.shown.is_none() && (page.refused.is_some() || page.error.is_some());
-            let (text, end) = answer_text(page.shown.as_ref(), failed, now);
+            let (mut text, end) = answer_text(page.shown.as_ref(), failed, now);
+            // No text of a secret page is on another page.
+            if page.secret && page.shown.is_some() {
+                SEE_THE_PAGE.clone_into(&mut text);
+            }
             first = first.into_iter().chain(end).min();
             let link = page.shown.as_ref().map(|_| link(name, &child));
             lines.push(line(choice, link.as_deref(), &text));
@@ -608,15 +623,12 @@ impl Core {
     pub(super) fn list_state(
         &self,
         name: &str,
+        page: &Page,
         listing: &Listing,
         now: SystemTime,
     ) -> Result<State, Refused> {
         let (text, first) = self.list_of(name, now);
-        let values: Vec<PageValue> = listing
-            .used
-            .iter()
-            .map(|used| page_value(used.source.clone(), &self.shows(used)))
-            .collect();
+        let values = self.judged(page, &listing.used, now);
         // The list page decides: a reader acts on what it shows.
         let state = Compiled {
             output: &CompiledOutput::Markdown(text),

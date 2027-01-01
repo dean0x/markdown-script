@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use miette::Result;
 
 mod build;
@@ -14,6 +14,7 @@ mod lint;
 mod lint_sink;
 mod live;
 mod output;
+mod secret;
 mod signals;
 mod watch;
 use mds_runtime::write;
@@ -409,6 +410,14 @@ enum Commands {
         #[arg(long)]
         remove: bool,
     },
+    /// Set, list and remove the secrets that your pages can send
+    #[command(
+        after_help = "A secret is yours. A folder can use it only after `mds allow` names it, and only for its one https origin.\n\nExamples:\n  mds secret set KEY --for https://api.example   Ask for the value and keep it\n  mds secret list                                Show the names and the origins\n  mds secret remove KEY                          Remove it"
+    )]
+    Secret {
+        #[command(subcommand)]
+        command: secret::SecretCommand,
+    },
     /// Stop the program that keeps a folder, and turn its start by itself off
     Stop {
         /// The folder of the pages [default: .]
@@ -422,12 +431,36 @@ enum Commands {
         /// The folder of the pages [default: each folder that this computer knows]
         folder: Option<PathBuf>,
     },
+    /// Show what changed in the values of a live folder
+    ///
+    /// It shows only the values from addresses, and Git shows the changes of local files.
+    /// The program of the folder records them, and this command needs no program.
+    #[command(
+        after_help = "A change keeps at most 5 fields, and a page keeps at most 20 changes for each entry and 30 days. A value that is in no file, such as one that a secret opened, shows only as changed.\n\nExamples:\n  mds changes                     Show the changes of the pages of this folder\n  mds changes ./notes/deploy.md   Show the changes of one page"
+    )]
+    Changes {
+        /// A live folder or one of its pages [default: .]
+        #[arg(value_name = "PAGE or FOLDER")]
+        place: Option<PathBuf>,
+    },
+    /// Serve the live pages of a folder to an agent (MCP)
+    ///
+    /// It speaks the Model Context Protocol on standard input and output, with two tools
+    /// that only read. It asks the program that keeps the folder, and it starts none.
+    #[command(
+        after_help = "It gives no yes and sets no secret: a page that needs one says what a person must do.\n\nExamples:\n  mds mcp ./notes   Serve the pages of notes to one agent"
+    )]
+    Mcp {
+        /// The live folder
+        #[arg(value_name = "FOLDER")]
+        folder: PathBuf,
+    },
     /// Print one live page, or say why it has no good text
     ///
     /// A program must keep the folder of the page: see `mds start`. The text goes to
     /// standard output only when it is good, so a script never takes a bad text.
     #[command(
-        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes or a new start, 8 needs a value.\n\nExamples:\n  mds read ./notes/deploy.md                           Print the page deploy.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
+        after_help = "Exit codes: 0 the page, 1 no such page or an error in its template, 2 wrong use, 6 no answer now, 7 needs your yes, a secret or a new start, 8 needs a value.\n\nExamples:\n  mds read ./notes/deploy.md                           Print the page deploy.md of notes/\n  mds read ./notes/deploy.md --ask service=billing     Answer a question of the page"
     )]
     Read {
         /// The page file or its template
@@ -460,6 +493,8 @@ fn main() {
     output::install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
+        // The words of `mds secret` may hold a value, and clap repeats them.
+        Err(err) if repeats_a_secret_word(&err) => output::exit(secret::tell_wrong_use()),
         Err(err) => exit_after_clap_output(&err),
     };
 
@@ -471,6 +506,19 @@ fn main() {
         Err(output::Panicked) => output::PANIC_EXIT,
     };
     output::exit(verdict)
+}
+
+/// Whether clap's error about these arguments can repeat a value of a secret. A help
+/// text repeats none.
+fn repeats_a_secret_word(err: &clap::Error) -> bool {
+    use clap::error::ErrorKind;
+    let help = matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    !help && secret::can_repeat_a_value(std::env::args_os().skip(1), &Cli::command())
 }
 
 /// The exit code of a command's result, its error reported first when it has one.
@@ -932,8 +980,11 @@ fn run(cli: Cli) -> Result<()> {
             autostart,
         } => output::exit(live::run_start(folder, &allow_net, autostart, quiet)?),
         Commands::Allow { folder, remove } => output::exit(live::run_allow(folder, remove, quiet)?),
+        Commands::Secret { command } => output::exit(secret::run_secret(command, quiet)),
         Commands::Stop { folder } => output::exit(live::run_stop(folder, quiet)?),
         Commands::Status { folder } => output::exit(live::run_status(folder)?),
+        Commands::Changes { place } => output::exit(live::run_changes(place)?),
+        Commands::Mcp { folder } => output::exit(live::run_mcp(folder)?),
         Commands::Read { page, answers } => output::exit(live::run_read(&page, answers, quiet)?),
         Commands::AutostartRun { state } => output::exit(live::run_autostart(&state)?),
     }

@@ -51,7 +51,7 @@ fn page(
 ) -> serde_json::Value {
     serde_json::json!({
         "page": name, "template": format!("_templates/{name}.mds"),
-        "state": state, "end": end, "error": error, "answer_errors": 0,
+        "state": state, "end": end, "error": error, "answer_errors": 0, "no_use": [],
     })
 }
 
@@ -247,7 +247,11 @@ fn each_state_of_a_page_and_each_note_of_a_folder_has_its_line() {
             page("b", Some("old"), None, Some("no answer from g")),
             page("c", Some("no_answer"), None, None),
             page("d", Some("needs_yes"), None, None),
-            page("e", Some("needs_value"), None, None),
+            ({
+                let mut unused = page("e", Some("needs_value"), None, None);
+                unused["no_use"] = serde_json::json!(["env", "who"]);
+                unused
+            }),
             page("f", Some("error"), None, Some("a `@if` has no end")),
             page("g", Some("stopped"), None, None),
             page("h", Some("left"), None, None),
@@ -275,7 +279,7 @@ fn each_state_of_a_page_and_each_note_of_a_folder_has_its_line() {
              {b}: live but old: no answer from g\n  \
              {c}: no answer now\n  \
              {d}: needs a yes\n  \
-             {e}: needs a value\n  \
+             {e}: needs a value; no line of the template uses `env`, `who`\n  \
              {f}: has an error: a `@if` has no end\n  \
              {g}: stopped\n  \
              {h}: no longer in its list\n  \
@@ -367,7 +371,7 @@ fn the_line_of_a_list_counts_its_answer_pages_with_an_error() {
             "escalate",
             &format!(
                 "---\nask:\n  team: [support, sales, ops, con]\ndata:\n  rota: ./rota.json\n---\n\
-                 {branches}Call {{{{rota.name}}}}.\n"
+                 {branches}Call {{{{rota.name}}}} for {{{{ask.team}}}}.\n"
             ),
         );
         let start = started(&home);

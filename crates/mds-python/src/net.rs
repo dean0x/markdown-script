@@ -308,7 +308,7 @@ fn step_context(py: Python<'_>, network: &Bound<'_, PyAny>) -> PyResult<FetchCon
             NetworkOptions::from_json(&json, NetworkKeys::PYTHON, RunKeyRule::Required)?
                 .into_parts();
         // The required rule gives a run key or an error.
-        Ok(FetchContext::new(policy, key.ok_or(MdsError::Internal)?))
+        Ok::<_, mds::MdsError>(FetchContext::new(policy, key.ok_or(MdsError::Internal)?))
     })
 }
 

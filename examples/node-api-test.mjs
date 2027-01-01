@@ -713,6 +713,18 @@ test('messages template: sourceMap degrades to a warning', () => {
   assert(result.warnings.some((w) => w.includes('not supported')), 'warning should explain sourceMap is unsupported for messages templates');
 });
 
+// ─── Test: read a live page ──────────────────────────────────────
+// examples/knowledge reads local files only, so it needs no network and no `mds start`.
+test('read: a live page', async () => {
+  // `read` needs the native addon. The WASM backend has no live pages.
+  if (mds.getBackend() !== 'native') return;
+  const page = await mds.read(resolve(__dirname, 'knowledge/escalate.md'), {
+    ask: { team: 'support' },
+  });
+  assert(page.state === 'now', `expected state==='now', got ${page.state}`);
+  assert(page.text.includes('Call Ana on ext. 204.'), 'should fill the page from rota.yaml');
+});
+
 // ─── Run all tests ───────────────────────────────────────────────
 console.log(`\nRunning ${tests.length} tests...\n`);
 

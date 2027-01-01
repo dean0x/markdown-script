@@ -7,6 +7,7 @@ read-only properties, so they are declared with ``@property``.
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Mapping
 from os import PathLike
 from typing import Any, Literal, final
@@ -23,12 +24,28 @@ _Network = Mapping[str, Any]
 _State = Mapping[str, Any]
 
 @final
+class AskUse:
+    """One place of a template that uses the answer of a question (frozen, unhashable).
+
+    ``text`` is the source of line ``line``, cut at 200 characters.
+    """
+
+    @property
+    def line(self) -> int: ...
+    @property
+    def text(self) -> str: ...
+    def __new__(cls, line: int, text: str) -> AskUse: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    __hash__: None  # type: ignore[assignment]
+
+@final
 class AskQuestion:
-    """One question attached to an ``mds::ask`` error (frozen, unhashable).
+    """One question of an ``mds::ask`` error, or of a live page (frozen, unhashable).
 
     ``name`` is the key in the answer map. ``pending`` means the data entry needs
     another answer first. Only ``list`` has choices. Use the strings in ``choices``
-    as exact answers.
+    as exact answers. ``uses`` holds the first places of the template that use the
+    answer, and ``more_uses`` counts the rest. An ``mds::ask`` error gives no use.
     """
 
     @property
@@ -42,7 +59,13 @@ class AskQuestion:
         name: str,
         kind: Literal["text", "list", "pending"],
         choices: list[str],
+        uses: list[AskUse] | None = ...,
+        more_uses: int = ...,
     ) -> AskQuestion: ...
+    @property
+    def uses(self) -> list[AskUse]: ...
+    @property
+    def more_uses(self) -> int: ...
     def __eq__(self, other: object, /) -> bool: ...
     __hash__: None  # type: ignore[assignment]
 
@@ -309,7 +332,11 @@ class MdsError(Exception):
     ``str(err) == err.message``. ``file`` is the file that ``span`` points into: the
     path below the project root, or the module key of a virtual compile. It is ``None``
     for a string source and for an error with no source. ``questions`` lists the
-    questions in source order for ``mds::ask`` and is ``None`` for other errors.
+    questions in source order for ``mds::ask`` and ``mds::needs_value``, and is ``None``
+    for other errors.
+
+    An error of ``mds::live_template`` from a live page also has ``text``, the reason that
+    the page shows, and ``version``, the next ``seen`` of :meth:`Engine.wait`.
     """
 
     code: str
@@ -318,6 +345,108 @@ class MdsError(Exception):
     file: str | None
     span: Span | None
     questions: list[AskQuestion] | None
+
+class NoAnswerError(MdsError):
+    """A live page has no answer now (``mds::no_answer``).
+
+    ``text`` is the reason that the page shows, not a page to use. ``version`` is the
+    next ``seen`` of :meth:`Engine.wait`.
+    """
+
+    text: str | None
+    version: str | None
+
+class NeedsYesError(MdsError):
+    """A live page waits for a person (``mds::needs_yes``).
+
+    ``reason`` is ``"yes"`` when the owner of the computer gave no yes for what the page
+    sends, ``"start"`` when the run of its folder does not permit the page, and
+    ``"secret"`` when a secret that the page sends is not set. For the last two, ``why``
+    says more: for a secret, with the command that a person runs.
+    """
+
+    reason: Literal["yes", "start", "secret"]
+    why: str | None
+    text: str
+    version: str
+
+class NeedsValueError(MdsError):
+    """A question of a live page has no answer, or a wrong one (``mds::needs_value``).
+
+    ``list`` is the page of the list, when the page that was read is an answer that left
+    it: the question is answered there.
+    """
+
+    title: str
+    questions: builtins.list[AskQuestion]
+    why: str | None
+    list: str | None
+    text: str
+    version: str
+
+@final
+class Reading:
+    """The text of a live page that can be used (frozen, unhashable).
+
+    ``state`` is ``"old"`` when the page shows values from before, and its text says so.
+    ``end`` is the time until which the text is good, as ``2026-12-28T12:05:00Z``.
+    """
+
+    @property
+    def text(self) -> str: ...
+    @property
+    def state(self) -> Literal["now", "old"]: ...
+    @property
+    def end(self) -> str | None: ...
+    @property
+    def version(self) -> str: ...
+    def __new__(
+        cls,
+        text: str,
+        state: Literal["now", "old"],
+        end: str | None,
+        version: str,
+    ) -> Reading: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def to_json(self) -> str: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    __hash__: None  # type: ignore[assignment]
+
+@final
+class Engine:
+    """A reader of the pages of one live folder, for many reads and for waits.
+
+    Make one with :meth:`open`, and close it, or use it in a ``with`` block. Threads can
+    share one engine. ``page`` is a page as the folder shows it, for example
+    ``ops/deploy.md``.
+    """
+
+    @staticmethod
+    def open(folder: _StrPath) -> Engine: ...
+    def read(self, page: str, /, **answers: str) -> Reading: ...
+    def wait(
+        self,
+        page: str,
+        answers: dict[str, str] | None = ...,
+        *,
+        seen: str | None = ...,
+        timeout: float = ...,
+    ) -> Reading | None:
+        """Wait for a version of ``page`` other than ``seen``; ``None`` when nothing
+        changed in ``timeout`` seconds.
+        """
+        ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Engine: ...
+    def __exit__(self, *exception: object) -> None: ...
+
+def read(path: _StrPath, /, **answers: str) -> Reading:
+    """Read the live page of ``path``: a template or a page file of a live folder.
+
+    Each keyword is the name of a question. Each call opens an engine, reads and closes
+    it.
+    """
+    ...
 
 def compile(
     source: str,

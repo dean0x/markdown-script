@@ -157,6 +157,18 @@ The compiler enforces several defense-in-depth controls:
     response that holds the exact value fails the request. **Residual:** this check finds
     exact bytes only, so a server that returns the value in a changed form (for example
     base64 or percent encoding) is not detected.
+  - A secret of a live page (`mds secret set NAME --for ORIGIN`) binds to one `https` origin too
+    and fills a header value only. A folder sends it only after a yes that names it, or in a run
+    with `--allow-net` that lists the origin. Such a run names the secret at its start. A request that
+    takes a value from an answer that it opened needs the same: a yes that names this, or such a
+    run whose templates did so at its start. The value is
+    never a command argument, and no output shows it. It is in `secrets/secrets.json` of the
+    state folder, not encrypted, so a program that runs as you can read it. On macOS and Linux, only
+    your account can read the file.
+    An answer that it opened stays in memory. The page keeps no earlier text. If a secret opened
+    its list of choices, the list has no answer files. **Residual:** the check of an answer for the
+    value finds exact bytes only, and the text of the page and a kept edit of it hold what the
+    template prints.
   - The disk response cache is off by default. With `mds build --cache`, eligible response
     bodies and headers go to disk only after their compile succeeds. The store omits cookie
     headers that the envelope excludes. It skips responses whose retained bytes contain an
@@ -658,6 +670,18 @@ original source fails the check, the gate compares the tokens of the two sources
 - **Your files.** `mds` does not replace a file that it did not write. In a Git repository, Git does
   not report a live page as a new file, and a page that Git tracks is not written. On macOS and
   Linux, only your account can read a live page, with the same limit on access lists on macOS.
+- **The record of changes.** For `mds changes`, the state folder keeps what changed in the values
+  from addresses: at most 20 changes of each value of a page. It drops a change that is older than
+  30 days when the folder starts, and when it writes the record of that page again. So a quiet page
+  or a stopped folder can keep one longer. `mds changes` shows none that is older than 30 days.
+  A record holds the time, the name of the value, the origin and at most 5 changed fields, each
+  side at most 80 characters. It holds no field of a value that a secret opened, and none of a
+  value that a server marks `no-store`: it says only that the value changed. The files are private,
+  as the rest of the state folder.
+- **`mds mcp`.** It serves one folder to the program that starts it, on standard input and output,
+  and opens no port. Its tools only read: it asks the program that keeps the folder, gives no yes
+  and sets no secret. But an answer of the model can cause a request to an address that the yes, or
+  `--allow-net`, covers. It gives pages of its own folder only. The text of a page reaches a model.
 - **Start by itself.** It is off until you turn it on for a folder. The entry of the system names
   only a private copy of the program, and holds no address and no value. `mds` changes the entry
   with `launchctl`, `systemctl` or `schtasks` only, with no shell, and does not change an entry that

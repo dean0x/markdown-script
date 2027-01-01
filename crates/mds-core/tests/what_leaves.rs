@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use mds::{
     list_sends_virtual_fs, AllowItem, CompileOptions, EntrySends, FetchContext, FetchState,
-    FixedText, MdsError, Method, NativeFs, NetworkPolicy, Request, Response, RunKey, Secret,
-    SecretValue, SentSource, Step, Value, VirtualFs,
+    FixedText, MdsError, Method, NativeFs, NetworkPolicy, Opening, Request, Response, RunKey,
+    Secret, SecretValue, SentSource, Step, Value, VirtualFs,
 };
 
 fn files(files: &[(&str, &str)]) -> VirtualFs {
@@ -938,4 +938,100 @@ fn a_native_list_names_files_from_the_project_root() {
         &FetchState::new(),
     );
     assert_eq!(need(step).len(), 1);
+}
+
+/// `u` and `w` send the headers `u` and `w`, `v` takes a value of `u`, and `e` takes one
+/// of `v` and one of `w`.
+fn chain(u: &str, w: &str) -> String {
+    format!(
+        "---\ndata:\n  u: {{url: 'https://a.example/u'{u}}}\n  w: {{url: \
+         'https://a.example/w'{w}}}\n  v: {{url: 'https://b.example/v?i={{{{u.id}}}}'}}\n  e: \
+         {{url: 'https://b.example/e?i={{{{v.id}}}}&j={{{{w.id}}}}'}}\n---\n{{{{e}}}}\n"
+    )
+}
+
+const BY_KEY: &str = ", headers: {x-key: {secret: KEY, prefix: ''}}";
+const BY_OTHER: &str = ", headers: {x-key: {secret: OTHER, prefix: ''}}";
+
+/// A yes for a request with no secret does not cover it once a secret opens a value of
+/// it, also through another entry. The closed list stops it: a yes for the entries that
+/// send the secrets is not enough. A yes with the secret still covers the request with
+/// none.
+#[test]
+fn a_value_that_a_new_secret_opens_is_not_covered() {
+    let plain = listed(&chain("", ""));
+    let keyed = listed(&chain(BY_KEY, BY_OTHER));
+    for name in ["v", "e"] {
+        let (before, now) = (entry(&plain, name), entry(&keyed, name));
+        assert!(!before.covers(now), "{name}");
+        assert!(now.covers(before), "{name}");
+    }
+    let senders_only: Vec<EntrySends> = [(&keyed, "u"), (&keyed, "w"), (&plain, "v")]
+        .into_iter()
+        .chain([(&plain, "e")])
+        .map(|(list, name)| entry(list, name).clone())
+        .collect();
+    let main = chain(BY_KEY, BY_OTHER);
+    assert_not_listed(
+        step(
+            &main,
+            policy().with_closed_list(senders_only),
+            &FetchState::new(),
+        ),
+        NOT_LISTED,
+    );
+    assert_eq!(
+        need(step(&main, closed(&main), &FetchState::new())).len(),
+        2
+    );
+}
+
+/// `u` sends `KEY`, `v` sends the headers `v`, and `e` takes a value of each.
+fn two_sources(v: &str) -> String {
+    format!(
+        "---\ndata:\n  u: {{url: 'https://a.example/u'{BY_KEY}}}\n  v: {{url: \
+         'https://a.example/v'{v}}}\n  e: {{url: \
+         'https://b.example/e?i={{{{u.id}}}}&j={{{{v.id}}}}'}}\n---\n{{{{e}}}}\n"
+    )
+}
+
+/// A yes names which entry opens a value with which secret: a second source of a request
+/// that gets the same secret is not covered, also not by the closed list.
+#[test]
+fn a_second_source_with_the_same_secret_is_not_covered() {
+    let before = listed(&two_sources(""));
+    let now = listed(&two_sources(BY_KEY));
+    assert!(!entry(&before, "e").covers(entry(&now, "e")));
+    assert!(entry(&now, "e").covers(entry(&before, "e")));
+    let old_e: Vec<EntrySends> = [(&now, "u"), (&now, "v"), (&before, "e")]
+        .map(|(list, name)| entry(list, name).clone())
+        .into();
+    let main = two_sources(BY_KEY);
+    assert_not_listed(
+        step(&main, policy().with_closed_list(old_e), &FetchState::new()),
+        NOT_LISTED,
+    );
+    assert_eq!(
+        need(step(&main, closed(&main), &FetchState::new())).len(),
+        2
+    );
+}
+
+/// The pairs of an entry and a secret are sorted and each once, and only those of the
+/// entries that a request takes a value from: its own secrets are in `secrets`.
+#[test]
+fn a_record_names_the_secrets_that_open_its_values() {
+    let list = listed(&chain(BY_OTHER, BY_KEY));
+    let opened_by = |name: &str| entry(&list, name).opened_by.clone();
+    let pair = |name: &str, secret: &str| Opening::new(&entry(&list, name).module, name, secret);
+    assert_eq!(opened_by("e"), [pair("u", "OTHER"), pair("w", "KEY")]);
+    assert_eq!(opened_by("v"), [pair("u", "OTHER")]);
+    for name in ["u", "w"] {
+        assert!(opened_by(name).is_empty(), "{name}");
+    }
+    let twice = listed(&chain(BY_KEY, BY_KEY));
+    assert_eq!(
+        entry(&twice, "e").opened_by,
+        [pair("u", "KEY"), pair("w", "KEY")]
+    );
 }

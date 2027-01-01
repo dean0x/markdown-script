@@ -455,6 +455,18 @@ fn collect_data_entries(
     }
 }
 
+/// The offset in `source` of the key of the data entry `name`, else of the `data:` key,
+/// else 0. Only for a source whose header parsed with that entry.
+pub(crate) fn data_entry_offset(source: &str, name: &str) -> usize {
+    let data = find_frontmatter_content_start(source)
+        .and_then(|start| find_yaml_key_in_source(source, start, "data"));
+    let Some(data) = data else { return 0 };
+    let below = source
+        .get(data..)
+        .and_then(|region| find_data_entry_in_source(region, name));
+    data + below.unwrap_or(0)
+}
+
 /// Find a data entry key in `region`, the frontmatter text from the `data:` key.
 /// The key can be indented (block form) or follow `{` or `,` (flow form).
 fn find_data_entry_in_source(region: &str, name: &str) -> Option<usize> {

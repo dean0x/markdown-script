@@ -86,6 +86,14 @@ that is not enumerable: the body bytes as a `Buffer`, or `null`. `send` answers 
 method its own grant does not hold with the failure `method-refused`, and opens no connection.
 See [spec §4.12](https://github.com/dean0x/markdown-script/blob/main/spec.md#412-data-sources-data) "Binding hosts" for the forms and rules.
 
+### `read(path, ask?)` and `Engine`
+
+The live exports read the pages of a live folder. `read` and the methods `read` and `wait`
+of an engine give `{ done, cancel }`: a promise, and a function that ends the thread of the
+call. `Engine.open(folder)` and `close()` give a promise. Use them through `@mdscript/mds`,
+which gives typed errors and takes an `AbortSignal`:
+[Read a live page](https://github.com/dean0x/markdown-script/blob/main/packages/mds/README.md#read-a-live-page).
+
 See `index.d.ts` for the full typed surface.
 
 ## License

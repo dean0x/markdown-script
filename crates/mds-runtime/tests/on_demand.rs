@@ -24,7 +24,7 @@ use mds_runtime::client::{self, AskError, AskLimits, Kind, PageAnswer, ShownPage
 use mds_runtime::folder::{Running, Setup, Status};
 use mds_runtime::publisher::{
     Answered, Guard, PageSpec, Publisher, Unanswered, LEASE_AFTER, MAX_DEMAND_COMPILES,
-    MAX_ON_DEMAND,
+    MAX_ON_DEMAND, MAX_QUEUED_REQUESTS,
 };
 use mds_runtime::refresh::{MAX_DEMAND_SENDS, WINDOW};
 use mds_runtime::snapshot::{Files, Waited};
@@ -87,7 +87,7 @@ fn allow(live: &Folder, name: &str) {
     let entry = live.path(&format!("_templates/{name}.mds"));
     let seen = list_sends_virtual_fs(files.page(&entry).unwrap(), entry.to_str().unwrap(), None);
     let person = PersonAtTerminal::stated_by_the_caller();
-    give(&live.folder, person, &seen.unwrap()).unwrap();
+    give(&live.folder, person, &seen.unwrap(), &[]).unwrap();
 }
 
 fn asked(
@@ -98,6 +98,7 @@ fn asked(
     wait: Duration,
 ) -> Result<PageAnswer, AskError> {
     let limits = AskLimits::default();
+    let wait = (!wait.is_zero()).then_some(wait);
     client::ask_page(&live.folder, page, answers, seen, wait, &limits)
 }
 
@@ -112,6 +113,12 @@ fn text_of(answer: &PageAnswer) -> ShownPage {
         Some(shown) => shown.clone(),
         None => panic!("no text: {:?}", answer.error),
     }
+}
+
+/// The names of the questions of `shown`.
+fn names(shown: &ShownPage) -> Vec<&str> {
+    let questions = shown.questions.iter();
+    questions.map(|question| question.name.as_str()).collect()
 }
 
 /// The lines of `text` that hold something.
@@ -201,7 +208,7 @@ fn a_free_answer_takes_200_characters_and_not_201() {
     let error = refused.error.unwrap();
 
     assert_eq!(shown.state, Kind::NeedsValue);
-    assert_eq!(shown.questions, ["who"]);
+    assert_eq!(names(&shown), ["who"]);
     assert!(error.contains("the answer to `who` is wrong"), "{error}");
     assert!(!error.contains(&longer) && !shown.text.contains(&longer));
 }
@@ -321,7 +328,7 @@ fn a_missing_wrong_or_unknown_answer_says_which_and_repeats_no_answer() {
         let shown = text_of(&answer);
         assert_eq!(answer.page, "deploy");
         assert_eq!(shown.state, Kind::NeedsValue, "{why}");
-        assert_eq!(shown.questions, ["service", "env"], "{why}");
+        assert_eq!(names(&shown), ["service", "env"], "{why}");
         assert!(
             answer.error.as_deref().is_some_and(|e| e.contains(why)),
             "{why}: {:?}",
@@ -644,6 +651,7 @@ fn the_limits_are_the_stated_numbers() {
     assert_eq!(MAX_DEMAND_COMPILES, 1);
     assert_eq!(FIRST_TEXT, Duration::from_secs(8));
     assert_eq!(MAX_ASKED, 8);
+    assert_eq!(MAX_QUEUED_REQUESTS, 256);
     assert_eq!(Limits::default().first_text, FIRST_TEXT);
 }
 
@@ -665,6 +673,43 @@ fn at_most_32_answers_are_there_and_the_oldest_without_a_reader_goes() {
     assert!(text.contains("said more"));
     assert!(!is_there(&publisher, &second), "the older one stays");
     assert!(is_there(&publisher, &fifth), "the newer one went");
+}
+
+/// A request that waits to be seen is no answer on demand, so the limit of the answers
+/// does not hold for it.
+#[test]
+fn readers_of_a_page_wait_to_be_seen_up_to_the_limit_of_the_queue() {
+    let world = World::new();
+    let site = Site::new(&world, "docs");
+    site.template("deploy", "a page\n");
+    let publisher = Arc::new(site.start_unlisted());
+    let (said, heard) = std::sync::mpsc::channel();
+    let readers: Vec<_> = (0..=MAX_QUEUED_REQUESTS)
+        .map(|_| {
+            let (publisher, said) = (Arc::clone(&publisher), said.clone());
+            thread::spawn(move || {
+                let got = publisher.ask_answer("deploy", &[], soon()).map(drop);
+                said.send(got).unwrap();
+            })
+        })
+        .collect();
+
+    // With no list of pages, only a reader that the queue refuses is answered.
+    let first = heard.recv_timeout(LIMIT).unwrap();
+    assert_eq!(first, Err(Unanswered::NoPlace));
+    let second = heard.recv_timeout(Duration::from_millis(500));
+    assert!(second.is_err(), "a second reader was answered: {second:?}");
+    publisher.set_pages(specs(&["deploy"]));
+    let got: Vec<_> = readers
+        .iter()
+        .skip(1)
+        .map(|_| heard.recv_timeout(LIMIT).unwrap())
+        .collect();
+
+    assert_eq!(got, vec![Ok(()); MAX_QUEUED_REQUESTS]);
+    for reader in readers {
+        reader.join().unwrap();
+    }
 }
 
 #[test]
@@ -1104,6 +1149,40 @@ fn no_text_yet_is_no_change_and_is_said_after_the_time_of_a_first_text() {
     assert!(running.settle(LIMIT));
 }
 
+/// A `wait` that the request names, also zero, is the longest time for the first text too.
+#[test]
+fn a_named_wait_is_the_longest_time_for_the_first_text() {
+    let live = folder_of(&[("deploy", Q)]);
+    let mut setup = still(&live);
+    setup.address.first_text = Duration::from_secs(6);
+    let running = started(&live, setup);
+    live.holds("deploy.md", "mds read");
+    let held = live.checks.hold("deploy");
+    let within = Duration::from_secs(3);
+
+    for wait in [Duration::ZERO, Duration::from_secs(1)] {
+        let (limits, answers) = (AskLimits::default(), [("q", "a")]);
+        let began = Instant::now();
+        let late = client::ask_page(&live.folder, "deploy", &answers, None, Some(wait), &limits);
+        let took = began.elapsed();
+
+        assert!(
+            took >= wait && took < wait + within,
+            "{wait:?} took {took:?}"
+        );
+        let late = late.unwrap();
+        assert_eq!(late.shown, None);
+        let error = late.error.unwrap();
+        assert!(error.contains("the answer is not ready"), "{error}");
+        // A wait of zero makes the answer on demand too: its compile starts.
+        if wait.is_zero() {
+            held.entered();
+        }
+    }
+    held.open();
+    assert!(running.settle(LIMIT));
+}
+
 #[test]
 fn a_publisher_that_hangs_gives_an_answer_in_time() {
     let world = World::new();
@@ -1145,15 +1224,8 @@ fn a_publisher_that_hangs_gives_an_answer_in_time() {
     hung.entered();
 
     let limits = AskLimits::default();
-    let late = client::ask_page(
-        &site.folder,
-        "deploy",
-        &[("q", "a")],
-        None,
-        Duration::ZERO,
-        &limits,
-    )
-    .unwrap();
+    let late =
+        client::ask_page(&site.folder, "deploy", &[("q", "a")], None, None, &limits).unwrap();
 
     assert_eq!(late.shown, None);
     assert!(late.error.unwrap().contains("the answer is not ready"));

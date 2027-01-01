@@ -198,6 +198,12 @@ impl Dir {
         Self::make(&self.file(name), self.path.join(name))
     }
 
+    /// The folder `name` of this folder, when it is there and for its owner alone.
+    /// Nothing is made.
+    pub(crate) fn found_child(&self, name: &str) -> Result<Option<Self>, StateError> {
+        Self::found(&self.file(name), self.path.join(name))
+    }
+
     /// The folder `target`, at `path`, when it is there and for its owner alone. Nothing
     /// is made.
     fn found(target: &WriteTarget, path: PathBuf) -> Result<Option<Self>, StateError> {
@@ -232,6 +238,17 @@ impl Dir {
     }
 }
 
+/// The path of the state folder below [`user_base`].
+pub(crate) fn root_below(var: impl FnMut(&str) -> Option<OsString>) -> Result<PathBuf, StateError> {
+    Ok(user_base(var)?.join("mds"))
+}
+
+/// The state folder at `path`, when it is there and for its owner alone. Nothing is made.
+pub(crate) fn root_at(path: &Path) -> Result<Option<Dir>, StateError> {
+    let target = WriteTarget::new(path.to_owned(), PathBuf::from("state"));
+    Dir::found(&target, path.to_owned())
+}
+
 /// The state folder of one user.
 pub struct StateFolder {
     root: Dir,
@@ -252,7 +269,7 @@ impl StateFolder {
     /// [`StateError::Base`], and [`StateError::State`] when the folder can not be made
     /// or is not for its owner alone.
     pub fn open(var: impl FnMut(&str) -> Option<OsString>) -> Result<Self, StateError> {
-        let path = user_base(var)?.join("mds");
+        let path = root_below(var)?;
         let target = WriteTarget::new(path.clone(), PathBuf::from("state"));
         let root = Dir::make(&target, path)?;
         let live = root.child("live")?;
@@ -266,7 +283,11 @@ impl StateFolder {
     ///
     /// As [`StateFolder::open`].
     pub fn look(var: impl FnMut(&str) -> Option<OsString>) -> Result<Option<Self>, StateError> {
-        let path = user_base(var)?.join("mds");
+        Self::look_at(root_below(var)?)
+    }
+
+    /// [`StateFolder::look`] for the state folder at `path`.
+    pub(crate) fn look_at(path: PathBuf) -> Result<Option<Self>, StateError> {
         let target = WriteTarget::new(path.clone(), PathBuf::from("state"));
         let Some(root) = Dir::found(&target, path)? else {
             return Ok(None);
@@ -323,6 +344,7 @@ impl StateFolder {
                 state,
                 all: self.live.clone(),
                 yes_reads: AtomicU64::new(0),
+                secret_reads: AtomicU64::new(0),
             }),
         )
     }
@@ -408,6 +430,7 @@ impl StateFolder {
             state,
             all: self.live.clone(),
             yes_reads: AtomicU64::new(0),
+            secret_reads: AtomicU64::new(0),
         })
     }
 
@@ -434,6 +457,7 @@ impl StateFolder {
             state,
             all: self.live.clone(),
             yes_reads: AtomicU64::new(0),
+            secret_reads: AtomicU64::new(0),
         })
     }
 }
@@ -467,6 +491,7 @@ pub struct LiveFolder {
     all: Dir,
     /// The reads of the yes file, which the tests count.
     yes_reads: AtomicU64,
+    secret_reads: AtomicU64,
 }
 
 impl fmt::Debug for LiveFolder {
@@ -476,6 +501,30 @@ impl fmt::Debug for LiveFolder {
 }
 
 impl LiveFolder {
+    /// The folder at the canonical path `path` that no start recorded, for a reader that
+    /// writes nothing: it has no yes. Its records would be below `state`.
+    pub(crate) fn unrecorded(path: PathBuf, state: &Path) -> Result<Self, StateError> {
+        let identity = DirIdentity::of(&path).ok_or_else(unidentified)?;
+        let record = identity.record_text().ok_or_else(unidentified)?;
+        // No file below is read: the identity is not that of a folder of the state.
+        let all = state.join("live");
+        let below = all.join(folder_name(&path));
+        Ok(Self {
+            path,
+            identity: record,
+            state: Dir {
+                path: below,
+                identity,
+            },
+            all: Dir {
+                path: all,
+                identity,
+            },
+            yes_reads: AtomicU64::new(0),
+            secret_reads: AtomicU64::new(0),
+        })
+    }
+
     /// The canonical path of the folder.
     pub fn path(&self) -> &Path {
         &self.path
@@ -485,11 +534,28 @@ impl LiveFolder {
         &self.identity
     }
 
+    /// The state folder that holds the state of this folder.
+    pub(crate) fn state_root(&self) -> &Path {
+        let all = self.all.path();
+        all.parent().unwrap_or(all)
+    }
+
     /// How often the yes of this folder was read from the disk.
     #[doc(hidden)]
     #[must_use]
     pub fn yes_reads(&self) -> u64 {
         self.yes_reads.load(Ordering::SeqCst)
+    }
+
+    /// How often the secrets were read from the disk for this folder.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn secret_reads(&self) -> u64 {
+        self.secret_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn count_secret_read(&self) {
+        self.secret_reads.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn count_yes_read(&self) {
@@ -534,6 +600,17 @@ impl LiveFolder {
     /// The folder of the texts that pages keep for a later run, made when it is missing.
     pub(crate) fn texts_folder(&self) -> Result<Dir, StateError> {
         self.state.child("texts")
+    }
+
+    /// The folder of the records of changes, made when it is missing.
+    pub(crate) fn history_folder(&self) -> Result<Dir, StateError> {
+        self.state.child("history")
+    }
+
+    /// The folder of the records of changes when it is there; for a reader, so nothing is
+    /// made.
+    pub(crate) fn found_history_folder(&self) -> Result<Option<Dir>, StateError> {
+        Dir::found(&self.state.file("history"), self.state.path.join("history"))
     }
 
     /// The folder of the kept edits, made when it is missing.
@@ -867,6 +944,23 @@ pub(crate) fn try_read_private(target: &WriteTarget, cap: u64) -> io::Result<Opt
 
 fn unidentified() -> StateError {
     StateError::Folder("cannot identify the folder".to_owned())
+}
+
+/// Refuse the live folder `folder` when it is inside, around or equal to the state folder
+/// at `state`, which can be missing.
+pub(crate) fn apart_from_state(folder: &Path, state: &Path) -> Result<(), StateError> {
+    let (_, folder) = chain(folder)?;
+    // A missing state folder would be made below the nearest folder that is there.
+    let there = state
+        .ancestors()
+        .find(|above| above.is_dir())
+        .ok_or_else(missing)?;
+    let (_, above) = chain(there)?;
+    match relation(&above, &folder) {
+        None => Ok(()),
+        Some(Relation::Inside) if there != state => Ok(()),
+        Some(_) => Err(StateError::Overlap),
+    }
 }
 
 /// The canonical form of the folder `path`, and the mark of it and of each folder

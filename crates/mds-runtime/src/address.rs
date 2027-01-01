@@ -33,7 +33,7 @@ use crate::folder::Status;
 use crate::notice::utc;
 use crate::page::State;
 use crate::publisher::{Answered, Guard, Unanswered};
-use crate::snapshot::{PageView, Published, Waited};
+use crate::snapshot::{Asks, PageView, Published, Waited};
 use crate::state::{read_private, write_json, FolderLock, LiveFolder, Owner};
 use crate::wire::{
     FolderAnswer, KeptText, Kind, PageAnswer, PageStatus, RefusedPage, ShownPage, PROGRAM,
@@ -51,9 +51,11 @@ pub const HEADER_TIME: Duration = Duration::from_secs(5);
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
 /// The time for a whole answer to a reader that takes it slowly.
 pub const ANSWER_TIME: Duration = Duration::from_secs(10);
-/// How long a request with answers waits for the first text of its page, when its `wait`
-/// is shorter.
+/// How long a request with answers and no `wait` waits for the first text of its page.
 pub const FIRST_TEXT: Duration = Duration::from_secs(8);
+/// The least time that the publisher has to take a request with answers. That is local
+/// work, so a `wait` of 0 must not end it before the publisher saw it.
+const ASK_TIME: Duration = Duration::from_millis(500);
 /// The most answers of one request.
 pub const MAX_ASKED: usize = 8;
 /// The error of an answer whose page has no text yet.
@@ -464,6 +466,16 @@ enum Head {
     Gone,
 }
 
+/// The most bytes of one write.
+const WRITE_BYTES: usize = 16 * 1024;
+
+/// The code of the system for "no memory for the network now". It has no `ErrorKind`.
+#[cfg(unix)]
+const NO_MEMORY: i32 = libc::ENOBUFS;
+/// `WSAENOBUFS`.
+#[cfg(windows)]
+const NO_MEMORY: i32 = 10055;
+
 /// Do `io` on a connection that does not block until it is done, its time ends, or the
 /// stop cuts the connection. No call waits in the system: on Windows a shutdown does not
 /// end a call that waits on another thread.
@@ -477,7 +489,10 @@ fn within<T>(
     while !cut.load(Ordering::SeqCst) && Instant::now() < deadline {
         match io() {
             Ok(done) => return Some(done),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(NO_MEMORY) =>
+            {
                 thread::sleep(pause);
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
@@ -518,7 +533,8 @@ enum Route {
         /// Each the name of a question and its value.
         answers: Vec<(String, String)>,
         seen: Option<String>,
-        wait: Duration,
+        /// `None`: the request names no wait.
+        wait: Option<Duration>,
     },
     Status,
 }
@@ -667,7 +683,7 @@ fn route(after: &[u8], limits: &Limits) -> Result<Route, Refused> {
         name: decoded(name)?,
         answers,
         seen,
-        wait: Duration::from_secs(wait.unwrap_or(0)).min(limits.wait),
+        wait: wait.map(|seconds| Duration::from_secs(seconds).min(limits.wait)),
     })
 }
 
@@ -762,7 +778,7 @@ fn connection(shared: &Shared, mut stream: TcpStream) {
                 }) => {
                     let seen = seen.as_deref();
                     if answers.is_empty() {
-                        page_answer(shared, &mut stream, &name, seen, wait)
+                        page_answer(shared, &mut stream, &name, seen, wait.unwrap_or_default())
                     } else {
                         answered_page(shared, &mut stream, &name, &answers, seen, wait)
                     }
@@ -786,10 +802,15 @@ fn connection(shared: &Shared, mut stream: TcpStream) {
 }
 
 /// Write `bytes` before `deadline`. `false`: the reader did not take them.
-fn send(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant, cut: &AtomicBool) -> bool {
+///
+/// A system with no memory for the network can refuse a write of which it took a part, and
+/// it does not say so. A small write makes that rare. The repeated bytes then push the end
+/// of the JSON out of the stated length, so no reader takes such an answer for a whole one.
+fn send(stream: &mut impl Write, mut bytes: &[u8], deadline: Instant, cut: &AtomicBool) -> bool {
     // Each pass writes a byte or ends.
     while !bytes.is_empty() {
-        match within(deadline, cut, || stream.write(bytes)) {
+        let next = &bytes[..bytes.len().min(WRITE_BYTES)];
+        match within(deadline, cut, || stream.write(next)) {
             Some(0) | None => return false,
             Some(written) => bytes = &bytes[written..],
         }
@@ -917,15 +938,16 @@ fn wait_until(
 }
 
 /// The answer for the page `name` with `answers`: the page itself, the page of that answer
-/// or an answer on demand. No text yet is no change: the first text is waited for, at most
-/// the longer of `wait` and [`Limits::first_text`]. `None`: the client went away.
+/// or an answer on demand. No text yet is no change. A `wait` that the request names is the
+/// longest time for the first text too; with none, that time is [`Limits::first_text`].
+/// `None`: the client went away.
 fn answered_page(
     shared: &Shared,
     stream: &mut TcpStream,
     name: &str,
     answers: &[(String, String)],
     seen: Option<&str>,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Option<Answer> {
     let published = listed(shared);
     if published.snapshot().page(name).is_none() {
@@ -937,8 +959,10 @@ fn answered_page(
         return Some(Answer::empty("503 Service Unavailable"));
     };
     let start = Instant::now();
-    let first = start + wait.max(shared.limits.first_text);
-    let answered = match (shared.sources.answers)(name, answers, first) {
+    let first = start + wait.unwrap_or(shared.limits.first_text);
+    let wait = wait.unwrap_or_default();
+    let asked_by = first.max(start + ASK_TIME);
+    let answered = match (shared.sources.answers)(name, answers, asked_by) {
         Ok(answered) => answered,
         Err(Unanswered::NoSuchPage) => return Some(Answer::no_such_page()),
         Err(Unanswered::NoPlace) => return Some(Answer::empty("503 Service Unavailable")),
@@ -974,17 +998,20 @@ fn answered_page(
     Answer::json(&answer)
 }
 
-fn of_view(view: &PageView) -> PageAnswer {
-    let shown = view.shown.as_ref().map(|shown| ShownPage {
-        state: Kind::of(&shown.state),
-        version: shown.version.clone(),
-        revision: shown.revision,
-        end: shown.end.map(utc),
-        text: shown.text.to_string(),
-        questions: match &shown.state {
-            State::NeedsAnswers { questions, .. } => questions.clone(),
-            _ => Vec::new(),
-        },
+pub(crate) fn of_view(view: &PageView) -> PageAnswer {
+    let shown = view.told().map(|shown| {
+        let state = Kind::of(&shown.state);
+        let asks = view.asks.as_deref();
+        let asks = asks.filter(|_| matches!(state, Kind::NeedsValue | Kind::Left));
+        ShownPage {
+            state,
+            version: shown.version.clone(),
+            revision: shown.revision,
+            end: shown.end.map(utc),
+            text: shown.text.to_string(),
+            title: asks.map(|asks| asks.title.clone()),
+            questions: asks.map(|asks| asks.questions.clone()).unwrap_or_default(),
+        }
     });
     PageAnswer {
         program: PROGRAM.to_owned(),
@@ -992,6 +1019,13 @@ fn of_view(view: &PageView) -> PageAnswer {
         shown,
         error: view.error.clone(),
     }
+}
+
+/// The names of the questions of a page that no line of its template uses.
+fn no_use(asks: Option<&Asks>) -> Vec<String> {
+    let questions = asks.map_or(&[][..], |asks| asks.questions.as_slice());
+    let unused = questions.iter().filter(|question| question.uses.is_empty());
+    unused.map(|question| question.name.clone()).collect()
 }
 
 fn folder_answer(shared: &Shared) -> FolderAnswer {
@@ -1022,6 +1056,7 @@ fn folder_answer(shared: &Shared) -> FolderAnswer {
                 answer_errors: answer_errors
                     .get(spec.name.as_str())
                     .map_or(0, |count| *count),
+                no_use: no_use(view.and_then(|view| view.asks.as_deref())),
                 page: spec.name,
                 template: spec.template,
             }
@@ -1061,6 +1096,52 @@ fn folder_answer(shared: &Shared) -> FolderAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection that takes at most `most` bytes of a write, and gives `error` for each
+    /// second write.
+    struct Busy {
+        taken: Vec<u8>,
+        calls: usize,
+        most: usize,
+        error: i32,
+    }
+
+    impl Write for Busy {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls % 2 == 1 {
+                return Err(std::io::Error::from_raw_os_error(self.error));
+            }
+            let taken = bytes.len().min(self.most);
+            self.taken.extend_from_slice(&bytes[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_system_with_no_memory_for_the_network_only_delays_an_answer() {
+        let body: Vec<u8> = (0..=250).cycle().take(40_000).collect();
+        let sent = |error, time| {
+            let mut busy = Busy {
+                taken: Vec::new(),
+                calls: 0,
+                most: 10_000,
+                error,
+            };
+            let deadline = Instant::now() + time;
+            let whole = send(&mut busy, &body, deadline, &AtomicBool::new(false));
+            (whole, busy.taken == body)
+        };
+
+        assert_eq!(sent(NO_MEMORY, Duration::from_secs(10)), (true, true));
+        // The controls: the time still ends it, and another error ends it at once.
+        assert_eq!(sent(NO_MEMORY, Duration::ZERO), (false, false));
+        assert_eq!(sent(9, Duration::from_secs(10)), (false, false));
+    }
 
     #[test]
     fn each_failed_accept_is_followed_by_a_pause() {

@@ -21,11 +21,12 @@ use crate::output::{safe_inline, safe_path, write_stdout};
 /// The longest wait for the answer of one folder of the list.
 const LIST_ANSWER: Duration = Duration::from_secs(2);
 /// The states of a page, in the order of the counts of the list.
-const STATES: [Option<Kind>; 10] = [
+const STATES: [Option<Kind>; 11] = [
     Some(Kind::Now),
     Some(Kind::Old),
     Some(Kind::NeedsYes),
     Some(Kind::NeedsStart),
+    Some(Kind::NeedsSecret),
     Some(Kind::NeedsValue),
     Some(Kind::NoAnswer),
     Some(Kind::Error),
@@ -36,12 +37,12 @@ const STATES: [Option<Kind>; 10] = [
 
 /// A status that is printed in one piece.
 #[derive(Default)]
-struct Report(String);
+pub(super) struct Report(String);
 
 impl Report {
     /// One line. It can hold text of another program or of a file, so all of it is
     /// escaped here: no value makes a line of its own.
-    fn line(&mut self, line: impl Display) {
+    pub(super) fn line(&mut self, line: impl Display) {
         self.0.push_str(&safe_inline(line));
         self.0.push('\n');
     }
@@ -57,7 +58,7 @@ impl Report {
         }
     }
 
-    fn print(self) -> Result<(), MdsError> {
+    pub(super) fn print(self) -> Result<(), MdsError> {
         write_stdout(self.0.as_bytes()).into_batch_result()
     }
 }
@@ -79,6 +80,7 @@ fn state_words(state: Option<Kind>) -> &'static str {
         Some(Kind::NoAnswer) => "no answer now",
         Some(Kind::NeedsYes) => "needs a yes",
         Some(Kind::NeedsStart) => "needs a new start",
+        Some(Kind::NeedsSecret) => "needs a secret",
         Some(Kind::NeedsValue) => "needs a value",
         Some(Kind::Error) => "has an error",
         Some(Kind::Stopped) => "stopped",
@@ -229,6 +231,11 @@ fn page_line(folder: &Folder, page: &PageStatus) -> String {
     if let Some(error) = &page.error {
         line.push_str(": ");
         line.push_str(error);
+    }
+    if !page.no_use.is_empty() {
+        let names: Vec<String> = page.no_use.iter().map(|name| format!("`{name}`")).collect();
+        line.push_str("; no line of the template uses ");
+        line.push_str(&names.join(", "));
     }
     match page.answer_errors {
         0 => {}
