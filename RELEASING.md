@@ -675,8 +675,8 @@ Across rows:
   npm records are new and near 2 days old, make the records again (prerequisite 2). Then run
   `gh run rerun <run-id>` without `--failed`, so that the probe checks them first.
 - Recover with `gh run rerun <run-id> --failed`, not by re-pushing the tag while a
-  run is in flight: the `release-<ref>` concurrency group has
-  `cancel-in-progress: false`, a second push queues behind the first, and a
+  run is in flight: the `release-<ref>` concurrency group never
+  cancels a tag run, a second push queues behind the first, and a
   cancelled run reads as not-failed to the pre-merge verifier.
 - Moving a tag is acceptable only while nothing has been published. Once
   `mds-core` is on crates.io the version belongs to the artifacts built from the

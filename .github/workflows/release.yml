@@ -38,13 +38,14 @@ on:
 permissions:
   contents: read
 
-# cancel-in-progress: false is LOAD-BEARING: setting true would cancel a run
-# mid-sequence (e.g., between cargo publish and npm publish). A cancelled run
-# reads as "not failing" (PF-017), which would let --admin merge bypass the CI
-# gate and could manufacture the partial-publish state reliability-05 guards against.
+# A tag run and a manual run are NEVER cancelled. This is LOAD-BEARING: a cancel
+# mid-sequence (e.g., between cargo publish and npm publish) could manufacture the
+# partial-publish state reliability-05 guards against.
+# A pull request only rehearses, so a new push stops its older run. The older run
+# belongs to the older commit, and scripts/verify-pr-checks.mjs reads only the head.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
