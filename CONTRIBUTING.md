@@ -227,6 +227,10 @@ non-required check-runs that are still `queued` or `in_progress` — a
 non-completed run is not evidence of success (avoids PF-017). Ensure all jobs
 have completed before running the verifier.
 
+A new push stops the older Release run of the same pull request. If you close and
+reopen a pull request while its Release run still goes, that run is cancelled on the
+same commit, and the verifier fails until the next push.
+
 If the base branch is unprotected (e.g. a wave branch), supply `--required-from`:
 
 ```bash

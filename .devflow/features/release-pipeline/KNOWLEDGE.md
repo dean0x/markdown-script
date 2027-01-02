@@ -25,7 +25,7 @@ updated: 2026-12-29
 - **KB-AP-11** Do not set or judge the WASM size limit from a local build: only the CI-measured size counts.
 - **KB-AP-12** Do not use the whole-protection `PUT` to change required contexts: it resets the fields that it does not send. PATCH only `required_status_checks`.
 - **KB-AP-13** Do not test the musl addon through `@mdscript/mds`, or from a fixture with a `.node` file beside `index.js`: the test passes and does not reach the native addon.
-- **KB-INV-1** The release concurrency group keeps `cancel-in-progress: false`: a cancelled run looks non-failing and can leave a partial publish.
+- **KB-INV-1** The release concurrency group never cancels a tag run or a manual run: a cancelled run looks non-failing and can leave a partial publish. Only a pull request run is cancelled, by a newer run of the same pull request.
 - **KB-INV-2** `RELEASE_SURFACE` in `verify-pr-checks.mjs` and `on.pull_request.paths:` in `release.yml` are the same set (spec S10).
 - **KB-INV-3** A required `ci.yml` job is in three places: the workflow, branch protection and `EXPECTED_CONTEXTS`, with the length assertion in `verify-pr-checks.spec.mjs`.
 - **KB-INV-4** `WASM_SIZE_LIMIT` has the same value in `ci.yml` and `release.yml` (`scripts/__test__/wasm-build-parity.spec.mjs`). Raise it only in a separate PR with a written reason.
@@ -68,9 +68,9 @@ Three entry points, one workflow:
   (see RELEASE_SURFACE below). Publish jobs report `skipped`. The mandatory verifier
   REQUIRES the three `RELEASE_SURFACE_CONTEXTS` jobs to be `completed+success`.
 
-`concurrency: release-${{ github.ref }}` with `cancel-in-progress: false` is load-bearing
-(KB-INV-1): a run cancelled mid-sequence reads as non-failing, and it can leave a
-partial-publish state between `cargo publish` and `npm publish`.
+The concurrency group is the pull request number, or `github.ref` for a tag and a manual run.
+`cancel-in-progress` is true only for `pull_request`. That is load-bearing (KB-INV-1): a tag run
+cancelled mid-sequence can leave a partial-publish state between `cargo publish` and `npm publish`.
 
 ## Component Architecture — Twelve Jobs and Their DAG
 
@@ -517,7 +517,7 @@ The "WHY THIS LIMIT EXISTS" comment in the `ci.yml` step is the rule for a chang
 
 ## Constraints
 
-- `cancel-in-progress: false` is non-negotiable; `true` would produce a cancelled run that
+- No cancel of a tag run or a manual run is non-negotiable; it would produce a cancelled run that
   reads as non-failing under `--admin` merge while leaving registries in a partial state (KB-INV-1).
 - `publish-testpypi` is intentionally NOT in `publish-crates`'s `needs:` — a TestPyPI failure
   should not abort the live release.
